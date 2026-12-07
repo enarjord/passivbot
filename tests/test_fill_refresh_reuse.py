@@ -2,6 +2,7 @@
 import asyncio
 import json
 import math
+import pickle
 from copy import deepcopy
 from dataclasses import asdict, fields, replace
 from threading import Event, get_ident
@@ -90,7 +91,7 @@ async def test_encoding_failure_uses_exact_replay_and_recursive_fallback(tmp_pat
     def unavailable(*_):
         raise ValueError("unsupported evidence encoding")
 
-    monkeypatch.setattr(fem, "marshal", SimpleNamespace(dumps=unavailable))
+    monkeypatch.setattr(fem.marshal, "dumps", unavailable)
     work = await manager.refresh()
     assert not work.replay_reused
     proof = manager._empty_refresh_proof
@@ -172,6 +173,192 @@ def test_slotted_fill_supports_dataclass_copy_helpers():
     changed.provenance["runtime"]["run_id"] = "changed"
     assert original.provenance == payload["provenance"]
     assert copied.provenance == payload["provenance"]
+
+
+def test_compact_raw_read_paths_and_copy_helpers(tmp_path):
+    raw = [{"source": "example", "data": {"details": [1, 2]}}]
+    original = fem.FillEvent.from_dict({**Fetcher().events[0], "raw": raw})
+    compact = fem._stored_fill_raw(original)
+    assert type(compact) is fem._CompactFillRaw
+    expanded = replace(original, raw=deepcopy(raw))
+    assert type(fem._stored_fill_raw(expanded)) is list
+
+    digest = fem._fill_tape_digest([original])
+    assert digest is not None
+    assert digest == fem._fill_tape_digest([expanded])
+    policy = (0.0002, 0.001)
+    proof = fem._FillReplayProof(policy, 0, digest, None)
+    assert proof.matches([original], policy, 0)
+    assert proof.matches([expanded], policy, 0)
+    assert original == expanded
+    assert fem._same_fill_payload(original, expanded)
+    assert original.to_dict() == expanded.to_dict()
+    original.to_dict()["raw"][0]["data"]["details"].append(3)
+
+    cache = fem.FillEventCache(tmp_path)
+    cache.metadata_path.write_text(json.dumps({"pnl_contract": fem.PNL_CONTRACT_CURRENT}))
+    cache.save([original])
+    cached, = cache.load()
+    assert type(fem._stored_fill_raw(cached)) is fem._CompactFillRaw
+    assert cached == original
+
+    copied = deepcopy(original)
+    restored = pickle.loads(pickle.dumps(original))
+    for event in (copied, restored):
+        assert event == original
+        assert type(fem._stored_fill_raw(event)) is list
+        assert asdict(event) == asdict(expanded)
+        assert proof.matches([event], policy, 0)
+        event.raw[0]["data"]["details"].append(3)
+        assert not proof.matches([event], policy, 0)
+    assert fem._stored_fill_raw(original) is compact
+
+    # Dataclass helpers expose the public list and retain their shallow/deep behavior.
+    changed = replace(original, price=101.0)
+    assert changed.raw is original.raw
+    assert original.raw is not cached.raw
+    snapshot = asdict(original)
+    snapshot["raw"][0]["data"]["details"].append(4)
+    assert original.raw == raw
+    assert proof.matches([original], policy, 0)
+
+
+def test_compact_raw_cannot_restore_codec_bytes_from_pickle():
+    event = fem.FillEvent.from_dict({**Fetcher().events[0], "raw": [{"fact": True}]})
+    compact = fem._stored_fill_raw(event)
+    values, provenance = event.__getstate__()
+    assert type(values[fem._FILL_RAW_INDEX]) is list
+    with pytest.raises(TypeError, match="cannot be pickled"):
+        pickle.dumps(compact)
+    with pytest.raises(TypeError, match="cannot be unpickled"):
+        object.__new__(fem._CompactFillRaw).__setstate__([b"arbitrary bytes"])
+    values = list(values)
+    values[fem._FILL_RAW_INDEX] = compact
+    with pytest.raises(TypeError, match="expanded raw evidence"):
+        object.__new__(fem.FillEvent).__setstate__((values, provenance))
+
+
+def test_compact_raw_preserves_exact_types_and_dict_order():
+    def parse(value, *, reversed_order=False):
+        item = {"source": "example", "data": value}
+        if reversed_order:
+            item = dict(reversed(list(item.items())))
+        return fem.FillEvent.from_dict({**Fetcher().events[0], "raw": [item]})
+
+    values = (True, 1, 1.0, -0.0, 0.0, [1, True], (1, True))
+    digests = []
+    for value in values:
+        event = parse(value)
+        assert type(fem._stored_fill_raw(event)) is fem._CompactFillRaw
+        before = fem._fill_tape_digest([event])
+        assert before is not None
+        digests.append(before)
+        result = event.raw[0]["data"]
+        assert type(result) is type(value)
+        assert result == value
+        if type(value) is float:
+            assert math.copysign(1, result) == math.copysign(1, value)
+        assert before == fem._fill_tape_digest([event])
+    assert len(set(digests)) == len(values)
+
+    ordered, reordered = parse(True), parse(True, reversed_order=True)
+    assert ordered == reordered
+    assert fem._same_fill_payload(ordered, reordered)
+    assert list(reordered.to_dict()["raw"][0]) == ["data", "source"]
+    assert fem._fill_tape_digest([ordered]) != fem._fill_tape_digest([reordered])
+
+
+def test_compact_raw_keeps_none_distinct_from_empty():
+    payload = Fetcher().events[0]
+    empty = fem.FillEvent.from_dict({**payload, "raw": None})
+    absent = replace(empty, raw=None)
+    assert type(fem._stored_fill_raw(empty)) is fem._CompactFillRaw
+    assert fem._stored_fill_raw(absent) is None
+    assert absent.raw is None
+    assert absent != empty
+    assert not fem._same_fill_payload(absent, empty)
+    assert fem._fill_tape_digest([absent]) != fem._fill_tape_digest([empty])
+    assert absent.to_dict() == empty.to_dict()
+    assert asdict(absent)["raw"] is None
+    assert deepcopy(absent).raw is None
+    assert pickle.loads(pickle.dumps(absent)).raw is None
+    assert fem.FillEvent.from_dict(absent.to_dict()) == empty
+    assert empty.raw == []
+
+
+def test_compact_raw_retains_unsupported_values_and_aliases():
+    class Text(str):
+        pass
+
+    deep = []
+    for _ in range(1000):
+        deep = [deep]
+    shared = [1]
+    cycle = []
+    cycle.append(cycle)
+    for value in (float("nan"), Text("example"), object(), deep, cycle, [shared, shared]):
+        event = fem.FillEvent.from_dict({**Fetcher().events[0], "raw": [{"data": value}]})
+        assert type(fem._stored_fill_raw(event)) is list
+        assert event.raw[0]["data"] is value
+        assert event.to_dict()["raw"] is event.raw
+
+
+def test_compact_raw_retains_fee_aliases():
+    fee = {"currency": "USDT", "cost": 0.01}
+    event = fem.FillEvent.from_dict(
+        {**Fetcher().events[0], "fees": [fee], "raw": [{"data": {"fee": fee}}]}
+    )
+    assert type(fem._stored_fill_raw(event)) is list
+    event.raw[0]["data"]["fee"]["cost"] = 0.02
+    assert event.fees[0]["cost"] == 0.02
+
+
+def test_compact_raw_marshal_failure_keeps_plain_evidence(monkeypatch):
+    def unavailable(*_):
+        raise ValueError("unsupported evidence encoding")
+
+    monkeypatch.setattr(fem.marshal, "dumps", unavailable)
+    raw = [{"data": {"example": 1}}]
+    event = fem.FillEvent.from_dict({**Fetcher().events[0], "raw": raw})
+    assert fem._stored_fill_raw(event) is event.raw
+    assert event.raw == raw
+    assert event.raw[0]["data"] is raw[0]["data"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_recompacts_raw_and_proof_detects_mutation(tmp_path):
+    fetcher = Fetcher()
+    raw = [{"data": {"details": [1, 2]}}]
+    fetcher.events[0]["raw"] = raw
+    fetcher.events.append({
+        **fetcher.events[0], "id": "second", "timestamp": 1_700_000_000_001
+    })
+    manager = fem.FillEventsManager(
+        exchange="example", user="test", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh()
+    before = manager.get_events()[0]
+    assert type(fem._stored_fill_raw(before)) is fem._CompactFillRaw
+    assert all(
+        type(fem._stored_fill_raw(event)) is fem._CompactFillRaw
+        for event in manager.cache.load()
+    )
+    fetcher.events = []
+    assert not (await manager.refresh()).replay_reused
+    first, second = manager.get_events()
+    assert first is not before
+    assert all(
+        type(fem._stored_fill_raw(event)) is fem._CompactFillRaw
+        for event in (before, first, second)
+    )
+    assert (await manager.refresh()).replay_reused
+    first.raw.append({"changed": True})
+    first.raw[0]["data"]["details"].append(3)
+    assert second.raw == raw
+    assert not (await manager.refresh()).replay_reused
+    assert manager.get_events()[0].raw == [
+        {"data": {"details": [1, 2, 3]}}, {"changed": True}
+    ]
 
 
 def test_fill_event_interns_only_categorical_fields():
@@ -796,6 +983,41 @@ class _WorkerPause:
 
 
 @pytest.mark.asyncio
+async def test_worker_digest_does_not_replace_concurrently_expanded_raw(tmp_path, monkeypatch):
+    manager = await ready(tmp_path)
+    event, = manager.get_events()
+    compact = fem._stored_fill_raw(event)
+    assert type(compact) is fem._CompactFillRaw
+    pause = _WorkerPause()
+    expand = fem._CompactFillRaw.expand
+    worker_lists = []
+
+    def paused_expand(raw):
+        if raw is compact and get_ident() != pause.loop_thread:
+            pause.wait_in_worker()
+            worker_lists.append(expand(raw))
+            return worker_lists[-1]
+        return expand(raw)
+
+    monkeypatch.setattr(fem._CompactFillRaw, "expand", paused_expand)
+    work = asyncio.create_task(manager.refresh())
+    try:
+        await asyncio.wait_for(pause.entered.wait(), 2)
+        assert fem._stored_fill_raw(event) is compact
+        public = event.raw
+        assert type(public) is list
+        assert fem._stored_fill_raw(event) is public
+    finally:
+        pause.release.set()
+        result = await work
+    assert result.replay_reused
+    assert len(worker_lists) == 1
+    assert worker_lists[0] == public
+    assert worker_lists[0] is not public
+    assert event.raw is public
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["cache_load", "cache_replay", "proof_match", "proof_build"])
 async def test_fill_tape_work_leaves_event_loop_responsive(tmp_path, monkeypatch, stage):
     manager = await ready(tmp_path)
@@ -912,6 +1134,8 @@ async def test_refresh_replay_keeps_published_tape_stable(tmp_path, monkeypatch,
     )
     await manager.refresh()
     (before,) = manager.get_events()
+    compact = fem._stored_fill_raw(before)
+    assert type(compact) is fem._CompactFillRaw
     before_payload = deepcopy(before.to_dict())
     checkpoint = manager.cache.load_metadata()["last_refresh_ms"]
     next_price = before.price + 1
@@ -936,7 +1160,11 @@ async def test_refresh_replay_keeps_published_tape_stable(tmp_path, monkeypatch,
         await asyncio.wait_for(pause.entered.wait(), 2)
         assert manager._refresh_lock.locked()
         assert manager.get_events()[0] is before
-        # This access may expand the public provenance while replay is suspended.
+        assert fem._stored_fill_raw(before) is compact
+        # Public access can materialize evidence while replay is suspended.
+        public_raw = before.raw
+        assert public_raw == before_payload["raw"]
+        assert before.raw is public_raw
         assert before.provenance == before_payload["provenance"]
         assert before.to_dict() == before_payload
         assert manager.cache.load_metadata()["last_refresh_ms"] == checkpoint

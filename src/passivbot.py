@@ -53,6 +53,7 @@ from fill_events_manager import (
     _build_fetcher_for_bot,
     _extract_symbol_pool,
     _hyperliquid_fill_position_chain,
+    _read_fill_raw,
     _unique_position_chain_order,
     compute_psize_pprice,
     fee_policy_kwargs_from_config,
@@ -8183,7 +8184,7 @@ class Passivbot:
     @staticmethod
     def _fill_position_size_chain(event) -> tuple[float, float] | None:
         """Return one fill event's unambiguous before/after position sizes."""
-        raw = getattr(event, "raw", None)
+        raw = _read_fill_raw(event)
         if raw:
             chain = _hyperliquid_fill_position_chain(
                 {
