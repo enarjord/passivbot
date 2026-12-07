@@ -3503,8 +3503,8 @@ async def test_update_pnls_confirms_only_structural_enrichment(
     )
 
     class _Manager:
-        def __init__(self):
-            self._events = [previous]
+        def __init__(self, original):
+            self._events = [original]
 
         async def refresh_degraded_pnl_events(self, **_kwargs):
             self._events = [repaired]
@@ -3528,7 +3528,7 @@ async def test_update_pnls_confirms_only_structural_enrichment(
         {"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}}
     )
     bot._authoritative_pending_confirmations = {}
-    bot._pnls_manager = _with_fill_coverage_api(_Manager())
+    bot._pnls_manager = _with_fill_coverage_api(_Manager(previous))
     del previous
     bot.init_pnls = AsyncMock()
     bot.live_value = lambda key: bot.config["live"][key]
