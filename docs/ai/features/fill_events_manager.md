@@ -135,6 +135,12 @@ start. Failed writes propagate to the existing caller policy.
 
 ## Fill refresh replay reuse
 
+Cache loading, full-history reconstruction, and proof checks run in a worker thread.
+Replay writes to new accounting records and treats shared raw and fee evidence as read-only.
+Readers can still read the last published tape during replay. Cancellation drains the worker
+before releasing the lock. The refresh owner publishes the tape and its proof after
+persistence and metadata updates succeed.
+
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
 the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted

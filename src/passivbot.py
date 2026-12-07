@@ -11390,24 +11390,6 @@ class Passivbot:
                 pnl_start_ms=pnl_age_limit,
             )
 
-            # Get existing event IDs and source IDs before refresh
-            existing_ids: set[str] = set()
-            existing_source_ids: set[str] = set()
-            existing_by_id: dict[str, object] = {}
-            existing_by_source_id: dict[str, object] = {}
-            for ev in self._pnls_manager.get_events():
-                if getattr(ev, "id", None):
-                    existing_ids.add(ev.id)
-                    existing_by_id[str(ev.id)] = ev
-                src_ids = getattr(ev, "source_ids", None)
-                if src_ids:
-                    for src_id in (str(x) for x in src_ids if x):
-                        existing_source_ids.add(src_id)
-                        existing_by_source_id[src_id] = ev
-                elif getattr(ev, "id", None):
-                    existing_source_ids.add(ev.id)
-                    existing_by_source_id[str(ev.id)] = ev
-
             handled_enrichment_keys: set[str] = set()
 
             def event_identity_keys(event: object) -> set[str]:
@@ -11449,34 +11431,52 @@ class Passivbot:
                     getattr(event, field, None) for field in structural_fields
                 )
 
+            def index_existing_fills(events: list):
+                by_id: dict[str, tuple[tuple[object, ...], object | None]] = {}
+                by_source_id: dict[str, tuple[tuple[object, ...], object | None]] = {}
+                existing_source_ids: set[str] = set()
+                for event in events:
+                    needs_enrichment = fill_event_pnl_pending(
+                        event
+                    ) or bool(FillEventsManager.synthetic_pnl_events([event]))
+                    summary = (event_structure(event), event if needs_enrichment else None)
+                    event_id = getattr(event, "id", None)
+                    if event_id:
+                        by_id[str(event_id)] = summary
+                    source_ids = getattr(event, "source_ids", None)
+                    if source_ids:
+                        for source_id in (str(value) for value in source_ids if value):
+                            existing_source_ids.add(source_id)
+                            by_source_id[source_id] = summary
+                    elif event_id:
+                        existing_source_ids.add(event_id)
+                        by_source_id[str(event_id)] = summary
+                return by_id, by_source_id, existing_source_ids
+
             def collect_enriched_events() -> list[tuple[object, object]]:
                 transitions: list[tuple[object, object]] = []
                 structural_transition = False
                 for current in self._pnls_manager.get_events():
                     current_keys = event_identity_keys(current)
-                    previous = existing_by_id.get(str(getattr(current, "id", "") or ""))
-                    if previous is None:
+                    summary = existing_by_id.get(str(getattr(current, "id", "") or ""))
+                    if summary is None:
                         for source_id in getattr(current, "source_ids", None) or ():
-                            previous = existing_by_source_id.get(str(source_id))
-                            if previous is not None:
+                            summary = existing_by_source_id.get(str(source_id))
+                            if summary is not None:
                                 break
-                    if previous is None:
+                    if summary is None:
                         continue
+                    previous_structure, previous = summary
                     # Completed rows can also be corrected under the same
                     # identity. Their changed structure requires a new account
                     # observation before optional HSL evidence can consume it.
-                    if event_structure(previous) != event_structure(current):
+                    if previous_structure != event_structure(current):
                         structural_transition = True
-                    previous_needs_enrichment = fill_event_pnl_pending(
-                        previous
-                    ) or bool(FillEventsManager.synthetic_pnl_events([previous]))
-                    current_is_authoritative = not fill_event_pnl_pending(
-                        current
-                    ) and not FillEventsManager.synthetic_pnl_events([current])
                     if (
-                        previous_needs_enrichment
-                        and current_is_authoritative
+                        previous is not None
                         and not current_keys & handled_enrichment_keys
+                        and not fill_event_pnl_pending(current)
+                        and not FillEventsManager.synthetic_pnl_events([current])
                     ):
                         transitions.append((previous, current))
                         handled_enrichment_keys.update(current_keys)
@@ -11530,6 +11530,17 @@ class Passivbot:
             # lookback before fill-dependent planning.
             events = self._pnls_manager.get_events()
             before_events_count = len(events)
+            existing_by_id, existing_by_source_id, existing_source_ids = index_existing_fills(
+                events
+            )
+            has_degraded_pnl = bool(
+                FillEventsManager.degraded_pnl_events(
+                    scoped_pnl_events(
+                        events, exchange_time_ms, pnl_required, required_pnl_start_ms
+                    )
+                )
+            )
+            del events
             if coverage_required:
                 coverage_status = self._fill_history_coverage_status(
                     start_ms=age_limit,
@@ -11554,20 +11565,13 @@ class Passivbot:
             fill_fetch_completed = False
             degraded_repair_attempted = False
             history_scope = str(coverage_status.get("history_scope", "unknown"))
-            pnl_events_before = scoped_pnl_events(
-                events,
-                exchange_time_ms,
-                pnl_required,
-                required_pnl_start_ms,
-            )
-            degraded_before = FillEventsManager.degraded_pnl_events(pnl_events_before)
             repair_degraded = getattr(
                 self._pnls_manager, "refresh_degraded_pnl_events", None
             )
             if (
                 pnl_required
                 and coverage_ready
-                and degraded_before
+                and has_degraded_pnl
                 and callable(repair_degraded)
             ):
                 degraded_repair_attempted = True
