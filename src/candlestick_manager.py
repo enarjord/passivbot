@@ -107,6 +107,7 @@ warnings.filterwarnings(
 # ----- Constants and dtypes -----
 
 ONE_MIN_MS = 60_000
+_LIVE_1M_FINALIZATION_GRACE_MS = 2_000
 _RMS_EMA_METRICS = {
     "current": "signed_rms_directionality_current",
     "forager": "signed_rms_directionality",
@@ -1337,6 +1338,7 @@ class CandlestickManager:
         page_debug_symbols: Optional[Iterable[str]] = None,
         # Optional live shutdown hook. If it returns True, in-flight warmup/fetch loops abort.
         stop_requested_callback: Optional[Callable[[], bool]] = None,
+        urgent_1m_symbols_provider: Optional[Callable[[], Iterable[str]]] = None,
     ) -> None:
         self.exchange = exchange
         # If no explicit exchange_name provided, infer from ccxt instance id
@@ -1389,6 +1391,7 @@ class CandlestickManager:
         self._strict_gaps_summary_interval: float = 900.0  # 15 minutes
         self._remote_fetch_callback = remote_fetch_callback
         self._stop_requested_callback = stop_requested_callback
+        self._urgent_1m_symbols_provider = urgent_1m_symbols_provider
         self._now_ms_callback: Optional[Callable[[], int]] = None
         # Cache of legacy shard paths per (exchange, symbol, tf)
         self._legacy_shard_paths_cache: Dict[Tuple[str, str, str], Dict[str, str]] = {}
@@ -9100,30 +9103,40 @@ class CandlestickManager:
             elif max_age_ms is not None and max_age_ms > 0:
                 idx = self._ensure_symbol_index(symbol)
                 last_ref = self._index_timestamp(idx, "last_refresh_ms")
-                last_final = self._index_timestamp(idx, "last_final_ts")
                 self._log(
                     "debug",
                     "get_candles_check_refresh",
                     symbol=symbol,
                     end_ts=end_ts,
                     last_refresh_ms=last_ref,
-                    last_final_ts=last_final,
+                    last_final_ts=last_known_final,
                     max_age_ms=max_age_ms,
                     now=now,
                 )
-                need_refresh = last_ref == 0 or (now - last_ref) > int(max_age_ms)
-                if not need_refresh:
-                    # Only force refresh if cached data lags by MORE than 1 candle
-                    # period.  Being exactly 1 minute behind is normal when a new
-                    # minute boundary crosses (e.g. right after warmup).  The TTL
-                    # alone governs refresh timing in that case — avoiding a
-                    # thundering-herd where all symbols refresh simultaneously on
-                    # minute transitions.
-                    if last_final and (int(end_ts) - int(last_final)) > ONE_MIN_MS:
-                        need_refresh = True
-                if need_refresh:
+                need_refresh = (
+                    last_ref == 0
+                    or (now - last_ref) > int(max_age_ms)
+                    or (last_known_final and end_ts - last_known_final > ONE_MIN_MS)
+                )
+                boundary_refresh = False
+                if (
+                    last_known_final == latest_finalized - ONE_MIN_MS
+                    and self._urgent_1m_symbols_provider is not None
+                    and symbol in self._urgent_1m_symbols_provider()
+                ):
+                    ready_ms = latest_finalized + ONE_MIN_MS + _LIVE_1M_FINALIZATION_GRACE_MS
+                    if now < ready_ms:
+                        need_refresh = False
+                    elif last_ref < ready_ms:
+                        boundary_refresh = True
+                        await self.refresh(
+                            symbol, through_ts=end_ts, skip_if_refreshed_since_ms=ready_ms
+                        )
+                if need_refresh and not boundary_refresh:
                     await self.refresh(symbol, through_ts=end_ts)
                 else:
+                    # A boundary poll already attempted the missing tail. Keep
+                    # the same follow-up policy as a current TTL checkpoint.
                     allow_fetch_present = False
                     skip_present_fetch_due_to_ttl = True
 
@@ -12126,6 +12139,7 @@ class CandlestickManager:
         *,
         raise_on_partial_empty_page: bool = False,
         force_overlap: bool = False,
+        skip_if_refreshed_since_ms: Optional[int] = None,
     ) -> None:
         """Fetch new candles and merge into cache.
 
@@ -12134,6 +12148,8 @@ class CandlestickManager:
         - No-op if `self.exchange` is None
         - ``force_overlap`` performs the overlap fetch even when the cached tail
           is already current; this is used for periodic REST integrity audits.
+        - ``skip_if_refreshed_since_ms`` coalesces concurrent live boundary polls,
+          including a poll that completed with no new candle.
         """
         if self.exchange is None:
             return None
@@ -12184,6 +12200,11 @@ class CandlestickManager:
 
         async with self._acquire_fetch_lock(symbol, "1m"):
             # Re-evaluate with lock in case another process already fetched.
+            if (
+                skip_if_refreshed_since_ms is not None
+                and self._get_last_refresh_ms(symbol) >= skip_if_refreshed_since_ms
+            ):
+                return None
             try:
                 self._load_from_disk(symbol, disk_since, end_exclusive, timeframe="1m")
             except Exception:
