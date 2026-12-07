@@ -75,6 +75,12 @@ candles and listing facts with those real prices. If the new warmup extends beyo
 that benchmark, the prior cache and clock are retained instead; positive listing
 facts are refreshed independently. The current USD-only run still uses its fresh
 data and reports unavailable BTC denomination. No missing BTC prefix is filled.
+Borrowed BTC prices do not inherit that run's coin-only offline coverage proof; a later
+offline BTC-collateral replay must still establish its required local BTC coverage.
+If the preserved cache differs from the current replay, the run records no dataset
+paths or cache hashes in `dataset.json`. Its results remain available, but candle
+replay through dataset artifacts is unavailable for that uncached run. Truncated
+compressed benchmark artifacts are discarded and refreshed from the current USD inputs.
 
 ## Public candle acquisition
 

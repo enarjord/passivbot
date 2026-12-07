@@ -81,9 +81,17 @@
    prices. Never interpolate or invent a missing prefix. Otherwise retain the prior
    bundle and its warmup/clock, but apply newer positive inception facts for matching
    markets. If that optional facts-only publication fails, warn and retain the existing
-   bundle; cancellation still propagates. The current USD replay still uses its newly prepared arrays; no cached
-   benchmark is substituted into its missing-denomination output. Normal cache loads
-   continue to verify the complete bundle.
+   bundle; cancellation still propagates. The current USD replay still uses its newly
+   prepared arrays; no cached benchmark is substituted into its missing-denomination
+   output. Borrowed BTC prices must not inherit the incoming coin-only offline proof;
+   omit that proof from both settings and manifest. If preserved clocks or BTC prices
+   differ from this replay, return no current-run cache reference, including ordinary
+   cache reuse. CLI, suite and optimizer preparation reports preserve that absence as
+   null, so dataset.json contains no paths or hashes belonging to another replay. Result data remains usable,
+   but dataset-dependent candle replay is unavailable for that uncached run.
+   Truncated compressed BTC evidence is invalid optional cache input and may be replaced
+   with the freshly prepared USD-only bundle. Normal cache loads continue to verify
+   the complete bundle.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.
    Deduplicate external candle rows in memory without rewriting the source files.

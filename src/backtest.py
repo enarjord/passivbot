@@ -2157,7 +2157,7 @@ def _complete_cached_btc_benchmark(cache_dir, cache_hash, exchange, incoming_btc
                 and np.all(prices > 0.0) and np.isfinite(timestamps).all()
                 and np.all(timestamps[1:] > timestamps[:-1])):
             return evidence
-    except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
+    except (HlcvsManifestError, OSError, EOFError, TypeError, ValueError) as exc:
         logging.info("[hlcvs] cannot retain an unverified BTC benchmark in %s: %s", cache_dir, exc)
     return None
 
@@ -2223,6 +2223,7 @@ def save_coins_hlcvs_to_cache(
     inception_fact_coins=None,
     source_revision=None,
 ):
+    """Save reusable inputs, returning None when the retained cache differs from this replay."""
     if source_revision is None:
         source_revision = _external_source_revision(config, exchange)
     else:
@@ -2281,7 +2282,7 @@ def save_coins_hlcvs_to_cache(
                         )
                         _assert_external_source_unchanged(config, exchange, source_revision)
                         if not upgrades_btc:
-                            return cache_dir
+                            return cache_dir if np.array_equal(existing_btc, incoming_btc, equal_nan=True) else None
                         logging.info("[hlcvs] upgrading cached BTC benchmark: %s", cache_dir)
                     finally:
                         release_materialized_payload(existing_arrays.get("hlcvs"))
@@ -2289,7 +2290,7 @@ def save_coins_hlcvs_to_cache(
                     logging.info(
                         "[hlcvs] refreshing cache inception: unresolved=%s corrected=%s", unresolved, corrected,
                     )
-        except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
+        except (HlcvsManifestError, OSError, EOFError, TypeError, ValueError) as exc:
             logging.warning(
                 "[hlcvs] existing cache %s failed validation; overwriting: %s",
                 cache_dir,
@@ -2310,6 +2311,7 @@ def save_coins_hlcvs_to_cache(
         shutil.rmtree(backup_cache_dir)
     tmp_cache_dir.mkdir(parents=True)
     published = False
+    cache_matches_run = True
     try:
         json.dump(coins, open(tmp_cache_dir / "coins.json", "w"))
         json.dump(mss, open(tmp_cache_dir / "market_specific_settings.json", "w"))
@@ -2332,12 +2334,15 @@ def save_coins_hlcvs_to_cache(
             benchmark = _complete_cached_btc_benchmark(cache_dir, cache_hash, exchange, btc_usd_prices)
             _assert_external_source_unchanged(config, exchange, source_revision)
             if benchmark is not None:
+                cache_matches_run = False
                 metadata, previous_btc, previous_clock = benchmark
                 preserved_btc = _cached_btc_for_clock(previous_btc, previous_clock, timestamps)
                 if preserved_btc is not None:
                     cached_mss = deepcopy(mss)
                     btc_source = (metadata["market_specific_settings"].get("__meta__") or {}).get("btc_source_exchange")
                     cached_mss["__meta__"] = {**(cached_mss.get("__meta__") or {}), "btc_source_exchange": btc_source}
+                    # The incoming offline proof covers coin inputs, not the borrowed BTC series.
+                    cached_mss["__meta__"].pop("offline_snapshot", None)
                     _replace_staged_btc_benchmark(
                         tmp_cache_dir, config, exchange, cache_hash, coins, hlcvs, cached_mss,
                         preserved_btc, timestamps, warmup_minutes, is_compressed,
@@ -2367,7 +2372,7 @@ def save_coins_hlcvs_to_cache(
             shutil.rmtree(tmp_cache_dir, ignore_errors=True)
         if backup_cache_dir.exists() and cache_dir.exists():
             shutil.rmtree(backup_cache_dir, ignore_errors=True)
-    return cache_dir
+    return cache_dir if cache_matches_run else None
 
 
 def _hlcvs_cache_publish_lock(cache_dir):
@@ -3817,7 +3822,7 @@ async def main():
             for ex in exchange_preference:
                 logging.info(f"chose {ex} for {','.join(exchange_preference[ex])}")
             config["backtest"]["coins"][exchange] = coins
-            config["backtest"]["cache_dir"][exchange] = str(cache_dir)
+            config["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
             raise_if_backtest_cancel_requested("backtest execution")
 
             timing_context["stages_seconds"]["preparation"] = time.perf_counter() - preparation_started
@@ -3876,7 +3881,7 @@ async def main():
             )
             try:
                 configs[exchange]["backtest"]["coins"][exchange] = coins
-                configs[exchange]["backtest"]["cache_dir"][exchange] = str(cache_dir)
+                configs[exchange]["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
                 raise_if_backtest_cancel_requested("backtest execution")
                 timing_context["stages_seconds"]["preparation"] = time.perf_counter() - preparation_started
                 stage_started = time.perf_counter()

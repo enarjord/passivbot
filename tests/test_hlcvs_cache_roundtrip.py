@@ -263,7 +263,7 @@ async def test_current_usd_replay_uses_fresh_arrays_when_complete_cache_is_retai
     materialize.assert_awaited_once()
     np.testing.assert_array_equal(result[1], candles)
     assert np.isnan(result[5]).all()
-    assert result[4] == directory
+    assert result[4] is None
     monkeypatch.setattr(bt, "is_offline", lambda: True)
     config["backtest"]["btc_collateral_target_ratio"] = 0.5
     assert bt.load_coins_hlcvs_from_cache(config, "binance") is not None
@@ -340,7 +340,7 @@ def test_retained_fact_refresh_failure_preserves_cache_and_cancellation(tmp_path
         with pytest.raises(asyncio.CancelledError):
             save()
     else:
-        assert save() == directory
+        assert save() is None
     assert len(calls) == 1
     assert {p.name: sha256(p.read_bytes()).hexdigest() for p in directory.iterdir()} == before
     assert not list(directory.parent.glob(f".{directory.name}.tmp-*"))
