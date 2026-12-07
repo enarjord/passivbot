@@ -6,6 +6,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping
+from time import monotonic
 from typing import Any
 
 from live.event_bus import (
@@ -4014,6 +4015,59 @@ def emit_close_liveness_alarm(
         reason_code=reason_code,
         data=data,
     )
+
+
+def emit_malformed_open_orders(bot, counts, error_types, *, account_wide):
+    if not counts:
+        bot._malformed_open_orders_diagnostic = None
+        return
+    data = {
+        "symbol_count": len(counts) - account_wide,
+        "order_count": sum(counts.values()),
+        "account_wide": account_wide,
+        "symbols": [
+            {"symbol": _safe_ema_symbol(symbol), "count": counts[symbol]}
+            for symbol in sorted(counts)[:8]
+        ],
+        "error_types": sorted(error_types),
+    }
+    now = monotonic()
+    previous = getattr(bot, "_malformed_open_orders_diagnostic", None)
+    if previous is not None and data == previous[0] and now - previous[1] < 60.0:
+        return
+    bot._malformed_open_orders_diagnostic = data, now
+    fields = dict(
+        level="warning",
+        component="order.reconciliation",
+        tags=(EventTags.ORDER, EventTags.EXECUTION),
+        status="deferred",
+        reason_code=ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT,
+        cycle_id=current_live_event_cycle_id(bot),
+        data=data,
+    )
+    event_type = EventTypes.MALFORMED_OPEN_ORDERS
+    emitted = _safe_emit(bot, event_type, **fields)
+    if emitted is None or not (
+        getattr(bot, "live_event_console_enabled", False)
+        and getattr(getattr(bot, "_live_event_pipeline", None), "console_sink", None) is not None
+    ):
+        logging.warning(format_console_event(LiveEvent(event_type, **fields)))
+
+
+def emit_realized_close_recovery(bot, reason, pending_count, *, message, symbol=None):
+    fields = dict(
+        level="warning",
+        component="risk",
+        tags=(EventTags.RISK, EventTags.ORDER),
+        status="deferred",
+        reason_code=reason,
+        symbol=_safe_ema_symbol(symbol) if symbol is not None else None,
+        message=f"{message} | pending={pending_count}",
+        data={"pending_count": pending_count},
+    )
+    event_type = EventTypes.REALIZED_CLOSE_RECOVERY
+    if _safe_emit(bot, event_type, **fields) is None:
+        logging.warning(format_console_event(LiveEvent(event_type, **fields)))
 
 
 def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):

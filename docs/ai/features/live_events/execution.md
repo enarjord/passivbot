@@ -150,6 +150,11 @@ only bounded exception types. They exclude exception text, untrusted exception c
 and traceback data; this diagnostic redaction does not change churn availability, malformed-order
 guardrails, planned orders, or exchange-action gating.
 
+`order.malformed_open_orders` reports the number of affected symbols and malformed rows or
+containers, whether the account scope is unavailable, up to eight symbol/count entries, and
+bounded exception types. The console projects the same warning. An unchanged warning repeats at
+most once per minute.
+
 On Hyperliquid, `execution.create_deferred` with reason `batch_capacity` includes
 `data.uncovered_close_priority` when the capacity cutoff defers at least one ordinary
 reduce-only limit close. `proof.reason` reports the first account proof blocker, confirmed
@@ -289,6 +294,10 @@ withheld before submission. It carries the scoped symbol in `data.symbols`, `dat
 and `data.retry_remaining_seconds` measured from the process-local monotonic deadline when the
 batch filter or connector withheld the attempt. Routine skips retain DEBUG console visibility.
 A realized-close admission deferral warns at most once per 15 minutes.
+`risk.realized_close_recovery` reports the evidence reason, the number of pending submissions,
+and the affected symbol when available. `risk.realized_close_reservation_expired` identifies the
+released symbol and side, reservation age, clean refresh count, and whether expiry followed
+`clean_refreshes` or `hard_ttl`.
 
 `execution.create_health` reports degradation after five unacknowledged create outcomes,
 recovery on acceptance, or the fatal stop decision. Its bounded fields distinguish total

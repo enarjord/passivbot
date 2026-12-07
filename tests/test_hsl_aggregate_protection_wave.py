@@ -21,7 +21,7 @@ import tools.run_fake_live as runner
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["portfolio", "position_side"])
 @pytest.mark.parametrize(
-    "interrupt", [None, "fill_hint", "ambiguous_cancel", "cancel_capacity"]
+    "interrupt", [None, "fill_hint", "ambiguous_cancel", "cancel_capacity", "malformed_order"]
 )
 async def test_aggregate_red_flattens_before_next_account_refresh(
     tmp_path, monkeypatch, mode, interrupt
@@ -112,6 +112,17 @@ async def test_aggregate_red_flattens_before_next_account_refresh(
 
             # Discovery of the second external fill invalidates the account
             # read that observed it. Confirm the same complete facts again.
+            if interrupt == "malformed_order":
+                fetch_open_orders = bot.cca.fetch_open_orders
+
+                async def fetch_with_malformed_order(*args, **kwargs):
+                    orders = await fetch_open_orders(*args, **kwargs)
+                    return [
+                        dict(order, price=float("nan")) if order["symbol"] == first else order
+                        for order in orders
+                    ]
+
+                monkeypatch.setattr(bot.cca, "fetch_open_orders", fetch_with_malformed_order)
             assert await bot.refresh_protective_authoritative_state(require_balance=True)
             bot.config["bot"][policy_group]["risk"]["hsl"]["drawdown_threshold_fraction"] = 0.06
             bot.cca.get_current_step()["prices"].update(
@@ -189,6 +200,15 @@ async def test_aggregate_red_flattens_before_next_account_refresh(
                 assert not bot.cca.open_orders
                 completed.append(True)
                 return {"queued_write_rechecks_account": True}
+            if interrupt == "malformed_order":
+                assert [(write["method"], write["symbol"]) for write in writes] == [
+                    ("cancel_order", second), ("create_order", second)
+                ]
+                assert writes[1]["order_type"] == "market" and writes[1]["reduce_only"]
+                assert [position["symbol"] for position in bot.cca.export_positions()] == [first]
+                assert bot._held_close_deferrals[(first, "long")][1] == "malformed_open_order_snapshot"
+                completed.append(True)
+                return {"healthy_panic_closed_with_malformed_resting_order": True}
             assert [write["method"] for write in writes] == [
                 "cancel_order", "cancel_order", "create_order", "create_order"
             ]

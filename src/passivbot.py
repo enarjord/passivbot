@@ -9711,6 +9711,15 @@ class Passivbot:
         )
 
     def _open_orders_signature(self, orders: list[dict]) -> tuple:
+        def numeric_fact(value):
+            try:
+                number = float(value or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                # Keep malformed values comparable without using them as prices
+                # or quantities. Reconciliation validates the original row.
+                return (1, str(value))
+            return (0, round(number, 12)) if math.isfinite(number) else (1, str(number))
+
         return tuple(
             sorted(
                 (
@@ -9718,8 +9727,8 @@ class Passivbot:
                     str(order.get("symbol") or ""),
                     str(order.get("side") or ""),
                     str(order.get("position_side") or ""),
-                    round(float(order.get("qty", order.get("amount", 0.0)) or 0.0), 12),
-                    round(float(order.get("price") or 0.0), 12),
+                    numeric_fact(order.get("qty", order.get("amount"))),
+                    numeric_fact(order.get("price")),
                     bool(order.get("reduce_only") or order.get("reduceOnly")),
                     str(
                         order.get("custom_id")

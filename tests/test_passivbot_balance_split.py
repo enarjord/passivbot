@@ -9835,7 +9835,9 @@ async def test_restarted_inherited_order_disappearance_uses_confirmation():
 
 
 @pytest.mark.asyncio
-async def test_malformed_actual_open_order_blocks_account_wide_creates(caplog):
+async def test_malformed_actual_open_order_defers_only_its_symbol(caplog):
+    from passivbot_monitor import clear_close_deferrals, observe_held_close_liveness
+
     bot = _make_open_order_snapshot_bot(epoch=11)
     bot._hsl_planning_wave = object()
     bot._hsl_live = SimpleNamespace(bind=lambda *args, **kwargs: None)
@@ -9843,6 +9845,13 @@ async def test_malformed_actual_open_order_blocks_account_wide_creates(caplog):
     bot._last_plan_detail = {}
     bot.PB_modes = {"long": {}, "short": {}}
     bot.active_symbols = ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+    bot.positions = {"BTC/USDT:USDT": {"long": {"size": 1.0, "price": 98_000.0}}}
+    structured = ListEventSink()
+    console = ListEventSink()
+    bot.live_event_console_enabled = True
+    bot._live_event_pipeline = pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console,
+    )
 
     class _CM:
         def get_current_close(self, symbol, max_age_ms=None):
@@ -9864,20 +9873,30 @@ async def test_malformed_actual_open_order_blocks_account_wide_creates(caplog):
         def __float__(self):
             raise hostile_error(secret)
 
-    malformed_order = _snapshot_order(id=unsafe_order_id)
+    malformed_order = _snapshot_order(
+        id=unsafe_order_id, side="sell", reduce_only=True, remaining=0.01,
+    )
     malformed_order["price"] = HostilePrice()
-    bot.open_orders = {"BTC/USDT:USDT": [malformed_order], "ETH/USDT:USDT": []}
+    bot.open_orders = {
+        "BTC/USDT:USDT": [malformed_order, _snapshot_order(id="btc-resting", remaining=0.01)],
+        "ETH/USDT:USDT": [
+            _snapshot_order(
+                id="eth-resting", symbol="ETH/USDT:USDT", price=2_900.0, remaining=0.01,
+            ),
+        ],
+    }
+    bot.fetched_open_orders = [order for orders in bot.open_orders.values() for order in orders]
     ideal_orders = {
         "BTC/USDT:USDT": [
             {
                 "symbol": "BTC/USDT:USDT",
-                "side": "buy",
+                "side": "sell",
                 "position_side": "long",
                 "qty": 0.01,
                 "price": 99_000.0,
-                "reduce_only": False,
+                "reduce_only": True,
                 "type": "limit",
-                "pb_order_type": "entry_grid_normal_long",
+                "pb_order_type": "close_grid_long",
             }
         ],
         "ETH/USDT:USDT": [
@@ -9899,26 +9918,47 @@ async def test_malformed_actual_open_order_blocks_account_wide_creates(caplog):
 
     bot.calc_ideal_orders = fake_calc_ideal_orders
 
-    with caplog.at_level(logging.ERROR):
-        to_cancel, to_create = await Passivbot.calc_orders_to_cancel_and_create(bot)
+    held_side = ("BTC/USDT:USDT", "long")
+    try:
+        with caplog.at_level(logging.WARNING):
+            to_cancel, to_create = await Passivbot.calc_orders_to_cancel_and_create(bot)
+            clear_close_deferrals(bot, [held_side], before=float("inf"))
+            observe_held_close_liveness(bot, now=0)
+            observe_held_close_liveness(bot, now=601)
+        assert pipeline.flush(timeout=2.0)
+    finally:
+        pipeline.close()
 
-    assert to_cancel == []
-    assert to_create == []
+    assert [order["id"] for order in to_cancel] == ["eth-resting"]
+    assert [order["symbol"] for order in to_create] == ["ETH/USDT:USDT"]
     assert bot._malformed_actual_order_symbols == {"BTC/USDT:USDT"}
     assert bot._malformed_actual_order_counts == {"BTC/USDT:USDT": 1}
-    assert bot.state_change_detected_by_symbol == {"BTC/USDT:USDT"}
-    assert bot.execution_scheduled is True
-    assert bot._authoritative_pending_confirmations == {
-        surface: 12 for surface in ACCOUNT_SURFACES
+    assert not bot.state_change_detected_by_symbol
+    assert not bot.execution_scheduled
+    assert not bot._authoritative_pending_confirmations
+    assert bot._held_close_deferrals[held_side][1] == "malformed_open_order_snapshot"
+    [stall] = [
+        e for e in structured.events if e.event_type == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    ]
+    assert (stall.symbol, stall.pside) == held_side
+    assert stall.data["blocking_reason"] == "malformed_open_order_snapshot"
+    [warning] = [e for e in structured.events if e.event_type == EventTypes.MALFORMED_OPEN_ORDERS]
+    assert warning.level == "warning"
+    assert warning.data == {
+        "symbol_count": 1,
+        "order_count": 1,
+        "account_wide": False,
+        "symbols": [{"symbol": "BTC/USDT:USDT", "count": 1}],
+        "error_types": ["ValueError"],
     }
-    assert "malformed open order snapshot" in caplog.text
-    assert "malformed_open_order_snapshot" in caplog.text
-    assert "error_type=ValueError" in caplog.text
-    assert hostile_error.__name__ not in caplog.text
-    assert secret not in caplog.text
-    assert unsafe_order_id not in caplog.text
-    assert "order-id-secret" not in caplog.text
-    assert "example.invalid" not in caplog.text
+    [console_warning] = [e for e in console.events if e.event_type == warning.event_type]
+    rendered = format_console_event(console_warning)
+    assert "malformed open order snapshot; deferring affected symbols" in rendered
+    assert "BTC/USDT:USDT" in rendered
+    assert "error_type=ValueError" in rendered
+    for unsafe in (hostile_error.__name__, secret, unsafe_order_id, "order-id-secret", "example.invalid"):
+        assert unsafe not in rendered
+        assert unsafe not in caplog.text
 
 
 @pytest.mark.asyncio

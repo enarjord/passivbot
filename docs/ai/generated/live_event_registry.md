@@ -79,6 +79,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_admission`
 - `order.churn_evidence`
 - `order.close_replacement_timing`
+- `order.malformed_open_orders`
 - `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`
@@ -214,6 +215,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `length_mismatch`
 - `limit_order_create_market_distance`
 - `low_balance`
+- `malformed_open_order_snapshot`
 - `market_snapshot_diagnostic_skipped`
 - `memory_snapshot`
 - `min_effective_cost_blocked`
@@ -246,6 +248,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `realized_close_conflicting_resting_side`
 - `realized_close_duplicate_client_order_id`
 - `realized_close_duplicate_exchange_order_id`
+- `realized_close_invalid_resting_order`
 - `realized_close_lookup_unavailable`
 - `realized_close_lookup_unsupported`
 - `realized_close_missing_remaining_qty`

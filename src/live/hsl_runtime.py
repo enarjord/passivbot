@@ -67,6 +67,8 @@ _ORDER_FACT_FIELDS = frozenset((
 def observe_open_orders(bot):
     """Compare normalized order facts and the raw aliases used by reconciliation."""
     def projection(order):
+        if not isinstance(order, dict):
+            return order
         info = order.get("info")
         raw = (
             {key: info[key] for key in _ORDER_FACT_FIELDS.intersection(info)}
@@ -77,9 +79,17 @@ def observe_open_orders(bot):
 
     return tuple(
         sorted(
-            (symbol, json.dumps(projection(order), sort_keys=True, allow_nan=False))
+            # This receipt compares facts. Non-finite values still need to reach
+            # the reconciler so it can reject the affected symbol.
+            (
+                symbol,
+                json.dumps(
+                    projection(order) if isinstance(orders, list) else {"invalid_bucket": orders},
+                    sort_keys=True,
+                ),
+            )
             for symbol, orders in bot.open_orders.items()
-            for order in orders
+            for order in (orders if isinstance(orders, list) else (orders,))
         )
     )
 

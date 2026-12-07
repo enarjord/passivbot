@@ -23,7 +23,7 @@ import passivbot_rust as native
 
 from fill_events_manager import _read_fill_raw
 from live import event_emitters, reconciler
-from live.event_bus import EventTags, EventTypes, ReasonCodes
+from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
 from live.freshness import ACCOUNT_SURFACES, FreshnessLedger
 from passivbot_exceptions import FatalBotException
@@ -34,13 +34,15 @@ RECOVERY_DIAGNOSTIC_INTERVAL_SECONDS = 300.0
 LOOKUP_HISTORY_LIMIT = 50
 LOOKUP_HISTORY_OVERLAP_MS = 60_000
 RESERVATION_EXPIRY_SECONDS = 600
+RESERVATION_MAX_AGE_SECONDS = 1_800
 CLEAN_REFRESHES_REQUIRED = 3
 
 
 class _ReservationEvidenceError(ValueError):
-    def __init__(self, reason_code):
+    def __init__(self, reason_code, symbol=None):
         super().__init__(reason_code)
         self.reason_code = reason_code
+        self.symbol = symbol
 
 
 def _order_key(order):
@@ -333,6 +335,7 @@ class AbsenceEvidence:
         client_id,
         exchange_id,
         wire_symbol=None,
+        submitted_close_at_ms=None,
     ):
         if fill_interval is None or fill_interval[0] <= refresh_after_ms:
             return
@@ -367,33 +370,52 @@ class AbsenceEvidence:
             return
         canonical_id = reconciler.canonical_passivbot_custom_id(client_id)
 
-        def matches_or_ambiguous(observed_client, order_ids):
+        close_side = "sell" if pside == "long" else "buy"
+        entry_side = "buy" if pside == "long" else "sell"
+
+        def matches_or_ambiguous(observed_client, order_ids, *, possible=True):
             observed_canonical = reconciler.canonical_passivbot_custom_id(
                 observed_client
             )
             return (
-                observed_client == client_id
+                bool(client_id and observed_client == client_id)
                 or bool(canonical_id and observed_canonical == canonical_id)
                 or bool(exchange_id and exchange_id in order_ids)
                 # Without an exact comparable identity, same-scope activity
                 # cannot establish that the submitted close was absent.
-                or not observed_client
-                and (not exchange_id or not order_ids)
+                or (possible and not observed_client and (not exchange_id or not order_ids))
+            )
+
+        def could_be_submitted_close(fill):
+            if submitted_close_at_ms is None:
+                return True
+            qty = getattr(fill, "qty", None) or 0.0
+            wrong_sign = qty > 0.0 if close_side == "sell" else qty < 0.0
+            return (
+                fill.timestamp >= submitted_close_at_ms
+                and getattr(fill, "side", None) != entry_side
+                and not wrong_sign
             )
 
         if any(
-            row.get("position_side") in (None, pside)
+            not isinstance(row, dict)
+            or row.get("position_side") in (None, pside)
             and row.get("symbol") == symbol
             and matches_or_ambiguous(
                 reconciler.extract_order_custom_id(row),
                 {reconciler.extract_order_exchange_id(row)} - {None, ""},
+                possible=(
+                    submitted_close_at_ms is None
+                    or row.get("side") != entry_side
+                ),
             )
             for row in orders
         ) or any(
             fill.symbol in {symbol, wire_symbol}
             and fill.position_side == pside
             and matches_or_ambiguous(
-                fill.client_order_id, set(fill_exchange_order_ids(fill))
+                fill.client_order_id, set(fill_exchange_order_ids(fill)),
+                possible=bool(fill.client_order_id) or could_be_submitted_close(fill),
             )
             for fill in manager.get_events(start_ms=since_ms)
         ):
@@ -478,17 +500,27 @@ def _project_loss(allocation, symbol, pside, remaining, price, route, *, post_on
 
 
 def _project_resting(allocation, order, remaining):
+    symbol = order["symbol"]
     pside = order.get("position_side")
     if pside not in ("long", "short") or order.get("side") != ("sell" if pside == "long" else "buy"):
-        raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_CONFLICTING_RESTING_SIDE)
+        raise _ReservationEvidenceError(
+            ReasonCodes.REALIZED_CLOSE_CONFLICTING_RESTING_SIDE, symbol
+        )
     execution_type = order.get("type")
     if not isinstance(execution_type, str) or execution_type.lower() != "limit":
-        raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_UNKNOWN_RESTING_EXECUTION_TYPE)
+        raise _ReservationEvidenceError(
+            ReasonCodes.REALIZED_CLOSE_UNKNOWN_RESTING_EXECUTION_TYPE, symbol
+        )
     # A limit still on the open-order surface is resting liquidity.
-    return _project_loss(
-        allocation, order["symbol"], pside, remaining, order["price"], "limit",
-        post_only=True,
-    )
+    try:
+        return _project_loss(
+            allocation, symbol, pside, remaining, order["price"], "limit",
+            post_only=True,
+        )
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise _ReservationEvidenceError(
+            ReasonCodes.REALIZED_CLOSE_INVALID_RESTING_ORDER, symbol
+        ) from exc
 
 
 def spends_headroom(bot, order, *, resting=False):
@@ -520,6 +552,15 @@ def _matches_attempt(attempt, order):
     return (
         client_id == attempt.client_id
         or bool(attempt.exchange_id and exchange_id == attempt.exchange_id)
+    )
+
+
+def _attempt_is_working(bot, attempt):
+    snapshot = bot.open_orders
+    orders = snapshot.get(attempt.symbol) if isinstance(snapshot, dict) else None
+    return isinstance(orders, list) and any(
+        _matches_attempt(attempt, row) and row.get("position_side") == attempt.pside
+        for row in orders
     )
 
 
@@ -601,29 +642,38 @@ def _expire_unresolved(bot, attempts, now):
     for key, attempt in tuple(attempts.items()):
         if not attempt.completed_ms or attempt.terminal_fill_qty is not None:
             continue
-        eligible = attempt.absence.observe(
-            bot,
-            fill_interval=getattr(bot, "_hsl_fill_capture_interval", None),
-            refresh_after_ms=attempt.completed_ms,
-            since_ms=max(0, attempt.timestamp - LOOKUP_HISTORY_OVERLAP_MS),
-            symbol=attempt.symbol,
-            pside=attempt.pside,
-            client_id=attempt.wire_client_id,
-            exchange_id=attempt.exchange_id,
-        )
         age = now - attempt.submitted_monotonic
-        if age >= RESERVATION_EXPIRY_SECONDS and eligible:
-            del attempts[key]
-            event_emitters.emit_close_liveness_alarm(
+        if age >= RESERVATION_MAX_AGE_SECONDS:
+            if _attempt_is_working(bot, attempt):
+                continue
+            expiry = "hard_ttl"
+        else:
+            eligible = attempt.absence.observe(
                 bot,
-                EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+                fill_interval=getattr(bot, "_hsl_fill_capture_interval", None),
+                refresh_after_ms=attempt.completed_ms,
+                since_ms=max(0, attempt.timestamp - LOOKUP_HISTORY_OVERLAP_MS),
                 symbol=attempt.symbol,
                 pside=attempt.pside,
-                data={
-                    "age_seconds": age,
-                    "clean_refreshes": attempt.absence.clean_refreshes,
-                },
+                client_id=attempt.wire_client_id,
+                exchange_id=attempt.exchange_id,
+                submitted_close_at_ms=attempt.timestamp,
             )
+            if age < RESERVATION_EXPIRY_SECONDS or not eligible:
+                continue
+            expiry = "clean_refreshes"
+        del attempts[key]
+        event_emitters.emit_close_liveness_alarm(
+            bot,
+            EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED,
+            symbol=attempt.symbol,
+            pside=attempt.pside,
+            data={
+                "age_seconds": age,
+                "clean_refreshes": attempt.absence.clean_refreshes,
+                "expiry": expiry,
+            },
+        )
 
 
 async def recover(bot):
@@ -645,10 +695,7 @@ async def recover(bot):
         if attempt.submission_complete
         and attempt.terminal_fill_qty is None
         and attempt.next_lookup <= now
-        and not any(
-            _matches_attempt(attempt, row)
-            for row in bot.open_orders.get(attempt.symbol, ())
-        )
+        and not _attempt_is_working(bot, attempt)
     ]
     if not ready:
         return
@@ -694,26 +741,14 @@ async def recover(bot):
         guard.next_realized_close_recovery_log = now + RECOVERY_DIAGNOSTIC_INTERVAL_SECONDS
         run_diagnostic_step(
             "emit realized close recovery",
-            lambda: _report_recovery(
+            lambda: event_emitters.emit_realized_close_recovery(
                 bot, reason, len(attempts), message="awaiting close submission evidence"
             ),
         )
 
 
-def _report_recovery(bot, reason, pending_count, *, message):
-    message = f"{message} | pending={pending_count}"
-    emit = getattr(bot, "_emit_live_event", None)
-    if callable(emit) and emit(
-        EventTypes.REALIZED_CLOSE_RECOVERY,
-        level="warning", component="risk", tags=(EventTags.RISK, EventTags.ORDER),
-        status="deferred", reason_code=reason, message=message,
-        data={"pending_count": pending_count},
-    ) is not None:
-        return
-    logging.warning("[risk] %s reason=%s", message, reason)
-
-
-def _report_reservation_evidence_error(bot, reason):
+def _report_reservation_evidence_error(bot, error):
+    reason = error.reason_code
     guard = bot._create_failure_guard
     deadlines = getattr(guard, "realized_close_evidence_deadlines", None)
     if deadlines is None:
@@ -722,9 +757,10 @@ def _report_reservation_evidence_error(bot, reason):
     if now < deadlines.get(reason, 0.0):
         return
     deadlines[reason] = now + RECOVERY_DIAGNOSTIC_INTERVAL_SECONDS
-    _report_recovery(
+    event_emitters.emit_realized_close_recovery(
         bot, reason, len(getattr(guard, "realized_close_attempts", ())),
         message="unresolved close reservation evidence",
+        symbol=error.symbol,
     )
 
 
@@ -734,24 +770,44 @@ def _reservations(bot, allocation):
     resting_unstuck = False
     observed = []
     observed_client_ids = set()
-    for orders in bot.open_orders.values():
+    if not isinstance(bot.open_orders, dict):
+        raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_INVALID_RESTING_ORDER)
+    for symbol, orders in bot.open_orders.items():
+        if not isinstance(orders, list):
+            raise _ReservationEvidenceError(
+                ReasonCodes.REALIZED_CLOSE_INVALID_RESTING_ORDER, symbol
+            )
         for order in orders:
+            if not isinstance(order, dict):
+                raise _ReservationEvidenceError(
+                    ReasonCodes.REALIZED_CLOSE_INVALID_RESTING_ORDER, symbol
+                )
             reduce_only = bot._canonical_open_order_reduce_only(order)
             if reduce_only is False:
                 continue
             if reduce_only is not True:
-                raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_UNKNOWN_REDUCE_ONLY)
+                raise _ReservationEvidenceError(
+                    ReasonCodes.REALIZED_CLOSE_UNKNOWN_REDUCE_ONLY, symbol
+                )
+            if order.get("symbol") != symbol:
+                raise _ReservationEvidenceError(
+                    ReasonCodes.REALIZED_CLOSE_INVALID_RESTING_ORDER, symbol
+                )
             order_type = _native_order_type(order)
             if order_type.startswith("close_panic_"):
                 continue
             resting_unstuck |= order_type.startswith("close_unstuck_")
             remaining = reconciler.extract_order_remaining_qty(order)
             if remaining is None:
-                raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_MISSING_REMAINING_QTY)
+                raise _ReservationEvidenceError(
+                    ReasonCodes.REALIZED_CLOSE_MISSING_REMAINING_QTY, symbol
+                )
             key = _identity(order)
             if key[1]:
                 if key in observed_client_ids:
-                    raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_DUPLICATE_CLIENT_ORDER_ID)
+                    raise _ReservationEvidenceError(
+                        ReasonCodes.REALIZED_CLOSE_DUPLICATE_CLIENT_ORDER_ID, symbol
+                    )
                 observed_client_ids.add(key)
             observed.append(order)
             if allocation.headroom is not None and remaining:
@@ -775,20 +831,21 @@ def _reservations(bot, allocation):
     for fill in events:
         client_id = reconciler.canonical_passivbot_custom_id(fill.client_order_id)
         key = (fill.symbol, client_id)
-        if attempts_by_order_id and (not client_id or key in attempts):
+        if key in attempts or (attempts_by_order_id and not client_id):
             order_ids = set(fill_exchange_order_ids(fill))
             if not client_id and len(order_ids) == 1:
                 key = attempts_by_order_id.get((fill.symbol, next(iter(order_ids))))
-            elif key in attempts and attempts[key].exchange_id and order_ids:
-                if attempts[key].exchange_id not in order_ids:
+            elif key in attempts and order_ids:
+                exchange_id = attempts[key].exchange_id
+                if exchange_id and exchange_id not in order_ids:
                     raise _ReservationEvidenceError(
-                        ReasonCodes.REALIZED_CLOSE_CONFLICTING_FILL_IDENTITY
+                        ReasonCodes.REALIZED_CLOSE_CONFLICTING_FILL_IDENTITY, fill.symbol
                     )
                 if len(order_ids) > 1:
                     # Canonical fills may coalesce multiple real orders into
                     # one quantity and a representative client ID.
                     raise _ReservationEvidenceError(
-                        ReasonCodes.REALIZED_CLOSE_AMBIGUOUS_FILL_IDENTITY
+                        ReasonCodes.REALIZED_CLOSE_AMBIGUOUS_FILL_IDENTITY, fill.symbol
                     )
         if key in attempts and fill.id not in seen_fills:
             attempt = attempts[key]
@@ -830,7 +887,9 @@ def _reservations(bot, allocation):
             remaining < 0 and not fully_filled
             and (allocation.headroom is not None or attempt.unstuck)
         ):
-            raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_CONFLICTING_FILL_QUANTITY)
+            raise _ReservationEvidenceError(
+                ReasonCodes.REALIZED_CLOSE_CONFLICTING_FILL_QUANTITY, attempt.symbol
+            )
         if allocation.headroom is not None:
             if remaining <= 0:
                 raise ValueError("full close fill awaits reservation confirmation")
@@ -945,10 +1004,9 @@ def permits(bot, order):
     try:
         reserved, resting_unstuck = _reservations(bot, allocation)
     except _ReservationEvidenceError as exc:
-        reason = exc.reason_code
         run_diagnostic_step(
             "emit close reservation evidence warning",
-            lambda: _report_reservation_evidence_error(bot, reason),
+            lambda: _report_reservation_evidence_error(bot, exc),
         )
         return False
     except (KeyError, TypeError, ValueError, OverflowError) as exc:

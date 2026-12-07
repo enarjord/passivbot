@@ -1281,9 +1281,11 @@ class Owner:
                 if green_symbols
                 else {}
             )
+            malformed = getattr(bot, "_malformed_actual_order_symbols", ())
             retired = [
                 dict(order, _hsl_retired_panic=True)
                 for symbol, orders in actual.items()
+                if symbol not in malformed and reconciler.UNSCOPED_OPEN_ORDERS not in malformed
                 for order in orders
                 if wave.permission(symbol, order["position_side"])[0] == "normal"
                 and order["pb_order_type"].rsplit("_", 1)[0] == "close_panic"
