@@ -165,8 +165,8 @@ unscored `metric.std` has no default direction and is rejected. In `--weight`, `
 records include each objective's `key`.
 
 With `--scenario LABEL`, one scenario has one value per metric. `std` objectives are dropped,
-including a metric scored once with `reducer: std`, since cross-scenario spread is undefined on one
-scenario. The remaining objectives for a metric scored from several bases collapse to a single
+including a metric scored once with `reducer: std` or one that inherits `std` from
+`backtest.reducer`, since cross-scenario spread is undefined on one scenario. The remaining objectives for a metric scored from several bases collapse to a single
 objective when their goals agree. Messages on stderr report what was dropped or collapsed.
 Conflicting `min` and `max` goals for the same metric are an error unless you choose objectives
 explicitly with `--objectives` or `--priority`; that metric is then left out of the default set, and
@@ -441,7 +441,8 @@ By default, `passivbot optimize -t/--start` accepts ordinary configs or Pareto a
 their bot parameters, and re-evaluates every unique seed under the new run. Add
 `--filter-starting-configs` to filter metric-bearing Pareto artifacts before seed extraction using
 the optimizer's final effective limits, including config limits and CLI `--limits`, `--limit`, and
-`--clear-limits` changes:
+`--clear-limits` changes. A `penalize_if: auto` limit takes its direction from this run's
+`optimize.scoring` goals, exactly as the optimizer's own limit checks do:
 
 ```shell
 passivbot optimize path/to/suite-config.json \

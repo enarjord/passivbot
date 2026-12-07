@@ -559,3 +559,56 @@ def test_iterative_backtester_ranks_feasible_run_before_better_infeasible_run(tm
     session._update_pareto_front()
     assert session.best_run_index == 2
     assert session.pareto_front_indices == [3]
+
+
+# --- the provisional limit build uses the configured suite reducer ----------------------
+
+
+def _real_suite_config(scoring, limits, reducer_cfg):
+    from copy import deepcopy
+
+    from config import prepare_config
+    from config_utils import get_template_config
+
+    cfg = deepcopy(get_template_config())
+    cfg["optimize"]["scoring"] = scoring
+    cfg["optimize"]["limits"] = limits
+    cfg = prepare_config(cfg, verbose=False)
+    cfg["backtest"]["suite_enabled"] = True
+    cfg["backtest"]["reducer"] = reducer_cfg
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "scoring, objective_index",
+    [
+        (
+            [
+                {"metric": CAGR, "goal": "min", "reducer": "min"},
+                {"metric": CAGR, "goal": "max", "reducer": "max"},
+            ],
+            0,
+        ),
+        (
+            [
+                {"metric": CAGR, "goal": "max", "scenario": "bull"},
+                {"metric": CAGR, "goal": "min", "reducer": "min"},
+            ],
+            1,
+        ),
+    ],
+)
+def test_real_suite_evaluator_resolves_auto_limit_with_suite_reducer(scoring, objective_index):
+    cfg = _real_suite_config(scoring, [_auto()], {"default": "min"})
+    # Without the suite reducer the limit would resolve to mean and match neither goal.
+    base = Evaluator({}, {}, {}, cfg)
+    expected = {
+        "mode": "greater_than",
+        "reducer": "min",
+        "scenario": None,
+        "objective_indexes": [objective_index],
+    }
+    assert {key: base.limit_checks[0][key] for key in expected} == expected
+    suite = make_suite(base, reducer_cfg=cfg["backtest"]["reducer"])
+    assert suite.base is base
+    assert {key: base.limit_checks[0][key] for key in expected} == expected

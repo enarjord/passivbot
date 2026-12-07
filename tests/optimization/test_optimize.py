@@ -863,6 +863,91 @@ def test_preselect_starting_configs_uses_effective_reducer_basis(tmp_path):
     assert len(selected_non_suite) == 1
 
 
+def test_preselect_auto_limit_follows_run_scoring_goal_like_evaluator(tmp_path):
+    from types import SimpleNamespace
+
+    from config_utils import get_template_config
+
+    cagr = "cagr_fraction_strategy_equity"
+    drawdown = "drawdown_max_fraction_strategy_equity"
+    config = deepcopy(get_template_config())
+    # This run minimizes CAGR, so an auto CAGR limit penalizes values above the threshold,
+    # the opposite of CAGR's catalog direction.
+    config["optimize"]["scoring"] = [
+        {"metric": cagr, "goal": "min"},
+        {"metric": drawdown, "goal": "min"},
+    ]
+    config["optimize"]["limits"] = [{"metric": cagr, "penalize_if": "auto", "value": 0.3}]
+    config = prepare_config(config, verbose=False)
+    reducer_cfg = {"default": "mean"}
+    labels = ["base", "stress"]
+    pareto_dir = tmp_path / "pareto"
+    pareto_dir.mkdir()
+    scenario_values = {"low": (0.1, 0.2), "high": (0.5, 0.6)}
+    for name, (base_cagr, stress_cagr) in scenario_values.items():
+        mean_cagr = (base_cagr + stress_cagr) / 2
+        stats = {
+            cagr: {
+                "mean": mean_cagr, "min": base_cagr, "max": stress_cagr,
+                "std": 0.05, "median": mean_cagr,
+            },
+            drawdown: {"mean": 0.2, "min": 0.2, "max": 0.2, "std": 0.0, "median": 0.2},
+        }
+        artifact = deepcopy(config)
+        artifact["metrics"] = {
+            "definition_version": 2,
+            "objectives": {cagr: mean_cagr, drawdown: 0.2},
+            "stats": stats,
+        }
+        artifact["suite_metrics"] = {
+            "definition_version": 2,
+            "scenario_labels": labels,
+            "metrics": {
+                cagr: {
+                    "aggregated": mean_cagr,
+                    "stats": stats[cagr],
+                    "scenarios": {"base": base_cagr, "stress": stress_cagr},
+                },
+                drawdown: {
+                    "aggregated": 0.2,
+                    "stats": stats[drawdown],
+                    "scenarios": {"base": 0.2, "stress": 0.2},
+                },
+            },
+        }
+        (pareto_dir / f"{name}.json").write_text(json.dumps(artifact), encoding="utf-8")
+
+    selected = preselect_starting_configs(
+        str(pareto_dir),
+        config,
+        filter_by_limits=True,
+        max_count=None,
+        reducer_cfg=reducer_cfg,
+        scenario_labels=labels,
+    )
+    seeded = {Path(item["_starting_config_source"]).stem for item in selected}
+
+    suite_config = deepcopy(config)
+    suite_config["backtest"]["suite_enabled"] = True
+    suite_config["backtest"]["reducer"] = reducer_cfg
+    base = optimize.Evaluator({}, {}, {}, suite_config)
+    contexts = [
+        SimpleNamespace(label=label, exchanges=["venue"], config={"backtest": {}})
+        for label in labels
+    ]
+    optimize.SuiteEvaluator(base, contexts, reducer_cfg)
+    feasible = set()
+    for name, (base_cagr, stress_cagr) in scenario_values.items():
+        _scores, penalty = base.calc_fitness(
+            {f"{cagr}_mean": (base_cagr + stress_cagr) / 2, f"{drawdown}_mean": 0.2}
+        )
+        if penalty == 0.0:
+            feasible.add(name)
+
+    assert base.limit_checks[0]["mode"] == "greater_than"
+    assert seeded == feasible == {"low"}
+
+
 def test_active_suite_scenario_labels_use_canonical_fallbacks():
     assert optimize._active_suite_scenario_labels(
         {

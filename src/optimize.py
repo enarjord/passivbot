@@ -105,6 +105,7 @@ from config.scoring import (
     objective_keys,
     require_suite_for_scenario_objectives,
     resolve_objective_basis,
+    resolve_run_objective_bases,
     to_engine_value,
 )
 from config.parse import load_raw_config as load_hjson_config
@@ -1217,6 +1218,16 @@ def _validate_resolved_objective_bases(
             )
 
 
+def _provisional_suite_reducer_cfg(config: Mapping[str, Any]) -> Dict[str, Any] | None:
+    """The configured suite reducer before a suite is prepared; None outside suite mode."""
+
+    backtest = config.get("backtest") or {}
+    if not backtest.get("suite_enabled"):
+        return None
+    reducer_cfg = backtest.get("reducer")
+    return dict(reducer_cfg) if isinstance(reducer_cfg, Mapping) else None
+
+
 class Evaluator:
     def __init__(
         self,
@@ -1278,7 +1289,9 @@ class Evaluator:
                 self.scoring_specs, self._default_objective_bases()
             )
 
-        self.build_limit_checks()
+        # Suite limits resolve against the configured suite reducer, as SuiteEvaluator does
+        # when it rebuilds them; a provisional "mean" basis could mismatch every objective.
+        self.build_limit_checks(reducer_cfg=self._provisional_reducer_cfg())
         validate_core_metric_requests(self.config, self._required_metrics())
 
     def prepared_selection(self, exchange):
@@ -1608,6 +1621,11 @@ class Evaluator:
             self.scoring_objective_keys = keys
         return keys
 
+    def _provisional_reducer_cfg(self) -> Dict[str, Any] | None:
+        """The suite reducer configuration before a suite is prepared, else None."""
+
+        return _provisional_suite_reducer_cfg(getattr(self, "config", None) or {})
+
     def _default_objective_bases(self) -> list[ObjectiveBasis]:
         """Objective bases before a suite resolves them.
 
@@ -1618,23 +1636,12 @@ class Evaluator:
 
         config = getattr(self, "config", None) or {}
         backtest = config.get("backtest") or {}
-        if backtest.get("suite_enabled"):
-            raw_scenario = (config.get("optimize") or {}).get("objective_scenario")
-            objective_scenario = (
-                str(raw_scenario).strip() or None if raw_scenario is not None else None
-            )
-            return [
-                resolve_objective_basis(
-                    spec,
-                    default_scenario=objective_scenario,
-                    reducer_cfg=backtest.get("reducer"),
-                )
-                for spec in self.scoring_specs
-            ]
-        return [
-            ObjectiveBasis(scenario=None, reducer=spec.reducer or "mean")
-            for spec in self.scoring_specs
-        ]
+        return resolve_run_objective_bases(
+            self.scoring_specs,
+            suite_enabled=bool(backtest.get("suite_enabled")),
+            objective_scenario=(config.get("optimize") or {}).get("objective_scenario"),
+            reducer_cfg=_provisional_suite_reducer_cfg(config),
+        )
 
     def build_limit_checks(
         self,
@@ -3246,6 +3253,18 @@ def preselect_starting_configs(
     effective_reducer_cfg = (
         reducer_cfg if isinstance(reducer_cfg, Mapping) else {"default": "mean"}
     )
+    run_specs = extract_objective_specs(config)
+    # Resolve this run's objective bases as the evaluators do, so penalize_if: auto
+    # limits filter seeds in the same direction as optimizer scoring.
+    run_bases = resolve_run_objective_bases(
+        run_specs,
+        # The caller passes a suite reducer or scenario labels only for suite runs.
+        suite_enabled=reducer_cfg is not None or scenario_labels is not None,
+        objective_scenario=(optimize_cfg or {}).get("objective_scenario")
+        if isinstance(optimize_cfg, Mapping)
+        else None,
+        reducer_cfg=dict(effective_reducer_cfg),
+    )
     selection = select_starting_config_artifacts(
         starting_configs_path,
         limits=limits,
@@ -3253,9 +3272,11 @@ def preselect_starting_configs(
         scenario_labels=scenario_labels,
         filter_by_limits=filter_by_limits,
         max_count=max_count,
+        objective_specs=run_specs,
+        objective_bases=run_bases,
     )
     # Compare authored objectives; keyed and plain specs of one objective are equal.
-    current_specs = [spec.to_config() for spec in extract_objective_specs(config)]
+    current_specs = [spec.to_config() for spec in run_specs]
     if selection.selected_count < selection.filtered_count and current_specs != [
         spec.to_config() for spec in selection.scoring_specs
     ]:

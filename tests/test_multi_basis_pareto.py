@@ -636,3 +636,152 @@ def test_pareto_dash_objective_columns_and_goals():
     term = pareto_dash._encode_limit_key(column)
     mask = pareto_dash._apply_limits(pd.DataFrame({column: [0.1, 0.9]}), f"{term} >= 0.5")
     assert mask.tolist() == [False, True]
+
+
+# --- carried keys, inherited bases and option spelling ---------------------------------
+
+
+def test_extract_objectives_uses_carried_key_of_keyed_subset():
+    from config.scoring import KeyedObjectiveSpec
+
+    keyed = KeyedObjectiveSpec(metric=CAGR, goal="max", reducer="min", key=f"{CAGR}.min")
+    values, keys = extract_objectives(make_entry(VALUES["a"]), scoring_keys=[keyed])
+    assert keys == [f"{CAGR}.min"]
+    assert values == pytest.approx((0.1,))
+
+
+def _inherited_std_front(tmp_path: Path, reducer_cfg: dict) -> Path:
+    scoring = [
+        {"metric": CAGR, "goal": "max", "scenario": None, "reducer": "std"},
+        {"metric": DD, "goal": "min", "scenario": None, "reducer": "max"},
+    ]
+    pareto_dir = write_front(tmp_path, scoring)
+    # Save CAGR without an explicit basis: it inherited std from backtest.reducer.
+    for path in pareto_dir.glob("*.json"):
+        entry = json.loads(path.read_text())
+        entry["optimize"]["scoring"][0] = {"metric": CAGR, "goal": "max"}
+        entry["backtest"]["reducer"] = reducer_cfg
+        path.write_text(json.dumps(entry))
+    return pareto_dir
+
+
+@pytest.mark.parametrize(
+    "reducer_cfg", [{CAGR: "std", "default": "mean"}, {"default": "std", DD: "max"}]
+)
+def test_scenario_projection_drops_objective_inheriting_std(tmp_path, reducer_cfg):
+    from pareto_explorer import build_scenario_front, objective_basis_context
+
+    pareto_dir = _inherited_std_front(tmp_path, reducer_cfg)
+    _, candidates, specs = load_candidates(pareto_dir)
+    messages = []
+    projected = scenario_objective_specs(
+        specs, "bear", notify=messages.append, **objective_basis_context(candidates)
+    )
+    assert [spec.key for spec in projected] == [DD]
+    assert any(f"dropped {CAGR} (std)" in message for message in messages)
+    # Re-projecting the projected specs is idempotent under the inherited reducer.
+    assert [
+        spec.key
+        for spec in scenario_objective_specs(
+            projected, "bear", **objective_basis_context(candidates)
+        )
+    ] == [DD]
+    bear = project_candidates_to_scenario(candidates, specs, "bear")
+    assert [candidate.filename for candidate in build_scenario_front(bear, specs)] == ["d.json"]
+
+
+@pytest.mark.parametrize(
+    "reducer_cfg", [{CAGR: "std", "default": "mean"}, {"default": "std", DD: "max"}]
+)
+def test_scenario_cli_drops_objective_inheriting_std(tmp_path, capsys, reducer_cfg):
+    pareto_dir = _inherited_std_front(tmp_path, reducer_cfg)
+    payload = run_json([str(pareto_dir), "--scenario", "bear"], capsys)
+    assert [item["key"] for item in payload["objectives"]] == [DD]
+    # On bear, d has the lowest drawdown; raw bear CAGR is not an objective.
+    assert payload["selected"]["file"] == "d.json"
+    run_from_args(build_parser().parse_args([str(pareto_dir), "--scenario", "bear"]))
+    assert f"dropped {CAGR} (std)" in capsys.readouterr().err
+
+
+def _inherited_scenario_front(tmp_path: Path) -> Path:
+    scoring = [
+        {"metric": CAGR, "goal": "max", "scenario": "bull"},
+        {"metric": DD, "goal": "min", "scenario": None, "reducer": "max"},
+    ]
+    pareto_dir = write_front(tmp_path, scoring)
+    # Save CAGR without an explicit basis: it inherited optimize.objective_scenario.
+    for path in pareto_dir.glob("*.json"):
+        entry = json.loads(path.read_text())
+        entry["optimize"]["scoring"][0] = {"metric": CAGR, "goal": "max"}
+        entry["optimize"]["objective_scenario"] = "bull"
+        path.write_text(json.dumps(entry))
+    return pareto_dir
+
+
+def test_extract_objectives_fallback_honors_inherited_objective_scenario(tmp_path):
+    pareto_dir = _inherited_scenario_front(tmp_path)
+    entry = json.loads((pareto_dir / "a.json").read_text())
+    del entry["metrics"]["objectives"][CAGR]
+    values = _extract_objectives(entry)
+    assert values[CAGR] == pytest.approx(VALUES["a"]["bull"][CAGR])  # not the suite mean 0.5
+
+
+def test_pareto_plot_session_limits_inherited_objective_scenario(tmp_path):
+    from tools import pareto_plot
+    from tools.pareto_plot_session import PlotSelection
+
+    pareto_dir = _inherited_scenario_front(tmp_path)
+    _, candidates, specs = load_candidates(pareto_dir)
+    data = pareto_plot.build_dataset(candidates, specs)
+    args = pareto_plot.build_parser().parse_args([str(pareto_dir)])
+    initial = evaluate_selection(candidates, specs, args)
+    session = PlotSelection(
+        pareto_dir, candidates, specs, args, initial, data["metrics"], tmp_path / "v.html"
+    )
+    assert session.limit_basis[CAGR] == {"metric": CAGR, "scenario": "bull"}
+    assert session.limit_basis[DD] == {"metric": DD, "reducer": "max"}
+    # Bull CAGR >= 0.65 retains a (0.9) and b (0.7); every suite mean is below 0.65.
+    result = session.result(((CAGR, "floor", 0.65),))
+    retained = {candidates[index].filename for index in result["retained"]}
+    assert retained == {"a.json", "b.json"}
+
+
+@pytest.mark.parametrize(
+    "extra, setting, value",
+    [
+        (["--method", "reference", "--target", f"{CAGR}.MIN=0.1"], "targets", 0.1),
+        (["--method", "utility", "--weight", f"{CAGR}.MIN=2"], "weights", None),
+        (
+            [
+                "--method", "aspiration", "--objectives", f"{CAGR}.min",
+                "--target", f"{CAGR}.MIN=0.1", "--scale", f"{CAGR}.MIN=0.5",
+            ],
+            "scales",
+            0.5,
+        ),
+    ],
+)
+def test_key_value_options_accept_uppercase_reducer_keys(front, capsys, extra, setting, value):
+    payload = run_json([str(front), *extra], capsys)
+    assert f"{CAGR}.min" in payload["settings"][setting]
+    assert f"{CAGR}.MIN" not in payload["settings"][setting]
+    if value is not None:
+        assert payload["settings"][setting][f"{CAGR}.min"] == pytest.approx(value)
+
+
+def test_pareto_plot_session_keeps_uppercase_option_keys_for_objective_subset(front, tmp_path):
+    from tools import pareto_plot
+    from tools.pareto_plot_session import PlotSelection
+
+    _, candidates, specs = load_candidates(front)
+    data = pareto_plot.build_dataset(candidates, specs)
+    args = pareto_plot.build_parser().parse_args(
+        [str(front), "--method", "utility", "--weight", f"{CAGR}.MIN=2", "--weight", f"{DD}.max=1"]
+    )
+    initial = evaluate_selection(candidates, specs, args)
+    session = PlotSelection(
+        front, candidates, specs, args, initial, data["metrics"], tmp_path / "v.html"
+    )
+    subset_args, evaluation = session.evaluate((), (f"{CAGR}.min", f"{CAGR}@bull"))
+    assert subset_args.weight == [f"{CAGR}.MIN=2"]
+    assert [spec.key for spec in evaluation.active_specs] == [f"{CAGR}.min", f"{CAGR}@bull"]

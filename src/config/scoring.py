@@ -131,6 +131,16 @@ def _normalize_spec(
                 f"config.optimize.scoring[{index}] cannot set both a named scenario "
                 "and reducer"
             )
+        carried_key = getattr(item, "key", "")
+        if carried_key:
+            # A keyed spec keeps the key it had in its original scoring list.
+            spec = KeyedObjectiveSpec(
+                metric=spec.metric,
+                goal=spec.goal,
+                scenario=spec.scenario,
+                reducer=spec.reducer,
+                key=canonical_objective_key(carried_key),
+            )
         return spec, False
 
     if isinstance(item, str):
@@ -437,11 +447,10 @@ def keyed_objective_specs(specs: Sequence[ObjectiveSpec]) -> list[KeyedObjective
     """Attach canonical keys to specs; specs that already carry a key keep it."""
 
     specs = list(specs)
-    plain = [spec for spec in specs if not getattr(spec, "key", "")]
-    plain_keys = iter(objective_keys(plain))
+    # Unkeyed specs are qualified against the full list, keyed entries included, so a
+    # metric scored once by a keyed spec and once by a plain spec keys both entries.
     keyed: list[KeyedObjectiveSpec] = []
-    for spec in specs:
-        key = getattr(spec, "key", "") or next(plain_keys)
+    for spec, key in zip(specs, objective_keys(specs)):
         if isinstance(spec, KeyedObjectiveSpec) and spec.key == key:
             keyed.append(spec)
         else:
@@ -516,6 +525,37 @@ def resolve_objective_basis(
         return ObjectiveBasis(scenario=scenario, reducer=None)
     reducer = spec.reducer or resolve_reducer_mode(spec.metric, reducer_cfg)
     return ObjectiveBasis(scenario=None, reducer=reducer)
+
+
+def resolve_run_objective_bases(
+    specs: Sequence[ObjectiveSpec],
+    *,
+    suite_enabled: bool,
+    objective_scenario: Any = None,
+    reducer_cfg: dict[str, Any] | None = None,
+) -> list[ObjectiveBasis]:
+    """Resolve each scoring objective's basis from one optimization run's configuration.
+
+    Outside suite mode objectives reduce per exchange with their explicit reducer (or mean).
+    In suite mode an inherited scenario comes from ``optimize.objective_scenario`` and an
+    inherited reducer from the suite reducer configuration.
+    """
+
+    if not suite_enabled:
+        return [
+            ObjectiveBasis(scenario=None, reducer=spec.reducer or "mean") for spec in specs
+        ]
+    default_scenario = (
+        str(objective_scenario).strip() or None if objective_scenario is not None else None
+    )
+    return [
+        resolve_objective_basis(
+            spec,
+            default_scenario=default_scenario,
+            reducer_cfg=dict(reducer_cfg) if reducer_cfg else None,
+        )
+        for spec in specs
+    ]
 
 
 def to_engine_value(spec: ObjectiveSpec, raw_value: float) -> float:

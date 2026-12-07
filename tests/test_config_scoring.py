@@ -411,3 +411,36 @@ def test_canonical_objective_key_normalizes_reducer_spelling():
     assert canonical_objective_key(f" {metric}@Bull ") == f"{metric}@Bull"
     assert canonical_objective_key(metric) == metric
     assert canonical_objective_key("unknown.MIN") == "unknown.MIN"
+
+
+def test_keyed_objective_specs_qualify_plain_entry_against_keyed_entries():
+    from config.scoring import KeyedObjectiveSpec, ObjectiveSpec, keyed_objective_specs
+
+    metric = "cagr_fraction_strategy_equity"
+    keyed = KeyedObjectiveSpec(metric=metric, goal="max", reducer="min", key=f"{metric}.min")
+    plain = ObjectiveSpec(metric=metric, goal="max", reducer="max")
+    assert [spec.key for spec in keyed_objective_specs([keyed, plain])] == [
+        f"{metric}.min",
+        f"{metric}.max",
+    ]
+    assert [spec.key for spec in keyed_objective_specs([plain, keyed])] == [
+        f"{metric}.max",
+        f"{metric}.min",
+    ]
+
+
+def test_extract_objective_specs_preserves_carried_keys():
+    from config.scoring import (
+        KeyedObjectiveSpec,
+        extract_objective_specs,
+        objective_keys,
+    )
+
+    metric = "cagr_fraction_strategy_equity"
+    keyed = KeyedObjectiveSpec(metric=metric, goal="max", reducer="min", key=f"{metric}.MIN")
+    specs = extract_objective_specs([keyed])
+    assert isinstance(specs[0], KeyedObjectiveSpec)
+    assert specs[0].key == f"{metric}.min"
+    assert objective_keys(specs) == [f"{metric}.min"]
+    # The authored objective is unchanged; only the selection key is carried.
+    assert specs[0].to_config() == {"metric": metric, "goal": "max", "reducer": "min"}

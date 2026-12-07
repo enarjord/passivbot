@@ -35,6 +35,7 @@ from pareto_explorer import (
     evaluate_selection,
     load_selection_candidates,
     project_candidates_to_scenario,
+    objective_basis_context,
     scenario_objective_specs,
 )
 from tools.pareto_plot_correlations import build_parameter_columns
@@ -274,7 +275,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             listed_specs = scoring_specs
             if args.scenario is not None:
                 listed_specs = scenario_objective_specs(
-                    scoring_specs, args.scenario, allow_conflicts=True
+                    scoring_specs,
+                    args.scenario,
+                    allow_conflicts=True,
+                    **objective_basis_context(candidates),
                 )
                 candidates = project_candidates_to_scenario(
                     candidates, scoring_specs, args.scenario
