@@ -604,7 +604,6 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
     monkeypatch.setattr(pb, "compile_runtime_config", lambda config, **kw: config)
     monkeypatch.setattr(pb, "bot", None, raising=False)
     monkeypatch.setattr(pb.signal, "signal", lambda sig, handler: pb.signal.SIG_DFL)
-    monkeypatch.setattr(pb.asyncio, "sleep", AsyncMock())
 
     class Owner:
         """Live owners keep a back-reference to their bot and in-flight input tasks."""
@@ -612,20 +611,26 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
         def __init__(self, bot):
             self.bot = bot
             self._ordinary = None
+            self.cancel_calls = 0
 
         def pending_tasks(self):
             return [self._ordinary] if self._ordinary is not None and not self._ordinary.done() else []
 
         def cancel_inputs(self):
+            self.cancel_calls += 1
             if self._ordinary is not None:
                 self._ordinary.cancel()
 
     retired = []
     observed = {}
+    cancel_counts = []
+    cooldown_release = asyncio.Event()
     real_sleep = asyncio.sleep
 
     async def fake_sleep(_seconds):
-        # Allow any late-cancelling task to finish unwinding during cooldown.
+        # Release a late-unwinding task during cooldown so post-cooldown GC must collect it.
+        cooldown_release.set()
+        await real_sleep(0)
         await real_sleep(0)
 
     monkeypatch.setattr(pb.asyncio, "sleep", fake_sleep)
@@ -635,7 +640,8 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
         bot.config = config
         bot.stop_signal_received = False
         bot._log_silence_watchdog_stage = "execution_loop"
-        bot._hsl_live = Owner(bot)
+        owner = Owner(bot)
+        bot._hsl_live = owner
         bot.cm = CandlestickManager(
             exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches")
         )
@@ -645,16 +651,27 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
             try:
                 await asyncio.Future()
             finally:
-                # Reference bot during cancellation unwind.
                 _ = bot.stop_signal_received
+
+        async def late_cooldown_task():
+            await cooldown_release.wait()
+            _ = bot.stop_signal_received
 
         async def start_bot():
             # The real startup installs a loop-wide handler that outlives the bot.
             pb.Passivbot._install_asyncio_runtime_exception_handler(bot)
-            bot._hsl_live._ordinary = asyncio.create_task(pending_owner_work())
-            await asyncio.sleep(0)
+            owner._ordinary = asyncio.create_task(pending_owner_work())
+            bot._late_task = asyncio.create_task(late_cooldown_task())
+            await real_sleep(0)
             raise RuntimeError("restart requested")
 
+        orig_cleanup = bot.cleanup_for_restart
+
+        async def wrapped_cleanup():
+            await orig_cleanup()
+            cancel_counts.append(owner.cancel_calls)
+
+        bot.cleanup_for_restart = wrapped_cleanup
         bot.start_bot = start_bot
         return bot
 
@@ -691,4 +708,5 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
         if retired and retired[0][1]() is not None:
             atexit.unregister(retired[0][1]()._cleanup_on_exit)
 
+    assert cancel_counts == [1]
     assert observed == {"global_bot": None, "bot_alive": False, "cm_alive": False}

@@ -8054,11 +8054,9 @@ class Passivbot:
             pending_owner_tasks = getattr(hsl_owner, "pending_tasks", None)
             if callable(pending_owner_tasks):
                 tasks.extend(pending_owner_tasks())
-            cancel_inputs = getattr(hsl_owner, "cancel_inputs", None)
-            if callable(cancel_inputs):
-                cancel_inputs()
         if snapshots is not None:
             snapshots.begin_shutdown()
+        # stop_data_maintainers cancels HSL owner inputs once along with maintainers.
         self.stop_data_maintainers(verbose=False)
         seen: set[int] = {id(task) for task in tasks}
         for task_map in task_maps:
@@ -8120,10 +8118,30 @@ class Passivbot:
             try:
                 await cm.aclose()
             except Exception as exc:
-                logging.warning(
-                    "[restart] candle archive session close failed | error_type=%s action=continue_cleanup",
-                    bounded_exception_type(exc),
-                )
+                err_type = bounded_exception_type(exc)
+                emit_ev = getattr(self, "_emit_live_event", None)
+                emitted = False
+                if callable(emit_ev) and getattr(self, "_live_event_pipeline", None) is not None:
+                    try:
+                        emit_ev(
+                            EventTypes.BOT_SHUTDOWN,
+                            level="warning",
+                            component="restart.cleanup",
+                            tags=("lifecycle", "shutdown"),
+                            status="degraded",
+                            reason_code="candle_archive_close_failed",
+                            data={"error_type": err_type, "action": "continue_cleanup"},
+                        )
+                        emitted = True
+                    except Exception:
+                        emitted = False
+                if not emitted or getattr(
+                    getattr(self, "_live_event_pipeline", None), "console_sink", None
+                ) is None:
+                    logging.warning(
+                        "[restart] candle archive session close failed | error_type=%s action=continue_cleanup",
+                        err_type,
+                    )
             finally:
                 cm.release_exit_hook()
 
@@ -17595,6 +17613,7 @@ class Passivbot:
                 ema_unavailable_reasons={
                     "position_opened_after_preparation": newly_held_symbols
                 },
+                action="scope_consumers_in_rust",
             )
             if not emitted:
                 Passivbot._log_throttled_missing_ema_warning(
@@ -17881,6 +17900,20 @@ class Passivbot:
                 missing_ema_action = (
                     "defer_ordinary_plan" if defer_missing_ema else "escalate"
                 )
+            returned_kwargs = dict(
+                rust_call_id=rust_call_id,
+                status="failed",
+                input_hash=input_hash,
+                elapsed_ms=int(elapsed_ms),
+                error=e,
+            )
+            if missing_ema:
+                returned_kwargs["missing_ema_symbol"] = missing_ema_symbol
+                returned_kwargs["missing_ema_action"] = missing_ema_action
+            self._emit_rust_orchestrator_returned_event(**returned_kwargs)
+            if missing_ema and getattr(
+                getattr(self, "_live_event_pipeline", None), "console_sink", None
+            ) is None:
                 Passivbot._log_throttled_missing_ema_warning(
                     self,
                     key=("missing_ema_error", missing_ema_symbol, missing_ema_action),
@@ -17894,17 +17927,6 @@ class Passivbot:
                     ),
                     level=logging.WARNING if defer_missing_ema else logging.ERROR,
                 )
-            returned_kwargs = dict(
-                rust_call_id=rust_call_id,
-                status="failed",
-                input_hash=input_hash,
-                elapsed_ms=int(elapsed_ms),
-                error=e,
-            )
-            if missing_ema:
-                returned_kwargs["missing_ema_symbol"] = missing_ema_symbol
-                returned_kwargs["missing_ema_action"] = missing_ema_action
-            self._emit_rust_orchestrator_returned_event(**returned_kwargs)
             if defer_missing_ema:
                 # First missing-EMA occurrence is treated as transient unavailable
                 # input: discard this plan and re-prepare instead of restarting.

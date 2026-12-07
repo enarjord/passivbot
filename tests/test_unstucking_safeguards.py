@@ -1758,13 +1758,15 @@ async def test_position_opened_after_preparation_scopes_unprepared_held_inputs(
     ema_events = [e for e in structured.events if e.event_type == "ema.unavailable"]
     if opened_after_preparation:
         assert len(ema_events) == 2
+        assert ema_events[0].data["action"] == "scope_consumers_in_rust"
         reasons = ema_events[0].data["unavailable_reasons"]
         assert any(
             row["reason"] == "position_opened_after_preparation"
             and symbol in row["symbols"]["sample"]
             for row in reasons
         )
-        assert caplog.text.count("position_opened_after_preparation") <= 1
+        assert caplog.text.count("action=scope_consumers_in_rust") == 1
+        assert "action=mark_nontradable_until_fresh" not in caplog.text
     else:
         assert not ema_events
         assert "position_opened_after_preparation" not in caplog.text
@@ -1775,10 +1777,21 @@ async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failu
     monkeypatch, caplog
 ):
     import passivbot_rust as pbr
+    from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
     from live.hsl_live import OrdinaryPlanDeferred
 
-    bot, symbol, _captured, events = _flat_prepared_orchestrator_bot(
+    bot, symbol, _captured, _events = _flat_prepared_orchestrator_bot(
         monkeypatch, opened_after_preparation=False
+    )
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=ConsoleSummarySink()
+    )
+    from passivbot import Passivbot
+
+    bot._live_event_pipeline = pipeline
+    bot._emit_rust_orchestrator_returned_event = types.MethodType(
+        Passivbot._emit_rust_orchestrator_returned_event, bot
     )
 
     def missing_ema(_input_json: str) -> str:
@@ -1789,24 +1802,19 @@ async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failu
     with caplog.at_level(logging.WARNING):
         with pytest.raises(OrdinaryPlanDeferred) as deferred:
             await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush()
 
     assert deferred.value.reason == "prepared_strategy_inputs_unavailable"
     assert deferred.value.preserves_churn_history
     assert isinstance(deferred.value.__cause__, native_pbr.MissingEmaError)
-    assert [event_type for event_type, _kwargs in events] == ["called", "returned"]
-    returned = events[1][1]
-    assert returned["status"] == "failed"
-    assert returned["missing_ema_symbol"] == symbol
-    assert returned["missing_ema_action"] == "defer_ordinary_plan"
-    assert isinstance(returned["error"], native_pbr.MissingEmaError)
-    assert "action=defer_ordinary_plan" in caplog.text
+    # Emitted once through the structured console projection, not duplicated.
+    assert caplog.text.count("action=defer_ordinary_plan") == 1
     assert "TEST" in caplog.text
 
     # Repeating on the immediately following fresh preparation escalates rather
     # than deferring unrelated ordinary orders indefinitely.
     with pytest.raises(native_pbr.MissingEmaError):
         await bot.calc_ideal_orders_orchestrator()
-    assert events[-1][1]["missing_ema_action"] == "escalate"
 
     # A successful plan resets the streak so a later transient error defers once again.
     monkeypatch.setattr(pbr, "compute_ideal_orders_json", _empty_orchestrator_output)
@@ -1814,6 +1822,12 @@ async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failu
     monkeypatch.setattr(pbr, "compute_ideal_orders_json", missing_ema)
     with pytest.raises(OrdinaryPlanDeferred):
         await bot.calc_ideal_orders_orchestrator()
+    assert pipeline.close()
+
+    returned = [e for e in structured.events if e.event_type == "rust_orchestrator.returned"]
+    assert returned[0].data["missing_ema_symbol"] == symbol
+    assert returned[0].data["action"] == "defer_ordinary_plan"
+    assert returned[1].data["action"] == "escalate"
 
 
 def _supply_known_empty_realized_risk(bot):

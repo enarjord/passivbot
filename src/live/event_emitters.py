@@ -3794,6 +3794,7 @@ def _emit_ema_unavailable_event_unchecked(
     ) = None,
     candidate_ema_unavailable_details: dict[str, list[tuple]] | None = None,
     ema_unavailable_reasons: dict[str, list[str]] | None = None,
+    action: str | None = None,
 ) -> bool:
     optional_count = sum(len(items) for items in (optional_ema_drops or {}).values())
     candidate_symbols = {
@@ -3844,6 +3845,8 @@ def _emit_ema_unavailable_event_unchecked(
         "unavailable": _ema_symbol_sample(unavailable_symbols),
         "unavailable_reasons": _reason_symbol_summary(ema_unavailable_reasons),
     }
+    if isinstance(action, str) and action:
+        data["action"] = action[:48]
     if live_event_debug_profile_enabled(bot, "ema"):
         data["debug_profile"] = "ema"
         data["debug"] = _ema_unavailable_debug_summary(
