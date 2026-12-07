@@ -164,6 +164,12 @@ crate version, embedded Rust source fingerprint, loaded extension artifact hash,
 runtime start timestamp, and the local first-ingestion timestamp. It contains
 hashes rather than raw config, paths, commands, API payloads, or credentials.
 
+Fills can share an immutable in-memory snapshot of a small, flat runtime identity
+through a bounded cache. Public provenance access materializes a plain dictionary
+owned by that fill. Serialization returns detached provenance, and replay proofs
+still compare the original fields, scalar types, and signed zero. Unsupported
+runtime shapes retain their original structure and are copied independently.
+
 The runtime identity proves which local runtime first ingested a fill after this
 contract was introduced. Determining which historical runtime submitted an
 order remains a separate attribution exercise using client-order identifiers,

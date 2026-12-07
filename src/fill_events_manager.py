@@ -24,6 +24,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from collections import defaultdict, deque
@@ -31,6 +32,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from importlib import import_module
 from operator import attrgetter
 from pathlib import Path
@@ -2179,7 +2181,103 @@ class PnlObservation:
     raw: Dict[str, object] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+_FILL_PROVENANCE_KEYS = frozenset(
+    ("schema_version", "attribution", "first_ingested_at_ms", "runtime")
+)
+_RUNTIME_VERSION_KEYS = frozenset(
+    (
+        "passivbot_version",
+        "python_git_commit",
+        "rust_crate_version",
+        "rust_source_sha256",
+    )
+)
+
+
+def _is_provenance_scalar(value: object) -> bool:
+    value_type = type(value)
+    return (
+        value_type is str
+        or value_type is bool
+        or value_type is int
+        or value_type is float
+        or value is None
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FillRuntimeSnapshot:
+    items: tuple[tuple[str, object], ...]
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+@lru_cache(maxsize=256)
+def _intern_runtime_snapshot(encoded: bytes) -> _FillRuntimeSnapshot:
+    return _FillRuntimeSnapshot(
+        tuple(
+            (
+                key,
+                (
+                    sys.intern(value)
+                    if key in _RUNTIME_VERSION_KEYS and type(value) is str
+                    else value
+                ),
+            )
+            for key, value in marshal.loads(encoded).items()
+        )
+    )
+
+
+def _runtime_snapshot(runtime: object) -> _FillRuntimeSnapshot | None:
+    # Runtime identities are small, flat mappings. Leave other evidence on the
+    # ordinary copy path, including dict subclasses and non-finite floats.
+    if type(runtime) is not dict or len(runtime) > 32:
+        return None
+    for key, value in runtime.items():
+        if type(key) is not str or len(key) > 128:
+            return None
+        value_type = type(value)
+        if (
+            not _is_provenance_scalar(value)
+            or (value_type is str and len(value) > 512)
+            or (value_type is int and value.bit_length() > 64)
+            or (value_type is float and not math.isfinite(value))
+        ):
+            return None
+    # Keep insertion order, exact scalar types, and the sign of floating zero.
+    return _intern_runtime_snapshot(marshal.dumps(runtime, 2))
+
+
+def _copy_fill_provenance(provenance: object) -> object:
+    if type(provenance) is dict:
+        if not provenance:
+            return {}
+        runtime = provenance.get("runtime")
+        if (type(runtime) is dict or type(runtime) is _FillRuntimeSnapshot) and all(
+            type(key) is str and (key == "runtime" or _is_provenance_scalar(value))
+            for key, value in provenance.items()
+        ):
+            snapshot = (
+                runtime
+                if type(runtime) is _FillRuntimeSnapshot
+                else _runtime_snapshot(runtime)
+            )
+            if snapshot is not None:
+                owned = {
+                    sys.intern(key) if key in _FILL_PROVENANCE_KEYS else key: value
+                    for key, value in provenance.items()
+                }
+                attribution = owned.get("attribution")
+                if type(attribution) is str and len(attribution) <= 128:
+                    owned["attribution"] = sys.intern(attribution)
+                owned["runtime"] = snapshot
+                return owned
+    return deepcopy(provenance)
+
+
+@dataclass(frozen=True, slots=True)
 class FillEvent:
     """Canonical representation of a single fill event."""
 
@@ -2217,7 +2315,25 @@ class FillEvent:
     def key(self) -> str:
         return self.id
 
+    def __eq__(self, other):
+        if other.__class__ is self.__class__:
+            return _fill_event_values(self) == _fill_event_values(other)
+        return NotImplemented
+
+    def __getstate__(self):
+        # A fallback proof can deep-copy the tape without expanding its source.
+        return _fill_event_fields(self), _stored_fill_provenance(self)
+
+    def __setstate__(self, state):
+        values, provenance = state
+        for name, value in zip(_fill_event_field_names, values):
+            object.__setattr__(self, name, value)
+        _fill_provenance_slot.__set__(self, provenance)
+
     def to_dict(self) -> Dict[str, object]:
+        return self._to_dict()
+
+    def _to_dict(self, *, for_replay: bool = False) -> Dict[str, object]:
         payload = {
             "id": self.id,
             "source_ids": list(self.source_ids) if self.source_ids is not None else [],
@@ -2248,8 +2364,16 @@ class FillEvent:
             "c_mult": self.c_mult,
             "raw": self.raw if self.raw is not None else [],
         }
-        if self.provenance:
-            payload["provenance"] = deepcopy(self.provenance)
+        provenance = _stored_fill_provenance(self)
+        if provenance:
+            if for_replay:
+                # The in-memory replay only changes accounting fields.
+                payload["provenance"] = _copy_fill_provenance(provenance)
+            else:
+                expanded = _expand_fill_provenance(provenance)
+                payload["provenance"] = (
+                    deepcopy(provenance) if expanded is provenance else expanded
+                )
         return payload
 
     @classmethod
@@ -2273,6 +2397,8 @@ class FillEvent:
             data,
             max_abs_fee_fraction=float("inf"),
         )
+        pnl_status = sys.intern(str(data.get("pnl_status") or "complete").lower())
+        provenance = data.get("provenance")
         return cls(
             id=str(data["id"]),
             source_ids=(
@@ -2281,51 +2407,97 @@ class FillEvent:
                 else [str(x) for x in data.get("source_ids") if x]
             ),
             timestamp=_fill_int(data["timestamp"]),
-            datetime=str(data.get("datetime") or _fill_datetime(_fill_int(data["timestamp"]))),
-            symbol=str(data["symbol"]),
-            side=str(data["side"]).lower(),
+            datetime=str(
+                data.get("datetime") or _fill_datetime(_fill_int(data["timestamp"]))
+            ),
+            symbol=sys.intern(str(data["symbol"])),
+            side=sys.intern(str(data["side"]).lower()),
             qty=_fill_float(data["qty"]),
             price=_fill_float(data["price"]),
             pnl=_fill_float(data["pnl"]),
             fee_paid=fee_paid,
-            pnl_status=str(data.get("pnl_status") or "complete").lower(),
-            pnl_source=(
+            pnl_status=pnl_status,
+            pnl_source=sys.intern(
                 str(data.get("pnl_source") or "").lower()
                 or (
                     PNL_SOURCE_PENDING
-                    if str(data.get("pnl_status") or "complete").lower() == "pending"
+                    if pnl_status == "pending"
                     else PNL_SOURCE_AUTHORITATIVE
                 )
             ),
-            pnl_synthetic_reason=str(data.get("pnl_synthetic_reason") or ""),
-            pnl_contract=(
+            pnl_synthetic_reason=sys.intern(
+                str(data.get("pnl_synthetic_reason") or "")
+            ),
+            pnl_contract=sys.intern(
                 str(data.get("pnl_contract") or "")
                 or ("legacy" if data.get("__legacy_contract") else PNL_CONTRACT_CURRENT)
             ),
-            fee_source=str(fee_meta.get("fee_source") or FEE_SOURCE_NONE),
-            fee_quality=str(fee_meta.get("fee_quality") or FEE_QUALITY_FALLBACK),
-            fee_currency=str(fee_meta.get("fee_currency") or ""),
-            fee_conversion_source=str(fee_meta.get("fee_conversion_source") or "none"),
+            fee_source=sys.intern(str(fee_meta.get("fee_source") or FEE_SOURCE_NONE)),
+            fee_quality=sys.intern(
+                str(fee_meta.get("fee_quality") or FEE_QUALITY_FALLBACK)
+            ),
+            fee_currency=sys.intern(str(fee_meta.get("fee_currency") or "")),
+            fee_conversion_source=sys.intern(
+                str(fee_meta.get("fee_conversion_source") or "none")
+            ),
             fee_notional=_fill_float(fee_meta.get("fee_notional") or 0.0),
             fee_ratio=_fill_float(fee_meta.get("fee_ratio") or 0.0),
             fees=data.get("fees"),
-            pb_order_type=str(data["pb_order_type"]),
-            position_side=position_side,
+            pb_order_type=sys.intern(str(data["pb_order_type"])),
+            position_side=sys.intern(position_side),
             client_order_id=str(data["client_order_id"]),
             psize=_fill_float(data.get("psize", 0.0)),
             pprice=_fill_float(data.get("pprice", 0.0)),
             c_mult=_payload_contract_multiplier(data),
             raw=_normalize_raw_field(data.get("raw")),
-            provenance=(
-                deepcopy(data.get("provenance"))
-                if isinstance(data.get("provenance"), dict)
-                else {}
-            ),
+            provenance=provenance if isinstance(provenance, dict) else {},
         )
 
     @property
     def pnl_pending(self) -> bool:
         return str(self.pnl_status).lower() == "pending"
+
+
+# Keep provenance as a dataclass field and a plain, mutable dict on public
+# access. Only the private slot can contain a shared immutable snapshot.
+_fill_provenance_slot = FillEvent.provenance
+_stored_fill_provenance = _fill_provenance_slot.__get__
+
+
+def _expand_fill_provenance(provenance: object) -> object:
+    if type(provenance) is dict:
+        runtime = provenance.get("runtime")
+        if type(runtime) is _FillRuntimeSnapshot:
+            return {**provenance, "runtime": dict(runtime.items)}
+    return provenance
+
+
+def _get_fill_provenance(event: FillEvent) -> object:
+    stored = _stored_fill_provenance(event)
+    public = _expand_fill_provenance(stored)
+    if public is not stored:
+        _fill_provenance_slot.__set__(event, public)
+    return public
+
+
+def _set_fill_provenance(event: FillEvent, provenance: object) -> None:
+    _fill_provenance_slot.__set__(event, _copy_fill_provenance(provenance))
+
+
+FillEvent.provenance = property(_get_fill_provenance, _set_fill_provenance)
+
+
+_fill_event_field_names = tuple(
+    member.name for member in fields(FillEvent) if member.name != "provenance"
+)
+_fill_event_fields = attrgetter(*_fill_event_field_names)
+
+
+def _fill_event_values(event: FillEvent) -> tuple:
+    return (
+        *_fill_event_fields(event),
+        _expand_fill_provenance(_stored_fill_provenance(event)),
+    )
 
 
 def _same_nested_fill_evidence(left: object, right: object) -> bool:
@@ -2350,11 +2522,11 @@ def _same_fill_payload(left: FillEvent, right: FillEvent) -> bool:
     return (
         _same_nested_fill_evidence(left.raw, right.raw)
         and _same_nested_fill_evidence(left.fees, right.fees)
-        and _same_nested_fill_evidence(left.provenance, right.provenance)
+        and _same_nested_fill_evidence(
+            _expand_fill_provenance(_stored_fill_provenance(left)),
+            _expand_fill_provenance(_stored_fill_provenance(right)),
+        )
     )
-
-
-_fill_event_values = attrgetter(*(member.name for member in fields(FillEvent)))
 
 
 def _same_fill_tape(left: list[FillEvent], right: list[FillEvent]) -> bool:
@@ -4425,11 +4597,13 @@ class FillEventsManager:
         self.fee_conversion_max_age_ms = int(fee_conversion_max_age_ms)
         self.runtime_identity = deepcopy(runtime_identity) if runtime_identity else {}
         self._fill_provenance = (
-            {
-                "schema_version": 1,
-                "attribution": "first_ingested_by_runtime",
-                "runtime": deepcopy(self.runtime_identity),
-            }
+            _copy_fill_provenance(
+                {
+                    "schema_version": 1,
+                    "attribution": "first_ingested_by_runtime",
+                    "runtime": self.runtime_identity,
+                }
+            )
             if self.runtime_identity
             else {}
         )
@@ -4711,6 +4885,7 @@ class FillEventsManager:
                                 close = (ev.side, side) in {("buy", "short"), ("sell", "long")}
                                 events[index] = replace(
                                     ev,
+                                    provenance=_stored_fill_provenance(ev),
                                     position_side=side,
                                     pnl=0.0,
                                     pnl_status="pending" if close else "complete",
@@ -5398,7 +5573,7 @@ class FillEventsManager:
             pprice=float(best_event.pprice),
             c_mult=float(best_event.c_mult),
             raw=raw_payload,
-            provenance=deepcopy(best_event.provenance),
+            provenance=_stored_fill_provenance(best_event),
         )
 
     async def run_doctor(self, *, auto_repair: bool = False) -> Dict[str, object]:
@@ -5974,7 +6149,7 @@ class FillEventsManager:
                         == PNL_SOURCE_AUTHORITATIVE_CYCLE_RECONCILED
                     )
                 ):
-                    merged = event.to_dict()
+                    merged = event._to_dict(for_replay=True)
                     merged["pnl"] = prev.pnl
                     merged["pnl_status"] = prev.pnl_status
                     merged["pnl_source"] = prev.pnl_source
@@ -5982,16 +6157,16 @@ class FillEventsManager:
                     event = FillEvent.from_dict(merged)
                 preserved_provenance = next(
                     (
-                        deepcopy(existing.provenance)
+                        _stored_fill_provenance(existing)
                         for existing in existing_events
-                        if existing.provenance
+                        if _stored_fill_provenance(existing)
                     ),
                     {},
                 )
                 if existing_events:
                     event = replace(event, provenance=preserved_provenance)
                 elif self._fill_provenance:
-                    first_ingested = deepcopy(self._fill_provenance)
+                    first_ingested = dict(self._fill_provenance)
                     first_ingested["first_ingested_at_ms"] = int(
                         datetime.now(tz=timezone.utc).timestamp() * 1000
                     )
@@ -6002,6 +6177,7 @@ class FillEventsManager:
                     # including raw after-state data, still have to match.
                     candidate = replace(
                         event,
+                        provenance=_stored_fill_provenance(event),
                         psize=event.psize if "psize" in raw else prev.psize,
                         pprice=event.pprice if "pprice" in raw else prev.pprice,
                     )
@@ -6161,7 +6337,7 @@ class FillEventsManager:
 
             # Annotate psize/pprice for all events unless replay is proven redundant.
             if new_events and not unchanged:
-                payload = [ev.to_dict() for ev in new_events]
+                payload = [ev._to_dict(for_replay=True) for ev in new_events]
                 for raw in payload:
                     self._apply_fee_policy(raw)
                 ensure_qty_signage(payload)
