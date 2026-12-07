@@ -30,7 +30,10 @@ A serialized background maintainer refreshes `state.latest.json` independently o
 Successful and degraded cycles may also request a flush. The publisher interval throttles all
 writes, and the independent maintainer has a five-second minimum cadence. Snapshot writes run off
 the event loop. The maintainer captures the event sequence before writing, so event publication
-can advance during the write.
+can advance during the write. `meta.ts_ms` records snapshot build time and
+`meta.current_cycle_ts_ms` records the last completed outer execution cycle. The cycle timestamp
+is null until the first completion. The publisher records its snapshot timestamp separately
+in `meta.snapshot_ts_ms`.
 
 HSL account and health equity use fresh committed balance and positions plus cached held-symbol
 quotes. Missing or stale inputs give null equity. Reporting performs no exchange I/O.
@@ -40,7 +43,11 @@ quotes. Missing or stale inputs give null equity. Reporting performs no exchange
 Monitor trailing projections distinguish available, disabled or not required, and unavailable
 extrema or arithmetic overflow. Unavailable prices and dependent price changes are null with
 explicit diagnostic status and reason. [Structured events](live_events.md) preserve that
-classification and dashboards show unknown for null or absent values. Native sentinels and
+classification and dashboards show unknown for null or absent values. Native entry and close
+diagnostics cover held symbols, symbols active in the last validated native plan,
+symbols with open orders, and symbols with actual
+trailing extrema. The market section still exposes prepared inputs for the broader universe.
+Native sentinels and
 order results keep their trading semantics. Each synchronous section build resolves strategy
 settings once per symbol and position side, then discards them so the next snapshot sees config
 and coin-override changes.
@@ -141,6 +148,10 @@ sequence reuse.
 Ordinary appends may coalesce manifest checkpoints to snapshot cadence. Initialization,
 rotation boundaries, successful snapshots, and close force checkpoints. Failed due checkpoints
 remain dirty for retry.
+
+Periodic state checkpoint serialization and fsync run outside the event append lock.
+The final rename, cancellation check, and compression reservation are synchronized with event
+publication and retention. Checkpoints retain the same captured sequence as the latest snapshot.
 
 Rotation creates and timestamps the new current event or history segment before compressing the
 previous segment. The previous inode remains linked until the new file exists. Compression runs outside the

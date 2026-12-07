@@ -1829,10 +1829,11 @@ def test_monitor_retention_uses_one_recursive_traversal_when_over_byte_cap(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_live_snapshot_disk_write_does_not_block_event_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["latest", "checkpoint"])
+async def test_live_snapshot_disk_write_does_not_block_event_publication(tmp_path, monkeypatch, target):
     from passivbot_monitor import _monitor_flush_snapshot
 
-    publisher = _make_publisher(tmp_path, checkpoint_interval_minutes=0.0)
+    publisher = _make_publisher(tmp_path)
     bot = SimpleNamespace(
         monitor_publisher=publisher,
         _build_monitor_snapshot=AsyncMock(return_value={"account": {"balance_raw": 100.0}}),
@@ -1843,7 +1844,9 @@ async def test_live_snapshot_disk_write_does_not_block_event_publication(tmp_pat
     original = monitor_publisher_module._atomic_write_json
 
     def slow_snapshot(path, payload, **kwargs):
-        if path == publisher.state_latest_path:
+        if (target == "latest" and path == publisher.state_latest_path) or (
+            target == "checkpoint" and path.parent == publisher.checkpoints_dir
+        ):
             loop.call_soon_threadsafe(started.set)
             assert release.wait(3), "the snapshot write blocked event publication"
         original(path, payload, **kwargs)
@@ -1852,25 +1855,32 @@ async def test_live_snapshot_disk_write_does_not_block_event_publication(tmp_pat
     task = asyncio.create_task(_monitor_flush_snapshot(bot, force=True))
     try:
         await asyncio.wait_for(started.wait(), 2)
-        event = publisher.record_event("bot.start", ("bot",), {"status": "starting"})
+        event = await asyncio.wait_for(
+            asyncio.to_thread(publisher.record_event, "bot.start", ("bot",), {"status": "starting"}),
+            2,
+        )
         assert event["seq"] == 1
     finally:
         release.set()
         assert await task
 
     snapshot = json.loads(publisher.state_latest_path.read_text())
+    [checkpoint] = publisher.checkpoints_dir.glob("state.*.json")
+    assert json.loads(checkpoint.read_text()) == snapshot
+    publisher.close()
     manifest = json.loads(publisher.manifest_path.read_text())
     assert snapshot["meta"]["seq"] == 0
     assert manifest["last_seq"] == 1
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["latest", "checkpoint"])
 async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, target
 ):
     from passivbot_monitor import _monitor_flush_snapshot
 
-    old = _make_publisher(tmp_path, checkpoint_interval_minutes=0.0)
+    old = _make_publisher(tmp_path)
     bot = SimpleNamespace(
         monitor_publisher=old,
         _build_monitor_snapshot=AsyncMock(return_value={"account": {"balance_raw": 10.0}}),
@@ -1882,7 +1892,8 @@ async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
     original = monitor_publisher_module._atomic_write_json
 
     def slow_snapshot(path, payload, **kwargs):
-        if path == old.state_latest_path and payload["account"]["balance_raw"] == 10.0:
+        matches_target = path == old.state_latest_path if target == "latest" else path.parent == old.checkpoints_dir
+        if matches_target and payload["account"]["balance_raw"] == 10.0:
             loop.call_soon_threadsafe(started.set)
             assert release.wait(3)
             original(path, payload, **kwargs)
@@ -1891,7 +1902,7 @@ async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
             original(path, payload, **kwargs)
 
     monkeypatch.setattr(monitor_publisher_module, "_atomic_write_json", slow_snapshot)
-    flush = asyncio.create_task(_monitor_flush_snapshot(bot, force=True))
+    flush = asyncio.create_task(_monitor_flush_snapshot(bot, force=True, ts=10_000))
     try:
         await asyncio.wait_for(started.wait(), 2)
         flush.cancel()
@@ -1900,9 +1911,9 @@ async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
         with pytest.raises(asyncio.CancelledError):
             await flush
         old.close()
-        new = _make_publisher(tmp_path, checkpoint_interval_minutes=0.0)
+        new = _make_publisher(tmp_path)
         assert new.record_event("bot.start", ("bot",), {"status": "starting"})["seq"] == 1
-        assert new.write_snapshot({"account": {"balance_raw": 20.0}}, force=True)
+        assert new.write_snapshot({"account": {"balance_raw": 20.0}}, force=True, ts=10_000)
     finally:
         release.set()
     await asyncio.wait_for(finished.wait(), 2)
@@ -1910,6 +1921,8 @@ async def test_cancelled_snapshot_worker_cannot_publish_into_replacement_root(
     snapshot = json.loads(new.state_latest_path.read_text())
     manifest = json.loads(new.manifest_path.read_text())
     assert snapshot["account"]["balance_raw"] == 20.0
+    [checkpoint] = new.checkpoints_dir.glob("state.*.json")
+    assert json.loads(checkpoint.read_text()) == snapshot
     assert snapshot["meta"]["seq"] == manifest["last_seq"] == 1
 
 

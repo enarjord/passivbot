@@ -130,11 +130,19 @@ Pagination stops when a nonempty response tail repeats or regresses. Best-effort
 retain all successful pages, including corrections in the stalled page. Accumulated output
 is sorted and unique by timestamp, with later pages winning corrections. Forced strict
 reads report the incomplete acquisition through the
-existing terminal-page failure contract. A moving request cursor alone is not progress. Forced
-`max_age_ms=0` reads still refetch the full requested range. A reusable native range is checked
-against the current canonical shard rows on every read. Corrections invalidate affected EMA
-continuation, and returned arrays are detached. Missing buckets remain unavailable;
-this acquisition optimization does not relax full-coverage EMA readiness or fabricate candles.
+existing terminal-page failure contract. A moving request cursor alone is not progress.
+A complete native range can serve detached copies after checking the index and daily shard file
+identities, including absent days, without reopening candle files. Source changes trigger canonical
+disk validation, and corrections invalidate affected EMA continuation. Windows uses canonical disk
+reads because file change times do not detect all in-place corrections there.
+
+Ordinary native reads defer repeated REST requests for an attempted missing leading interval
+per symbol and timeframe. A response that reaches its requested end with later-starting history,
+or an empty prefix with a later cached basis, can defer that prefix for 24 hours. An empty result
+without a cached basis, an incomplete result, or the cold OKX tail acquisition uses a five-minute
+retry. These clocks are in memory. Newly finalized candles and unrelated gaps remain fetchable.
+`force_refetch_gaps=True` bypasses the cooldown for missing spans, and `max_age_ms=0` refetches the
+full requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
 
 1. Runtime synthetic candles are not always persisted to disk shards.
 2. Real candles replacing synthetic candles must trigger EMA cache invalidation.

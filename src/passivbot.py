@@ -81,6 +81,8 @@ from live.order_churn_gate import (
 )
 from live.balance_composition import (
     balance_composition_signature,
+    balance_delta_is_material,
+    balance_observation_changed,
     format_balance_composition_sample,
     unavailable_balance_composition,
 )
@@ -10933,30 +10935,32 @@ class Passivbot:
         balance_raw = self.get_raw_balance()
         balance_snapped = self.get_hysteresis_snapped_balance()
         composition = getattr(self, "_balance_composition", None)
-        composition_signature = balance_composition_signature(composition)
-        previous_composition_signature = getattr(
-            self, "_previous_balance_composition_signature", None
-        )
-        composition_changed = (
-            composition_signature is not None
-            and composition_signature != previous_composition_signature
-        )
+        observation = (balance_raw, balance_snapped, balance_composition_signature(composition))
+        previous = getattr(self, "_balance_update_observation", None)
+        if previous is None:
+            previous = self._balance_update_observation = (
+                self._previous_balance_raw,
+                self._previous_balance_snapped,
+                None,
+            )
         balance_changed = (
             balance_raw != self._previous_balance_raw
             or balance_snapped != self._previous_balance_snapped
         )
-        if balance_changed or composition_changed:
-            snap_changed = balance_snapped != self._previous_balance_snapped
-            try:
+        try:
+            if balance_observation_changed(previous, observation):
                 equity = balance_raw + (await self.calc_upnl_sum())
                 self._monitor_last_equity = float(equity)
-                if snap_changed and not Passivbot._live_event_console_available(self):
+                if (
+                    balance_delta_is_material(previous[1], balance_snapped)
+                    and not Passivbot._live_event_console_available(self)
+                ):
                     composition_sample = format_balance_composition_sample(composition)
                     logging.info(
                         "[balance] raw %.6f -> %.6f | snap %.6f -> %.6f | equity: %.4f source: %s%s",
-                        self._previous_balance_raw,
+                        previous[0],
                         balance_raw,
-                        self._previous_balance_snapped,
+                        previous[1],
                         balance_snapped,
                         equity,
                         source,
@@ -10966,11 +10970,9 @@ class Passivbot:
                     "account.balance",
                     ("account", "balance"),
                     {
-                        "previous_balance_raw": float(self._previous_balance_raw),
+                        "previous_balance_raw": float(previous[0]),
                         "balance_raw": float(balance_raw),
-                        "previous_balance_snapped": float(
-                            self._previous_balance_snapped
-                        ),
+                        "previous_balance_snapped": float(previous[1]),
                         "balance_snapped": float(balance_snapped),
                         "equity": float(equity),
                         "source": str(source),
@@ -10981,32 +10983,27 @@ class Passivbot:
                 )
                 if callable(emit_balance_changed):
                     emit_balance_changed(
-                        previous_balance_raw=float(self._previous_balance_raw),
+                        previous_balance_raw=float(previous[0]),
                         balance_raw=float(balance_raw),
-                        previous_balance_snapped=float(self._previous_balance_snapped),
+                        previous_balance_snapped=float(previous[1]),
                         balance_snapped=float(balance_snapped),
                         equity=float(equity),
                         source=str(source),
                         balance_composition=composition,
                     )
-            except Exception as e:
-                if self._log_noncritical_market_snapshot_error(
-                    "balance equity diagnostics", e
-                ):
-                    pass
-                else:
-                    logging.error(
-                        "[balance] equity diagnostics failed | "
-                        "error_type=%s action=preserve_balance_anchors_and_schedule",
-                        bounded_exception_type(e),
-                    )
-            finally:
-                self._previous_balance_raw = balance_raw
-                self._previous_balance_snapped = balance_snapped
-                if composition_signature is not None:
-                    self._previous_balance_composition_signature = composition_signature
-                if balance_changed:
-                    self.execution_scheduled = True
+                self._balance_update_observation = observation
+        except Exception as e:
+            if not self._log_noncritical_market_snapshot_error("balance equity diagnostics", e):
+                logging.error(
+                    "[balance] equity diagnostics failed | "
+                    "error_type=%s action=preserve_balance_anchors_and_schedule",
+                    bounded_exception_type(e),
+                )
+        finally:
+            self._previous_balance_raw = balance_raw
+            self._previous_balance_snapped = balance_snapped
+            if balance_changed:
+                self.execution_scheduled = True
 
     @staticmethod
     def _is_market_snapshot_error(exc: Exception) -> bool:
