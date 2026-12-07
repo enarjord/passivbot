@@ -203,9 +203,10 @@ position side's trailing extrema as unavailable. Rust remains strict by default,
 backtests, and may scope only that explicit live absence to forager selection, one-way arbitration,
 strategy, or unstuck consumers that need it. A position side that becomes held after its EMA bundle
 was requested is such known missing input for that plan; the next preparation requests its
-held-side spans. A live `MissingEmaError` from Rust is unavailable input, not malformed output: the
-owner discards that ordinary plan as `prepared_strategy_inputs_unavailable` and re-prepares it
-through normal scheduling. A structurally required trailing bundle paired with
+held-side spans. A live `MissingEmaError` from Rust is unavailable input on its first occurrence:
+the owner discards that ordinary plan as `prepared_strategy_inputs_unavailable` and re-prepares it
+through normal scheduling; a repeat on the immediately following fresh preparation escalates through
+the runtime failure policy rather than deferring unrelated ordinary orders indefinitely. A structurally required trailing bundle paired with
 `trailing_available=false` is inert transport data and must be rejected before any consuming
 strategy branch can read it.
 CPU backtests may explicitly mark only known, incomplete RMS Forager replay windows

@@ -607,16 +607,28 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
     monkeypatch.setattr(pb.asyncio, "sleep", AsyncMock())
 
     class Owner:
-        """Live owners keep a back-reference to their bot."""
+        """Live owners keep a back-reference to their bot and in-flight input tasks."""
 
         def __init__(self, bot):
             self.bot = bot
+            self._ordinary = None
+
+        def pending_tasks(self):
+            return [self._ordinary] if self._ordinary is not None and not self._ordinary.done() else []
 
         def cancel_inputs(self):
-            pass
+            if self._ordinary is not None:
+                self._ordinary.cancel()
 
     retired = []
     observed = {}
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(_seconds):
+        # Allow any late-cancelling task to finish unwinding during cooldown.
+        await real_sleep(0)
+
+    monkeypatch.setattr(pb.asyncio, "sleep", fake_sleep)
 
     def first_bot():
         bot = pb.Passivbot.__new__(pb.Passivbot)
@@ -629,9 +641,18 @@ async def test_restart_releases_retired_bot_before_constructing_replacement(
         )
         bot.cm._now_ms_callback = bot._shutdown_requested
 
+        async def pending_owner_work():
+            try:
+                await asyncio.Future()
+            finally:
+                # Reference bot during cancellation unwind.
+                _ = bot.stop_signal_received
+
         async def start_bot():
             # The real startup installs a loop-wide handler that outlives the bot.
             pb.Passivbot._install_asyncio_runtime_exception_handler(bot)
+            bot._hsl_live._ordinary = asyncio.create_task(pending_owner_work())
+            await asyncio.sleep(0)
             raise RuntimeError("restart requested")
 
         bot.start_bot = start_bot
