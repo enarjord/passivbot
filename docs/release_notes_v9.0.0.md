@@ -18,14 +18,19 @@ a revision.
   log-range EMAs use bias-corrected accumulation, and normal loading and optimizer resume reject
   legacy pre-additive field names with migration instructions.
   [Configuration workflow](config_workflow.md) and [strategy parameters](config.bot.md)
-- **Risk model and shared realized-loss accounting.** Each HSL policy tracks its own equity
-  drawdown. Auto-unstuck and the portfolio loss gate share one account-wide drawdown from
-  net-realized fills and one decay span at
-  `bot.portfolio.risk.loss_realization.memory_ema_span_minutes`. Unstuck scales its allowance by
-  the applicable total wallet exposure limit, while the gate applies its cap directly to the
-  account. Unstuck sizes a close toward its exposure trigger, subject to available allowance and
-  venue quantity rules. Panic closes bypass the gate. Live cold starts can have incomplete loss
-  history.
+- **Exponential-decay risk model and shared realized-loss accounting.** Fixed lookback rolling
+  windows from v8 (equity peak windows and rolling realized-PnL sums such as
+  `pnls_max_lookback_days`) are replaced with minute-clocked exponential decay
+  (`D = max(0, beta * D_prev + loss)`, parameterized by EMA spans in minutes) across both HSL
+  and realized-loss controls, eliminating rolling-window expiry cliffs. Each scoped HSL policy
+  tracks its own decaying currency drawdown (`memory_ema_span_minutes`) and smoothed drawdown
+  ratio (`drawdown_fraction_ema_span_minutes`). Auto-unstuck and the portfolio loss gate share
+  one account-wide decaying net-realized drawdown state from net-realized fills and one decay
+  span at `bot.portfolio.risk.loss_realization.memory_ema_span_minutes`. Unstuck scales its
+  allowance by the applicable total wallet exposure limit, while the gate applies its cap
+  directly to the account. Unstuck sizes a close toward its exposure trigger, subject to
+  available allowance and venue quantity rules. Panic closes bypass the gate. Live cold starts
+  can have incomplete loss history.
   [Risk model](v9_risk_model.md) and [HSL validation](hsl_live_validation.md)
 - **Universe selection, Forager, and examples.** Initial entries use the earliest verified price
   evidence for an asset when evaluating minimum coin age. Forager can use RMS directionality
@@ -49,15 +54,18 @@ a revision.
   state directory, and structured diagnostics expose readiness and recovery.
   [Live guide](live.md), [container state](container_deployment.md#persistent-live-state),
   and [monitoring](monitor.md)
-- **Backtesting, data preparation, and tooling.** Backtests report native core metrics with
-  explicit definitions and observation windows, research sessions record evaluator and dataset
-  identity, and suites select and reduce scenarios. Data preparation repairs uncovered v2 OHLCV
-  trailing gaps, ranks combined-exchange partial candidates by tail health ahead of coverage count,
-  enforces GPU startup preflight rejection for exposure-eligible symbols with unclosed `<=24h`
-  trailing gaps, and bumps `HLCV_PREPARATION_ALGORITHM_VERSION` to `14` so automatic prepared
-  caches rebuild cleanly. The unused legacy `interactive_plot` module and its `pyecharts`
-  dependency are removed from install profiles and CLI checks. CPU remains the default optimizer
-  backend.
+- **Backtesting, data preparation, GPU optimization, and tooling.** Backtests report native core
+  metrics with explicit definitions and observation windows, research sessions record evaluator
+  and dataset identity, and suites select and reduce scenarios. Data preparation repairs
+  uncovered v2 OHLCV trailing gaps, ranks combined-exchange partial candidates by tail health
+  ahead of coverage count, enforces GPU startup preflight rejection for exposure-eligible
+  symbols with unclosed `<=24h` trailing gaps, and bumps `HLCV_PREPARATION_ALGORITHM_VERSION` to
+  `14` so automatic prepared caches rebuild cleanly. Opt-in GPU optimization
+  (`--optimizer-backend gpu`) is now authoritative during the run (replacing v8's GPU screening
+  plus CPU validation/fallback) and runs faster across Metal, CUDA, and ROCm; see
+  [GPU optimization](#gpu-optimization). The unused legacy `interactive_plot` module and its
+  `pyecharts` dependency are removed from install profiles and CLI checks. CPU remains the
+  default optimizer backend.
   [Metrics](metrics.md), [backtesting](backtesting.md), and [optimization](optimizing.md)
 
 ## Upgrade from v8
@@ -109,16 +117,20 @@ orders, and protection readiness during rollback.
 
 ## GPU optimization
 
-GPU optimization is opt-in and experimental. EMA Anchor and Trailing Martingale support
+GPU optimization (`--optimizer-backend gpu`) is opt-in and experimental, and is now
+authoritative during optimization rather than v8's GPU screening plus CPU validation/fallback:
+full GPU replay results directly feed scoring, limits, selection, Pareto archives, and result
+files (including starting configs and resume). EMA Anchor and Trailing Martingale support
 exposure-targeted unstuck, the portfolio loss gate, Rust automatic warmup
 (`global_warmup_bars == 0`), and Organillo graceful-stop parity (counting rotated-out symbols
 toward Forager active-set caps and dynamic-WEL TWEL `reduce_overweight` targets) across Apple
-Metal, NVIDIA CUDA, and AMD ROCm. Opt-in `max`-mode tuning spans Metal, CUDA, and bounded AMD
-ROCm replay, with adaptive slicing (50 ms desktop targets vs 1 s `max`-mode slices), Metal input
-residency and wide-cohort screening-row retention, packed-wave NVIDIA CUDA search cohort sizing
-bounded by per-suite dispatch ceilings, and startup preflight checks rejecting exposure-eligible
-symbols with unclosed `<=24h` trailing OHLCV gaps. The
+Metal, NVIDIA CUDA, and AMD ROCm. Throughput is improved via opt-in `max`-mode tuning across
+Metal, CUDA, and bounded AMD ROCm replay, adaptive slicing (50 ms desktop targets vs 1 s
+`max`-mode slices), Metal input residency and wide-cohort screening-row retention, packed-wave
+NVIDIA CUDA search cohort sizing bounded by per-suite dispatch ceilings, compact chunk/metric
+decoding, and startup preflight checks rejecting exposure-eligible symbols with unclosed `<=24h`
+trailing OHLCV gaps. The
 [ROCm qualification](rocm_close_sizing_validation.md) covers close-sizing fixtures on gfx1030.
-Device precision can change scores and feasibility near boundaries. Run the
-[GPU/CPU parity tool](gpu_parity.md) on representative setups and verify finalists with the
+Device precision (float32 accumulation) can change scores and feasibility near boundaries. Run
+the [GPU/CPU parity tool](gpu_parity.md) on representative setups and verify finalists with the
 Rust CPU backtest.
