@@ -1007,6 +1007,7 @@ async def test_binance_empty_object_page_does_not_certify_coverage(tmp_path, end
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bounded", [True, False])
 @pytest.mark.parametrize(
     ("endpoint", "bad_row"),
     [
@@ -1015,22 +1016,34 @@ async def test_binance_empty_object_page_does_not_certify_coverage(tmp_path, end
             {"tranId": "no-ts", "symbol": "BTCUSDT", "incomeType": "REALIZED_PNL", "income": "1.0"},
         ),
         (
+            "fapiprivate_get_income",
+            {"tranId": "bool-ts", "symbol": "BTCUSDT", "incomeType": "REALIZED_PNL", "income": "1.0", "time": True},
+        ),
+        (
             "fetch_my_trades",
             {"id": "t-no-ts", "symbol": "BTC/USDT:USDT", "side": "sell", "amount": 1.0, "price": 100.0},
+        ),
+        (
+            "fetch_my_trades",
+            {"id": "t-zero-ts", "symbol": "BTC/USDT:USDT", "side": "sell", "amount": 1.0, "price": 100.0, "timestamp": 0},
         ),
     ],
 )
 async def test_binance_short_page_missing_timestamp_does_not_certify_coverage(
-    tmp_path, endpoint, bad_row
+    tmp_path, bounded, endpoint, bad_row
 ):
     api = _ScriptedBinanceHistoryAPI([], [])
     setattr(api, endpoint, AsyncMock(return_value=[bad_row]))
     manager = _binance_coverage_manager(tmp_path, _binance_coverage_fetcher(api))
 
     with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="lacks a valid timestamp"):
-        await manager.refresh_for_lookback(start_ms=_BINANCE_COVERAGE_START_MS)
+        if bounded:
+            await manager.refresh_for_lookback(start_ms=_BINANCE_COVERAGE_START_MS)
+        else:
+            await manager.refresh(start_ms=None)
 
     _assert_binance_coverage_unproven(manager)
+    assert manager.get_events() == []
 
 
 @pytest.mark.asyncio
