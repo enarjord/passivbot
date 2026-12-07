@@ -82,6 +82,12 @@ Before recommending a trading-critical fix or fallback:
 6. Distinguish bounded schema/cross-field validation from replaying the trading engine. Do not
    recommend duplicating Rust strategy, sizing, realized-loss, or exposure calculations in Python
    merely to detect a hypothetical internally consistent Rust decision.
+7. Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk. Verify
+   it is tightly scoped, bounded by a finite deadline or recovery path, and genuinely safer than
+   best-effort action on slightly imperfect live inputs.
+8. Evaluate the fix direction in preference order: deleting unnecessary code, simplifying
+   architecture to remove a class of bugs, adding a general cross-venue fix or hardening, and only
+   then a narrow venue-specific patch.
 
 When a new head only incorporates the target branch or resolves a mechanical conflict, prior
 semantic approval may be carried forward after a focused delta review only when:
