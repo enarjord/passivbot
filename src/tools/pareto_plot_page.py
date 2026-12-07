@@ -262,7 +262,7 @@ function metricValue(values, metric, signed = false) {
     return status || "unavailable";
 }
 function renderShortlist(parent, record) {
-    const rows = record.top_candidates, objectives = record.objectives.map(item => item.metric);
+    const rows = record.top_candidates, objectives = record.objectives.map(item => item.key ?? item.metric);
     const details = detailsSection(parent, `Ranked shortlist (${rows.length})`);
     const hasMargins = rows.some(row => finite(row.score_margin));
     const hasSecondary = rows.some(row => finite(row.secondary_score));
@@ -301,7 +301,7 @@ function renderSelectionPolicy(parent, record) {
         ["Normalization pool", record.normalization_scope],
         ["Objectives", record.objectives.map(item => {
             const basis = [item.goal, item.reducer, item.scenario].filter(Boolean);
-            return `${item.metric} (${basis.join(", ")})`;
+            return `${item.key ?? item.metric} (${basis.join(", ")})`;
         })],
         ["Scenario", record.scenario],
         ["CLI limits", record.applied_limits.length ? record.applied_limits : "None"],

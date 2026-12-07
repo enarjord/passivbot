@@ -15,6 +15,7 @@ import numpy as np
 
 from config.metrics import split_metric_stat_suffix
 from config.result_records import result_config_view
+from config.scoring import objective_keys
 from metrics_schema import (copy_metric_value, decode_metric_value, encode_metric_values, raw_reduce, MetricAggregationError)
 from pareto_core import detect_latest_pareto_dir
 from pareto_explorer import (
@@ -705,7 +706,7 @@ def analyze_from_args(args: argparse.Namespace) -> Dict[str, Any]:
         all_param_names=all_param_names,
         summaries_by_name=all_param_summaries,
     )
-    scoring_metrics = [spec.metric for spec in scoring_specs]
+    scoring_metrics = objective_keys(scoring_specs)
     metric_names = _metric_names_for_mode(
         getattr(args, "metrics", "scoring"),
         all_metric_names=all_metric_names,

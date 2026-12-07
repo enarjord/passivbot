@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,16 +26,25 @@ from config.limits import (
 from config.metrics import (
     CORE_METRIC_CATALOG,
     CORE_METRIC_DEFINITION_VERSION,
+    metric_stat_key,
     resolve_metric_value,
 )
 from config.result_records import result_config_view
 from config.scoring import (
+    KeyedObjectiveSpec,
+    ObjectiveBasis,
     ObjectiveSpec,
+    ScenarioSelection,
+    canonical_objective_key,
     default_objective_goal,
     default_scoring_weights,
     dominates_objectives,
     extract_objective_specs,
-    objective_spec_by_metric,
+    keyed_objective_specs,
+    objective_keys,
+    parse_objective_key,
+    resolve_objective_basis,
+    spec_objective_key,
 )
 from limit_utils import resolve_auto_limit_entries
 from metrics_schema import (
@@ -265,10 +275,12 @@ def _parse_key_value_pairs(raw_pairs: Iterable[str], *, value_name: str) -> Dict
         token = str(raw).strip()
         if not token or "=" not in token:
             raise ValueError(f"Expected {value_name} in the form metric=value, got {raw!r}")
-        metric, value = token.split("=", 1)
+        metric, value = token.rsplit("=", 1)
         metric = metric.strip()
         if not metric:
             raise ValueError(f"Expected {value_name} metric name before '=', got {raw!r}")
+        # Qualified objective keys accept the same spellings as --objectives (metric.MIN).
+        metric = canonical_objective_key(metric)
         try:
             parsed[metric] = float(value.strip())
         except Exception as exc:
@@ -276,13 +288,54 @@ def _parse_key_value_pairs(raw_pairs: Iterable[str], *, value_name: str) -> Dict
     return parsed
 
 
+def _suite_reduced_value(entry: Mapping[str, Any], metric: str, reducer: str) -> Optional[float]:
+    """Reduce one metric across a suite entry's scenarios with an explicit reducer."""
+
+    suite = entry.get("suite_metrics")
+    if not isinstance(suite, Mapping):
+        return None
+    payload = (suite.get("metrics") or {}).get(metric)
+    if not isinstance(payload, Mapping):
+        return None
+    stats = payload.get("stats")
+    if isinstance(stats, Mapping) and reducer in stats:
+        return decode_metric_value(stats, reducer)
+    scenarios = payload.get("scenarios")
+    labels = tuple(suite.get("scenario_labels", ()))
+    if not isinstance(scenarios, Mapping) or not labels:
+        return None
+    return raw_reduce([decode_metric_value(scenarios, label) for label in labels], reducer)
+
+
 def _resolve_candidate_metric_value(
     candidate: ParetoCandidate, metric: str
 ) -> Optional[float]:
+    """Resolve an objective key or saved metric for one candidate.
+
+    ``metric`` may be a canonical objective key: a bare metric, ``metric.reducer`` or
+    ``metric@scenario``. Qualified keys resolve only from their own basis.
+    """
     value = candidate.objectives.get(metric)
     if value is not None:
         # This mapping contains already-decoded raw values, including infinities.
         return float(value)
+    base, reducer, scenario = parse_objective_key(metric)
+    if scenario is not None:
+        if candidate.scenario is not None:
+            if scenario != candidate.scenario:
+                return None
+            value = resolve_metric_value(candidate.aggregated_values, base)
+            return None if value is None else float(value)
+        try:
+            values = _scenario_metric_values(candidate.entry, scenario, source=candidate.path)
+        except ValueError:
+            return None
+        return float(decode_metric_value(values, base)) if base in values else None
+    if reducer is not None:
+        value = resolve_metric_value(candidate.stats_flat, metric_stat_key(base, reducer))
+        if value is None and candidate.scenario is None:
+            value = _suite_reduced_value(candidate.entry, base, reducer)
+        return None if value is None else float(value)
     value = resolve_metric_value(candidate.aggregated_values, metric)
     if value is not None:
         return float(value)
@@ -615,7 +668,7 @@ def project_candidates_to_scenario(
         raise ValueError("--scenario requires a non-empty scenario label.")
 
     projected: List[ParetoCandidate] = []
-    required_metrics = [spec.metric for spec in scoring_specs]
+    required_metrics = list(dict.fromkeys(spec.metric for spec in scoring_specs))
     for candidate in candidates:
         values = _scenario_metric_values(candidate.entry, label, source=candidate.path)
         objectives: Dict[str, float] = {}
@@ -645,10 +698,121 @@ def project_candidates_to_scenario(
     return projected
 
 
+def _is_spread_objective(spec: ObjectiveSpec, basis_context: Mapping[str, Any]) -> bool:
+    """Whether an objective resolves to the cross-scenario ``std`` reducer."""
+    if spec.reducer is not None:
+        return spec.reducer == "std"
+    basis = resolve_objective_basis(spec, **basis_context)
+    return basis.scenario is None and basis.reducer == "std"
+
+
+def scenario_objective_specs(
+    scoring_specs: Sequence[ObjectiveSpec],
+    scenario: str,
+    *,
+    allow_conflicts: bool = False,
+    notify=None,
+    emit_notices: bool = True,
+    default_scenario: str | None = None,
+    reducer_cfg: Mapping[str, Any] | None = None,
+) -> List[KeyedObjectiveSpec]:
+    """Project scoring objectives onto one scenario, which has one value per metric.
+
+    Cross-scenario ``std`` objectives are dropped, even when scored once, because spread is
+    undefined on one scenario. An objective without an explicit basis resolves it from
+    ``default_scenario`` (``optimize.objective_scenario``) and ``reducer_cfg``
+    (``backtest.reducer``), so an inherited ``std`` reducer is dropped too. The remaining
+    entries of a metric collapse to one ``(metric, goal)`` objective when their goals agree. Conflicting goals raise unless
+    ``allow_conflicts`` is set (explicit ``--objectives``/``--priority`` or
+    ``--list-metrics``), in which case that metric is left out of the default objective set
+    and an empty projection is allowed.
+    """
+    if not emit_notices:
+        notify = lambda _message: None  # noqa: E731
+    notify = notify or (lambda message: print(f"[info] {message}", file=sys.stderr))
+    keyed = keyed_objective_specs(scoring_specs)
+    basis_context = {
+        "default_scenario": default_scenario,
+        "reducer_cfg": dict(reducer_cfg) if reducer_cfg else None,
+    }
+    groups: Dict[str, List[KeyedObjectiveSpec]] = {}
+    for spec in keyed:
+        groups.setdefault(spec.metric, []).append(spec)
+    projected: List[KeyedObjectiveSpec] = []
+    emitted: set[str] = set()
+    for spec in keyed:
+        metric = spec.metric
+        if metric in emitted:
+            continue
+        emitted.add(metric)
+        group = groups[metric]
+        is_spread = [_is_spread_objective(item, basis_context) for item in group]
+        dropped = [
+            item.key if item.key.endswith(".std") else f"{item.key} (std)"
+            for item, spread in zip(group, is_spread)
+            if spread
+        ]
+        retained = [item for item, spread in zip(group, is_spread) if not spread]
+        if dropped:
+            notify(
+                f"--scenario {scenario}: dropped {', '.join(dropped)}; cross-scenario "
+                "spread is undefined on a single scenario."
+            )
+        if not retained:
+            continue
+        goals = {item.goal for item in retained}
+        if len(goals) > 1:
+            message = (
+                f"--scenario {scenario}: objectives "
+                f"{', '.join(item.key for item in retained)} score {metric!r} with "
+                "conflicting goals and cannot collapse to one scenario value"
+            )
+            if allow_conflicts:
+                notify(f"{message}; omitted from the default objective set.")
+                continue
+            raise ValueError(
+                f"{message}. Pass --objectives to choose the objectives explicitly."
+            )
+        if len(retained) > 1:
+            notify(
+                f"--scenario {scenario}: collapsed {', '.join(item.key for item in retained)} "
+                f"to {metric} ({retained[0].goal}); a single scenario has one value per metric."
+            )
+        # The projected objective names its scenario, so re-projecting it never resolves an
+        # inherited suite reducer.
+        projected.append(
+            KeyedObjectiveSpec(
+                metric=metric, goal=retained[0].goal, scenario=scenario, key=metric
+            )
+        )
+    if not projected and not allow_conflicts:
+        raise ValueError(
+            f"--scenario {scenario}: no scoring objective applies to a single scenario. "
+            "Pass --objectives to choose the objectives explicitly."
+        )
+    return projected
+
+
 def build_scenario_front(
     candidates: Sequence[ParetoCandidate],
     scoring_specs: Sequence[ObjectiveSpec],
 ) -> List[ParetoCandidate]:
+    """Nondominated front of scenario-projected candidates.
+
+    Scoring specs are projected onto the candidates' scenario (idempotent for specs that
+    are already projected), so qualified multi-basis keys never address a projection.
+    """
+    scenarios = {candidate.scenario for candidate in candidates}
+    if len(scenarios) > 1:
+        raise ValueError("build_scenario_front requires candidates from one scenario.")
+    scenario = next(iter(scenarios), None)
+    if scenario is not None:
+        scoring_specs = scenario_objective_specs(
+            scoring_specs,
+            scenario,
+            emit_notices=False,
+            **objective_basis_context(candidates),
+        )
     return build_objective_front(candidates, scoring_specs)
 
 
@@ -657,7 +821,7 @@ def build_objective_front(
     scoring_specs: Sequence[ObjectiveSpec],
 ) -> List[ParetoCandidate]:
     """Keep nondominated objective vectors, retaining the first member of a tie."""
-    metrics = [spec.metric for spec in scoring_specs]
+    metrics = objective_keys(scoring_specs)
     front: List[ParetoCandidate] = []
     front_vectors: List[tuple[float, ...]] = []
     for candidate in candidates:
@@ -682,9 +846,14 @@ def build_objective_front(
     return front
 
 
-def _extract_objectives(entry):
+def _extract_objectives(entry, *, source: Path | None = None):
+    """Return raw objective values keyed by canonical objective key.
+
+    Stored raw objectives win. A missing value falls back only to the objective's own basis:
+    its named or inherited scenario, its explicit reducer, or (without either) the suite
+    aggregate.
+    """
     from metrics_schema import require_metric_definition
-    from config.metrics import metric_stat_key
 
     metrics = entry.get("metrics") or {}
     require_metric_definition(metrics if metrics else entry.get("suite_metrics", {}))
@@ -694,19 +863,36 @@ def _extract_objectives(entry):
     suite_flat, aggregate = _extract_suite_metrics(entry)
     flat.update(suite_flat)
     result = {}
-    for spec in specs:
-        value = resolve_metric_value(raw, spec.metric)
+    for spec, key in zip(specs, objective_keys(specs)):
+        value = resolve_metric_value(raw, key)
         if value is None:
-            value = resolve_metric_value(aggregate, spec.metric)
-        if value is None:
-            value = resolve_metric_value(
-                flat, metric_stat_key(spec.metric, spec.reducer or "mean")
-            )
+            # An objective without an explicit basis inherits the run's objective scenario
+            # or suite reducer.
+            basis = entry_objective_basis(spec, entry)
+            if basis.scenario is not None:
+                values = _scenario_metric_values(
+                    entry, basis.scenario, source=source or Path("<entry>")
+                )
+                value = (
+                    decode_metric_value(values, spec.metric)
+                    if spec.metric in values
+                    else None
+                )
+            elif spec.reducer is not None:
+                value = resolve_metric_value(
+                    flat, metric_stat_key(spec.metric, spec.reducer)
+                )
+            else:
+                value = resolve_metric_value(aggregate, spec.metric)
+                if value is None:
+                    value = resolve_metric_value(
+                        flat, metric_stat_key(spec.metric, basis.reducer or "mean")
+                    )
         if value is None:
             raise ValueError(
-                f"selected objective {spec.metric!r} has no current raw value; re-evaluate"
+                f"selected objective {key!r} has no current raw value; re-evaluate"
             )
-        result[spec.metric] = value
+        result[key] = value
     return result
 
 
@@ -738,7 +924,7 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
         specs = extract_objective_specs(result_config_view(entry))
         if not specs:
             continue
-        metrics = [spec.metric for spec in specs]
+        metrics = objective_keys(specs)
         if baseline_specs is None:
             baseline_specs = specs
             baseline_metrics = metrics
@@ -757,7 +943,7 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
                 stats_flat.update(flatten_metric_stats(dict(raw_stats)))
         suite_stats_flat, aggregated_values = _extract_suite_metrics(entry)
         stats_flat.update(suite_stats_flat)
-        objectives = _extract_objectives(entry)
+        objectives = _extract_objectives(entry, source=resolved_path)
 
         missing = [metric for metric in baseline_metrics or [] if metric not in objectives]
         if missing:
@@ -780,7 +966,7 @@ def load_candidates(path: str | os.PathLike[str]) -> tuple[Path, List[ParetoCand
             f"No Pareto candidate JSON files found in {pareto_dir}; "
             "JSON artifacts without optimize.scoring were ignored."
         )
-    return pareto_dir, candidates, baseline_specs
+    return pareto_dir, candidates, keyed_objective_specs(baseline_specs)
 
 
 def load_selection_candidates(path: str | Path | None):
@@ -810,6 +996,90 @@ def default_pareto_goal(metric: str) -> str | None:
     return default_objective_goal(metric)
 
 
+def entry_objective_context(
+    entry: Mapping[str, Any] | None,
+) -> tuple[str | None, Dict[str, Any] | None]:
+    """Return a result entry's ``(optimize.objective_scenario, backtest.reducer)``.
+
+    These are the run settings an objective without an explicit basis inherits.
+    """
+    if not isinstance(entry, Mapping):
+        return None, None
+    config = result_config_view(entry)
+    raw_scenario = (config.get("optimize") or {}).get("objective_scenario")
+    objective_scenario = str(raw_scenario).strip() or None if raw_scenario is not None else None
+    reducer_cfg = (config.get("backtest") or {}).get("reducer")
+    return objective_scenario, dict(reducer_cfg) if isinstance(reducer_cfg, Mapping) else None
+
+
+def objective_basis_context(
+    candidates: Sequence[ParetoCandidate],
+) -> Dict[str, Any]:
+    """Keyword arguments describing the inherited basis of the candidates' objectives."""
+    default_scenario, reducer_cfg = entry_objective_context(
+        candidates[0].entry if candidates else None
+    )
+    return {"default_scenario": default_scenario, "reducer_cfg": reducer_cfg}
+
+
+def entry_objective_basis(spec: ObjectiveSpec, entry: Mapping[str, Any]) -> ObjectiveBasis:
+    """Return the basis an objective was scored from in one (unprojected) result entry.
+
+    Suite entries resolve an inherited basis from the run's ``optimize.objective_scenario``
+    and ``backtest.reducer``; non-suite entries reduce per exchange (explicit reducer or mean).
+    """
+    if isinstance(spec.scenario, str):
+        return ObjectiveBasis(scenario=spec.scenario, reducer=None)
+    if not isinstance(entry.get("suite_metrics"), Mapping):
+        return ObjectiveBasis(scenario=None, reducer=spec.reducer or "mean")
+    default_scenario, reducer_cfg = entry_objective_context(entry)
+    return resolve_objective_basis(
+        spec, default_scenario=default_scenario, reducer_cfg=reducer_cfg
+    )
+
+
+def saved_objective_basis(
+    spec: ObjectiveSpec, candidates: Sequence[ParetoCandidate]
+) -> ObjectiveBasis | None:
+    """Return the basis a saved single-occurrence objective was scored from."""
+    if isinstance(spec.scenario, str):
+        return ObjectiveBasis(scenario=spec.scenario, reducer=None)
+    if spec.reducer is not None:
+        return ObjectiveBasis(scenario=None, reducer=spec.reducer)
+    if not candidates:
+        return None
+    first = candidates[0]
+    if first.scenario is not None:
+        # A projected candidate holds only the projected scenario's values.
+        return ObjectiveBasis(scenario=first.scenario, reducer=None)
+    return entry_objective_basis(spec, first.entry)
+
+
+def _requested_objective_goal(
+    base: str,
+    reducer: str | None,
+    scenario: str | None,
+    saved: ObjectiveSpec | None,
+    candidates: Sequence[ParetoCandidate],
+) -> str | None:
+    """Goal for a requested objective that is not itself a saved objective key.
+
+    A qualified key naming the same basis as a metric's single saved objective inherits
+    that objective's authored goal. Otherwise the catalog default applies, except that a
+    spread (``std``) has no default direction.
+    """
+    if saved is not None and (reducer is not None or scenario is not None):
+        basis = saved_objective_basis(saved, candidates)
+        if basis is not None and (
+            (scenario is not None and basis.scenario == scenario)
+            or (reducer is not None and basis.scenario is None and basis.reducer == reducer)
+        ):
+            return saved.goal
+    if reducer == "std":
+        return None
+    return default_pareto_goal(base)
+
+
 def _resolve_active_objective_metrics(
     scoring_specs: Sequence[ObjectiveSpec],
     candidates: Sequence[ParetoCandidate],
@@ -819,8 +1089,20 @@ def _resolve_active_objective_metrics(
     target_map: Optional[Dict[str, float]],
     method: str,
 ) -> List[ObjectiveSpec]:
-    available_specs = objective_spec_by_metric(scoring_specs)
-    available = [spec.metric for spec in scoring_specs]
+    keyed_specs = keyed_objective_specs(scoring_specs)
+    available_specs = {spec.key: spec for spec in keyed_specs}
+    available = list(available_specs)
+    metric_specs: Dict[str, List[KeyedObjectiveSpec]] = {}
+    for spec in keyed_specs:
+        metric_specs.setdefault(spec.metric, []).append(spec)
+    repeated = {
+        metric: [spec.key for spec in items]
+        for metric, items in metric_specs.items()
+        if len(items) > 1
+    }
+    saved_single = {
+        metric: items[0] for metric, items in metric_specs.items() if len(items) == 1
+    }
     if priority_arg:
         requested = [item.strip() for item in priority_arg.split(",") if item.strip()]
     elif objectives_arg:
@@ -839,14 +1121,35 @@ def _resolve_active_objective_metrics(
         if metric in available_specs:
             resolved.append(available_specs[metric])
             continue
-        goal = default_pareto_goal(metric)
+        # Normalize spelling (e.g. ``.MIN``) so a selector never bypasses its saved goal.
+        key = canonical_objective_key(metric)
+        if key in available_specs:
+            resolved.append(available_specs[key])
+            continue
+        if key in repeated:
+            raise ValueError(
+                f"Objective {metric!r} is scored from several bases; choose one of: "
+                f"{', '.join(repeated[key])}"
+            )
+        base, reducer, scenario = parse_objective_key(key)
+        goal = _requested_objective_goal(
+            base, reducer, scenario, saved_single.get(base), candidates
+        )
         if goal is None:
             invalid.append(metric)
             continue
-        if any(_resolve_candidate_metric_value(candidate, metric) is None for candidate in candidates):
+        if any(_resolve_candidate_metric_value(candidate, key) is None for candidate in candidates):
             invalid.append(metric)
             continue
-        resolved.append(ObjectiveSpec(metric=metric, goal=goal))
+        resolved.append(
+            KeyedObjectiveSpec(
+                metric=base,
+                goal=goal,
+                scenario=scenario if scenario is not None else ScenarioSelection.INHERIT,
+                reducer=reducer,
+                key=key,
+            )
+        )
 
     if invalid:
         raise ValueError(
@@ -854,7 +1157,7 @@ def _resolve_active_objective_metrics(
         )
     if not resolved:
         raise ValueError("Choose at least one selection objective.")
-    if len({spec.metric for spec in resolved}) != len(resolved):
+    if len({spec.key for spec in resolved}) != len(resolved):
         raise ValueError("Choose distinct selection objectives.")
     return resolved
 
@@ -863,11 +1166,12 @@ def _raw_objective_matrix(
     candidates: Sequence[ParetoCandidate],
     active_specs: Sequence[ObjectiveSpec],
 ) -> np.ndarray:
+    keys = objective_keys(active_specs)
     raw = np.array(
         [
             [
-                _resolve_candidate_metric_value(candidate, spec.metric)
-                for spec in active_specs
+                _resolve_candidate_metric_value(candidate, key)
+                for key in keys
             ]
             for candidate in candidates
         ],
@@ -877,7 +1181,7 @@ def _raw_objective_matrix(
     if undefined.size:
         row, col = undefined[0]
         raise ValueError(
-            f"undefined objective {active_specs[col].metric!r} in {candidates[row].filename}"
+            f"undefined objective {keys[col]!r} in {candidates[row].filename}"
         )
     return raw
 
@@ -934,9 +1238,9 @@ def _build_ideal_point(
     active_specs: Sequence[ObjectiveSpec],
 ) -> Dict[str, float]:
     ideal: Dict[str, float] = {}
-    for spec in active_specs:
-        values = [float(_resolve_candidate_metric_value(candidate, spec.metric)) for candidate in candidates]
-        ideal[spec.metric] = max(values) if spec.goal == "max" else min(values)
+    for spec, key in zip(active_specs, objective_keys(active_specs)):
+        values = [float(_resolve_candidate_metric_value(candidate, key)) for candidate in candidates]
+        ideal[key] = max(values) if spec.goal == "max" else min(values)
     return ideal
 
 
@@ -990,7 +1294,7 @@ def _normalize_reference_targets(
     lows: np.ndarray,
     highs: np.ndarray,
 ) -> np.ndarray:
-    active_metrics = [spec.metric for spec in active_specs]
+    active_metrics = objective_keys(active_specs)
     target_values = []
     for idx, metric in enumerate(active_metrics):
         if metric not in targets:
@@ -1175,12 +1479,35 @@ def filter_candidates_with_limits(
     reducer_cfg: Mapping[str, Any] | None = None,
     scenario_labels: Sequence[str] | None = None,
     scoring_weights: Mapping[str, float] | None = None,
+    objective_specs: Sequence[ObjectiveSpec] | None = None,
+    objective_bases: Sequence[ObjectiveBasis] | None = None,
 ) -> tuple[List[ParetoCandidate], List[Dict[str, Any]]]:
+    """Keep candidates that satisfy every enabled limit.
+
+    With ``objective_specs`` and aligned resolved ``objective_bases``, ``penalize_if: auto``
+    follows the scoring goals exactly as the optimizer's limit checks do; catalog
+    ``scoring_weights`` then apply only to unscored metrics.
+    """
     normalized_limits = normalize_limit_entries(list(limits))
     if scoring_weights is not None:
+        scoring_kwargs: Dict[str, Any] = {}
+        if objective_specs is not None and objective_bases is not None:
+            specs = list(objective_specs)
+            bases = list(objective_bases)
+            if len(specs) != len(bases):
+                raise ValueError("objective_specs and objective_bases must align")
+            scoring_kwargs = {
+                "objective_bases": [
+                    (spec.metric, basis.scenario, basis.reducer)
+                    for spec, basis in zip(specs, bases)
+                ],
+                "objective_goals": [spec.goal for spec in specs],
+                "reducer_cfg": dict(reducer_cfg) if reducer_cfg else None,
+            }
         normalized_limits = resolve_auto_limit_entries(
             normalized_limits,
             dict(scoring_weights),
+            **scoring_kwargs,
         )
     enabled_limits = [entry for entry in normalized_limits if bool(entry.get("enabled", True))]
     if not enabled_limits:
@@ -1571,7 +1898,7 @@ def select_candidate(
         target_map=target_map,
         method=normalized_method,
     )
-    active_metrics = [spec.metric for spec in active_specs]
+    active_metrics = objective_keys(active_specs)
     weight_map = _parse_key_value_pairs(weight_pairs or [], value_name="weight")
     scale_map = _parse_key_value_pairs(scale_pairs or [], value_name="scale")
     if weight_map and normalized_method not in WEIGHTED_METHODS:
@@ -1858,8 +2185,7 @@ def _report_qualification(qualification, shortlist, labels):
 
 def _objective_rows(specs, *value_columns):
     rows = []
-    for spec in specs:
-        metric = spec.metric
+    for spec, metric in zip(specs, objective_keys(specs)):
         direction = "↑" if spec.goal == "max" else "↓"
         rows.append([f"{direction} {metric}", *[column(metric) for column in value_columns]])
     return rows
@@ -1920,10 +2246,10 @@ def format_selection_result(
         columns.append(lambda metric: _format_objective_value(targets[metric]) if metric in targets else "—")
     best = result.details["ideal_point"]
     worst = {}
-    for spec in evaluation.active_specs:
+    for spec, key in zip(evaluation.active_specs, objective_keys(evaluation.active_specs)):
         least_favorable = max if spec.goal == "min" else min
-        worst[spec.metric] = least_favorable(
-            _resolve_candidate_metric_value(candidate, spec.metric)
+        worst[key] = least_favorable(
+            _resolve_candidate_metric_value(candidate, key)
             for candidate in evaluation.selection_pool
         )
     extrema_scope = "Pool" if result.method == "reference" else "Front"
@@ -1998,10 +2324,38 @@ def _format_inspection(pareto_dir, candidates, scoring_specs, args):
         raise ValueError(f"Selection options do not apply to this view: {flags}")
 
     source = _report_source(pareto_dir, args)
-    _, filtered, limits, scenario = _selection_inputs(candidates, scoring_specs, args)
+    _, filtered, limits, scenario, scoring_specs = _selection_inputs(
+        candidates,
+        scoring_specs,
+        args,
+        with_specs=True,
+        allow_conflicts=True if not front_view else None,
+    )
     if not front_view:
-        saved_goals = {spec.metric: spec.goal for spec in scoring_specs}
+        keyed_specs = keyed_objective_specs(scoring_specs)
+        metric_specs: Dict[str, List[KeyedObjectiveSpec]] = {}
+        for spec in keyed_specs:
+            metric_specs.setdefault(spec.metric, []).append(spec)
+        saved_goals = {
+            metric: items[0].goal
+            for metric, items in metric_specs.items()
+            if len(items) == 1
+        }
         rows = []
+        for spec in keyed_specs:
+            if spec.key == spec.metric:
+                continue
+            available = 0
+            for candidate in filtered:
+                try:
+                    value = _resolve_candidate_metric_value(candidate, spec.key)
+                except MetricAggregationError:
+                    continue
+                available += value is not None
+            rows.append([
+                spec.key, CORE_METRIC_CATALOG[spec.metric]["unit"], spec.goal,
+                f"{available}/{len(filtered)}",
+            ])
         for metric, definition in CORE_METRIC_CATALOG.items():
             available = 0
             for candidate in filtered:
@@ -2031,12 +2385,12 @@ def _format_inspection(pareto_dir, candidates, scoring_specs, args):
     front = build_objective_front(filtered, specs)
     labels = _candidate_labels(candidates)
     extrema = {}
-    for spec in specs:
-        values = [_resolve_candidate_metric_value(candidate, spec.metric) for candidate in front]
+    for spec, key in zip(specs, objective_keys(specs)):
+        values = [_resolve_candidate_metric_value(candidate, key) for candidate in front]
         low, high = min(values), max(values)
         best = low if spec.goal == "min" else high
         name = front[values.index(best)].filename
-        extrema[spec.metric] = (low, high, labels.get(name, name))
+        extrema[key] = (low, high, labels.get(name, name))
     lines = _report_header(
         source, loaded=len(candidates), retained=len(filtered), front=len(front),
         limits=limits, scenario=scenario,
@@ -2281,16 +2635,41 @@ class SelectionEvaluation:
     selection_pool: Sequence[ParetoCandidate]
     scenario: str | None
     result: SelectionResult
+    scoring_specs: Sequence[ObjectiveSpec] = ()
 
 
-def _selection_inputs(candidates, scoring_specs, args):
+def _selection_inputs(
+    candidates,
+    scoring_specs,
+    args,
+    *,
+    with_specs: bool = False,
+    allow_conflicts: bool | None = None,
+):
+    """Return selection inputs; ``with_specs`` also returns the effective scoring specs.
+
+    With ``--scenario`` the effective specs are the scenario projection of the scoring
+    objectives (see :func:`scenario_objective_specs`).
+    """
     raw_scenario = getattr(args, "scenario", None)
     scenario = str(raw_scenario).strip() if raw_scenario is not None else None
-    selection_candidates = (
-        project_candidates_to_scenario(candidates, scoring_specs, scenario)
-        if scenario is not None
-        else candidates
-    )
+    effective_specs = keyed_objective_specs(scoring_specs)
+    if scenario is not None:
+        if allow_conflicts is None:
+            allow_conflicts = bool(
+                getattr(args, "objectives", None) or getattr(args, "priority", None)
+            )
+        effective_specs = scenario_objective_specs(
+            scoring_specs,
+            scenario,
+            allow_conflicts=allow_conflicts,
+            **objective_basis_context(candidates),
+        )
+        selection_candidates = project_candidates_to_scenario(
+            candidates, scoring_specs, scenario
+        )
+    else:
+        selection_candidates = candidates
     filtered_candidates, active_limits = filter_candidates(
         selection_candidates,
         limits_payload=getattr(args, "limits_payload", None),
@@ -2298,6 +2677,10 @@ def _selection_inputs(candidates, scoring_specs, args):
     )
     if not filtered_candidates:
         raise ValueError("No Pareto candidates remained after applying limits.")
+    if with_specs:
+        return (
+            selection_candidates, filtered_candidates, active_limits, scenario, effective_specs
+        )
     return selection_candidates, filtered_candidates, active_limits, scenario
 
 
@@ -2307,9 +2690,9 @@ def evaluate_selection(
     args: argparse.Namespace,
 ) -> SelectionEvaluation:
     method = parse_method_name(args.method)
-    selection_candidates, filtered_candidates, active_limits, scenario = _selection_inputs(
-        candidates, scoring_specs, args
-    )
+    (
+        selection_candidates, filtered_candidates, active_limits, scenario, scoring_specs
+    ) = _selection_inputs(candidates, scoring_specs, args, with_specs=True)
     option_maps = {
         name: _parse_key_value_pairs(getattr(args, name, None) or [], value_name=name)
         for name in ("weight", "target", "scale")
@@ -2327,7 +2710,7 @@ def evaluate_selection(
         target_map=option_maps["target"],
         method=method,
     )
-    active_metrics = [spec.metric for spec in active_specs]
+    active_metrics = objective_keys(active_specs)
     if not active_metrics or len(set(active_metrics)) != len(active_metrics):
         raise ValueError("Choose at least one distinct objective.")
     for option, values in option_maps.items():
@@ -2340,7 +2723,7 @@ def evaluate_selection(
         active_specs = [
             spec for spec, weight in zip(active_specs, weights) if weight > 0.0
         ]
-    effective_metrics = [spec.metric for spec in active_specs]
+    effective_metrics = objective_keys(active_specs)
     effective_pairs = {
         name: [f"{metric}={values[metric]}" for metric in effective_metrics if metric in values]
         for name, values in option_maps.items()
@@ -2371,6 +2754,7 @@ def evaluate_selection(
         selection_pool=selection_pool,
         scenario=scenario,
         result=result,
+        scoring_specs=tuple(scoring_specs),
     )
 
 
@@ -2424,7 +2808,7 @@ def build_selection_record(
 ) -> dict[str, Any]:
     result = evaluation.result
     pool = evaluation.selection_pool
-    active_metrics = [spec.metric for spec in evaluation.active_specs]
+    active_metrics = objective_keys(evaluation.active_specs)
     requested_count = getattr(args, "show_top", None)
     show_top = 5 if requested_count is None else int(requested_count)
     if show_top < 1:
@@ -2475,12 +2859,17 @@ def build_selection_record(
         ),
         "applied_limits": evaluation.active_limits,
         "objectives": [
-            (
-                spec.to_config()
-                if evaluation.scenario is None
-                else {"metric": spec.metric, "goal": spec.goal, "scenario": evaluation.scenario}
+            {
+                "key": key,
+                **(
+                    spec.to_config()
+                    if evaluation.scenario is None
+                    else {"metric": spec.metric, "goal": spec.goal, "scenario": evaluation.scenario}
+                ),
+            }
+            for spec, key in zip(
+                evaluation.active_specs, objective_keys(evaluation.active_specs)
             )
-            for spec in evaluation.active_specs
         ],
         "method": result.method,
         "method_description": _method_explanation(result.method),
