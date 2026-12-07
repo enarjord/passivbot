@@ -713,6 +713,33 @@ def clear_close_deferrals(bot, scopes, *, before):
             del deferred[scope]
 
 
+def _held_side_is_manual(bot, symbol, pside) -> bool:
+    pb_modes = getattr(bot, "PB_modes", None)
+    if isinstance(pb_modes, dict):
+        pside_modes = pb_modes.get(pside)
+        if isinstance(pside_modes, dict) and symbol in pside_modes:
+            mode = pside_modes[symbol]
+            if mode is not None:
+                return str(mode).strip().lower() in {"m", "manual"}
+    mode_override = getattr(bot, "_orchestrator_mode_override", None)
+    if callable(mode_override):
+        try:
+            mode = mode_override(pside, symbol)
+        except Exception:
+            mode = None
+        if mode is not None:
+            return str(mode).strip().lower() in {"m", "manual"}
+    config_get = getattr(bot, "config_get", None)
+    if callable(config_get):
+        try:
+            forced = config_get(["live", "modes", pside], symbol)
+        except Exception:
+            forced = None
+        if forced:
+            return str(forced).strip().lower() in {"m", "manual"}
+    return False
+
+
 def observe_held_close_liveness(bot, *, now=None):
     from time import monotonic
     from live import event_emitters, reconciler
@@ -751,7 +778,7 @@ def observe_held_close_liveness(bot, *, now=None):
     current = {}
     for symbol, pside in sorted(held):
         pair = symbol, pside
-        if resting_qty[pair] > 0:
+        if resting_qty[pair] > 0 or _held_side_is_manual(bot, symbol, pside):
             continue
         availability = _close_availability(bot, symbol, pside)
         available = availability["close_available"]

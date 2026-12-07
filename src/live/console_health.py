@@ -124,15 +124,21 @@ def observe_ordinary_outer_cycle(bot, now_ms, *, accepted):
     pending_age = _ordinary_pending_age_ms(bot, now_ms)
     pending_stalled = pending_age is not None and pending_age >= _ORDINARY_STALL_MS
     if started is None or (previous is not None and now_ms < previous):
-        started = bot._console_ordinary_wait_started_ms = now_ms
+        started = bot._console_ordinary_wait_started_ms = (
+            max(0, now_ms - pending_age) if pending_age is not None else now_ms
+        )
     defer = getattr(bot, "_console_ordinary_last_defer", None) or {}
     if not pending_stalled and (
         now_ms - started < _ORDINARY_STALL_MS or (pending_age is not None and not defer)
     ):
         return
     bot._console_ordinary_stalled = True
+    without_acceptance_ms = max(
+        now_ms - started,
+        pending_age if pending_age is not None else 0,
+    )
     return {
-        "without_acceptance_ms": now_ms - started,
+        "without_acceptance_ms": without_acceptance_ms,
         "phase": defer.get("phase", "unknown"),
         "reason": defer.get("reason", "preparation_pending" if pending_stalled else "unknown"),
         "missing_surfaces": list(defer.get("missing_surfaces", ())),

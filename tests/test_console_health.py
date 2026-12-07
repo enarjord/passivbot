@@ -269,6 +269,21 @@ def test_stuck_ordinary_preparation_without_defer_reports_stall_and_recovery(cap
     assert not ordinary_progress_payload(bot, 316_000)["ordinary_progress"]["stalled"]
 
 
+def test_pending_ordinary_stall_reports_true_pending_age_without_prior_wait_start():
+    from live.console_health import observe_ordinary_outer_cycle, ordinary_progress_payload
+
+    owner = SimpleNamespace(_ordinary=SimpleNamespace(done=lambda: False), _ordinary_started_ms=1_000)
+    bot = SimpleNamespace(_hsl_live=owner)
+    stall = observe_ordinary_outer_cycle(bot, 305_000, accepted=False)
+    assert stall == {
+        "without_acceptance_ms": 304_000,
+        "phase": "unknown",
+        "reason": "preparation_pending",
+        "missing_surfaces": [],
+    }
+    assert ordinary_progress_payload(bot, 305_000)["ordinary_progress"]["without_acceptance_ms"] == 304_000
+
+
 def test_startup_default_and_weight_details_stay_at_debug(caplog):
     from config.log_output import log_config_message
 

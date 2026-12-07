@@ -8058,6 +8058,36 @@ def test_uncovered_held_close_watchdog_without_explicit_defer(status, should_ala
         assert fields["data"]["close_available"] is (True if status else None)
 
 
+@pytest.mark.parametrize(
+    "mode_setup,should_alarm",
+    [
+        ({"PB_modes": {"long": {"BTC/USDT:USDT": "manual"}}}, False),
+        ({"_orchestrator_mode_override": lambda pside, sym: "manual"}, False),
+        ({"config_get": lambda path, sym: "m"}, False),
+        ({"PB_modes": {"long": {"BTC/USDT:USDT": "panic"}}}, True),
+        ({"PB_modes": {"long": {"BTC/USDT:USDT": "normal"}}}, True),
+    ],
+)
+def test_uncovered_held_close_watchdog_skips_manual_mode_but_alarms_panic(
+    mode_setup, should_alarm
+):
+    from passivbot_monitor import observe_held_close_liveness
+
+    pair = ("BTC/USDT:USDT", "long")
+    events = []
+    bot = SimpleNamespace(
+        positions={pair[0]: {pair[1]: {"size": 2}}},
+        fetched_open_orders=[],
+        _monitor_close_availability={},
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+        **mode_setup,
+    )
+    observe_held_close_liveness(bot, now=10)
+    observe_held_close_liveness(bot, now=611)
+    assert bool(events) is should_alarm
+    assert bool(bot._held_close_stalls) is should_alarm
+
+
 def test_monitor_trailing_only_calls_native_builders_for_relevant_symbols(monkeypatch):
     import passivbot_monitor as monitor
 
