@@ -6778,10 +6778,9 @@ class Passivbot:
                 stage,
                 bounded_exception_type(exc),
             )
-        if emitted is None or (
-            getattr(getattr(self, "_live_event_pipeline", None), "console_sink", None)
-            is None
-        ):
+        pipeline = getattr(self, "_live_event_pipeline", None)
+        was_delivered = getattr(pipeline, "was_delivered_to_console", None)
+        if emitted is None or (callable(was_delivered) and not was_delivered(emitted)):
             log_level = logging.INFO
             if level == "warning":
                 log_level = logging.WARNING

@@ -772,6 +772,33 @@ async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_fa
     assert "error_type=RuntimeError" in caplog.text
     assert "action=continue_cleanup" in caplog.text
 
+    # When a configured console sink raises, the delivery receipt is False and
+    # the operator fallback warning still fires.
+    caplog.clear()
+    structured_raising = ListEventSink()
+
+    class _RaisingConsoleSink:
+        def write(self, _event):
+            raise RuntimeError("console sink boom")
+
+    pipeline_raising = LiveEventPipeline(
+        structured_sinks=[structured_raising], console_sink=_RaisingConsoleSink()
+    )
+    bot._live_event_pipeline = pipeline_raising
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches_rc")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    try:
+        with caplog.at_level(logging.WARNING):
+            await bot.cleanup_for_restart()
+            assert pipeline_raising.flush()
+    finally:
+        pipeline_raising.close()
+    assert any(e.reason_code == "candle_archive_close_failed" for e in structured_raising.events)
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
+
     # When the pipeline rejects/omits the event, fallback console warning still fires.
     caplog.clear()
     bot._live_event_pipeline = None
