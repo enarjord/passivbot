@@ -972,6 +972,170 @@ async def test_binance_incremental_overlap_stops_after_each_short_page(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_binance_idle_incremental_skips_trade_sweeps_until_new_income_or_confirmation(
+    tmp_path,
+):
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start = now_ms - 60_000
+    income_row = _binance_income_row("a", start + 1_000)
+    trade_row = _binance_trade_row("a", start + 1_000)
+    api = _ScriptedBinanceHistoryAPI([income_row], [trade_row])
+    fetcher = _binance_coverage_fetcher(
+        api,
+        now_func=lambda: now_ms,
+        positions_provider=lambda: ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
+        open_orders_provider=lambda: ["DOGE/USDT:USDT"],
+        income_limit=10,
+        trade_limit=10,
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+
+    # Initial lookback sweep proves coverage and sweeps every live symbol.
+    await manager.refresh_for_lookback(start_ms=start)
+    assert len(api.trade_calls) == 4
+    before = [event.id for event in manager.get_events()]
+    api.income_calls.clear()
+    api.trade_calls.clear()
+
+    # Idle incremental refresh with only already-swept overlap income skips all fetch_my_trades calls.
+    work_idle = await manager.refresh_latest(
+        last_refresh_overlap_ms=3_600_000, idle_incremental=True
+    )
+    assert len(api.income_calls) == 2
+    assert api.trade_calls == []
+    assert [event.id for event in manager.get_events()] == before
+    assert work_idle.received_rows == 0
+
+    # Idle incremental refresh with empty income also skips fetch_my_trades.
+    api.income_rows.clear()
+    api.income_calls.clear()
+    work_empty = await manager.refresh_latest(
+        last_refresh_overlap_ms=3_600_000, idle_incremental=True
+    )
+    assert len(api.income_calls) == 2
+    assert api.trade_calls == []
+    assert [event.id for event in manager.get_events()] == before
+    assert work_empty.received_rows == 0
+
+    # Non-idle confirmation refresh (idle_incremental=False) still sweeps all symbols.
+    api.income_calls.clear()
+    await manager.refresh_latest(last_refresh_overlap_ms=3_600_000, idle_incremental=False)
+    assert len(api.income_calls) == 2
+    assert len(api.trade_calls) == 4
+
+    # Bounded gap repair always sweeps all symbols even when income is empty.
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    await manager.refresh(start_ms=start, end_ms=now_ms, idle_incremental=True)
+    assert len(api.trade_calls) == 4
+
+    # A newly arriving income event during an idle poll triggers a full trade sweep and ingests it.
+    new_income = _binance_income_row("b", start + 5_000)
+    new_trade = _binance_trade_row("b", start + 5_000)
+    api.income_rows.append(new_income)
+    api.trade_rows.append(new_trade)
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    await manager.refresh_latest(last_refresh_overlap_ms=3_600_000, idle_incremental=True)
+    assert len(api.income_calls) == 2
+    assert len(api.trade_calls) == 4
+    assert "b" in {event.id for event in manager.get_events()}
+
+    # Subsequent idle poll after ingesting "b" goes back to skipping trade sweeps.
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    await manager.refresh_latest(last_refresh_overlap_ms=3_600_000, idle_incremental=True)
+    assert len(api.income_calls) == 2
+    assert api.trade_calls == []
+
+
+@pytest.mark.asyncio
+async def test_passivbot_update_pnls_passes_idle_incremental_only_when_idle(tmp_path):
+    from config import prepare_config
+    from config.hsl import generated_template
+    from config.schema import get_expanded_config_prototype
+    from live import position_fill_sync
+    from passivbot import Passivbot
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start = now_ms - 60_000
+    api = _ScriptedBinanceHistoryAPI(
+        [_binance_income_row("a", start + 1_000)],
+        [_binance_trade_row("a", start + 1_000)],
+    )
+    fetcher = _binance_coverage_fetcher(
+        api,
+        now_func=lambda: now_ms,
+        positions_provider=lambda: ["BTC/USDT:USDT", "ETH/USDT:USDT"],
+        open_orders_provider=lambda: [],
+    )
+    manager = _binance_coverage_manager(tmp_path, fetcher)
+    await manager.refresh_for_lookback(start_ms=start)
+    manager.set_history_scope("window")
+
+    config = generated_template(get_expanded_config_prototype(), "coin")
+    config["live"]["fills"]["fills_recent_overlap_minutes"] = 10.0
+    for side in ("long", "short"):
+        config["bot"][side]["risk"]["hsl"]["enabled"] = False
+        config["bot"][side]["risk"]["unstuck"]["enabled"] = False
+    config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = False
+    config = prepare_config(config, verbose=False, target="canonical", runtime=None)
+
+    bot = Passivbot.__new__(Passivbot)
+    bot.config = config
+    bot.exchange = "binance"
+    bot.c_mults = {"BTC/USDT:USDT": 1.0}
+    bot.coin_overrides = {}
+    bot.positions = {}
+    bot.open_orders = {}
+    bot.stop_signal_received = False
+    bot._pnls_manager = manager
+    bot.init_pnls = AsyncMock()
+    bot.get_exchange_time = lambda: int(now_ms)
+    bot._live_risk_uses_authoritative_pnl = lambda: False
+    bot._max_configured_entry_cooldown_minutes = lambda: 0.0
+    bot._log_new_fill_events = lambda _new_events: None
+    bot._monitor_record_event = lambda *args, **kwargs: None
+    bot._monitor_record_error = lambda *args, **kwargs: None
+    bot.logging_level = 0
+    bot._health_rate_limits = 0
+    bot._authoritative_pending_confirmations = {}
+
+    # Routine idle HSL poll: skips Binance per-symbol fetch_my_trades sweep.
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    assert await bot.update_pnls(source="hsl") is True
+    assert len(api.income_calls) == 2
+    assert api.trade_calls == []
+
+    # Confirmation refresh: sweeps all symbols.
+    bot._request_authoritative_confirmation({"fills"})
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    assert await bot.update_pnls(source="hsl") is True
+    assert len(api.income_calls) == 2
+    assert len(api.trade_calls) == 2
+
+    # Staged blocking refresh: sweeps all symbols.
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    assert await bot.update_pnls(source="staged_blocking") is True
+    assert len(api.trade_calls) == 2
+
+    # Position-fill-sync pending: sweeps all symbols once settling completes.
+    sync = position_fill_sync.state(bot)
+    clock = [100.0]
+    sync.clock = lambda: clock[0]
+    sync.observe({("BTC/USDT:USDT", "long"): (0.0, 0.0)})
+    sync.observe({("BTC/USDT:USDT", "long"): (1.0, 100.0)})
+    clock[0] = 106.0
+    api.income_calls.clear()
+    api.trade_calls.clear()
+    assert await bot.update_pnls(source="hsl") is True
+    assert len(api.trade_calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_binance_short_pages_cover_adjacent_history_windows():
     start = _BINANCE_COVERAGE_START_MS
     end = start + 9 * 24 * 60 * 60 * 1000

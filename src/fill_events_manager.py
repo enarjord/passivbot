@@ -38,7 +38,7 @@ from importlib import import_module
 from operator import attrgetter
 from pathlib import Path
 from threading import Lock
-from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
+from typing import Awaitable, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
 import passivbot_rust as pbr
 from ccxt.base.errors import OrderNotFound, RateLimitExceeded
@@ -177,8 +177,13 @@ def _format_ms(ts: Optional[int]) -> str:
     return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+@lru_cache(maxsize=4096)
+def _day_key_for_index(day_index: int) -> str:
+    return datetime.fromtimestamp(day_index * 86_400, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
 def _day_key(timestamp_ms: int) -> str:
-    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    return _day_key_for_index(int(timestamp_ms) // 86_400_000)
 
 
 def _merge_fee_lists(fees_a: object, fees_b: object) -> Optional[List[Dict[str, object]]]:
@@ -2210,6 +2215,7 @@ def _is_provenance_scalar(value: object) -> bool:
 @dataclass(frozen=True, slots=True)
 class _FillRuntimeSnapshot:
     items: tuple[tuple[str, object], ...]
+    digest: bytes = field(default=b"", repr=False, compare=False)
 
     def __deepcopy__(self, memo):
         return self
@@ -2228,7 +2234,8 @@ def _intern_runtime_snapshot(encoded: bytes) -> _FillRuntimeSnapshot:
                 ),
             )
             for key, value in marshal.loads(encoded).items()
-        )
+        ),
+        hashlib.sha256(encoded).digest(),
     )
 
 
@@ -2284,9 +2291,12 @@ class _CompactFillRaw:
     """Process-local compressed marshal v2, built only from Python values."""
 
     _compressed: bytes
+    _digest: bytes
 
     def __init__(self, raw: list):
-        object.__setattr__(self, "_compressed", zlib.compress(marshal.dumps(raw, 2), 1))
+        encoded = marshal.dumps(raw, 2)
+        object.__setattr__(self, "_compressed", zlib.compress(encoded, 1))
+        object.__setattr__(self, "_digest", hashlib.sha256(encoded).digest())
 
     def expand(self) -> list:
         return marshal.loads(zlib.decompress(self._compressed))
@@ -2651,25 +2661,111 @@ def _encodable_fill_evidence(
     return value_type is str or value_type is bool or value_type is int or value is None
 
 
+_STDLIB_MARSHAL_DUMPS = marshal.dumps
+
+
+def _encodable_fill_scalar(value: object) -> bool:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is bool or value is None:
+        return True
+    if value_type is float:
+        return value == value
+    return False
+
+
 def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes | None:
     digest = hashlib.sha256()
+    sha256 = hashlib.sha256
+    mdumps = marshal.dumps
+    other_fields = _fill_event_other_fields
+    stored_raw = _stored_fill_raw
+    stored_provenance = _stored_fill_provenance
+    compact_raw_type = _CompactFillRaw
+    runtime_snapshot_type = _FillRuntimeSnapshot
+    fill_event_type = FillEvent
+    raw_index = _FILL_RAW_INDEX
     try:
         digest.update(len(tape).to_bytes(8, "big"))
         for event in tape:
-            if type(event) is not FillEvent:
+            if type(event) is not fill_event_type:
                 return None
-            values = _fill_event_values(event, expand_raw=False)
-            raw = values[_FILL_RAW_INDEX]
-            if type(raw) is _CompactFillRaw:
-                prefix, suffix = values[:_FILL_RAW_INDEX], values[_FILL_RAW_INDEX + 1 :]
-                if validate and not _encodable_fill_evidence(prefix + suffix):
+            other = other_fields(event)
+            if validate:
+                for item in other:
+                    item_type = type(item)
+                    if (
+                        item_type is str
+                        or item_type is int
+                        or item_type is bool
+                        or item is None
+                    ):
+                        continue
+                    if item_type is float:
+                        if item != item:
+                            return None
+                        continue
+                    if item_type is list and len(item) == 1 and type(item[0]) is str:
+                        continue
+                    if not _encodable_fill_evidence(item):
+                        return None
+            raw = stored_raw(event)
+            if type(raw) is compact_raw_type:
+                raw_digest = raw._digest
+            elif type(raw) is list and not raw:
+                raw_digest = _EMPTY_FILL_RAW._digest
+            else:
+                if validate and not _encodable_fill_evidence(raw):
                     return None
-                values = (*prefix, raw.expand(), *suffix)
-            elif validate and not _encodable_fill_evidence(values):
-                return None
+                raw_digest = sha256(_STDLIB_MARSHAL_DUMPS(raw, 2)).digest()
+            provenance = stored_provenance(event)
+            if type(provenance) is dict:
+                if not provenance:
+                    prov_val: object = (0, provenance)
+                elif "runtime" in provenance:
+                    rt = provenance["runtime"]
+                    rt_type = type(rt)
+                    if rt_type is runtime_snapshot_type:
+                        rt_digest: bytes | None = rt.digest
+                    elif rt_type is dict:
+                        if validate and not _encodable_fill_evidence(rt):
+                            return None
+                        rt_digest = sha256(_STDLIB_MARSHAL_DUMPS(rt, 2)).digest()
+                    else:
+                        rt_digest = None
+                    if rt_digest is not None:
+                        prov_items = []
+                        for key, value in provenance.items():
+                            if type(key) is not str:
+                                return None
+                            if key == "runtime":
+                                prov_items.append((key, rt_digest))
+                            elif (
+                                not validate
+                                or _encodable_fill_scalar(value)
+                                or _encodable_fill_evidence(value)
+                            ):
+                                prov_items.append((key, value))
+                            else:
+                                return None
+                        prov_val = (1, tuple(prov_items))
+                    else:
+                        if validate and not _encodable_fill_evidence(provenance):
+                            return None
+                        prov_val = (0, provenance)
+                else:
+                    if validate and not _encodable_fill_evidence(provenance):
+                        return None
+                    prov_val = (0, provenance)
+            else:
+                if validate and not _encodable_fill_evidence(provenance):
+                    return None
+                prov_val = (0, provenance)
             # Format 2 preserves scalar types and signed zero without encoding
             # object sharing. Each frame contains exactly one event.
-            encoded = marshal.dumps(values, 2)
+            encoded = mdumps(
+                (*other[:raw_index], raw_digest, *other[raw_index:], prov_val),
+                2,
+            )
             digest.update(len(encoded).to_bytes(8, "big"))
             digest.update(encoded)
     except (TypeError, ValueError, OverflowError, RecursionError):
@@ -2992,10 +3088,17 @@ class FillEventCache:
             for day, events in day_events.items():
                 path = self.root / f"{day}.json"
                 payload = [event.to_dict() for event in sorted(events, key=lambda ev: ev.timestamp)]
+                encoded = json.dumps(payload)
                 if path.exists():
                     try:
-                        with path.open("r", encoding="utf-8") as fh:
-                            current = json.load(fh)
+                        existing_text = path.read_text(encoding="utf-8")
+                    except Exception:
+                        existing_text = None
+                    if existing_text == encoded:
+                        logger.debug("FillEventCache.save_days: %s unchanged", path.name)
+                        continue
+                    try:
+                        current = json.loads(existing_text) if existing_text is not None else None
                     except Exception:
                         current = None
                     if current == payload and _same_nested_fill_evidence(current, payload):
@@ -3006,7 +3109,7 @@ class FillEventCache:
                     prefix=f".{path.stem}.", suffix=".tmp", delete=False,
                 ) as fh:
                     staged.append((Path(fh.name), path, len(payload)))
-                    json.dump(payload, fh)
+                    fh.write(encoded)
         except BaseException as exc:
             self._discard_day_writes(staged)
             if _is_disk_full_error(exc):
@@ -3363,6 +3466,7 @@ class BaseFetcher:
     """Abstract interface for exchange-specific fill fetchers."""
 
     pnl_observations: List[PnlObservation] = []
+    supports_idle_incremental: bool = False
 
     async def fetch(
         self,
@@ -3800,6 +3904,8 @@ def _binance_trade_id(trade: Dict[str, object]) -> str:
 class BinanceFetcher(BaseFetcher):
     """Fetch realised PnL events for Binance by combining income and trade history."""
 
+    supports_idle_incremental: bool = True
+
     def __init__(
         self,
         api,
@@ -3833,6 +3939,8 @@ class BinanceFetcher(BaseFetcher):
         self._unsupported_symbols: set[str] = set()
         self._market_symbols: Optional[set[str]] = None
         self._markets_loaded = False
+        self._has_completed_trade_sweep = False
+        self._swept_income_identities: Dict[Tuple[object, ...], int] = {}
 
     async def _get_market_symbols(self) -> Optional[set[str]]:
         if self._market_symbols is not None:
@@ -3861,12 +3969,60 @@ class BinanceFetcher(BaseFetcher):
         self._unsupported_symbols.add(symbol)
         logger.debug("[fills] BinanceFetcher skipping unsupported symbol %s", symbol)
 
+    @classmethod
+    def _income_event_sweep_key(cls, event: Dict[str, object]) -> Tuple[object, ...]:
+        raw_rows = _normalize_raw_field(event.get("raw"))
+        if raw_rows and isinstance(raw_rows[0], dict):
+            source = str(raw_rows[0].get("source") or "")
+            raw_data = raw_rows[0].get("data")
+            if isinstance(raw_data, dict):
+                return (source, cls._income_pagination_identity(raw_data, event))
+        return (
+            "event",
+            str(event.get("id") or ""),
+            int(event.get("timestamp") or 0),
+            str(event.get("symbol") or ""),
+            float(event.get("pnl") or 0.0),
+            repr(event.get("fees")),
+        )
+
+    def _record_swept_income(
+        self,
+        income_events: Sequence[Dict[str, object]],
+        *,
+        since_ms: Optional[int],
+    ) -> None:
+        for ev in income_events:
+            self._swept_income_identities[self._income_event_sweep_key(ev)] = int(
+                ev.get("timestamp") or 0
+            )
+        if len(self._swept_income_identities) > 20_000:
+            cutoff = (
+                max(0, int(since_ms) - 86_400_000)
+                if since_ms is not None
+                else max(self._swept_income_identities.values(), default=0) - 7 * 86_400_000
+            )
+            self._swept_income_identities = {
+                key: ts
+                for key, ts in self._swept_income_identities.items()
+                if ts >= cutoff
+            }
+            if len(self._swept_income_identities) > 20_000:
+                ordered = sorted(
+                    self._swept_income_identities.items(), key=lambda item: item[1]
+                )
+                self._swept_income_identities = dict(ordered[-10_000:])
+        self._has_completed_trade_sweep = True
+
     async def fetch(
         self,
         since_ms: Optional[int],
         until_ms: Optional[int],
         detail_cache: Dict[str, Tuple[str, str]],
         on_batch: Optional[Callable[[List[Dict[str, object]]], None]] = None,
+        *,
+        idle_incremental: bool = False,
+        known_event_ids: Optional[Collection[str]] = None,
     ) -> List[Dict[str, object]]:
         logger.debug(
             "BinanceFetcher.fetch: start since=%s until=%s",
@@ -3883,6 +4039,32 @@ class BinanceFetcher(BaseFetcher):
         symbol_pool.update(ev["symbol"] for ev in income_events if ev.get("symbol"))
         if detail_cache is None:
             detail_cache = {}
+
+        preloaded_staged_symbols: Optional[set[str]] = None
+        if (
+            idle_incremental
+            and since_ms is not None
+            and until_ms is None
+            and self._has_completed_trade_sweep
+        ):
+            staged_symbols = (
+                await self._staged_symbols_provider()
+                if self._staged_symbols_provider is not None
+                else set()
+            )
+            preloaded_staged_symbols = set(self._collect_symbols(lambda: staged_symbols))
+            all_income_swept = all(
+                self._income_event_sweep_key(ev) in self._swept_income_identities
+                and (known_event_ids is None or str(ev["id"]) in known_event_ids)
+                for ev in income_events
+            )
+            if not preloaded_staged_symbols and all_income_swept:
+                logger.debug(
+                    "BinanceFetcher.fetch: idle incremental no-op (income=%d, skipped %d symbol trade sweeps)",
+                    len(income_events),
+                    len(symbol_pool),
+                )
+                return []
 
         supported_symbols = await self._get_market_symbols()
         fetched_symbols = set()
@@ -3911,12 +4093,15 @@ class BinanceFetcher(BaseFetcher):
             return [trade for batch in batches for trade in batch]
 
         async def fetch_additional_trades():
-            staged_symbols = (
-                await self._staged_symbols_provider()
-                if self._staged_symbols_provider is not None
-                else set()
-            )
-            additional = set(self._collect_symbols(lambda: staged_symbols))
+            if preloaded_staged_symbols is not None:
+                additional = set(preloaded_staged_symbols)
+            else:
+                staged_symbols = (
+                    await self._staged_symbols_provider()
+                    if self._staged_symbols_provider is not None
+                    else set()
+                )
+                additional = set(self._collect_symbols(lambda: staged_symbols))
             if not symbol_pool and not additional and self._allow_fallback_symbols:
                 additional = set(self._collect_symbols(lambda: self._fallback_symbols))
             return await fetch_trades(additional - symbol_pool)
@@ -3931,6 +4116,7 @@ class BinanceFetcher(BaseFetcher):
             known_trades, additional_trades = await asyncio.gather(*trade_tasks)
         if self._stop_requested():
             raise asyncio.CancelledError("shutdown requested during Binance trade refresh")
+        self._record_swept_income(income_events, since_ms=since_ms)
 
         trade_events: Dict[str, Dict[str, object]] = {}
         for trade in known_trades + additional_trades:
@@ -6187,6 +6373,7 @@ class FillEventsManager:
         prove_lookback: bool = False,
         observed_at_ms: Optional[int] = None,
         degraded_pnl_aux_range: Optional[Tuple[int, int]] = None,
+        idle_incremental: bool = False,
     ) -> FillRefreshWork:
         async with self._refresh_lock:
             return await self._refresh(
@@ -6196,6 +6383,7 @@ class FillEventsManager:
                 prove_lookback=prove_lookback,
                 observed_at_ms=observed_at_ms,
                 degraded_pnl_aux_range=degraded_pnl_aux_range,
+                idle_incremental=idle_incremental,
             )
 
     async def _refresh(
@@ -6207,6 +6395,7 @@ class FillEventsManager:
         prove_lookback: bool = False,
         observed_at_ms: Optional[int] = None,
         degraded_pnl_aux_range: Optional[Tuple[int, int]] = None,
+        idle_incremental: bool = False,
     ) -> FillRefreshWork:
         if prove_lookback and (
             start_ms is None or end_ms is not None or degraded_pnl_aux_range is not None
@@ -6464,6 +6653,22 @@ class FillEventsManager:
                     uta_start, end_ms, detail_cache, on_batch=collect_batch,
                     observed_at_ms=uta_observation,
                 )
+            elif (
+                idle_incremental
+                and getattr(self.fetcher, "supports_idle_incremental", False)
+                and not prove_lookback
+                and start_ms is not None
+                and end_ms is None
+                and degraded_pnl_aux_range is None
+            ):
+                fetched_events = await self.fetcher.fetch(
+                    start_ms,
+                    end_ms,
+                    detail_cache,
+                    on_batch=collect_batch,
+                    idle_incremental=True,
+                    known_event_ids=updated_map,
+                )
             else:
                 fetched_events = await self.fetcher.fetch(
                     start_ms, end_ms, detail_cache, on_batch=collect_batch
@@ -6620,6 +6825,7 @@ class FillEventsManager:
         *,
         overlap: int = 20,
         last_refresh_overlap_ms: Optional[int] = None,
+        idle_incremental: bool = False,
     ) -> FillRefreshWork:
         """Fetch recent fills, overlapping Hyperliquid by timestamp cohort."""
         await self.ensure_loaded()
@@ -6708,7 +6914,11 @@ class FillEventsManager:
                 old_synthetic_count,
                 synthetic_refresh_margin_ms / 60_000,
             )
-        return await self.refresh(start_ms=start_ms, end_ms=None)
+        return await self.refresh(
+            start_ms=start_ms,
+            end_ms=None,
+            idle_incremental=idle_incremental and not pnl_refresh_events,
+        )
 
     async def refresh_degraded_pnl_events(
         self,

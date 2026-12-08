@@ -1586,3 +1586,163 @@ async def test_hsl_gap_repair_commits_new_fills_and_confirmation_when_tail_fetch
     owner._schedule_periodic_history(1300.0)
     assert await owner._fill_task is True
     assert logged_new_ids == [["f-gap"]]
+
+
+@pytest.mark.asyncio
+async def test_periodic_history_backs_off_when_hsl_disabled_and_idle(tmp_path):
+    schedule_clock = [100.0]
+    fetcher = _StubFetcher(events=[_raw_fill("f-1", NOW_MS - 60_000)])
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(NOW_MS - 3_600_000)
+    manager.set_history_scope("window")
+    fetcher.calls.clear()
+
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, hsl_enabled=False, cooldown_minutes=15.0)
+    bot._ensure_freshness_ledger().begin_epoch()
+    owner = hsl_live.Owner(bot)
+    owner._schedule_clock = lambda: schedule_clock[0]
+    owner._next_history = 0.0
+
+    # Tick 1 (clock 100): initial bootstrap has fill_epoch == 0, so fast 5s cadence applies.
+    owner._schedule_periodic_history(100.0)
+    assert owner._next_history == 105.0
+    assert await owner._fill_task is True
+    assert len(fetcher.calls) == 1
+
+    # Tick 2 (clock 105): HSL disabled, fills confirmed & covered -> backs off to 60s idle cadence.
+    schedule_clock[0] = 105.0
+    owner._schedule_periodic_history(105.0)
+    assert owner._next_history == 165.0
+    assert await owner._fill_task is True
+    assert len(fetcher.calls) == 2
+
+    # Intermediate ticks during the 60s idle window do not schedule refreshes.
+    prev_task = owner._fill_task
+    for t in (110.0, 130.0, 164.0):
+        schedule_clock[0] = t
+        owner._schedule_periodic_history(t)
+        assert owner._fill_task is prev_task
+    assert len(fetcher.calls) == 2
+
+    # Clock 165: idle cadence elapsed -> next periodic refresh runs and stays on 60s cadence.
+    schedule_clock[0] = 165.0
+    owner._schedule_periodic_history(165.0)
+    assert owner._next_history == 225.0
+    assert await owner._fill_task is True
+    assert len(fetcher.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_periodic_history_keeps_fast_cadence_when_hsl_enabled(tmp_path):
+    schedule_clock = [100.0]
+    fetcher = _StubFetcher(events=[_raw_fill("f-1", NOW_MS - 60_000)])
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(NOW_MS - 24 * 3_600_000)
+    manager.set_history_scope("window")
+    fetcher.calls.clear()
+
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, hsl_enabled=True, hsl_span_minutes=288.0)
+    owner = hsl_live.Owner(bot)
+    owner._schedule_clock = lambda: schedule_clock[0]
+    owner._next_history = 0.0
+    owner._next_history_window = 1000.0
+
+    owner._schedule_periodic_history(100.0)
+    assert await owner._fill_task is True
+    assert owner._next_history == 105.0
+
+    schedule_clock[0] = 105.0
+    owner._schedule_periodic_history(105.0)
+    assert await owner._fill_task is True
+    assert owner._next_history == 110.0
+    assert len(fetcher.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_periodic_history_wakes_immediately_from_idle_on_confirmation_or_failure(tmp_path):
+    schedule_clock = [100.0]
+    fetcher = _StubFetcher(events=[_raw_fill("f-1", NOW_MS - 60_000)])
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(NOW_MS - 3_600_000)
+    manager.set_history_scope("window")
+    fetcher.calls.clear()
+
+    bot = _make_hsl_bot(manager, now_ms=NOW_MS, hsl_enabled=False, cooldown_minutes=15.0)
+    bot._ensure_freshness_ledger().begin_epoch()
+    owner = hsl_live.Owner(bot)
+    owner._schedule_clock = lambda: schedule_clock[0]
+    owner._next_history = 0.0
+
+    # Bootstrap + enter idle 60s cadence.
+    owner._schedule_periodic_history(100.0)
+    assert await owner._fill_task is True
+    schedule_clock[0] = 105.0
+    owner._schedule_periodic_history(105.0)
+    assert await owner._fill_task is True
+    assert owner._next_history == 165.0
+    assert len(fetcher.calls) == 2
+
+    # Request fill confirmation at clock 112 (well before 165): must wake immediately!
+    bot._request_authoritative_confirmation({"fills"})
+    schedule_clock[0] = 112.0
+    owner._schedule_periodic_history(112.0)
+    assert owner._next_history == 117.0
+    assert await owner._fill_task is True
+    assert len(fetcher.calls) == 3
+
+    # Once confirmed (account epoch advanced and confirmed), next tick enters idle 60s cadence again.
+    bot._ensure_freshness_ledger().begin_epoch()
+    schedule_clock[0] = 117.0
+    owner._schedule_periodic_history(117.0)
+    assert await owner._fill_task is True
+    schedule_clock[0] = 122.0
+    owner._schedule_periodic_history(122.0)
+    assert owner._next_history == 182.0
+    assert await owner._fill_task is True
+    assert len(fetcher.calls) == 5
+
+    # Position change wakes from idle back to fast cadence even before 182.
+    from live import position_fill_sync
+
+    sync = position_fill_sync.state(bot)
+    sync.clock = lambda: schedule_clock[0]
+    sync.observe({(SYMBOL, "long"): (0.0, 0.0)})
+    schedule_clock[0] = 125.0
+    sync.observe({(SYMBOL, "long"): (1.0, 100.0)})
+    schedule_clock[0] = 131.0
+    owner._schedule_periodic_history(131.0)
+    assert owner._next_history == 136.0
+    assert await owner._fill_task is True
+    assert len(fetcher.calls) == 6
+
+    # Next idle refresh that fails must wake _next_history back to fast 5s retry (not stuck at +60s).
+    schedule_clock[0] = 136.0
+    fetcher.fail_error = NetworkError("transient outage")
+    owner._schedule_periodic_history(136.0)
+    assert await owner._fill_task is False
+    assert owner._next_history == 141.0
+    assert "fills" in bot._authoritative_pending_confirmations
+
+    # Explicit Retry-After on a failed idle refresh is still honored.
+    fetcher.fail_error = None
+    bot._ensure_freshness_ledger().begin_epoch()
+    schedule_clock[0] = 141.0
+    owner._schedule_periodic_history(141.0)
+    assert await owner._fill_task is True
+    schedule_clock[0] = 146.0
+    rl = RateLimitExceeded("429")
+    rl.retry_after_seconds = 300.0
+    fetcher.fail_error = rl
+    owner._schedule_periodic_history(146.0)
+    assert await owner._fill_task is False
+    assert owner._next_history == 446.0
+    schedule_clock[0] = 151.0
+    prev_task = owner._fill_task
+    owner._schedule_periodic_history(151.0)
+    assert owner._fill_task is prev_task
