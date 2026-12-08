@@ -3654,13 +3654,16 @@ def test_monitor_flush_respects_timeout_when_settled_deferred_retention_unlink_s
     assert settled_total <= publisher.max_total_bytes
 
 
-def test_monitor_retention_inventory_covers_current_to_rotated_rename(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compress_rotated_segments", [True, False])
+def test_monitor_retention_inventory_covers_current_to_rotated_rename(
+    tmp_path, monkeypatch, compress_rotated_segments
+):
     publisher = _make_publisher(
         tmp_path,
         event_rotation_mib=0.004,
         max_total_bytes=100_000,
         retain_days=7.0,
-        compress_rotated_segments=True,
+        compress_rotated_segments=compress_rotated_segments,
     )
     now_ms = int(time.time() * 1000)
 
@@ -3679,10 +3682,15 @@ def test_monitor_retention_inventory_covers_current_to_rotated_rename(tmp_path, 
         is not None
     )
 
-    # Cap fits manifest + older_archive + settled compressed segment + new current.ndjson,
+    # Cap fits manifest + older_archive + settled rotated segment + new current.ndjson,
     # but double-counting current.ndjson and its renamed rotated pathname exceeds it.
     manifest_size = publisher.manifest_path.stat().st_size
-    publisher.max_total_bytes = manifest_size + older_archive.stat().st_size + 2_500
+    current_size = publisher.current_events_path.stat().st_size
+    publisher.max_total_bytes = (
+        manifest_size
+        + older_archive.stat().st_size
+        + (2_500 if compress_rotated_segments else current_size + 1_000)
+    )
 
     rename_started = threading.Event()
     release_after_rename = threading.Event()
@@ -3764,5 +3772,77 @@ def test_monitor_retention_inventory_covers_current_to_rotated_rename(tmp_path, 
 
     assert saw_current["done"] is True
     assert older_archive.exists()
+    if not compress_rotated_segments:
+        rotated_plain = [
+            p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+        ]
+        assert len(rotated_plain) == 1
     settled_total, _ = publisher._retention_inventory()
     assert settled_total <= publisher.max_total_bytes
+
+
+@pytest.mark.parametrize("kind", ["events", "history"])
+def test_monitor_rotation_releases_compression_reservation_when_touch_fails(
+    tmp_path, monkeypatch, kind
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.001,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+    publisher.event_rotation_bytes = 200
+
+    if kind == "events":
+        assert publisher.record_event("touch.stage", ("test",), {"blob": "X" * 400}, ts=now_ms) is not None
+        target_current = publisher.current_events_path
+    else:
+        assert (
+            publisher.record_history_entry(
+                "candles",
+                "candle",
+                {"blob": "X" * 400},
+                ts=now_ms,
+                symbol="BTC/USDT:USDT",
+                timeframe="1h",
+            )
+            is not None
+        )
+        target_current = publisher._history_current_path("candles")
+
+    original_touch = Path.touch
+    failed_once = {"done": False}
+
+    def failing_touch(self_path: Path, *args, **kwargs):
+        if self_path == target_current and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("simulated touch failure after rename")
+        return original_touch(self_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", failing_touch)
+    if kind == "events":
+        rotated = publisher._rotate_events_if_needed(now_ms=now_ms + 120_000)
+    else:
+        rotated = publisher._rotate_history_if_needed("candles", now_ms=now_ms + 120_000)
+
+    assert failed_once["done"] is True
+    assert rotated is None
+    with publisher._compression_lock:
+        assert publisher._compressing_paths == set()
+    assert publisher.flush(timeout=1.0) is True
+
+    # Retention can still prune the rotated archive (not stranded in _compressing_paths).
+    search_dir = publisher.events_dir if kind == "events" else publisher.history_dir
+    rotated_files = [
+        p
+        for p in search_dir.glob("*.ndjson")
+        if p.name != "current.ndjson" and not p.name.endswith(".current.ndjson")
+    ]
+    assert len(rotated_files) == 1
+    old_ts = (now_ms - 10 * 86_400_000) / 1000.0
+    os.utime(rotated_files[0], (old_ts, old_ts))
+    publisher._prune_retention(now_ms=now_ms + 240_000, force=True)
+    assert not rotated_files[0].exists()
+    publisher.close(timeout=5.0)

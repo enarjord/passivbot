@@ -1002,6 +1002,7 @@ class MonitorPublisher:
             total_bytes = 0
             pending_compression_bytes = 0
             counted_temp_inodes: dict[tuple[int, int], tuple[Path, int]] = {}
+            counted_current_inodes: dict[tuple[int, int], tuple[Path, int]] = {}
             candidates = []
             scan_torn = False
             pending_dirs = deque([self.root])
@@ -1102,8 +1103,33 @@ class MonitorPublisher:
                                 counted_temp_inodes.pop(inode_key, None)
                             else:
                                 total_bytes += file_stat.st_size
+                        elif inode_key is not None and inode_key in counted_current_inodes:
+                            curr_path, curr_size = counted_current_inodes[inode_key]
+                            try:
+                                curr_stat = curr_path.stat()
+                                curr_moved = (
+                                    curr_stat.st_dev != file_stat.st_dev
+                                    or curr_stat.st_ino != file_stat.st_ino
+                                )
+                            except FileNotFoundError:
+                                curr_moved = True
+                            except OSError:
+                                curr_moved = False
+                            if curr_moved:
+                                total_bytes += file_stat.st_size - curr_size
+                                counted_current_inodes.pop(inode_key, None)
+                            else:
+                                total_bytes += file_stat.st_size
                         else:
                             total_bytes += file_stat.st_size
+                            if inode_key is not None and (
+                                path == self.current_events_path
+                                or path.name.endswith(".current.ndjson")
+                            ):
+                                counted_current_inodes[inode_key] = (
+                                    path,
+                                    file_stat.st_size,
+                                )
                         if is_compressing:
                             pending_compression_bytes += file_stat.st_size
                         if (
@@ -1531,19 +1557,19 @@ class MonitorPublisher:
                     self._compression_generation += 1
                 try:
                     os.replace(self.current_events_path, rotated)
+                    with self._compression_lock:
+                        self._compression_generation += 1
+                    # Create the new current file while the old inode is still linked.
+                    self.current_events_path.touch()
+                    self.current_segment_started_ms = now_ms
+                    self._mark_manifest_dirty()
+                    self._write_manifest(now_ms=now_ms)
                 except Exception:
                     with self._compression_lock:
                         if registered:
                             self._compressing_paths.discard(rotated)
                         self._compression_generation += 1
                     raise
-                with self._compression_lock:
-                    self._compression_generation += 1
-                # Create the new current file while the old inode is still linked.
-                self.current_events_path.touch()
-                self.current_segment_started_ms = now_ms
-                self._mark_manifest_dirty()
-                self._write_manifest(now_ms=now_ms)
                 return rotated if registered else None
             except Exception as exc:
                 logging.error("[monitor] event rotation failed: %s", exc)
@@ -1584,19 +1610,19 @@ class MonitorPublisher:
                     self._compression_generation += 1
                 try:
                     os.replace(current_path, rotated)
+                    with self._compression_lock:
+                        self._compression_generation += 1
+                    # Create the new current file while the old inode is still linked.
+                    current_path.touch()
+                    self.history_segment_started_ms[stream] = now_ms
+                    self._mark_manifest_dirty()
+                    self._write_manifest(now_ms=now_ms)
                 except Exception:
                     with self._compression_lock:
                         if registered:
                             self._compressing_paths.discard(rotated)
                         self._compression_generation += 1
                     raise
-                with self._compression_lock:
-                    self._compression_generation += 1
-                # Create the new current file while the old inode is still linked.
-                current_path.touch()
-                self.history_segment_started_ms[stream] = now_ms
-                self._mark_manifest_dirty()
-                self._write_manifest(now_ms=now_ms)
                 return rotated if registered else None
             except Exception as exc:
                 logging.error("[monitor] history rotation failed for %s: %s", stream, exc)
