@@ -177,8 +177,13 @@ def _format_ms(ts: Optional[int]) -> str:
     return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+@lru_cache(maxsize=4096)
+def _day_key_for_index(day_index: int) -> str:
+    return datetime.fromtimestamp(day_index * 86_400, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
 def _day_key(timestamp_ms: int) -> str:
-    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    return _day_key_for_index(int(timestamp_ms) // 86_400_000)
 
 
 def _merge_fee_lists(fees_a: object, fees_b: object) -> Optional[List[Dict[str, object]]]:
@@ -2210,6 +2215,7 @@ def _is_provenance_scalar(value: object) -> bool:
 @dataclass(frozen=True, slots=True)
 class _FillRuntimeSnapshot:
     items: tuple[tuple[str, object], ...]
+    digest: bytes = field(default=b"", repr=False, compare=False)
 
     def __deepcopy__(self, memo):
         return self
@@ -2228,7 +2234,8 @@ def _intern_runtime_snapshot(encoded: bytes) -> _FillRuntimeSnapshot:
                 ),
             )
             for key, value in marshal.loads(encoded).items()
-        )
+        ),
+        hashlib.sha256(encoded).digest(),
     )
 
 
@@ -2284,9 +2291,12 @@ class _CompactFillRaw:
     """Process-local compressed marshal v2, built only from Python values."""
 
     _compressed: bytes
+    _digest: bytes
 
     def __init__(self, raw: list):
-        object.__setattr__(self, "_compressed", zlib.compress(marshal.dumps(raw, 2), 1))
+        encoded = marshal.dumps(raw, 2)
+        object.__setattr__(self, "_compressed", zlib.compress(encoded, 1))
+        object.__setattr__(self, "_digest", hashlib.sha256(encoded).digest())
 
     def expand(self) -> list:
         return marshal.loads(zlib.decompress(self._compressed))
@@ -2651,25 +2661,111 @@ def _encodable_fill_evidence(
     return value_type is str or value_type is bool or value_type is int or value is None
 
 
+_STDLIB_MARSHAL_DUMPS = marshal.dumps
+
+
+def _encodable_fill_scalar(value: object) -> bool:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is bool or value is None:
+        return True
+    if value_type is float:
+        return value == value
+    return False
+
+
 def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes | None:
     digest = hashlib.sha256()
+    sha256 = hashlib.sha256
+    mdumps = marshal.dumps
+    other_fields = _fill_event_other_fields
+    stored_raw = _stored_fill_raw
+    stored_provenance = _stored_fill_provenance
+    compact_raw_type = _CompactFillRaw
+    runtime_snapshot_type = _FillRuntimeSnapshot
+    fill_event_type = FillEvent
+    raw_index = _FILL_RAW_INDEX
     try:
         digest.update(len(tape).to_bytes(8, "big"))
         for event in tape:
-            if type(event) is not FillEvent:
+            if type(event) is not fill_event_type:
                 return None
-            values = _fill_event_values(event, expand_raw=False)
-            raw = values[_FILL_RAW_INDEX]
-            if type(raw) is _CompactFillRaw:
-                prefix, suffix = values[:_FILL_RAW_INDEX], values[_FILL_RAW_INDEX + 1 :]
-                if validate and not _encodable_fill_evidence(prefix + suffix):
+            other = other_fields(event)
+            if validate:
+                for item in other:
+                    item_type = type(item)
+                    if (
+                        item_type is str
+                        or item_type is int
+                        or item_type is bool
+                        or item is None
+                    ):
+                        continue
+                    if item_type is float:
+                        if item != item:
+                            return None
+                        continue
+                    if item_type is list and len(item) == 1 and type(item[0]) is str:
+                        continue
+                    if not _encodable_fill_evidence(item):
+                        return None
+            raw = stored_raw(event)
+            if type(raw) is compact_raw_type:
+                raw_digest = raw._digest
+            elif type(raw) is list and not raw:
+                raw_digest = _EMPTY_FILL_RAW._digest
+            else:
+                if validate and not _encodable_fill_evidence(raw):
                     return None
-                values = (*prefix, raw.expand(), *suffix)
-            elif validate and not _encodable_fill_evidence(values):
-                return None
+                raw_digest = sha256(_STDLIB_MARSHAL_DUMPS(raw, 2)).digest()
+            provenance = stored_provenance(event)
+            if type(provenance) is dict:
+                if not provenance:
+                    prov_val: object = (0, provenance)
+                elif "runtime" in provenance:
+                    rt = provenance["runtime"]
+                    rt_type = type(rt)
+                    if rt_type is runtime_snapshot_type:
+                        rt_digest: bytes | None = rt.digest
+                    elif rt_type is dict:
+                        if validate and not _encodable_fill_evidence(rt):
+                            return None
+                        rt_digest = sha256(_STDLIB_MARSHAL_DUMPS(rt, 2)).digest()
+                    else:
+                        rt_digest = None
+                    if rt_digest is not None:
+                        prov_items = []
+                        for key, value in provenance.items():
+                            if type(key) is not str:
+                                return None
+                            if key == "runtime":
+                                prov_items.append((key, rt_digest))
+                            elif (
+                                not validate
+                                or _encodable_fill_scalar(value)
+                                or _encodable_fill_evidence(value)
+                            ):
+                                prov_items.append((key, value))
+                            else:
+                                return None
+                        prov_val = (1, tuple(prov_items))
+                    else:
+                        if validate and not _encodable_fill_evidence(provenance):
+                            return None
+                        prov_val = (0, provenance)
+                else:
+                    if validate and not _encodable_fill_evidence(provenance):
+                        return None
+                    prov_val = (0, provenance)
+            else:
+                if validate and not _encodable_fill_evidence(provenance):
+                    return None
+                prov_val = (0, provenance)
             # Format 2 preserves scalar types and signed zero without encoding
             # object sharing. Each frame contains exactly one event.
-            encoded = marshal.dumps(values, 2)
+            encoded = mdumps(
+                (*other[:raw_index], raw_digest, *other[raw_index:], prov_val),
+                2,
+            )
             digest.update(len(encoded).to_bytes(8, "big"))
             digest.update(encoded)
     except (TypeError, ValueError, OverflowError, RecursionError):
@@ -2992,10 +3088,17 @@ class FillEventCache:
             for day, events in day_events.items():
                 path = self.root / f"{day}.json"
                 payload = [event.to_dict() for event in sorted(events, key=lambda ev: ev.timestamp)]
+                encoded = json.dumps(payload)
                 if path.exists():
                     try:
-                        with path.open("r", encoding="utf-8") as fh:
-                            current = json.load(fh)
+                        existing_text = path.read_text(encoding="utf-8")
+                    except Exception:
+                        existing_text = None
+                    if existing_text == encoded:
+                        logger.debug("FillEventCache.save_days: %s unchanged", path.name)
+                        continue
+                    try:
+                        current = json.loads(existing_text) if existing_text is not None else None
                     except Exception:
                         current = None
                     if current == payload and _same_nested_fill_evidence(current, payload):
@@ -3006,7 +3109,7 @@ class FillEventCache:
                     prefix=f".{path.stem}.", suffix=".tmp", delete=False,
                 ) as fh:
                     staged.append((Path(fh.name), path, len(payload)))
-                    json.dump(payload, fh)
+                    fh.write(encoded)
         except BaseException as exc:
             self._discard_day_writes(staged)
             if _is_disk_full_error(exc):

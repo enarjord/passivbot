@@ -169,6 +169,11 @@ Expired or retired references fail closed. Record bounded defer reasons and the
 post-protection calculation duration without raw input payloads.
 
 With HSL disabled, ordinary preparation retains initial receipt and readiness checks.
+Periodic fill-history polling backs off from 5 seconds to 60 seconds once HSL is disabled and
+fill history is confirmed, covered, and idle, waking immediately back to the 5-second cadence
+(while respecting explicit retry-after deadlines) when fill confirmation, coverage recovery,
+position/fill settling, trailing anchor confirmation, unresolved write/close recovery, or a
+failed fill refresh requires prompt polling.
 It can join an account refresh already in flight before native calculation and
 reacquires canonical quotes after the wait. If another refresh starts during quote
 renewal or the final local candle read, the background task can join it once and

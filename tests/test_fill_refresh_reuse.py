@@ -997,16 +997,22 @@ async def test_worker_digest_does_not_replace_concurrently_expanded_raw(tmp_path
     assert type(compact) is fem._CompactFillRaw
     pause = _WorkerPause()
     expand = fem._CompactFillRaw.expand
-    worker_lists = []
+    worker_expansions = []
 
-    def paused_expand(raw):
+    def forbid_worker_expand(raw):
         if raw is compact and get_ident() != pause.loop_thread:
-            pause.wait_in_worker()
-            worker_lists.append(expand(raw))
-            return worker_lists[-1]
+            worker_expansions.append(raw)
         return expand(raw)
 
-    monkeypatch.setattr(fem._CompactFillRaw, "expand", paused_expand)
+    original_digest = fem._fill_tape_digest
+
+    def paused_digest(tape, *, validate=True):
+        if get_ident() != pause.loop_thread:
+            pause.wait_in_worker()
+        return original_digest(tape, validate=validate)
+
+    monkeypatch.setattr(fem._CompactFillRaw, "expand", forbid_worker_expand)
+    monkeypatch.setattr(fem, "_fill_tape_digest", paused_digest)
     work = asyncio.create_task(manager.refresh())
     try:
         await asyncio.wait_for(pause.entered.wait(), 2)
@@ -1018,9 +1024,7 @@ async def test_worker_digest_does_not_replace_concurrently_expanded_raw(tmp_path
         pause.release.set()
         result = await work
     assert result.replay_reused
-    assert len(worker_lists) == 1
-    assert worker_lists[0] == public
-    assert worker_lists[0] is not public
+    assert worker_expansions == []
     assert event.raw is public
 
 
@@ -1204,3 +1208,208 @@ async def test_refresh_replay_keeps_published_tape_stable(tmp_path, monkeypatch,
     first, second = manager.get_events()
     assert first.to_dict() == before_payload
     assert second.pprice == (before.price + next_price) / 2
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_noop_refresh_skips_raw_expansion_and_preserves_accounting(
+    tmp_path, monkeypatch
+):
+    base_ts = 1_700_000_000_000
+    trades = [
+        {
+            "id": "hl-1",
+            "order": "5001",
+            "timestamp": base_ts,
+            "symbol": "BTC/USDC:USDC",
+            "side": "buy",
+            "amount": 2.0,
+            "price": 100.0,
+            "fee": {"currency": "USDC", "cost": 0.04},
+            "info": {
+                "tid": "hl-1",
+                "oid": 5001,
+                "coin": "BTC",
+                "px": "100.0",
+                "sz": "2.0",
+                "side": "B",
+                "time": base_ts,
+                "startPosition": "0.0",
+                "dir": "Open Long",
+                "closedPnl": "0.0",
+                "fee": "0.04",
+                "feeToken": "USDC",
+                "cloid": "0x00000000000000000000000000000001",
+            },
+        },
+        {
+            "id": "hl-2",
+            "order": "5002",
+            "timestamp": base_ts + 1_000,
+            "symbol": "BTC/USDC:USDC",
+            "side": "sell",
+            "amount": 1.0,
+            "price": 110.0,
+            "fee": {"currency": "USDC", "cost": 0.02},
+            "info": {
+                "tid": "hl-2",
+                "oid": 5002,
+                "coin": "BTC",
+                "px": "110.0",
+                "sz": "1.0",
+                "side": "A",
+                "time": base_ts + 1_000,
+                "startPosition": "2.0",
+                "dir": "Close Long",
+                "closedPnl": "10.0",
+                "fee": "0.02",
+                "feeToken": "USDC",
+                "cloid": "0x00000000000000000000000000000002",
+            },
+        },
+    ]
+
+    class _HyperliquidApi:
+        async def fetch_my_trades(self, since=None, limit=500, params=None):
+            return [deepcopy(t) for t in trades if since is None or t["timestamp"] >= since]
+
+    fetcher = fem.HyperliquidFetcher(_HyperliquidApi(), symbol_resolver=lambda s: s)
+    manager = fem.FillEventsManager(
+        exchange="hyperliquid",
+        user="test",
+        fetcher=fetcher,
+        cache_path=tmp_path,
+        runtime_identity={"run_id": "hl-run", "passivbot_version": "9.0.0"},
+    )
+    assert await manager.refresh_for_lookback(base_ts - 1_000) is True
+    manager.set_history_scope("window")
+
+    # Reload from disk so raw evidence is compacted into _CompactFillRaw and runtime into _FillRuntimeSnapshot.
+    reloaded = fem.FillEventsManager(
+        exchange="hyperliquid",
+        user="test",
+        fetcher=fetcher,
+        cache_path=tmp_path,
+        runtime_identity={"run_id": "hl-run", "passivbot_version": "9.0.0"},
+    )
+    await reloaded.ensure_loaded()
+    assert all(
+        type(fem._stored_fill_raw(ev)) is fem._CompactFillRaw for ev in reloaded.get_events()
+    )
+    # Establish proof on first refresh after reload.
+    first_work = await reloaded.refresh_latest(overlap=20)
+    assert first_work.duplicate_rows == 2
+    assert reloaded._empty_refresh_proof is not None
+    expected_events = deepcopy(reloaded.get_events())
+    expected_coverage = reloaded.get_coverage_status(start_ms=base_ts - 1_000, end_ms=base_ts + 5_000)
+    assert expected_coverage["ready"] is True
+
+    # Empty no-op refresh must reuse proof WITHOUT expanding any _CompactFillRaw in _fill_tape_digest.
+    expansions = []
+    original_expand = fem._CompactFillRaw.expand
+
+    def counted_expand(raw):
+        expansions.append(raw)
+        return original_expand(raw)
+
+    monkeypatch.setattr(fem._CompactFillRaw, "expand", counted_expand)
+    monkeypatch.setattr(fem, "compute_psize_pprice", lambda *_: pytest.fail("redundant replay"))
+
+    class _EmptyApi:
+        async def fetch_my_trades(self, since=None, limit=500, params=None):
+            return []
+
+    reloaded.fetcher.api = _EmptyApi()
+    noop_work = await reloaded.refresh_latest(overlap=20)
+    assert noop_work.replay_reused is True
+    assert noop_work.day_replacements == 0
+    assert expansions == []
+    assert reloaded.get_events() == expected_events
+    assert reloaded.get_coverage_status(start_ms=base_ts - 1_000, end_ms=base_ts + 5_000) == expected_coverage
+    assert [(ev.id, ev.psize, ev.pprice, ev.pnl, ev.fee_paid) for ev in reloaded.get_events()] == [
+        ("hl-1", 2.0, 100.0, 0.0, -0.04),
+        ("hl-2", 1.0, 100.0, 10.0, -0.02),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_passivbot_update_pnls_reuses_fill_signature_on_unchanged_proof_and_logs_new_fills(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+    from config import prepare_config
+    from config.hsl import generated_template
+    from config.schema import get_expanded_config_prototype
+    from passivbot import Passivbot
+
+    now_ms = 1_700_000_100_000
+    fetcher = Fetcher()
+    manager = fem.FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(now_ms - 3_600_000)
+    manager.set_history_scope("window")
+    fetcher.events = []
+    await manager.refresh_latest(overlap=20)
+    assert manager._empty_refresh_proof is not None
+
+    config = generated_template(get_expanded_config_prototype(), "coin")
+    for side in ("long", "short"):
+        config["bot"][side]["risk"]["hsl"]["enabled"] = False
+        config["bot"][side]["risk"]["unstuck"]["enabled"] = False
+    config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]["enabled"] = False
+    config = prepare_config(config, verbose=False, target="canonical", runtime=None)
+
+    bot = Passivbot.__new__(Passivbot)
+    bot.config = config
+    bot.exchange = "hyperliquid"
+    bot.c_mults = {"A/USDT:USDT": 1.0}
+    bot.coin_overrides = {}
+    bot.positions = {}
+    bot.open_orders = {}
+    bot.stop_signal_received = False
+    bot._pnls_manager = manager
+    bot.init_pnls = AsyncMock()
+    bot.get_exchange_time = lambda: now_ms
+    bot._live_risk_uses_authoritative_pnl = lambda: False
+    bot._max_configured_entry_cooldown_minutes = lambda: 0.0
+    logged_new: list[list[str]] = []
+    bot._log_new_fill_events = lambda evs: logged_new.append([ev.id for ev in evs])
+    bot._monitor_record_event = lambda *args, **kwargs: None
+    bot._monitor_record_error = lambda *args, **kwargs: None
+    bot.logging_level = 0
+    bot._health_rate_limits = 0
+    bot._authoritative_pending_confirmations = {}
+
+    sig_calls = []
+    original_sig = Passivbot._fill_events_signature
+
+    def counted_sig(self, events):
+        sig_calls.append(len(events))
+        return original_sig(self, events)
+
+    monkeypatch.setattr(Passivbot, "_fill_events_signature", counted_sig)
+
+    # First no-op update_pnls computes & caches signature.
+    assert await bot.update_pnls(source="hsl") is True
+    assert sig_calls == [1]
+    sig_first = bot._ensure_freshness_ledger().surfaces["fills"].signature
+
+    # Second no-op update_pnls reuses cached signature without rescanning all events.
+    assert await bot.update_pnls(source="hsl") is True
+    assert sig_calls == [1]
+    assert bot._ensure_freshness_ledger().surfaces["fills"].signature == sig_first
+    assert logged_new == []
+
+    # When a new fill arrives, update_pnls invalidates cache, logs the new fill, and updates signature.
+    fetcher.events = [
+        {
+            **Fetcher().events[0],
+            "id": "second-fill",
+            "source_ids": ["second-fill"],
+            "timestamp": 1_700_000_005_000,
+        }
+    ]
+    assert await bot.update_pnls(source="hsl") is True
+    assert sig_calls == [1, 2]
+    assert logged_new == [["second-fill"]]
+    assert bot._ensure_freshness_ledger().surfaces["fills"].signature != sig_first

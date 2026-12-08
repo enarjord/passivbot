@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 ORDINARY_DEFERRAL_LIMIT = 3
 ORDINARY_DEFERRAL_SECONDS = 30
+_PERIODIC_HISTORY_INTERVAL_SECONDS = 5.0
+_IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS = 60.0
 # Multi-currency/unified accounts can jitter by ~0.01%-0.05% between reads from
 # collateral mark-to-market rounding with no fills or transfers. Tolerate small
 # sub-threshold raw-balance jitter on ordinary plans while snapped balance,
@@ -953,6 +955,9 @@ class Owner:
 
         self._schedule_clock = monotonic
         self._next_sources = self._next_history = 0.0
+        self._last_periodic_history_at = 0.0
+        self._next_history_is_idle = False
+        self._fill_task_is_idle_periodic = False
         self._ordinary = None
         self._ordinary_quote_retry = None
         self._account_report = None
@@ -1988,12 +1993,107 @@ class Owner:
                 self._history_window_retry_failures = 0
                 self._strict_lookback_retry_at = 0.0
             self._next_history_window = now + 900.0
+        self._fill_task_is_idle_periodic = False
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
 
+    def _periodic_history_idle(self, now) -> bool:
+        bot = self.bot
+        if (
+            getattr(bot, "_pnls_manager", None) is None
+            or not hasattr(bot, "config")
+            or not callable(getattr(bot, "_ensure_freshness_ledger", None))
+            or not callable(getattr(bot, "_staged_planner_required_surfaces", None))
+        ):
+            return False
+        if runtime.enabled(bot):
+            return False
+        task = getattr(self, "_fill_task", None)
+        if (
+            task is not None
+            and not task.done()
+            and not getattr(self, "_fill_task_is_idle_periodic", False)
+        ):
+            return False
+        ledger = bot._ensure_freshness_ledger()
+        fill_state = ledger.surfaces.get("fills")
+        if fill_state is None or int(getattr(fill_state, "revision", 0) or 0) <= 0:
+            return False
+        fill_epoch = ledger.surface_epoch("fills")
+        pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
+        if int(pending.get("fills", 0) or 0) > fill_epoch:
+            return False
+        required_fills = self.required_fill_facts()
+        if required_fills is not None and not required_fills[1]:
+            return False
+        if not self._strict_fill_coverage_ready():
+            return False
+        if getattr(bot, "_last_fill_refresh_block_reason", None) is not None:
+            return False
+        sync = getattr(bot, "_position_fill_sync", None)
+        if getattr(sync, "pending", None):
+            return False
+        anchors = getattr(bot, "_trailing_anchors", None) or {}
+        if anchors:
+            anchor_now = float(sync.clock()) if sync is not None else float(now)
+            for anchor in anchors.values():
+                if getattr(anchor, "timestamp", None) is not None:
+                    continue
+                wait_started = getattr(anchor, "wait_started_monotonic", None)
+                if (
+                    wait_started is None
+                    or anchor_now - float(wait_started)
+                    < position_fill_sync.MAX_WAIT_SECONDS
+                ):
+                    return False
+        guard = getattr(bot, "_create_failure_guard", None)
+        if guard is not None and (
+            getattr(guard, "unconfirmed_ids", None)
+            or getattr(guard, "realized_close_attempts", None)
+        ):
+            return False
+        recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+        if recovery is not None and getattr(recovery, "pending", False):
+            return False
+        if int(getattr(bot, "_last_fill_refresh_pending_pnl_count", 0) or 0) > 0:
+            return False
+        return True
+
+    def _wake_idle_periodic_history(self):
+        if not getattr(self, "_next_history_is_idle", False):
+            return
+        fast_deadline = max(
+            float(getattr(self, "_last_periodic_history_at", 0.0) or 0.0)
+            + _PERIODIC_HISTORY_INTERVAL_SECONDS,
+            float(getattr(self, "_history_retry_after", 0.0) or 0.0),
+        )
+        self._next_history = min(
+            float(getattr(self, "_next_history", 0.0) or 0.0), fast_deadline
+        )
+        self._next_history_is_idle = False
+
     def _schedule_periodic_history(self, now):
+        idle = self._periodic_history_idle(now)
+        if not idle:
+            self._wake_idle_periodic_history()
         if now >= self._next_history:
+            prev_task = getattr(self, "_fill_task", None)
             self.schedule_history()
-            self._next_history = max(getattr(self, "_next_history", 0.0), now + 5.0)
+            new_task = getattr(self, "_fill_task", None)
+            started_new_task = new_task is not None and new_task is not prev_task
+            if started_new_task:
+                self._fill_task_is_idle_periodic = idle
+            task_still_running = (
+                new_task is not None and not new_task.done() and not started_new_task
+            )
+            use_idle = idle and not task_still_running
+            interval = (
+                _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS
+                if use_idle
+                else _PERIODIC_HISTORY_INTERVAL_SECONDS
+            )
+            self._last_periodic_history_at = now
+            self._next_history_is_idle = use_idle
+            self._next_history = max(getattr(self, "_next_history", 0.0), now + interval)
 
     def _can_delay_periodic_history(self, now):
         bot = self.bot
@@ -2057,6 +2157,7 @@ class Owner:
             # for ordinary fill consumers. The canonical successful refresh owns
             # renewal; account-only and protective actions do not require fills.
             self.bot._request_authoritative_confirmation({"fills"})
+            self._wake_idle_periodic_history()
         if kwargs.get("prove_hsl_window"):
             if runtime.enabled(self.bot):
                 end = int(self.bot.get_exchange_time())
