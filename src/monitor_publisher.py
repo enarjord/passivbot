@@ -1315,8 +1315,9 @@ class MonitorPublisher:
                         timing["retention_non_cpu_ns_max"],
                         retention_non_cpu_ns,
                     )
-                with self._lock:
-                    _merge_retention_timing(self._pending_retention_timing, timing)
+                if not (check_abort and self._compression_aborted()):
+                    with self._lock:
+                        _merge_retention_timing(self._pending_retention_timing, timing)
 
     def _consume_pending_retention_timing(
         self, timing: dict[str, int]

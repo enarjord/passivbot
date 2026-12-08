@@ -42,6 +42,13 @@ if TYPE_CHECKING:
 
 ORDINARY_DEFERRAL_LIMIT = 3
 ORDINARY_DEFERRAL_SECONDS = 30
+_PERIODIC_HISTORY_INTERVAL_SECONDS = 5.0
+_IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS = 60.0
+# Multi-currency/unified accounts can jitter by ~0.01%-0.05% between reads from
+# collateral mark-to-market rounding with no fills or transfers. Tolerate small
+# sub-threshold raw-balance jitter on ordinary plans while snapped balance,
+# positions, open orders, and low-balance threshold state remain unchanged.
+ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION = 0.001
 _CHURN_REASONS = frozenset(
     {
         "account_facts_changed",
@@ -258,6 +265,12 @@ def connector_write(action):
                             )
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
+                            elif action == "cancel" and not isinstance(
+                                result, executor.DeferredOrderCancellation
+                            ):
+                                realized_close_admission.cancel_result(
+                                    bot, order, response=result, request_confirmation=False
+                                )
                             if batch is not None:
                                 if action == "create":
                                     batch.needs_refresh = not bot.did_create_order(result)
@@ -430,6 +443,7 @@ class Wave:
     snapped_balance: float | None = None
     fill_write_facts: tuple | None = None
     plan_symbols: frozenset[str] | None = None
+    omitted_close_scopes: frozenset[tuple[str, str]] = frozenset()
 
     def permission(self, symbol, side):
         if any(matches(item.scope, symbol, side) for item in self.unavailable):
@@ -524,6 +538,10 @@ class OrdinaryScopeWave:
 
         instance = owner(bot)
         scope = self.scopes.get(id(order))
+        require_exact_raw_balance = (
+            action == "create"
+            and realized_close_admission.requires_exact_raw_balance(bot, order)
+        )
         return (
             action == self.action
             and scope is not None
@@ -531,7 +549,10 @@ class OrdinaryScopeWave:
             and scope not in self.submitted_scopes
             and order.get("_hsl_wave") == self.token
             and bot._current_planning_snapshot is self.snapshot
-            and instance._ordinary_account_cohort() == self.account_cohort
+            and instance._ordinary_account_cohort_matches(
+                self.account_cohort,
+                require_exact_raw_balance=require_exact_raw_balance,
+            )
             and not bot.state_change_detected_by_symbol
             and instance._fresh_close_quote(order["symbol"], int(utc_ms()))
             and not write_fill_may_spend_loss_headroom(bot, order, resting=action == "cancel")
@@ -739,6 +760,32 @@ def create_guard_outcome(bot, order, result):
     return {"result": result}
 
 
+def filter_stale_exact_raw_balance_creates(bot, orders):
+    """Remove ordinary creates whose exact raw balance drifted before capacity selection."""
+    instance = getattr(bot, "_hsl_live", None)
+    if (
+        not orders
+        or not isinstance(instance, Owner)
+        or not any(order.get("reduce_only") for order in orders)
+    ):
+        return orders, []
+    eligible = []
+    dropped = []
+    for order in orders:
+        wave = instance._waves.get(order.get("_hsl_wave"))
+        if (
+            order.get("reduce_only")
+            and isinstance(wave, Wave)
+            and wave.ordinary
+            and not instance._exact_raw_balance_matches(wave)
+            and realized_close_admission.requires_exact_raw_balance(bot, order)
+        ):
+            dropped.append(order)
+        else:
+            eligible.append(order)
+    return eligible, dropped
+
+
 def _open_order_rows(bot, symbol):
     """Return the order rows of one open-order bucket, skipping malformed data.
 
@@ -908,6 +955,9 @@ class Owner:
 
         self._schedule_clock = monotonic
         self._next_sources = self._next_history = 0.0
+        self._last_periodic_history_at = 0.0
+        self._next_history_is_idle = False
+        self._fill_task_is_idle_periodic = False
         self._ordinary = None
         self._ordinary_quote_retry = None
         self._account_report = None
@@ -1036,7 +1086,16 @@ class Owner:
             return False
         wave = self._waves.get(token)
         now = int(utc_ms())
-        if wave is None or self._account_facts_mismatch_reason(wave) is not None:
+        if (
+            wave is None
+            or self._account_facts_mismatch_reason(wave) is not None
+            or (
+                wave.ordinary
+                and order.get("reduce_only")
+                and not self._exact_raw_balance_matches(wave)
+                and realized_close_admission.requires_exact_raw_balance(self.bot, order)
+            )
+        ):
             return False
         reason = self._account_mismatch_reason(wave, now)
         if reason not in {"current_account_inputs_unavailable", "required_fill_facts_changed"}:
@@ -1214,10 +1273,119 @@ class Owner:
                 or not self._fresh_close_quote(symbol, now)
                 or bot.get_forced_PB_mode(pside, symbol) == "manual"
                 or self._needs_fill_write_facts(order)
+                or (
+                    not self._exact_raw_balance_matches(wave)
+                    and realized_close_admission.requires_exact_raw_balance(bot, order)
+                )
             ):
                 continue
             allowed.append(order)
         return allowed
+
+    def _raw_balances_equal(self, previous, current) -> bool:
+        return (
+            not isinstance(previous, bool)
+            and isinstance(previous, (int, float))
+            and not isinstance(current, bool)
+            and isinstance(current, (int, float))
+            and isfinite(previous)
+            and isfinite(current)
+            and previous == current
+        )
+
+    def _exact_raw_balance_matches(self, wave) -> bool:
+        return self._raw_balances_equal(wave.balance, self.bot.get_raw_balance())
+
+    def _filter_stale_exact_raw_balance_creates(self, wave, creates):
+        if (
+            not creates
+            or not any(order.get("reduce_only") for order in creates)
+            or self._exact_raw_balance_matches(wave)
+        ):
+            return creates, []
+        eligible = []
+        dropped = []
+        for order in creates:
+            if realized_close_admission.requires_exact_raw_balance(self.bot, order):
+                dropped.append(order)
+            else:
+                eligible.append(order)
+        return eligible, dropped
+
+    def _note_dropped_exact_raw_balance_creates(self, wave, dropped):
+        from passivbot_monitor import observe_close_deferral
+
+        if not dropped:
+            return wave
+        if hasattr(self.bot, "positions"):
+            run_diagnostic_step(
+                "observe stale exact raw balance close deferral",
+                lambda: observe_close_deferral(
+                    self.bot, "raw_balance_changed", dropped
+                ),
+            )
+        scopes = frozenset(
+            (order["symbol"], order["position_side"]) for order in dropped
+        )
+        return replace(wave, omitted_close_scopes=wave.omitted_close_scopes | scopes)
+
+    def _ordinary_raw_balance_tolerance_fraction(self) -> float:
+        snap = getattr(self.bot, "balance_hysteresis_snap_fraction", None)
+        if snap is None:
+            return ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION
+        if isinstance(snap, bool):
+            return 0.0
+        try:
+            snap_fraction = float(snap)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not isfinite(snap_fraction) or snap_fraction <= 0.0:
+            return 0.0
+        return min(ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION, snap_fraction)
+
+    def _raw_balance_within_jitter(self, previous, current) -> bool:
+        if self._raw_balances_equal(previous, current):
+            return True
+        if (
+            isinstance(previous, bool)
+            or not isinstance(previous, (int, float))
+            or isinstance(current, bool)
+            or not isinstance(current, (int, float))
+            or not (isfinite(previous) and isfinite(current))
+        ):
+            return False
+        if min(previous, current) <= 0.0 <= max(previous, current):
+            return False
+        raw_threshold = getattr(self.bot, "balance_threshold", None)
+        if raw_threshold is not None:
+            if isinstance(raw_threshold, bool):
+                return False
+            try:
+                threshold = float(raw_threshold)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not isfinite(threshold):
+                return False
+            if threshold > 0.0 and (previous < threshold) != (current < threshold):
+                return False
+        tolerance = self._ordinary_raw_balance_tolerance_fraction()
+        if tolerance <= 0.0:
+            return False
+        return abs(current - previous) < abs(previous) * tolerance
+
+    def _raw_balance_changed(self, wave, *, ordinary=None) -> bool:
+        previous = wave.balance
+        current = self.bot.get_raw_balance()
+        if self._raw_balances_equal(previous, current):
+            return False
+        is_ordinary = (
+            bool(ordinary)
+            if ordinary is not None
+            else bool(wave.ordinary or wave.ordinary_receipts is not None)
+        )
+        if not is_ordinary:
+            return True
+        return not self._raw_balance_within_jitter(previous, current)
 
     def _account_facts_mismatch_reason(self, wave):
         bot = self.bot
@@ -1228,7 +1396,12 @@ class Owner:
             or wave.open_orders != runtime.observe_open_orders(bot)
         ):
             return "account_facts_changed"
-        if wave.balance != bot.get_raw_balance():
+        if (
+            wave.snapped_balance is not None
+            and wave.snapped_balance != bot.get_hysteresis_snapped_balance()
+        ):
+            return "account_facts_changed"
+        if self._raw_balance_changed(wave):
             return "raw_balance_changed"
         return None
 
@@ -1430,9 +1603,16 @@ class Owner:
                 or not self._scoped_closes(wave, (order,), now)
             ):
                 return False
-        if wave.ordinary and action == "create" and self._needs_fill_write_facts(order):
-            facts = self._fill_write_facts()
-            if not facts[1] or facts != wave.fill_write_facts:
+        if wave.ordinary and action == "create":
+            if self._needs_fill_write_facts(order):
+                facts = self._fill_write_facts()
+                if not facts[1] or facts != wave.fill_write_facts:
+                    return False
+            if (
+                order.get("reduce_only")
+                and not self._exact_raw_balance_matches(wave)
+                and realized_close_admission.requires_exact_raw_balance(self.bot, order)
+            ):
                 return False
         # Capture is side-effect free with respect to diagnostic sinks. Reporting
         # happens after the protective wave, outside the write freshness budget.
@@ -1464,6 +1644,14 @@ class Owner:
         elif (
             self._account_mismatch_reason(wave, now, check_plan_decisions=False)
             is not None
+        ):
+            return False
+        if (
+            wave.ordinary
+            and action == "create"
+            and order.get("reduce_only")
+            and not self._exact_raw_balance_matches(wave)
+            and realized_close_admission.requires_exact_raw_balance(self.bot, order)
         ):
             return False
         scopes = [
@@ -1805,12 +1993,107 @@ class Owner:
                 self._history_window_retry_failures = 0
                 self._strict_lookback_retry_at = 0.0
             self._next_history_window = now + 900.0
+        self._fill_task_is_idle_periodic = False
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
 
+    def _periodic_history_idle(self, now) -> bool:
+        bot = self.bot
+        if (
+            getattr(bot, "_pnls_manager", None) is None
+            or not hasattr(bot, "config")
+            or not callable(getattr(bot, "_ensure_freshness_ledger", None))
+            or not callable(getattr(bot, "_staged_planner_required_surfaces", None))
+        ):
+            return False
+        if runtime.enabled(bot):
+            return False
+        task = getattr(self, "_fill_task", None)
+        if (
+            task is not None
+            and not task.done()
+            and not getattr(self, "_fill_task_is_idle_periodic", False)
+        ):
+            return False
+        ledger = bot._ensure_freshness_ledger()
+        fill_state = ledger.surfaces.get("fills")
+        if fill_state is None or int(getattr(fill_state, "revision", 0) or 0) <= 0:
+            return False
+        fill_epoch = ledger.surface_epoch("fills")
+        pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
+        if int(pending.get("fills", 0) or 0) > fill_epoch:
+            return False
+        required_fills = self.required_fill_facts()
+        if required_fills is not None and not required_fills[1]:
+            return False
+        if not self._strict_fill_coverage_ready():
+            return False
+        if getattr(bot, "_last_fill_refresh_block_reason", None) is not None:
+            return False
+        sync = getattr(bot, "_position_fill_sync", None)
+        if getattr(sync, "pending", None):
+            return False
+        anchors = getattr(bot, "_trailing_anchors", None) or {}
+        if anchors:
+            anchor_now = float(sync.clock()) if sync is not None else float(now)
+            for anchor in anchors.values():
+                if getattr(anchor, "timestamp", None) is not None:
+                    continue
+                wait_started = getattr(anchor, "wait_started_monotonic", None)
+                if (
+                    wait_started is None
+                    or anchor_now - float(wait_started)
+                    < position_fill_sync.MAX_WAIT_SECONDS
+                ):
+                    return False
+        guard = getattr(bot, "_create_failure_guard", None)
+        if guard is not None and (
+            getattr(guard, "unconfirmed_ids", None)
+            or getattr(guard, "realized_close_attempts", None)
+        ):
+            return False
+        recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+        if recovery is not None and getattr(recovery, "pending", False):
+            return False
+        if int(getattr(bot, "_last_fill_refresh_pending_pnl_count", 0) or 0) > 0:
+            return False
+        return True
+
+    def _wake_idle_periodic_history(self):
+        if not getattr(self, "_next_history_is_idle", False):
+            return
+        fast_deadline = max(
+            float(getattr(self, "_last_periodic_history_at", 0.0) or 0.0)
+            + _PERIODIC_HISTORY_INTERVAL_SECONDS,
+            float(getattr(self, "_history_retry_after", 0.0) or 0.0),
+        )
+        self._next_history = min(
+            float(getattr(self, "_next_history", 0.0) or 0.0), fast_deadline
+        )
+        self._next_history_is_idle = False
+
     def _schedule_periodic_history(self, now):
+        idle = self._periodic_history_idle(now)
+        if not idle:
+            self._wake_idle_periodic_history()
         if now >= self._next_history:
+            prev_task = getattr(self, "_fill_task", None)
             self.schedule_history()
-            self._next_history = max(getattr(self, "_next_history", 0.0), now + 5.0)
+            new_task = getattr(self, "_fill_task", None)
+            started_new_task = new_task is not None and new_task is not prev_task
+            if started_new_task:
+                self._fill_task_is_idle_periodic = idle
+            task_still_running = (
+                new_task is not None and not new_task.done() and not started_new_task
+            )
+            use_idle = idle and not task_still_running
+            interval = (
+                _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS
+                if use_idle
+                else _PERIODIC_HISTORY_INTERVAL_SECONDS
+            )
+            self._last_periodic_history_at = now
+            self._next_history_is_idle = use_idle
+            self._next_history = max(getattr(self, "_next_history", 0.0), now + interval)
 
     def _can_delay_periodic_history(self, now):
         bot = self.bot
@@ -1874,6 +2157,7 @@ class Owner:
             # for ordinary fill consumers. The canonical successful refresh owns
             # renewal; account-only and protective actions do not require fills.
             self.bot._request_authoritative_confirmation({"fills"})
+            self._wake_idle_periodic_history()
         if kwargs.get("prove_hsl_window"):
             if runtime.enabled(self.bot):
                 end = int(self.bot.get_exchange_time())
@@ -2269,8 +2553,40 @@ class Owner:
             ledger.epoch,
             int(getattr(bot, "_account_invalidation_generation", 0)),
             bot.get_raw_balance(),
+            bot.get_hysteresis_snapped_balance(),
             tuple(ledger.surfaces[name].revision for name in ("balance", "positions", "open_orders")),
         )
+
+    def _ordinary_account_cohort_matches(
+        self, expected, *, require_exact_raw_balance: bool = False
+    ) -> bool:
+        current = self._ordinary_account_cohort()
+        if not isinstance(expected, tuple) or len(expected) != len(current):
+            return False
+        (
+            exp_epoch,
+            exp_generation,
+            exp_raw_balance,
+            exp_snapped_balance,
+            exp_revisions,
+        ) = expected
+        (
+            cur_epoch,
+            cur_generation,
+            cur_raw_balance,
+            cur_snapped_balance,
+            cur_revisions,
+        ) = current
+        if (
+            cur_epoch != exp_epoch
+            or cur_generation != exp_generation
+            or cur_snapped_balance != exp_snapped_balance
+            or cur_revisions != exp_revisions
+        ):
+            return False
+        if require_exact_raw_balance:
+            return self._raw_balances_equal(exp_raw_balance, cur_raw_balance)
+        return self._raw_balance_within_jitter(exp_raw_balance, cur_raw_balance)
 
     async def _plan_with_current_account(self, preparation, account_cohort):
         """Calculate and reconcile under the account cohort that just ran protection."""
@@ -2395,8 +2711,29 @@ class Owner:
         )
         if reason is None:
             reason = self._ordinary_receipt_mismatch(wave, receipts)
-        if reason is None and wave.balance != bot.get_raw_balance():
+        if reason is None and (
+            wave.snapped_balance is not None
+            and wave.snapped_balance != bot.get_hysteresis_snapped_balance()
+        ):
+            reason = "account_facts_changed"
+        if reason is None and self._raw_balance_changed(wave, ordinary=True):
             reason = "raw_balance_changed"
+        if reason is None:
+            creates, dropped_exact = self._filter_stale_exact_raw_balance_creates(
+                wave, creates
+            )
+            if dropped_exact:
+                if not cancels and not creates:
+                    reason = "raw_balance_changed"
+                else:
+                    wave = replace(
+                        self._note_dropped_exact_raw_balance_creates(
+                            wave, dropped_exact
+                        ),
+                        plan_symbols=frozenset(
+                            order["symbol"] for order in (*cancels, *creates)
+                        ),
+                    )
         wave = replace(wave, required_fills=account[3])
         if reason is not None:
             reduced = self._reduce_ordinary_plan(
@@ -2609,6 +2946,17 @@ class Owner:
         cancels, creates, snapshot, wave = plan
         if not wave.close_only:
             reason = self._account_mismatch_reason(wave, now)
+            if reason is None:
+                creates, dropped_exact = self._filter_stale_exact_raw_balance_creates(
+                    wave, creates
+                )
+                if dropped_exact:
+                    if not cancels and not creates:
+                        reason = "raw_balance_changed"
+                    else:
+                        wave = self._note_dropped_exact_raw_balance_creates(
+                            wave, dropped_exact
+                        )
             if reason is not None:
                 reduced = self._reduce_ordinary_plan(
                     cancels, creates, wave, reason, now
@@ -2689,7 +3037,8 @@ class Owner:
             covered_scopes = (
                 {(order["symbol"], order["position_side"]) for order in creates}
                 if wave.close_only
-                else getattr(bot, "_held_close_deferrals", {}).keys()
+                else set(getattr(bot, "_held_close_deferrals", {}).keys())
+                - set(wave.omitted_close_scopes)
             )
             run_diagnostic_step(
                 "clear recovered close deferrals",
