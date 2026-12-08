@@ -8122,13 +8122,17 @@ def _select_event_segments_for_window(
         if predecessor_indexes:
             first_overlap_index = predecessor_indexes[-1] + 1
             group_selected: list[Path] = []
-            end_covered = False
+            terminal_end_upper_ms: int | None = None
             for end_upper_ms, path in rotated_rows[first_overlap_index:]:
+                if terminal_end_upper_ms is not None:
+                    if end_upper_ms != terminal_end_upper_ms:
+                        break
+                    group_selected.append(path)
+                    continue
                 group_selected.append(path)
                 if end_upper_ms >= until_ms:
-                    end_covered = True
-                    break
-            if not end_covered:
+                    terminal_end_upper_ms = end_upper_ms
+            if terminal_end_upper_ms is None:
                 group_selected.append(current_files[0])
         else:
             current_started_ms = _current_event_segment_started_ms(current_files[0])

@@ -237,6 +237,7 @@ class MonitorPublisher:
         self._compression_worker: Optional[threading.Thread] = None
         self._compression_exiting_worker: Optional[threading.Thread] = None
         self._compression_closed = False
+        self._compression_close_deadline: Optional[float] = None
         self._compression_abort = threading.Event()
         self._compression_generation = 0
         self._compression_queue_max_size = _COMPRESSION_QUEUE_MAX_SIZE
@@ -720,11 +721,23 @@ class MonitorPublisher:
             int(summary["skipped_count"]),
         )
 
+    def _compression_close_deadline_expired_locked(self) -> bool:
+        if self._compression_abort.is_set():
+            return True
+        if (
+            self._compression_close_deadline is not None
+            and time.monotonic() >= self._compression_close_deadline
+        ):
+            self._compression_abort.set()
+            self._compression_cond.notify_all()
+            return True
+        return False
+
     def _gzip_file(self, path: Path) -> Optional[Path]:
         gz_path = path.with_suffix(path.suffix + ".gz")
         temp_path = self.root / f".compression-{uuid.uuid4().hex}.tmp"
         with self._compression_lock:
-            if self._compression_abort.is_set():
+            if self._compression_close_deadline_expired_locked():
                 return None
             self._compression_temp_paths.add(temp_path)
             self._compression_generation += 1
@@ -807,7 +820,7 @@ class MonitorPublisher:
                 path: Optional[Path] = None
                 recheck_now_ms: Optional[int] = None
                 with self._compression_lock:
-                    if self._compression_abort.is_set():
+                    if self._compression_close_deadline_expired_locked():
                         break
                     if self._compression_queue:
                         path = self._compression_queue.popleft()
@@ -872,6 +885,8 @@ class MonitorPublisher:
                         self._compressing_paths.discard(self._compression_active_path)
                         self._compression_active_path = None
                         self._compression_generation += 1
+                    self._retention_cap_recheck_pending = False
+                    self._retention_cap_recheck_now_ms = None
                     self._compression_worker = None
                     self._compression_exiting_worker = current_thread
                     self._compression_cond.notify_all()
@@ -1043,12 +1058,14 @@ class MonitorPublisher:
                         break
                     except OSError:
                         continue
-                if check_abort and self._compression_abort.is_set():
-                    break
                 if entries is None:
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     continue
                 child_dirs: list[Path] = []
                 with entries:
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     for entry in entries:
                         if check_abort and self._compression_abort.is_set():
                             break
@@ -1514,6 +1531,16 @@ class MonitorPublisher:
                         break
                     recheck_immediately = False
                     with self._compression_lock:
+                        if check_abort and self._compression_close_deadline_expired_locked():
+                            self._retention_lock.release()
+                            lock_held = False
+                            if recheck_active_incremented:
+                                self._retention_recheck_active_count = max(
+                                    0, self._retention_recheck_active_count - 1
+                                )
+                                recheck_active_incremented = False
+                            self._compression_cond.notify_all()
+                            break
                         compression_settled = (
                             not self._compressing_paths
                             and not self._compression_queue
@@ -2232,6 +2259,15 @@ class MonitorPublisher:
 
         standalone_summary: Optional[dict[str, Any]] = None
         with self._compression_lock:
+            self._compression_closed = True
+            if (
+                self._compression_close_deadline is None
+                or deadline < self._compression_close_deadline
+            ):
+                self._compression_close_deadline = deadline
+            effective_deadline = self._compression_close_deadline
+            if time.monotonic() >= effective_deadline:
+                self._compression_abort.set()
             if (
                 self._compression_backpressure_pipeline_count == 0
                 and self._unreported_compression_skips
@@ -2244,15 +2280,12 @@ class MonitorPublisher:
                     queue_maxsize=int(self._compression_queue_max_size),
                     skipped_total=int(self._compression_skipped_total),
                 )
+            self._compression_cond.notify_all()
         if standalone_summary is not None:
             self._record_standalone_compression_backpressure(
                 standalone_summary,
                 allow_retention=False,
             )
-
-        with self._compression_lock:
-            self._compression_closed = True
-            self._compression_cond.notify_all()
 
         with self._lock:
             self._write_manifest()
@@ -2287,8 +2320,16 @@ class MonitorPublisher:
                     )
                 )
                 if not has_pending_work:
+                    if self._compression_abort.is_set():
+                        self._retention_cap_recheck_pending = False
+                        self._retention_cap_recheck_now_ms = None
                     break
-                remaining = deadline - time.monotonic()
+                close_deadline = (
+                    self._compression_close_deadline
+                    if self._compression_close_deadline is not None
+                    else deadline
+                )
+                remaining = close_deadline - time.monotonic()
                 if remaining <= 0.0:
                     timed_out = True
                     self._compression_abort.set()

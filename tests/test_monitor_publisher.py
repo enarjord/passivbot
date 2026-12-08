@@ -4933,3 +4933,120 @@ def test_monitor_background_retention_inventory_does_not_retry_scandir_error_aft
         release_first_scandir.set()
 
     assert len(scandir_calls) == 1
+
+
+def test_monitor_close_deadline_blocks_worker_dispatch_during_manifest_checkpoint(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    seg1 = publisher.events_dir / "2026-06-25T00-00-01.11111111.ndjson"
+    seg2 = publisher.events_dir / "2026-06-25T00-00-02.22222222.ndjson"
+    seg1.write_text('{"seq":1}\n', encoding="utf-8")
+    seg2.write_text('{"seq":2}\n', encoding="utf-8")
+
+    replace1_entered = threading.Event()
+    release_replace1 = threading.Event()
+    manifest_entered = threading.Event()
+    release_manifest = threading.Event()
+    seg2_dispatched = {"called": False}
+
+    original_replace = monitor_publisher_module.os.replace
+    original_run_task = publisher._run_compression_task
+    original_write_manifest = publisher._write_manifest
+
+    def gated_replace(src, dst):
+        if Path(dst) == seg1.with_suffix(".ndjson.gz"):
+            replace1_entered.set()
+            assert release_replace1.wait(5.0)
+        return original_replace(src, dst)
+
+    def tracked_run_task(path: Path) -> None:
+        if path == seg2:
+            seg2_dispatched["called"] = True
+        return original_run_task(path)
+
+    def gated_write_manifest(*args, **kwargs):
+        manifest_entered.set()
+        assert release_manifest.wait(5.0)
+        return original_write_manifest(*args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", gated_replace)
+    monkeypatch.setattr(publisher, "_run_compression_task", tracked_run_task)
+
+    worker_ref = None
+    close_thread = None
+    try:
+        publisher._compress_rotated(seg1)
+        assert replace1_entered.wait(2.0)
+        publisher._compress_rotated(seg2)
+        with publisher._compression_lock:
+            worker_ref = publisher._compression_worker
+        assert worker_ref is not None
+
+        monkeypatch.setattr(publisher, "_write_manifest", gated_write_manifest)
+        close_thread = threading.Thread(
+            target=lambda: publisher.close(timeout=0.0),
+            daemon=True,
+        )
+        close_thread.start()
+        assert manifest_entered.wait(2.0)
+
+        # Release seg1 while close() is still blocked inside _write_manifest().
+        release_replace1.set()
+        worker_ref.join(timeout=3.0)
+        assert not worker_ref.is_alive()
+
+        release_manifest.set()
+        close_thread.join(timeout=3.0)
+        assert not close_thread.is_alive()
+    finally:
+        release_replace1.set()
+        release_manifest.set()
+
+    assert publisher._compression_abort.is_set() is True
+    assert seg2_dispatched["called"] is False
+    assert not seg2.with_suffix(".ndjson.gz").exists()
+
+
+def test_monitor_retention_inventory_closes_scandir_iterator_when_open_races_with_abort(
+    tmp_path, monkeypatch
+):
+    import gc
+    import warnings
+
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    entries_seen = {"count": 0}
+    scandir_calls = {"count": 0}
+    original_scandir = monitor_publisher_module.os.scandir
+
+    def aborting_scandir(directory):
+        scandir_calls["count"] += 1
+        iterator = original_scandir(directory)
+        publisher._compression_abort.set()
+        return iterator
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", aborting_scandir)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        publisher._retention_inventory(
+            check_abort=True,
+            on_entry=lambda: entries_seen.__setitem__("count", entries_seen["count"] + 1),
+        )
+        gc.collect()
+
+    assert scandir_calls["count"] == 1
+    assert entries_seen["count"] == 0
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    publisher.close(timeout=1.0)
