@@ -1816,7 +1816,8 @@ class Owner:
     def _periodic_history_idle(self, now) -> bool:
         bot = self.bot
         if (
-            not hasattr(bot, "config")
+            getattr(bot, "_pnls_manager", None) is None
+            or not hasattr(bot, "config")
             or not callable(getattr(bot, "_ensure_freshness_ledger", None))
             or not callable(getattr(bot, "_staged_planner_required_surfaces", None))
         ):

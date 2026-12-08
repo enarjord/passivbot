@@ -1932,3 +1932,21 @@ async def test_periodic_history_keeps_fast_cadence_for_unresolved_trailing_ancho
     owner._schedule_periodic_history(215.0)
     assert await owner._fill_task is True
     assert owner._next_history == 275.0
+
+
+def test_periodic_history_idle_returns_false_without_fill_manager():
+    from types import SimpleNamespace
+    from live.freshness import ACCOUNT_SURFACES, FreshnessLedger
+
+    ledger = FreshnessLedger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1)
+    bot = SimpleNamespace(
+        config={"live": {}},
+        _ensure_freshness_ledger=lambda: ledger,
+        _staged_planner_required_surfaces=lambda **kwargs: set(),
+    )
+    owner = hsl_live.Owner(bot)
+    assert owner._periodic_history_idle(100.0) is False
+
