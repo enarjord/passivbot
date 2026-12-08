@@ -3823,3 +3823,425 @@ async def test_shared_live_acquisition_budget_includes_rms_and_preserves_cached_
     # The missing close EMA still belongs to the original cohort. Successful
     # local RMS recovery has no effect on other strategy input readiness.
     assert bot._orchestrator_ema_unavailable_symbols == set()
+
+
+@pytest.mark.asyncio
+async def test_flat_forager_candidate_ema_unavailable_throttles_unchanged_and_emits_transitions_and_reminders(
+    monkeypatch, caplog
+):
+    import passivbot as pb_mod
+    from live import event_emitters
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+
+    young1, young2 = "YOUNG1/USDT:USDT", "YOUNG2/USDT:USDT"
+    symbols = [young1, young2]
+    failing_h1: set[str] = {young1}
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(event_emitters, "monotonic", lambda: clock["now"])
+
+    span0, span1 = 10.0, 20.0
+    span2 = (span0 * span1) ** 0.5
+    bot = _BundleReproBot(
+        young1,
+        close_mode="value",
+        projected_close_ema={span0: 100.0, span1: 100.0, span2: 100.0},
+    )
+    bot.PB_modes = {"long": {}, "short": {}}
+    bot.positions = {
+        sym: {
+            "long": {"size": 0.0, "price": 0.0},
+            "short": {"size": 0.0, "price": 0.0},
+        }
+        for sym in symbols
+    }
+    bot.open_orders = {sym: [] for sym in symbols}
+    now_ms = int(time.time() * 1000)
+    bot.cm.get_last_refresh_ms = lambda _symbol: now_ms
+    bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: now_ms
+    bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+    _enable_forager_required_ranking(bot)
+
+    def strategy_params_with_h1(_pside, _symbol=None):
+        params = _rust_strategy_params(
+            log_range_ema_span_minutes=10.0,
+            log_range_ema_span_1h_candles=3000.0,
+        )
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
+        return params
+
+    bot._strategy_params_to_rust_dict = strategy_params_with_h1
+
+    async def get_ema_log_range(
+        sym,
+        span,
+        tf=None,
+        max_age_ms=60_000,
+        allow_remote_fetch=True,
+        allow_provisional_internal_gaps=None,
+    ):
+        if tf == "1h" and sym in failing_h1:
+            return float("nan")
+        return 0.01
+
+    bot.cm.get_latest_ema_log_range = get_ema_log_range
+
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    bot.exchange = "binance"
+    bot.user = "test_user"
+    bot.bot_id = "test_bot"
+    bot.live_event_console_enabled = True
+    bot._live_event_current_cycle_id = "cy_flat_throttle"
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        monitor_sinks=[],
+        console_sink=console,
+        text_sink=text,
+    )
+    bot._emit_live_event = pb_mod.Passivbot._emit_live_event.__get__(bot, type(bot))
+    bot._emit_ema_unavailable_event = pb_mod.Passivbot._emit_ema_unavailable_event.__get__(
+        bot, type(bot)
+    )
+    bot._current_live_event_cycle_id = pb_mod.Passivbot._current_live_event_cycle_id.__get__(
+        bot, type(bot)
+    )
+
+    def ema_events(sink):
+        return [e for e in sink.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+
+    with caplog.at_level(logging.WARNING):
+        # 1. First observation emits promptly as transition=entered.
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 1
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+        first = ema_events(structured)[-1]
+        assert first.level == "warning"
+        assert first.status == "degraded"
+        assert first.data["transition"] == "entered"
+        assert first.data["candidate_unavailable"]["sample"] == [young1]
+
+        # 2. Repeated identical observations within cooldown are suppressed across all sinks.
+        for elapsed in (10.0, 60.0, event_emitters.FLAT_CANDIDATE_EMA_UNAVAILABLE_REMINDER_SECONDS - 1.0):
+            clock["now"] = 1_000.0 + elapsed
+            await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 1
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+        assert not any(
+            "required EMA unavailable summary" in rec.message for rec in caplog.records
+        )
+
+        # 3. Periodic reminder fires once cooldown expires and reports suppressed cycles.
+        clock["now"] = (
+            1_000.0 + event_emitters.FLAT_CANDIDATE_EMA_UNAVAILABLE_REMINDER_SECONDS
+        )
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 2
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+        reminder = ema_events(structured)[-1]
+        assert reminder.level == "warning"
+        assert reminder.status == "degraded"
+        assert reminder.data["transition"] == "reminder"
+        assert reminder.data["suppressed_cycles"] == 3
+
+        # 4. Set change (new symbol added) emits immediately within cooldown.
+        clock["now"] += 15.0
+        failing_h1.add(young2)
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 3
+        assert len(ema_events(console)) == 3
+        assert len(ema_events(text)) == 3
+        added = ema_events(structured)[-1]
+        assert added.data["transition"] == "changed"
+        assert added.data["candidate_unavailable"]["count"] == 2
+        assert added.data["candidate_unavailable"]["sample"] == [young1, young2]
+
+        # 5. Set change (one symbol recovered) emits immediately within cooldown.
+        clock["now"] += 15.0
+        failing_h1.remove(young1)
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 4
+        assert len(ema_events(console)) == 4
+        assert len(ema_events(text)) == 4
+        removed = ema_events(structured)[-1]
+        assert removed.data["transition"] == "changed"
+        assert removed.data["candidate_unavailable"]["sample"] == [young2]
+
+        # 6. Full recovery emits one INFO cleared event across structured/console/text.
+        clock["now"] += 15.0
+        failing_h1.clear()
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 5
+        assert len(ema_events(console)) == 5
+        assert len(ema_events(text)) == 5
+        cleared = ema_events(structured)[-1]
+        assert cleared.level == "info"
+        assert cleared.status == "recovered"
+        assert cleared.data["transition"] == "cleared"
+        assert cleared.data["cleared"]["sample"] == [young2]
+        assert cleared.data["candidate_unavailable"]["count"] == 0
+
+        # 7. Subsequent healthy cycles emit nothing.
+        clock["now"] += 15.0
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 5
+
+        # 8. Re-entering unavailable state emits immediately as transition=entered.
+        clock["now"] += 15.0
+        failing_h1.add(young1)
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 6
+        assert len(ema_events(console)) == 6
+        assert ema_events(structured)[-1].data["transition"] == "entered"
+
+    assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+
+@pytest.mark.asyncio
+async def test_flat_candidate_ema_unavailable_never_suppresses_held_or_open_order_or_active_symbols(
+    monkeypatch,
+):
+    import passivbot as pb_mod
+    from live import event_emitters
+    from live.event_bus import (
+        EventTypes,
+        ListEventSink,
+        LiveEventPipeline,
+        format_ema_unavailable_console,
+    )
+
+    young = "YOUNG1/USDT:USDT"
+    active_oo = "ACTIVE/USDT:USDT"
+    held = "BTC/USDT:USDT"
+    symbols = [young, active_oo]
+    failing_h1: set[str] = {young}
+    clock = {"now": 5_000.0}
+    monkeypatch.setattr(event_emitters, "monotonic", lambda: clock["now"])
+
+    span0, span1 = 10.0, 20.0
+    span2 = (span0 * span1) ** 0.5
+    bot = _BundleReproBot(
+        young,
+        close_mode="value",
+        projected_close_ema={span0: 100.0, span1: 100.0, span2: 100.0},
+    )
+    bot.PB_modes = {"long": {active_oo: "normal"}, "short": {}}
+    mode_overrides = {"long": {}, "short": {}}
+    bot.positions = {
+        young: {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
+        active_oo: {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
+        held: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+    }
+    bot.open_orders = {
+        young: [],
+        active_oo: [{"id": "oo1", "position_side": "long", "reduce_only": False}],
+        held: [],
+    }
+    now_ms = int(time.time() * 1000)
+    bot.cm.get_last_refresh_ms = lambda _symbol: now_ms
+    bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: now_ms
+    bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+    _enable_forager_required_ranking(bot)
+
+    def strategy_params_with_h1(_pside, _symbol=None):
+        params = _rust_strategy_params(
+            log_range_ema_span_minutes=10.0,
+            log_range_ema_span_1h_candles=3000.0,
+        )
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
+        return params
+
+    bot._strategy_params_to_rust_dict = strategy_params_with_h1
+
+    async def get_ema_log_range(
+        sym,
+        span,
+        tf=None,
+        max_age_ms=60_000,
+        allow_remote_fetch=True,
+        allow_provisional_internal_gaps=None,
+    ):
+        if tf == "1h" and sym in failing_h1:
+            return float("nan")
+        return 0.01
+
+    bot.cm.get_latest_ema_log_range = get_ema_log_range
+
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    bot.exchange = "binance"
+    bot.user = "test_user"
+    bot.bot_id = "test_bot"
+    bot.live_event_console_enabled = True
+    bot._live_event_current_cycle_id = "cy_managed_visible"
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        monitor_sinks=[],
+        console_sink=console,
+        text_sink=text,
+    )
+    bot._emit_live_event = pb_mod.Passivbot._emit_live_event.__get__(bot, type(bot))
+    bot._emit_ema_unavailable_event = pb_mod.Passivbot._emit_ema_unavailable_event.__get__(
+        bot, type(bot)
+    )
+    bot._current_live_event_cycle_id = pb_mod.Passivbot._current_live_event_cycle_id.__get__(
+        bot, type(bot)
+    )
+
+    def ema_events(sink):
+        return [e for e in sink.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+
+    # Cycle 1: flat candidate enters.
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, mode_overrides)
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert len(ema_events(structured)) == 1
+    assert len(ema_events(console)) == 1
+
+    # Cycle 2 (within cooldown): flat candidate stays suppressed.
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, mode_overrides)
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert len(ema_events(structured)) == 1
+
+    # Held-symbol position_opened_after_preparation emits immediately to structured + console + text.
+    assert (
+        pb_mod.Passivbot._emit_ema_unavailable_event(
+            bot,
+            candidate_ema_unavailable_details={
+                "position_opened_after_preparation": [
+                    (held, "position_opened_after_preparation", (), ())
+                ]
+            },
+            ema_unavailable_reasons={"position_opened_after_preparation": [held]},
+            action="scope_consumers_in_rust",
+        )
+        is True
+    )
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert len(ema_events(structured)) == 2
+    assert len(ema_events(console)) == 2
+    assert len(ema_events(text)) == 2
+    assert "action=scope_consumers_in_rust" in format_ema_unavailable_console(
+        ema_events(console)[-1].data
+    )
+
+    # Cycle 3 (within cooldown): open-order / active-forager symbol also fails -> NEVER suppressed!
+    clock["now"] += 10.0
+    failing_h1.add(active_oo)
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, mode_overrides)
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert len(ema_events(structured)) == 3
+    assert len(ema_events(console)) == 3
+    assert len(ema_events(text)) == 3
+    active_console_line = format_ema_unavailable_console(ema_events(console)[-1].data)
+    assert "group=flat_active_required_ema_unavailable" in active_console_line
+    assert "ACTIVE" in active_console_line
+
+    # Cycle 4 (10s later): open-order symbol STILL fails -> still emitted to structured (not flat-throttled).
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, mode_overrides)
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert len(ema_events(structured)) == 4
+
+    # Direct planner check: a managed symbol is never suppressed even with a flat reason code.
+    direct_plan = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={
+            "cache_only_fetch_failed": [(held, "MissingRequiredEma", ("h1_log_range",), (3000.0,))]
+        },
+        ema_unavailable_reasons={"cache_only_fetch_failed": [held]},
+        flat_candidate_symbols={young, held},
+        managed_symbols={held},
+        now=clock["now"] + 1.0,
+    )
+    assert direct_plan.emit is True
+    assert direct_plan.suppressed is False
+    assert direct_plan.transition is None
+
+    assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+
+def test_flat_candidate_ema_unavailable_unchanged_warning_ignores_never_fetched_churn():
+    from live import event_emitters
+
+    class StubBot:
+        pass
+
+    bot = StubBot()
+    flat = {"YOUNG/USDT:USDT", "WARM1/USDT:USDT", "WARM2/USDT:USDT"}
+    details = {
+        "cache_only_fetch_failed": [
+            ("YOUNG/USDT:USDT", "MissingRequiredEma", ("h1_log_range",), (3000.0,))
+        ]
+    }
+
+    first = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details=details,
+        ema_unavailable_reasons={
+            "cache_only_fetch_failed": ["YOUNG/USDT:USDT"],
+            "never_fetched_cache_only": ["WARM1/USDT:USDT", "WARM2/USDT:USDT"],
+        },
+        flat_candidate_symbols=flat,
+        now=100.0,
+    )
+    assert first.emit is True
+    assert first.transition == "entered"
+    bot._flat_candidate_ema_unavailable_state = first.next_state
+
+    # Background fetch completes WARM1 while YOUNG is unchanged: still suppressed!
+    second = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details=details,
+        ema_unavailable_reasons={
+            "cache_only_fetch_failed": ["YOUNG/USDT:USDT"],
+            "never_fetched_cache_only": ["WARM2/USDT:USDT"],
+        },
+        flat_candidate_symbols=flat,
+        now=110.0,
+    )
+    assert second.emit is False
+    assert second.suppressed is True
+
+    # Separate bot with ONLY debug-level never_fetched_cache_only emits no INFO recovery when it clears.
+    debug_bot = StubBot()
+    dbg1 = event_emitters.plan_ema_unavailable_emission(
+        debug_bot,
+        ema_unavailable_reasons={"never_fetched_cache_only": ["WARM1/USDT:USDT"]},
+        flat_candidate_symbols=flat,
+        now=100.0,
+    )
+    assert dbg1.emit is True
+    assert dbg1.transition is None
+    debug_bot._flat_candidate_ema_unavailable_state = dbg1.next_state
+
+    dbg2 = event_emitters.plan_ema_unavailable_emission(
+        debug_bot,
+        ema_unavailable_reasons={"never_fetched_cache_only": ["WARM1/USDT:USDT"]},
+        flat_candidate_symbols=flat,
+        now=110.0,
+    )
+    assert dbg2.emit is False
+    assert dbg2.suppressed is True
+
+    dbg3 = event_emitters.plan_ema_unavailable_emission(
+        debug_bot,
+        ema_unavailable_reasons={},
+        flat_candidate_symbols=flat,
+        now=120.0,
+    )
+    assert dbg3.emit is False
+    assert dbg3.suppressed is False
+

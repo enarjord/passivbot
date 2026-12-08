@@ -16988,21 +16988,62 @@ class Passivbot:
             ]
             if alerting_items:
                 alerting_optional_ema_drops[key] = alerting_items
-        ema_unavailable_event_emitted = bool(
-            Passivbot._emit_ema_unavailable_event(
-                self,
-                optional_ema_drops=alerting_optional_ema_drops,
-                candidate_ema_unavailable_details=candidate_ema_unavailable_details,
-                ema_unavailable_reasons=ema_unavailable_reasons,
+        flat_candidate_symbols = {
+            s
+            for s in symbols
+            if s not in managed_priority_set
+            and (s in cache_only_symbols or candidate_only_forager_symbol(s))
+        }
+        ema_unavailable_plan = live_event_emitters.plan_ema_unavailable_emission(
+            self,
+            optional_ema_drops=alerting_optional_ema_drops,
+            candidate_ema_unavailable_details=candidate_ema_unavailable_details,
+            ema_unavailable_reasons=ema_unavailable_reasons,
+            flat_candidate_symbols=flat_candidate_symbols,
+            managed_symbols=managed_priority_set,
+        )
+        ema_unavailable_event_emitted = False
+        if ema_unavailable_plan.emit:
+            emit_kwargs: dict[str, Any] = {
+                "optional_ema_drops": alerting_optional_ema_drops,
+                "candidate_ema_unavailable_details": candidate_ema_unavailable_details,
+                "ema_unavailable_reasons": ema_unavailable_reasons,
+            }
+            if ema_unavailable_plan.transition is not None:
+                emit_kwargs["transition"] = ema_unavailable_plan.transition
+            if ema_unavailable_plan.cleared_symbols:
+                emit_kwargs["cleared_symbols"] = ema_unavailable_plan.cleared_symbols
+            if ema_unavailable_plan.suppressed_cycles > 0:
+                emit_kwargs["suppressed_cycles"] = (
+                    ema_unavailable_plan.suppressed_cycles
+                )
+            ema_unavailable_event_emitted = bool(
+                Passivbot._emit_ema_unavailable_event(self, **emit_kwargs)
             )
+        if ema_unavailable_plan.next_state is not None:
+            self._flat_candidate_ema_unavailable_state = ema_unavailable_plan.next_state
+        structured_console_available = (
+            Passivbot._ema_unavailable_structured_console_available(self)
         )
         required_ema_unavailable_structured_console = bool(
             candidate_ema_unavailable_details
             and ema_unavailable_event_emitted
-            and Passivbot._ema_unavailable_structured_console_available(self)
+            and structured_console_available
         )
         if (
-            candidate_ema_unavailable_details
+            ema_unavailable_plan.emit
+            and ema_unavailable_plan.transition == "cleared"
+            and ema_unavailable_plan.cleared_symbols
+            and not (ema_unavailable_event_emitted and structured_console_available)
+        ):
+            logging.info(
+                "[ema] required EMA unavailable cleared | cleared=%d symbols=%s",
+                len(ema_unavailable_plan.cleared_symbols),
+                Passivbot._log_symbols(ema_unavailable_plan.cleared_symbols, limit=10),
+            )
+        elif (
+            ema_unavailable_plan.emit
+            and candidate_ema_unavailable_details
             and not required_ema_unavailable_structured_console
         ):
             parts = []
@@ -17039,7 +17080,11 @@ class Passivbot:
                 len(all_symbols),
                 len(candidate_ema_unavailable_details),
                 "; ".join(parts[:4]),
-                interval_ms=15 * 60 * 1000,
+                interval_ms=(
+                    0
+                    if ema_unavailable_plan.transition is not None
+                    else 15 * 60 * 1000
+                ),
             )
         if errors:
             fatal = next(

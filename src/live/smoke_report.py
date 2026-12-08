@@ -270,6 +270,9 @@ PROBLEM_EVENT_DATA_KEYS: dict[str, tuple[str, ...]] = {
         "candidate_unavailable_groups",
         "unavailable",
         "unavailable_reasons",
+        "transition",
+        "cleared",
+        "suppressed_cycles",
     ),
     EventTypes.STATE_REFRESH_PROGRESS: (
         "plan",

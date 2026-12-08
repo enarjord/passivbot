@@ -3035,6 +3035,8 @@ def _operator_sink_event_visible(event: LiveEvent) -> bool:
     if event.event_type == EventTypes.EMA_FALLBACK_USED:
         return (_data_int(data, "close_fallback_count") or 0) > 0
     if event.event_type == EventTypes.EMA_UNAVAILABLE:
+        if data.get("transition") == "cleared" or event.status == "recovered":
+            return True
         candidate_unavailable = data.get("candidate_unavailable")
         return isinstance(candidate_unavailable, Mapping) and (
             (_data_int(candidate_unavailable, "count") or 0) > 0
@@ -3348,7 +3350,16 @@ def _ema_unavailable_console_group(data: Mapping[str, Any]) -> Mapping[str, Any]
     groups = data.get("candidate_unavailable_groups")
     if not isinstance(groups, (list, tuple)):
         return {}
-    return next((group for group in groups if isinstance(group, Mapping)), {})
+    mappings = [group for group in groups if isinstance(group, Mapping)]
+    if not mappings:
+        return {}
+    for group in mappings:
+        if str(group.get("reason") or "") not in {
+            "cache_only_fetch_failed",
+            "candidate_required_ema_unavailable",
+        }:
+            return group
+    return mappings[0]
 
 
 def _ema_unavailable_console_symbol_preview(
@@ -3495,6 +3506,23 @@ def format_held_entry_availability_console(
 
 def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
     """Project required EMA unavailability without reducing structured diagnostics."""
+    transition = data.get("transition")
+    if transition == "cleared":
+        cleared = data.get("cleared")
+        parts = [
+            "[ema] unavailable cleared",
+            f"sym={_ema_unavailable_console_symbol_preview({'symbols': cleared})}",
+        ]
+        suppressed = _data_int(data, "suppressed_cycles")
+        if suppressed and suppressed > 0:
+            parts.append(f"suppressed={_bounded_ema_console_count(suppressed)}")
+        message = " ".join(parts)
+        if len(message) <= _EMA_UNAVAILABLE_CONSOLE_RECORD_LIMIT:
+            return message
+        parts[1] = "sym=" + _ema_unavailable_console_symbol_preview(
+            {"symbols": cleared}, symbol_limit=_EMA_UNAVAILABLE_COMPACT_SYMBOL_LIMIT
+        )
+        return " ".join(parts)
     candidate_unavailable = data.get("candidate_unavailable")
     count = (
         _bounded_ema_console_count(candidate_unavailable.get("count"))
@@ -3532,6 +3560,11 @@ def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
     ema_type = _ema_unavailable_console_ema_type(group)
     if ema_type:
         parts.append(f"ema={ema_type}")
+    if transition == "reminder":
+        parts.append("reminder")
+        suppressed = _data_int(data, "suppressed_cycles")
+        if suppressed and suppressed > 0:
+            parts.append(f"suppressed={_bounded_ema_console_count(suppressed)}")
     message = " ".join(parts)
     if len(message) <= _EMA_UNAVAILABLE_CONSOLE_RECORD_LIMIT:
         return message
@@ -3548,7 +3581,18 @@ def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
                 error_types[0], limit=_EMA_UNAVAILABLE_COMPACT_ERROR_LIMIT
             )
             break
-    return " ".join(parts)
+    compact = " ".join(parts)
+    if len(compact) <= _EMA_UNAVAILABLE_CONSOLE_RECORD_LIMIT:
+        return compact
+    trimmed = [part for part in parts if not part.startswith("suppressed=")]
+    compact = " ".join(trimmed)
+    if len(compact) <= _EMA_UNAVAILABLE_CONSOLE_RECORD_LIMIT:
+        return compact
+    trimmed[2] = "group=" + _bounded_ema_console_text(reason, limit=14)
+    trimmed[4] = "sym=" + _ema_unavailable_console_symbol_preview(
+        group, symbol_limit=10
+    )
+    return " ".join(trimmed)
 
 
 _FORAGER_ELIGIBILITY_CONSOLE_RECORD_LIMIT = 188
@@ -4921,13 +4965,25 @@ class LiveEventPipeline:
         interval_ms = int(route.throttle_interval_ms or 0)
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
             interval_ms = 900_000
-        if interval_ms <= 0 or (
-            event.event_type == EventTypes.FORAGER_SELECTION and event.level == "warning"
-        ) or (
-            event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED
-            and event.level == "error"
-        ) or (
-            event.event_type == EventTypes.CYCLE_COMPLETED and "ordinary_stall" in event.data
+        if (
+            interval_ms <= 0
+            or (
+                event.event_type == EventTypes.FORAGER_SELECTION
+                and event.level == "warning"
+            )
+            or (
+                event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED
+                and event.level == "error"
+            )
+            or (
+                event.event_type == EventTypes.CYCLE_COMPLETED
+                and "ordinary_stall" in event.data
+            )
+            or (
+                event.event_type == EventTypes.EMA_UNAVAILABLE
+                and event.data.get("transition")
+                in {"entered", "changed", "cleared", "reminder"}
+            )
         ):
             # These observers already limit warnings by episode or condition,
             # and error-level Rust orchestrator failures must never be hidden.
@@ -4938,6 +4994,14 @@ class LiveEventPipeline:
                 event.event_type,
                 event.level,
                 str(event.data.get("action") or ""),
+            )
+        elif event.event_type == EventTypes.EMA_UNAVAILABLE:
+            primary_group = _ema_unavailable_console_group(event.data)
+            key = (
+                str(sink_name),
+                event.event_type,
+                str(event.data.get("action") or ""),
+                str(primary_group.get("reason") or ""),
             )
         else:
             key = (str(sink_name), event.event_type)
