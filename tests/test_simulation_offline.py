@@ -414,7 +414,8 @@ async def test_btc_candidates_try_all_local_sources(monkeypatch, use_v2, all_mis
             pass
     async def resolve(**kwargs):
         frame = await kwargs["om"].get_ohlcvs("BTC")
-        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close]*4))
+        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close]*4),
+                               valid=np.ones(len(ts), dtype=bool))
     monkeypatch.setattr(hp, "HLCVManager", Manager)
     monkeypatch.setattr(hp, "_resolve_v2_store_range", resolve)
     with simulation_data_policy(OFFLINE):
@@ -489,7 +490,8 @@ async def test_multi_venue_btc_prefers_configured_local_sources(
         frame = await kwargs["om"].get_ohlcvs("BTC")
         if frame.empty:
             return None
-        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close] * 4))
+        return SimpleNamespace(timestamps=ts, values=np.column_stack([frame.close] * 4),
+                               valid=np.ones(len(ts), dtype=bool))
 
     monkeypatch.setattr(hp, "HLCVManager", Manager)
     monkeypatch.setattr(hp, "_resolve_v2_store_range", resolve)
@@ -709,7 +711,8 @@ async def test_combined_btc_rejects_partial_history(
     async def resolve(**kwargs):
         frame = await kwargs["om"].get_ohlcvs("BTC")
         return SimpleNamespace(timestamps=frame.timestamp.to_numpy(),
-                               values=np.column_stack([frame.close] * 4))
+                               values=np.column_stack([frame.close] * 4),
+                               valid=np.ones(len(frame), dtype=bool))
 
     monkeypatch.setattr(hp, "HLCVManager", Manager)
     monkeypatch.setattr(hp, "_resolve_v2_store_range", resolve)
@@ -736,7 +739,10 @@ async def test_combined_btc_rejects_partial_history(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_available", [False, True])
-async def test_single_venue_external_btc_requires_complete_prepared_range(tmp_path, monkeypatch, caplog, fallback_available):
+@pytest.mark.parametrize("collateral", [0.0, 0.5])
+@pytest.mark.parametrize("combined", [False, True])
+async def test_external_btc_requirement_follows_collateral(tmp_path, monkeypatch, caplog, fallback_available, collateral, combined):
+    """A missing benchmark never crops USD replay; BTC-funded replay stays strict."""
     from utils import ts_to_date
 
     monkeypatch.chdir(tmp_path)
@@ -772,13 +778,20 @@ async def test_single_venue_external_btc_requires_complete_prepared_range(tmp_pa
         end_date=ts_to_date(end), ohlcv_source_dir=str(source), gap_tolerance_ohlcvs_minutes=0,
     )
     set_side_universe_sources(config, "approved_coins", {"long": ["ETH"], "short": []})
-    if not fallback_available:
+    config["backtest"]["btc_collateral_target_ratio"] = collateral
+    async def prepare():
+        return await hp.prepare_hlcvs_combined(config) if combined else await hp.prepare_hlcvs(config, "bybit")
+
+    if not fallback_available and collateral:
         with pytest.raises(OfflineDataError, match="BTC benchmark"):
-            await hp.prepare_hlcvs(config, "bybit")
+            await prepare()
         return
-    settings, timestamps, _, btc_prices = await hp.prepare_hlcvs(config, "bybit")
-    assert settings["__meta__"]["btc_source_exchange"] == "binanceusdm"
+    settings, timestamps, _, btc_prices = await prepare()
+    assert settings["__meta__"]["btc_source_exchange"] == ("binanceusdm" if fallback_available else None)
     assert settings["ETH"]["external_source_window"]["actual_start_ms"] == START
     assert int(timestamps[0]) == START
-    np.testing.assert_array_equal(btc_prices, np.full(len(timestamps), 40_000.0))
+    if fallback_available:
+        np.testing.assert_array_equal(btc_prices, np.full(len(timestamps), 40_000.0))
+    else:
+        assert np.isnan(btc_prices).all()
     assert "BTC/USD candidate bybit does not cover requested range" in caplog.text

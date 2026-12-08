@@ -2643,6 +2643,7 @@ class TestValidateArray:
     def test_register_exchange_data_preserves_contiguous_arrays_before_shared_copy(
         self,
     ):
+        """Registration keeps contiguous inputs and can report an uncached replay."""
         class RecordingArrayManager:
             def __init__(self):
                 self.arrays = []
@@ -2657,6 +2658,7 @@ class TestValidateArray:
         mss = {"BTC": {"first_valid_index": 0, "last_valid_index": 3}}
         config = {"backtest": {"coins": {}, "candle_interval_minutes": 1}}
         manager = RecordingArrayManager()
+        report = {"datasets": []}
 
         with patch("optimize._stamp_optimizer_warmup"):
             _register_exchange_data(
@@ -2668,10 +2670,43 @@ class TestValidateArray:
                 btc_usd_specs={},
                 timestamps_dict={},
                 array_manager=manager,
+                preparation_report=report,
             )
 
         assert manager.arrays[0] is hlcvs
         assert manager.arrays[1] is btc_usd_prices
+        assert report["datasets"][0]["cache_dir"] is None
+        assert report["datasets"][0]["manifest_present"] is False
+        assert report["datasets"][0]["manifest_sha256"] is None
+
+    @pytest.mark.parametrize("prices,collateral,valid", [
+        ([np.nan] * 4, 0.0, True),
+        ([np.nan] * 4, -0.5, True),
+        ([np.nan] * 4, 0.5, False),
+        ([1.0, np.nan, 1.0, 1.0], 0.0, False),
+        ([0.0] * 4, 0.0, False),
+        ([np.inf] * 4, 0.0, False),
+    ])
+    def test_register_exchange_data_optional_btc(self, prices, collateral, valid):
+        """Optimizer transport preserves optional absence and rejects invalid conversions."""
+        class ArrayManager:
+            def create_from(self, array):
+                return object(), array
+
+        config = {"backtest": {"coins": {}, "candle_interval_minutes": 1,
+                               "btc_collateral_target_ratio": collateral}}
+        prepared = (["ETH"], np.ones((4, 1, 4)), {}, None, None,
+                    np.array(prices), np.arange(4, dtype=np.int64) * 60000)
+        with patch("optimize._stamp_optimizer_warmup"), patch("optimize.validate_optimizer_dataset_intervals"):
+            def register():
+                return _register_exchange_data(
+                    "binance", prepared, config, msss={}, hlcvs_specs={},
+                    btc_usd_specs={}, timestamps_dict={}, array_manager=ArrayManager())
+            if valid:
+                assert register()[0] == ["ETH"]
+            else:
+                with pytest.raises(ValueError, match="btc_usd_data"):
+                    register()
 
     def test_register_exchange_data_preserves_gpu_nan_gaps_through_aggregation(self):
         class RecordingArrayManager:
