@@ -2012,8 +2012,9 @@ async def _execute_scope_wave_serially(bot, orders, wave):
             raise
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
-        acknowledged = wave.acknowledge(bot, order, result)
-        if not acknowledged and not isinstance(
+        proceed = wave.acknowledge(bot, order, result)
+        # An accepted create keeps its exchange reply even when the wave stops.
+        if not proceed and not wave.accepted_submission(order) and not isinstance(
             result, (DeferredOrderCreation, DeferredOrderCancellation)
         ):
             reports_success = (
@@ -2029,12 +2030,12 @@ async def _execute_scope_wave_serially(bot, orders, wave):
             if create and not isinstance(result, (Exception, DeferredOrderCreation)):
                 if not definitive_create_rejection(bot, result, order=order):
                     # Preserve the submitted identity. An apparent success
-                    # can still describe a fill or a different order.
-                    result = RuntimeError("create reply did not confirm a resting order")
+                    # can still describe a different order.
+                    result = RuntimeError("create reply did not identify the submitted order")
             elif not create and reports_success:
                 result = _UnconfirmedCancelResponse()
         results.append(result)
-        if not acknowledged:
+        if not proceed:
             results.extend(deferred() for _ in orders[index + 1 :])
             break
     return results

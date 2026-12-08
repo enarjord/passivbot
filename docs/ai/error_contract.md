@@ -130,7 +130,10 @@ already in transport retain the connector's normal timeout.
 Stop the wave at the first unacknowledged, ambiguous, rejected, fill-bearing or
 contradictory response, changed required facts, denied admission or newly applicable
 HSL protection. Continuing after a limit create with no explicit zero-fill proof
-requires actual post-only submission. Request the union of confirmation surfaces
+requires actual post-only submission. A create reply that names its submitted order
+remains an acknowledged create when it stops the wave, including a reply without fill
+fields or with fill evidence. A reply naming no order, another order, or one resting
+before the wave is ambiguous. Request the union of confirmation surfaces
 once after the wave for the requests that entered transport. Every narrow confirmation
 still requires the exact per-order fill proof described above.
 
