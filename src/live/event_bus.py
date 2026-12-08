@@ -4966,6 +4966,18 @@ class LiveEventPipeline:
         interval_ms = int(route.throttle_interval_ms or 0)
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
             interval_ms = 900_000
+        is_ema_managed_or_held = bool(
+            event.event_type == EventTypes.EMA_UNAVAILABLE
+            and (
+                event.data.get("action") == "scope_consumers_in_rust"
+                or event.data.get("scope") in {"managed", "held_post_prep"}
+            )
+        )
+        ema_transition = (
+            event.data.get("transition")
+            if event.event_type == EventTypes.EMA_UNAVAILABLE
+            else None
+        )
         if (
             interval_ms <= 0
             or (
@@ -4982,8 +4994,8 @@ class LiveEventPipeline:
             )
             or (
                 event.event_type == EventTypes.EMA_UNAVAILABLE
-                and event.data.get("transition")
-                in {"entered", "changed", "cleared", "reminder"}
+                and not is_ema_managed_or_held
+                and ema_transition in {"entered", "changed", "cleared", "reminder"}
             )
         ):
             # These observers already limit warnings by episode or condition,
@@ -5005,10 +5017,7 @@ class LiveEventPipeline:
                 str(event.data.get("action") or ""),
                 str(primary_group.get("reason") or ""),
             )
-            if (
-                event.data.get("action") == "scope_consumers_in_rust"
-                or event.data.get("scope") in {"managed", "held_post_prep"}
-            ):
+            if is_ema_managed_or_held:
                 cand = event.data.get("candidate_unavailable")
                 if isinstance(cand, Mapping):
                     ema_change_sig = (
@@ -5019,11 +5028,29 @@ class LiveEventPipeline:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
         with self._state_lock:
+            if is_ema_managed_or_held and ema_transition in {
+                "entered",
+                "changed",
+                "cleared",
+                "reminder",
+            }:
+                self._throttle_last_emit_ms[key] = now_ms
+                if ema_change_sig is not None:
+                    self._throttle_last_signature[key] = (
+                        "transition_changed",
+                        ema_change_sig[0],
+                    )
+                return True
             last_ms = self._throttle_last_emit_ms.get(key)
             if last_ms is not None and now_ms - int(last_ms) < interval_ms:
+                prev_sig = self._throttle_last_signature.get(key)
+                if ema_change_sig is None or prev_sig == ema_change_sig:
+                    return False
                 if (
-                    ema_change_sig is None
-                    or self._throttle_last_signature.get(key) == ema_change_sig
+                    isinstance(prev_sig, tuple)
+                    and len(prev_sig) == 2
+                    and prev_sig[0] == "transition_changed"
+                    and prev_sig[1] == ema_change_sig[0]
                 ):
                     return False
             self._throttle_last_emit_ms[key] = now_ms

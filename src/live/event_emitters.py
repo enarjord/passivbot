@@ -2257,14 +2257,38 @@ def _safe_ema_symbol(value: Any) -> str:
     return "unknown"
 
 
-def _ema_symbol_sample(symbols: Any, *, limit: int = 12) -> dict[str, Any]:
+def _ema_symbol_sample(
+    symbols: Any,
+    *,
+    limit: int = 12,
+    priority_symbols: Iterable[str] | None = None,
+) -> dict[str, Any]:
     if symbols is None:
         return _symbol_sample((), limit=limit)
     try:
         values = (_safe_ema_symbol(symbol) for symbol in symbols)
     except TypeError:
         values = (_safe_ema_symbol(symbols),)
-    return _symbol_sample(values, limit=limit)
+    if not priority_symbols:
+        return _symbol_sample(values, limit=limit)
+    unique = sorted({str(symbol) for symbol in values})
+    unique_set = set(unique)
+    prioritized = sorted(
+        {
+            _safe_ema_symbol(symbol)
+            for symbol in priority_symbols
+            if _safe_ema_symbol(symbol) in unique_set
+        }
+    )
+    prioritized_set = set(prioritized)
+    ordered = prioritized + [
+        symbol for symbol in unique if symbol not in prioritized_set
+    ]
+    return {
+        "count": len(ordered),
+        "sample": ordered[:limit],
+        "truncated": max(0, len(ordered) - limit),
+    }
 
 
 def _ema_span_sample(spans: Any, *, limit: int = 8) -> list[float]:
@@ -2362,6 +2386,7 @@ def _candidate_unavailable_summary(
     values: dict[str, list[tuple]] | None,
     *,
     limit: int = 8,
+    priority_symbols: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for reason, items in sorted((values or {}).items())[:limit]:
@@ -2385,7 +2410,9 @@ def _candidate_unavailable_summary(
         out.append(
             {
                 "reason": _safe_ema_reason_code(reason),
-                "symbols": _ema_symbol_sample(symbols),
+                "symbols": _ema_symbol_sample(
+                    symbols, priority_symbols=priority_symbols
+                ),
                 "error_types": error_types[:4],
                 "ema_types": [
                     {"ema_type": key, "count": int(count)}
@@ -2450,13 +2477,16 @@ def _reason_symbol_summary(
     values: dict[str, list[str]] | None,
     *,
     limit: int = 8,
+    priority_symbols: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for reason, symbols in sorted((values or {}).items())[:limit]:
         out.append(
             {
                 "reason": _safe_ema_reason_code(reason),
-                "symbols": _ema_symbol_sample(symbols),
+                "symbols": _ema_symbol_sample(
+                    symbols, priority_symbols=priority_symbols
+                ),
             }
         )
     return out
@@ -4332,6 +4362,7 @@ def _emit_ema_unavailable_event_delivery_unchecked(
     cleared_symbols: Iterable[str] | None = None,
     suppressed_cycles: int | None = None,
     scope: str | None = None,
+    priority_symbols: Iterable[str] | None = None,
 ) -> tuple[bool, bool]:
     optional_count = sum(len(items) for items in (optional_ema_drops or {}).values())
     candidate_symbols = {
@@ -4424,12 +4455,18 @@ def _emit_ema_unavailable_event_delivery_unchecked(
     data = {
         "optional_drop_count": int(optional_count),
         "optional_drop_groups": optional_summary,
-        "candidate_unavailable": _ema_symbol_sample(candidate_symbols),
-        "candidate_unavailable_groups": _candidate_unavailable_summary(
-            candidate_ema_unavailable_details
+        "candidate_unavailable": _ema_symbol_sample(
+            candidate_symbols, priority_symbols=priority_symbols
         ),
-        "unavailable": _ema_symbol_sample(unavailable_symbols),
-        "unavailable_reasons": _reason_symbol_summary(ema_unavailable_reasons),
+        "candidate_unavailable_groups": _candidate_unavailable_summary(
+            candidate_ema_unavailable_details, priority_symbols=priority_symbols
+        ),
+        "unavailable": _ema_symbol_sample(
+            unavailable_symbols, priority_symbols=priority_symbols
+        ),
+        "unavailable_reasons": _reason_symbol_summary(
+            ema_unavailable_reasons, priority_symbols=priority_symbols
+        ),
     }
     if isinstance(action, str) and action:
         data["action"] = action[:48]

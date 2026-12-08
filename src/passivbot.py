@@ -17183,6 +17183,17 @@ class Passivbot:
                 <= self._orchestrator_allow_missing_strategy_inputs_symbols
             ):
                 emit_kwargs["action"] = "scope_consumers_in_rust"
+            if is_managed_required_unavail and prev_managed_pub:
+                newly_affected_managed = sorted(
+                    effective_managed_syms - prev_managed_pub
+                )
+                if newly_affected_managed:
+                    emit_kwargs["priority_symbols"] = newly_affected_managed
+                if (
+                    emission_item.transition is None
+                    and effective_managed_syms != prev_managed_pub
+                ):
+                    emit_kwargs["transition"] = "changed"
             if emission_item.transition is not None:
                 emit_kwargs["transition"] = emission_item.transition
             if emission_item.cleared_symbols:
@@ -18108,24 +18119,36 @@ class Passivbot:
                 else set(raw_prev_held_published)
             )
             combined_held_symbols = sorted(prev_held_active | set(newly_held_symbols))
-            try:
-                self._last_ema_unavailable_delivery = None
-            except Exception:
-                pass
-            emitted = Passivbot._emit_ema_unavailable_event(
-                self,
-                candidate_ema_unavailable_details={
+            newly_affected_held = (
+                sorted(set(combined_held_symbols) - prev_held_published)
+                if prev_held_published
+                else []
+            )
+            held_emit_kwargs: dict[str, Any] = {
+                "candidate_ema_unavailable_details": {
                     "position_opened_after_preparation": [
                         (symbol, "position_opened_after_preparation", (), ())
                         for symbol in combined_held_symbols
                     ]
                 },
-                ema_unavailable_reasons={
+                "ema_unavailable_reasons": {
                     "position_opened_after_preparation": combined_held_symbols
                 },
-                action="scope_consumers_in_rust",
-                scope="held_post_prep",
-            )
+                "action": "scope_consumers_in_rust",
+                "scope": "held_post_prep",
+            }
+            if newly_affected_held:
+                held_emit_kwargs["priority_symbols"] = newly_affected_held
+            if (
+                prev_held_published
+                and set(combined_held_symbols) != prev_held_published
+            ):
+                held_emit_kwargs["transition"] = "changed"
+            try:
+                self._last_ema_unavailable_delivery = None
+            except Exception:
+                pass
+            emitted = Passivbot._emit_ema_unavailable_event(self, **held_emit_kwargs)
             delivery = getattr(self, "_last_ema_unavailable_delivery", None)
             enqueued = (
                 bool(delivery[0])

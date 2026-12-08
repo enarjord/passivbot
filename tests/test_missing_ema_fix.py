@@ -7325,3 +7325,161 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert perf_r_done["events"] == 2
     assert perf_r_done["latest"]["data"]["scope"] == "managed"
     assert perf_r_done["latest"]["data"]["transition"] == "retired"
+
+
+@pytest.mark.asyncio
+async def test_held_position_swap_beyond_sample_limit_surfaces_console_and_text_warning(
+    monkeypatch,
+):
+    """When a held position outside the 12-symbol sample fails while another outside-sample held
+    position recovers, count and alphabetical top-12 stay equal; the scoped warning must still
+    emit to console and text naming the newly affected held symbol, while subsequent unchanged
+    cycles stay throttled until the throttle interval expires."""
+    import passivbot as pb_mod
+    from live import event_bus, event_emitters
+    from live.event_bus import (
+        EventTypes,
+        ListEventSink,
+        LiveEventPipeline,
+        format_ema_unavailable_console,
+    )
+
+    clock = {"now": 10_000.0, "utc_ms": 1_700_000_000_000}
+    monkeypatch.setattr(event_emitters, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(event_bus.time, "time", lambda: clock["utc_ms"] / 1000.0)
+
+    held_syms = [f"H{idx:02d}/USDT:USDT" for idx in range(1, 15)]
+    sym_13 = held_syms[12]  # H13/USDT:USDT (13th, outside 12-symbol sample)
+    sym_14 = held_syms[13]  # H14/USDT:USDT (14th, outside 12-symbol sample)
+    failing_h1 = set(held_syms[:13])  # H01..H13 fail on cycle 1; H14 healthy
+
+    span0, span1 = 10.0, 20.0
+    span2 = (span0 * span1) ** 0.5
+    bot = _BundleReproBot(
+        held_syms[0],
+        close_mode="value",
+        projected_close_ema={span0: 100.0, span1: 100.0, span2: 100.0},
+    )
+    bot.exchange = "binance"
+    bot.user = "test_user"
+    bot.bot_id = "test_bot"
+    bot.active_symbols = list(held_syms)
+    bot.open_orders = {s: [] for s in held_syms}
+    bot.positions = {
+        s: {"long": {"size": 1.0, "price": 100.0}, "short": {"size": 0.0, "price": 0.0}}
+        for s in held_syms
+    }
+    bot.has_position = lambda pside=None, symbol=None: (
+        bool(bot.positions.get(symbol, {}).get(pside, {}).get("size", 0.0))
+        if pside is not None
+        else any(
+            bool(v.get("size", 0.0)) for v in bot.positions.get(symbol, {}).values()
+        )
+    )
+    bot.PB_modes = {
+        "long": {s: "normal" for s in held_syms},
+        "short": {},
+    }
+    mode_overrides = {"long": {}, "short": {}}
+    now_ms = int(time.time() * 1000)
+    bot.cm.get_last_refresh_ms = lambda _symbol: now_ms
+    bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: now_ms
+    bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+    _enable_forager_required_ranking(bot)
+
+    def strategy_params_with_h1(_pside, _symbol=None):
+        params = _rust_strategy_params(
+            log_range_ema_span_minutes=10.0,
+            log_range_ema_span_1h_candles=3000.0,
+        )
+        params["entry"]["threshold_log_range_1h_slope"] = 1.0
+        return params
+
+    bot._strategy_params_to_rust_dict = strategy_params_with_h1
+
+    async def get_ema_log_range(
+        sym,
+        span,
+        tf=None,
+        max_age_ms=60_000,
+        allow_remote_fetch=True,
+        allow_provisional_internal_gaps=None,
+    ):
+        if tf == "1h" and sym in failing_h1:
+            return float("nan")
+        return 0.01
+
+    bot.cm.get_latest_ema_log_range = get_ema_log_range
+    bot.live_event_console_enabled = True
+    bot._live_event_current_cycle_id = "cy_held_beyond_sample"
+    bot._emit_live_event = pb_mod.Passivbot._emit_live_event.__get__(bot, type(bot))
+    bot._emit_ema_unavailable_event = (
+        pb_mod.Passivbot._emit_ema_unavailable_event.__get__(bot, type(bot))
+    )
+    bot._current_live_event_cycle_id = (
+        pb_mod.Passivbot._current_live_event_cycle_id.__get__(bot, type(bot))
+    )
+
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        monitor_sinks=[],
+        console_sink=console,
+        text_sink=text,
+    )
+
+    def ema_events(sink):
+        return [e for e in sink.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+
+    try:
+        # Cycle 1: H01..H13 fail (count=13, alphabetical top-12 = H01..H12).
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 1
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+        assert ema_events(structured)[0].data["action"] == "scope_consumers_in_rust"
+        assert ema_events(structured)[0].data["candidate_unavailable"]["count"] == 13
+
+        # Cycle 2 (10s later, inside 60s console throttle): H13 recovers and H14 fails.
+        # Count is still 13 and alphabetical top-12 would still be H01..H12, yet console & text
+        # must both receive a scoped warning explicitly surfacing newly affected H14.
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        failing_h1.remove(sym_13)
+        failing_h1.add(sym_14)
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 2
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+        c2_data = ema_events(console)[-1].data
+        assert c2_data["action"] == "scope_consumers_in_rust"
+        assert c2_data["transition"] == "changed"
+        assert c2_data["candidate_unavailable"]["count"] == 13
+        assert c2_data["candidate_unavailable"]["sample"][0] == sym_14
+        c2_line = format_ema_unavailable_console(c2_data)
+        assert "action=scope_consumers_in_rust" in c2_line
+        assert "H14" in c2_line
+
+        # Cycle 3 (10s later, unchanged H01..H12 + H14): structured still emitted, console & text throttled.
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 3
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+
+        # Cycle 4 (after 15m console throttle expires, unchanged): periodic warning resumes.
+        clock["now"] += 905.0
+        clock["utc_ms"] += 905_000
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 4
+        assert len(ema_events(console)) == 3
+        assert len(ema_events(text)) == 3
+    finally:
+        assert bot._live_event_pipeline.close(timeout=2.0) is True
