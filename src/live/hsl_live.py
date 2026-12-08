@@ -435,6 +435,7 @@ class Wave:
     snapped_balance: float | None = None
     fill_write_facts: tuple | None = None
     plan_symbols: frozenset[str] | None = None
+    omitted_close_scopes: frozenset[tuple[str, str]] = frozenset()
 
     def permission(self, symbol, side):
         if any(matches(item.scope, symbol, side) for item in self.unavailable):
@@ -529,6 +530,10 @@ class OrdinaryScopeWave:
 
         instance = owner(bot)
         scope = self.scopes.get(id(order))
+        require_exact_raw_balance = (
+            action == "create"
+            and realized_close_admission.requires_exact_raw_balance(bot, order)
+        )
         return (
             action == self.action
             and scope is not None
@@ -536,7 +541,10 @@ class OrdinaryScopeWave:
             and scope not in self.submitted_scopes
             and order.get("_hsl_wave") == self.token
             and bot._current_planning_snapshot is self.snapshot
-            and instance._ordinary_account_cohort() == self.account_cohort
+            and instance._ordinary_account_cohort_matches(
+                self.account_cohort,
+                require_exact_raw_balance=require_exact_raw_balance,
+            )
             and not bot.state_change_detected_by_symbol
             and instance._fresh_close_quote(order["symbol"], int(utc_ms()))
             and not write_fill_may_spend_loss_headroom(bot, order, resting=action == "cancel")
@@ -742,6 +750,32 @@ def create_guard_outcome(bot, order, result):
     if isinstance(wave, OrdinaryScopeWave):
         return wave.create_guard_outcome(bot, order, result)
     return {"result": result}
+
+
+def filter_stale_exact_raw_balance_creates(bot, orders):
+    """Remove ordinary creates whose exact raw balance drifted before capacity selection."""
+    instance = getattr(bot, "_hsl_live", None)
+    if (
+        not orders
+        or not isinstance(instance, Owner)
+        or not any(order.get("reduce_only") for order in orders)
+    ):
+        return orders, []
+    eligible = []
+    dropped = []
+    for order in orders:
+        wave = instance._waves.get(order.get("_hsl_wave"))
+        if (
+            order.get("reduce_only")
+            and isinstance(wave, Wave)
+            and wave.ordinary
+            and not instance._exact_raw_balance_matches(wave)
+            and realized_close_admission.requires_exact_raw_balance(bot, order)
+        ):
+            dropped.append(order)
+        else:
+            eligible.append(order)
+    return eligible, dropped
 
 
 def _open_order_rows(bot, symbol):
@@ -1237,9 +1271,7 @@ class Owner:
             allowed.append(order)
         return allowed
 
-    def _exact_raw_balance_matches(self, wave) -> bool:
-        previous = wave.balance
-        current = self.bot.get_raw_balance()
+    def _raw_balances_equal(self, previous, current) -> bool:
         return (
             not isinstance(previous, bool)
             and isinstance(previous, (int, float))
@@ -1250,17 +1282,41 @@ class Owner:
             and previous == current
         )
 
-    def _plan_exact_raw_balance_mismatch(self, wave, cancels, creates) -> bool:
-        return (
-            not cancels
-            and bool(creates)
-            and all(order.get("reduce_only") for order in creates)
-            and not self._exact_raw_balance_matches(wave)
-            and all(
-                realized_close_admission.requires_exact_raw_balance(self.bot, order)
-                for order in creates
+    def _exact_raw_balance_matches(self, wave) -> bool:
+        return self._raw_balances_equal(wave.balance, self.bot.get_raw_balance())
+
+    def _filter_stale_exact_raw_balance_creates(self, wave, creates):
+        if (
+            not creates
+            or not any(order.get("reduce_only") for order in creates)
+            or self._exact_raw_balance_matches(wave)
+        ):
+            return creates, []
+        eligible = []
+        dropped = []
+        for order in creates:
+            if realized_close_admission.requires_exact_raw_balance(self.bot, order):
+                dropped.append(order)
+            else:
+                eligible.append(order)
+        return eligible, dropped
+
+    def _note_dropped_exact_raw_balance_creates(self, wave, dropped):
+        from passivbot_monitor import observe_close_deferral
+
+        if not dropped:
+            return wave
+        if hasattr(self.bot, "positions"):
+            run_diagnostic_step(
+                "observe stale exact raw balance close deferral",
+                lambda: observe_close_deferral(
+                    self.bot, "raw_balance_changed", dropped
+                ),
             )
+        scopes = frozenset(
+            (order["symbol"], order["position_side"]) for order in dropped
         )
+        return replace(wave, omitted_close_scopes=wave.omitted_close_scopes | scopes)
 
     def _ordinary_raw_balance_tolerance_fraction(self) -> float:
         snap = getattr(self.bot, "balance_hysteresis_snap_fraction", None)
@@ -1276,10 +1332,40 @@ class Owner:
             return 0.0
         return min(ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION, snap_fraction)
 
+    def _raw_balance_within_jitter(self, previous, current) -> bool:
+        if self._raw_balances_equal(previous, current):
+            return True
+        if (
+            isinstance(previous, bool)
+            or not isinstance(previous, (int, float))
+            or isinstance(current, bool)
+            or not isinstance(current, (int, float))
+            or not (isfinite(previous) and isfinite(current))
+        ):
+            return False
+        if min(previous, current) <= 0.0 <= max(previous, current):
+            return False
+        raw_threshold = getattr(self.bot, "balance_threshold", None)
+        if raw_threshold is not None:
+            if isinstance(raw_threshold, bool):
+                return False
+            try:
+                threshold = float(raw_threshold)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not isfinite(threshold):
+                return False
+            if threshold > 0.0 and (previous < threshold) != (current < threshold):
+                return False
+        tolerance = self._ordinary_raw_balance_tolerance_fraction()
+        if tolerance <= 0.0:
+            return False
+        return abs(current - previous) < abs(previous) * tolerance
+
     def _raw_balance_changed(self, wave, *, ordinary=None) -> bool:
         previous = wave.balance
         current = self.bot.get_raw_balance()
-        if previous == current:
+        if self._raw_balances_equal(previous, current):
             return False
         is_ordinary = (
             bool(ordinary)
@@ -1288,26 +1374,7 @@ class Owner:
         )
         if not is_ordinary:
             return True
-        if not (isfinite(previous) and isfinite(current)):
-            return True
-        if min(previous, current) <= 0.0 <= max(previous, current):
-            return True
-        raw_threshold = getattr(self.bot, "balance_threshold", None)
-        if raw_threshold is not None:
-            if isinstance(raw_threshold, bool):
-                return True
-            try:
-                threshold = float(raw_threshold)
-            except (TypeError, ValueError, OverflowError):
-                return True
-            if not isfinite(threshold):
-                return True
-            if threshold > 0.0 and (previous < threshold) != (current < threshold):
-                return True
-        tolerance = self._ordinary_raw_balance_tolerance_fraction()
-        if tolerance <= 0.0:
-            return True
-        return abs(current - previous) >= abs(previous) * tolerance
+        return not self._raw_balance_within_jitter(previous, current)
 
     def _account_facts_mismatch_reason(self, wave):
         bot = self.bot
@@ -2379,8 +2446,40 @@ class Owner:
             ledger.epoch,
             int(getattr(bot, "_account_invalidation_generation", 0)),
             bot.get_raw_balance(),
+            bot.get_hysteresis_snapped_balance(),
             tuple(ledger.surfaces[name].revision for name in ("balance", "positions", "open_orders")),
         )
+
+    def _ordinary_account_cohort_matches(
+        self, expected, *, require_exact_raw_balance: bool = False
+    ) -> bool:
+        current = self._ordinary_account_cohort()
+        if not isinstance(expected, tuple) or len(expected) != len(current):
+            return False
+        (
+            exp_epoch,
+            exp_generation,
+            exp_raw_balance,
+            exp_snapped_balance,
+            exp_revisions,
+        ) = expected
+        (
+            cur_epoch,
+            cur_generation,
+            cur_raw_balance,
+            cur_snapped_balance,
+            cur_revisions,
+        ) = current
+        if (
+            cur_epoch != exp_epoch
+            or cur_generation != exp_generation
+            or cur_snapped_balance != exp_snapped_balance
+            or cur_revisions != exp_revisions
+        ):
+            return False
+        if require_exact_raw_balance:
+            return self._raw_balances_equal(exp_raw_balance, cur_raw_balance)
+        return self._raw_balance_within_jitter(exp_raw_balance, cur_raw_balance)
 
     async def _plan_with_current_account(self, preparation, account_cohort):
         """Calculate and reconcile under the account cohort that just ran protection."""
@@ -2510,11 +2609,24 @@ class Owner:
             and wave.snapped_balance != bot.get_hysteresis_snapped_balance()
         ):
             reason = "account_facts_changed"
-        if reason is None and (
-            self._raw_balance_changed(wave, ordinary=True)
-            or self._plan_exact_raw_balance_mismatch(wave, cancels, creates)
-        ):
+        if reason is None and self._raw_balance_changed(wave, ordinary=True):
             reason = "raw_balance_changed"
+        if reason is None:
+            creates, dropped_exact = self._filter_stale_exact_raw_balance_creates(
+                wave, creates
+            )
+            if dropped_exact:
+                if not cancels and not creates:
+                    reason = "raw_balance_changed"
+                else:
+                    wave = replace(
+                        self._note_dropped_exact_raw_balance_creates(
+                            wave, dropped_exact
+                        ),
+                        plan_symbols=frozenset(
+                            order["symbol"] for order in (*cancels, *creates)
+                        ),
+                    )
         wave = replace(wave, required_fills=account[3])
         if reason is not None:
             reduced = self._reduce_ordinary_plan(
@@ -2727,10 +2839,17 @@ class Owner:
         cancels, creates, snapshot, wave = plan
         if not wave.close_only:
             reason = self._account_mismatch_reason(wave, now)
-            if reason is None and self._plan_exact_raw_balance_mismatch(
-                wave, cancels, creates
-            ):
-                reason = "raw_balance_changed"
+            if reason is None:
+                creates, dropped_exact = self._filter_stale_exact_raw_balance_creates(
+                    wave, creates
+                )
+                if dropped_exact:
+                    if not cancels and not creates:
+                        reason = "raw_balance_changed"
+                    else:
+                        wave = self._note_dropped_exact_raw_balance_creates(
+                            wave, dropped_exact
+                        )
             if reason is not None:
                 reduced = self._reduce_ordinary_plan(
                     cancels, creates, wave, reason, now
@@ -2811,7 +2930,8 @@ class Owner:
             covered_scopes = (
                 {(order["symbol"], order["position_side"]) for order in creates}
                 if wave.close_only
-                else getattr(bot, "_held_close_deferrals", {}).keys()
+                else set(getattr(bot, "_held_close_deferrals", {}).keys())
+                - set(wave.omitted_close_scopes)
             )
             run_diagnostic_step(
                 "clear recovered close deferrals",
