@@ -755,8 +755,8 @@ class MonitorPublisher:
                 src_stat = os.fstat(src.fileno())
                 if self._compression_aborted():
                     return None
-                temp_opened = True
                 with temp_path.open("xb") as temp:
+                    temp_opened = True
                     if self._compression_aborted():
                         raise _CompressionAborted()
                     with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
@@ -775,6 +775,7 @@ class MonitorPublisher:
             if self._compression_aborted():
                 return None
             os.replace(temp_path, gz_path)
+            temp_opened = False
             if self._compression_aborted():
                 return gz_path
             path.unlink(missing_ok=True)

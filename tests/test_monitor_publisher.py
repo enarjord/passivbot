@@ -5516,3 +5516,73 @@ def test_monitor_close_positive_timeout_enforces_deadline_in_active_gzip_and_ret
 
     assert pub6._compression_abort.is_set() is True
     assert gz6_exists_calls["count"] == 0
+
+    # Case 7: os.replace succeeds after deadline while manifest write is blocked -> plain source is preserved and temp path is not unlinked again.
+    monkeypatch.setattr(Path, "exists", original_exists)
+    clock["now"] = 700.0
+    pub7 = _make_publisher(
+        tmp_path / "post_replace_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    seg7 = pub7.events_dir / "2026-06-25T00-00-07.77777777.ndjson"
+    gz7 = seg7.with_suffix(".ndjson.gz")
+    seg7.write_text('{"seq":7}\n', encoding="utf-8")
+
+    replace7_entered = threading.Event()
+    release_replace7 = threading.Event()
+    manifest7_entered = threading.Event()
+    release_manifest7 = threading.Event()
+    temp_unlink_calls = {"count": 0}
+    original_unlink = Path.unlink
+    original_write_manifest7 = pub7._write_manifest
+
+    def gated_replace7(src, dst):
+        if Path(dst) == gz7:
+            replace7_entered.set()
+            assert release_replace7.wait(5.0)
+        return original_replace(src, dst)
+
+    def tracked_unlink7(self_path: Path, *args, **kwargs):
+        if self_path.name.startswith(".compression-"):
+            temp_unlink_calls["count"] += 1
+        return original_unlink(self_path, *args, **kwargs)
+
+    def gated_manifest7(*args, **kwargs):
+        manifest7_entered.set()
+        assert release_manifest7.wait(5.0)
+        return original_write_manifest7(*args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", gated_replace7)
+    monkeypatch.setattr(Path, "unlink", tracked_unlink7)
+    worker7 = None
+    try:
+        pub7._compress_rotated(seg7)
+        assert replace7_entered.wait(2.0)
+        with pub7._compression_lock:
+            worker7 = pub7._compression_worker
+        assert worker7 is not None
+
+        monkeypatch.setattr(pub7, "_write_manifest", gated_manifest7)
+        close7 = threading.Thread(target=lambda: pub7.close(timeout=1.0), daemon=True)
+        close7.start()
+        assert manifest7_entered.wait(2.0)
+
+        clock["now"] = 702.0
+        release_replace7.set()
+        worker7.join(timeout=3.0)
+        assert not worker7.is_alive()
+
+        release_manifest7.set()
+        close7.join(timeout=3.0)
+        assert not close7.is_alive()
+    finally:
+        release_replace7.set()
+        release_manifest7.set()
+
+    assert pub7._compression_abort.is_set() is True
+    assert gz7.exists()
+    assert seg7.exists()
+    assert temp_unlink_calls["count"] == 0
