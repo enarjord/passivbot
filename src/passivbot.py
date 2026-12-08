@@ -24,6 +24,8 @@ import inspect
 from numbers import Integral
 from contextlib import nullcontext
 import contextvars
+import gc
+import weakref
 import passivbot_rust as pbr
 import logging
 import math
@@ -222,6 +224,9 @@ class _OrchestratorPreparation:
     forager_signed_rms_directionality: dict
     rms_directionality_unavailable: dict
     forager_ranking_ready: dict[str, bool]
+    # (symbol, pside) pairs held when the EMA bundle was requested. Held sides
+    # need close and unstuck inputs that a flat side does not request.
+    held_position_sides: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -6306,21 +6311,28 @@ class Passivbot:
         if getattr(self, "_asyncio_exception_handler_loop", None) is loop:
             return
         self._asyncio_exception_handler_loop = loop
+        # The loop outlives in-process restarts and keeps this handler until a
+        # replacement bot installs its own. A strong reference would pin the
+        # retired bot's whole heap while its replacement is constructed.
+        bot_ref = weakref.ref(self)
+        failure_log_state: dict = {}
 
         def _handler(active_loop, context):
-            # Async background faults are observations, not execution failures:
-            # counting them must not consume the bot's restart budget.
-            self._health_asyncio_errors = int(getattr(self, "_health_asyncio_errors", 0)) + 1
+            bot = bot_ref()
             try:
-                if self._handle_asyncio_runtime_exception(context):
-                    return
+                if bot is not None:
+                    # Async background faults are observations, not execution
+                    # failures: counting them must not consume the restart budget.
+                    bot._health_asyncio_errors = (
+                        int(getattr(bot, "_health_asyncio_errors", 0)) + 1
+                    )
+                    if bot._handle_asyncio_runtime_exception(context):
+                        return
                 exc = context.get("exception") if isinstance(context, dict) else None
                 if isinstance(exc, BaseException):
-                    if not hasattr(self, "_asyncio_failure_log_state"):
-                        self._asyncio_failure_log_state = {}
                     _log_process_failure(
                         "[async] unhandled background failure", exc, action="observe",
-                        failure_state=self._asyncio_failure_log_state,
+                        failure_state=failure_log_state,
                         context={"stage": "asyncio", "incident_id": "background"},
                     )
                 else:
@@ -6744,6 +6756,8 @@ class Passivbot:
             "cancel_timeout_s",
             "threshold_s",
             "closed",
+            "error_type",
+            "action",
         ):
             if key in payload:
                 detail_parts.append(f"{key}={payload[key]}")
@@ -6767,7 +6781,9 @@ class Passivbot:
                 stage,
                 bounded_exception_type(exc),
             )
-        if emitted is None:
+        pipeline = getattr(self, "_live_event_pipeline", None)
+        was_delivered = getattr(pipeline, "was_delivered_to_console", None)
+        if emitted is None or (callable(was_delivered) and not was_delivered(emitted)):
             log_level = logging.INFO
             if level == "warning":
                 log_level = logging.WARNING
@@ -8040,8 +8056,14 @@ class Passivbot:
         tasks: list[asyncio.Task] = (
             list(snapshots.pending_tasks()) if snapshots is not None else []
         )
+        hsl_owner = getattr(self, "_hsl_live", None)
+        if hsl_owner is not None:
+            pending_owner_tasks = getattr(hsl_owner, "pending_tasks", None)
+            if callable(pending_owner_tasks):
+                tasks.extend(pending_owner_tasks())
         if snapshots is not None:
             snapshots.begin_shutdown()
+        # stop_data_maintainers cancels HSL owner inputs once along with maintainers.
         self.stop_data_maintainers(verbose=False)
         seen: set[int] = {id(task) for task in tasks}
         for task_map in task_maps:
@@ -8095,6 +8117,24 @@ class Passivbot:
                     "[restart] quote cleanup failed | error_type=%s action=continue_cleanup",
                     bounded_exception_type(exc),
                 )
+
+        cm = getattr(self, "cm", None)
+        if isinstance(cm, CandlestickManager):
+            # The candle manager's process-exit hook would otherwise pin it, its
+            # caches and this bot until the process exits.
+            try:
+                await cm.aclose()
+            except Exception as exc:
+                err_type = bounded_exception_type(exc)
+                self._emit_shutdown_stage(
+                    "candle_archive_close_failed",
+                    status="degraded",
+                    level="warning",
+                    message="candle archive session close failed",
+                    data={"error_type": err_type, "action": "continue_cleanup"},
+                )
+            finally:
+                cm.release_exit_hook()
 
         for attr, label in (("ccp", "public"), ("cca", "private")):
             client = getattr(self, attr, None)
@@ -17441,6 +17481,7 @@ class Passivbot:
             symbols
         )
 
+        held_position_sides = Passivbot._held_position_sides(self, symbols)
         (
             m1_close_emas,
             m1_volume_emas,
@@ -17498,7 +17539,41 @@ class Passivbot:
                 )
                 for side in ("long", "short")
             },
+            held_position_sides=held_position_sides,
         )
+
+    def _held_position_sides(self, symbols) -> frozenset[tuple[str, str]]:
+        return frozenset(
+            (symbol, pside)
+            for symbol in symbols
+            for pside in ("long", "short")
+            if Passivbot.has_position(self, pside=pside, symbol=symbol)
+        )
+
+    def _log_throttled_missing_ema_warning(
+        self,
+        *,
+        key: tuple,
+        message: str,
+        args: tuple,
+        level: int = logging.WARNING,
+        cooldown_seconds: float = 60.0,
+    ) -> None:
+        if level >= logging.ERROR:
+            logging.log(level, message, *args)
+            return
+        state = getattr(self, "_missing_ema_warning_last_log", None)
+        if not isinstance(state, dict):
+            state = {}
+            self._missing_ema_warning_last_log = state
+        now = time.monotonic()
+        last = state.get(key)
+        if last is not None and now - float(last) < cooldown_seconds:
+            return
+        if len(state) >= 64:
+            state.clear()
+        state[key] = now
+        logging.log(level, message, *args)
 
     def _calculate_prepared_ideal_orders(
         self,
@@ -17521,7 +17596,50 @@ class Passivbot:
         m1_log_range_emas = preparation.m1_log_range_emas
         h1_log_range_emas = preparation.h1_log_range_emas
         ema_unavailable_symbols = preparation.ema_unavailable_symbols
-        allow_missing_strategy_inputs_symbols = preparation.allow_missing_strategy_inputs_symbols
+        allow_missing_strategy_inputs_symbols = set(
+            preparation.allow_missing_strategy_inputs_symbols
+        )
+        # A position opened after preparation needs held-side EMAs the bundle
+        # did not request. Mark them explicitly unavailable so Rust scopes only
+        # the consumers that need them; the next preparation loads them.
+        newly_held = (
+            Passivbot._held_position_sides(self, symbols)
+            - preparation.held_position_sides
+        )
+        newly_held_symbols = sorted(
+            {
+                symbol
+                for symbol, _ in newly_held
+                if symbol not in allow_missing_strategy_inputs_symbols
+            }
+        )
+        if newly_held_symbols:
+            allow_missing_strategy_inputs_symbols.update(newly_held_symbols)
+            emitted = Passivbot._emit_ema_unavailable_event(
+                self,
+                candidate_ema_unavailable_details={
+                    "position_opened_after_preparation": [
+                        (symbol, "position_opened_after_preparation", (), ())
+                        for symbol in newly_held_symbols
+                    ]
+                },
+                ema_unavailable_reasons={
+                    "position_opened_after_preparation": newly_held_symbols
+                },
+                action="scope_consumers_in_rust",
+            )
+            if not emitted:
+                Passivbot._log_throttled_missing_ema_warning(
+                    self,
+                    key=("position_opened_after_preparation", tuple(newly_held_symbols)),
+                    message=(
+                        "[ema] held-side inputs not prepared %s "
+                        "reason=position_opened_after_preparation action=scope_consumers_in_rust"
+                    ),
+                    args=(
+                        ",".join(Passivbot._log_symbol(s) for s in newly_held_symbols[:6]),
+                    ),
+                )
         forager_m1_log_range_emas = preparation.forager_m1_log_range_emas
         trailing_unavailable_symbols = set(
             getattr(self, "_orchestrator_trailing_unavailable_symbols", set())
@@ -17779,24 +17897,56 @@ class Passivbot:
                 )
             )
             reconciler.observe_close_availability(self, out, idx_to_symbol)
+            self._consecutive_missing_ema_defers = 0
         except Exception as e:
             elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
-            if isinstance(e, getattr(pbr, "MissingEmaError", ())):
-                idx = e.args[1]
-                symbol = idx_to_symbol.get(idx)
-                if symbol:
-                    logging.error(
-                        "[ema] Missing EMA for %s (symbol_idx=%d)",
-                        Passivbot._log_symbol(symbol),
-                        idx,
-                    )
-            self._emit_rust_orchestrator_returned_event(
+            missing_ema = isinstance(e, getattr(pbr, "MissingEmaError", ()))
+            missing_ema_symbol = None
+            missing_ema_action = None
+            defer_missing_ema = False
+            if missing_ema:
+                idx = e.args[1] if len(e.args) > 1 else None
+                missing_ema_symbol = idx_to_symbol.get(idx)
+                streak = int(getattr(self, "_consecutive_missing_ema_defers", 0)) + 1
+                self._consecutive_missing_ema_defers = streak
+                defer_missing_ema = streak == 1
+                missing_ema_action = (
+                    "defer_ordinary_plan" if defer_missing_ema else "escalate"
+                )
+            returned_kwargs = dict(
                 rust_call_id=rust_call_id,
                 status="failed",
                 input_hash=input_hash,
                 elapsed_ms=int(elapsed_ms),
                 error=e,
             )
+            if missing_ema:
+                returned_kwargs["missing_ema_symbol"] = missing_ema_symbol
+                returned_kwargs["missing_ema_action"] = missing_ema_action
+            self._emit_rust_orchestrator_returned_event(**returned_kwargs)
+            if missing_ema and getattr(
+                getattr(self, "_live_event_pipeline", None), "console_sink", None
+            ) is None:
+                Passivbot._log_throttled_missing_ema_warning(
+                    self,
+                    key=("missing_ema_error", missing_ema_symbol, missing_ema_action),
+                    message="[ema] Missing EMA for %s (symbol_idx=%s) action=%s",
+                    args=(
+                        Passivbot._log_symbol(missing_ema_symbol)
+                        if missing_ema_symbol
+                        else "unknown",
+                        idx,
+                        missing_ema_action,
+                    ),
+                    level=logging.WARNING if defer_missing_ema else logging.ERROR,
+                )
+            if defer_missing_ema:
+                # First missing-EMA occurrence is treated as transient unavailable
+                # input: discard this plan and re-prepare instead of restarting.
+                # A repeat on the immediately following fresh preparation escalates.
+                raise hsl_live.OrdinaryPlanDeferred(
+                    "prepared_strategy_inputs_unavailable"
+                ) from e
             raise
         elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
         output_hash = payload_hash_raw(out_json)
@@ -20535,9 +20685,16 @@ async def _run_live(startup_context: dict):
         startup_context["stage"] = "restart_cooldown"
         # The old bot is already closed. A stop during this wait cancels the
         # lifecycle task without starting a second shutdown on that instance.
+        # ``bot`` is the module global here. Release it and collect the retired
+        # instance's reference cycles now, so its heap is reusable before the
+        # replacement is constructed instead of whenever a full GC next runs.
         bot = None
+        gc.collect()
         logging.info("[restart] waiting %ds before constructing a replacement", cooldown_secs)
         await asyncio.sleep(cooldown_secs)
+        # Collect again in case any cancelled background task finished unwinding
+        # during the cooldown wait.
+        gc.collect()
         restarts.append(utc_ms())
 
 

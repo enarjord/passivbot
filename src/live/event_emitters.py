@@ -2218,6 +2218,7 @@ _EMA_DIAGNOSTIC_REASON_CODES = frozenset(
         "missing_volume+missing_log_range",
         "never_fetched_cache_only",
         "non_finite_value",
+        "position_opened_after_preparation",
         "projected_metric_missing",
         "projected_metric_non_finite",
         "required_missing",
@@ -2600,6 +2601,8 @@ def _emit_rust_orchestrator_returned_event_unchecked(
     output_order_sample: dict[str, Any] | None = None,
     orders: Any = None,
     idx_to_symbol: dict[int, str] | None = None,
+    missing_ema_symbol: str | None = None,
+    missing_ema_action: str | None = None,
 ) -> None:
     event_status = str(status or "succeeded").lower()
     failed = event_status == "failed" or error is not None
@@ -2617,6 +2620,12 @@ def _emit_rust_orchestrator_returned_event_unchecked(
         tags.append("error")
         reason_code = error_type
         data["error_type"] = error_type
+        if missing_ema_symbol is not None:
+            data["missing_ema_symbol"] = _safe_ema_symbol(missing_ema_symbol)
+        if missing_ema_action is not None:
+            data["action"] = str(missing_ema_action)[:48]
+            if missing_ema_action == "defer_ordinary_plan":
+                level = "warning"
     else:
         if output_hash is not None:
             raw_hash = str(output_hash)
@@ -3803,6 +3812,7 @@ def _emit_ema_unavailable_event_unchecked(
     ) = None,
     candidate_ema_unavailable_details: dict[str, list[tuple]] | None = None,
     ema_unavailable_reasons: dict[str, list[str]] | None = None,
+    action: str | None = None,
 ) -> bool:
     optional_count = sum(len(items) for items in (optional_ema_drops or {}).values())
     candidate_symbols = {
@@ -3853,6 +3863,8 @@ def _emit_ema_unavailable_event_unchecked(
         "unavailable": _ema_symbol_sample(unavailable_symbols),
         "unavailable_reasons": _reason_symbol_summary(ema_unavailable_reasons),
     }
+    if isinstance(action, str) and action:
+        data["action"] = action[:48]
     if live_event_debug_profile_enabled(bot, "ema"):
         data["debug_profile"] = "ema"
         data["debug"] = _ema_unavailable_debug_summary(

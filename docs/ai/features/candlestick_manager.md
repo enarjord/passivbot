@@ -309,7 +309,9 @@ full requested range. Missing buckets remain unavailable and required EMA covera
    this owner-managed teardown before closing exchange clients. An internal restart request only
    unwinds to that cleanup owner; it does not pre-cancel maintainers and then cancel them again.
    Removed watchers remain in the owner task map until retirement returns, so cancellation cannot
-   detach them from outer cleanup.
+   detach them from outer cleanup. Restart cleanup then closes the manager's archive HTTP session
+   and unregisters its process-exit hook, releasing any held fetch locks, so the retired manager
+   and its caches can be collected before the replacement bot is constructed.
    Bulk and singleton unsubscribe calls, the graceful watcher wait, and the post-cancellation wait
    all use hard deadlines which do not await cancellation-resistant connector work. An uncooperative
    unsubscribe task is cancelled, retained for exception consumption, and abandoned without

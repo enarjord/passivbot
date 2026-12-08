@@ -2012,6 +2012,12 @@ def _console_rust_summary(event: LiveEvent) -> list[str]:
     error_type = _data_str(data, "error_type")
     if error_type:
         parts.append(f"error_type={error_type}")
+    missing_symbol = _data_str(data, "missing_ema_symbol")
+    if missing_symbol:
+        parts.append(f"symbol={missing_symbol}")
+    action = _data_str(data, "action")
+    if action:
+        parts.append(f"action={action}")
     return parts
 
 
@@ -3399,12 +3405,22 @@ def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
     )
     group = _ema_unavailable_console_group(data)
     reason = group.get("reason")
+    action_raw = data.get("action")
+    action = (
+        _bounded_ema_console_text(action_raw, limit=32)
+        if isinstance(action_raw, str) and action_raw
+        else (
+            "scope_consumers_in_rust"
+            if reason == "position_opened_after_preparation"
+            else "mark_nontradable_until_fresh"
+        )
+    )
     parts = [
         "[ema] unavailable",
         f"n={count}",
         "group="
         + _bounded_ema_console_text(reason, limit=_EMA_UNAVAILABLE_CONSOLE_GROUP_LIMIT),
-        "action=mark_nontradable_until_fresh",
+        f"action={action}",
         f"sym={_ema_unavailable_console_symbol_preview(group)}",
     ]
     error_types = group.get("error_types")
@@ -4799,11 +4815,23 @@ class LiveEventPipeline:
         if interval_ms <= 0 or (
             event.event_type == EventTypes.FORAGER_SELECTION and event.level == "warning"
         ) or (
+            event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED
+            and event.level == "error"
+        ) or (
             event.event_type == EventTypes.CYCLE_COMPLETED and "ordinary_stall" in event.data
         ):
-            # These observers already limit warnings by episode or condition.
+            # These observers already limit warnings by episode or condition,
+            # and error-level Rust orchestrator failures must never be hidden.
             return True
-        key = (str(sink_name), event.event_type)
+        if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
+            key = (
+                str(sink_name),
+                event.event_type,
+                event.level,
+                str(event.data.get("action") or ""),
+            )
+        else:
+            key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
         with self._state_lock:
             last_ms = self._throttle_last_emit_ms.get(key)

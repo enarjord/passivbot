@@ -60,6 +60,7 @@ _CHURN_PRESERVING_DEFERRALS = frozenset(
     {
         "prepared_market_inputs_unavailable",
         "prepared_strategy_inputs_expired",
+        "prepared_strategy_inputs_unavailable",
         "current_account_inputs_unavailable",
         "current_account_refresh_unavailable",
         "account_refresh_in_progress",
@@ -2369,6 +2370,22 @@ class Owner:
             self._account_report = asyncio.create_task(
                 publish_protective_account_report(self.bot)
             )
+
+    def pending_tasks(self):
+        tasks = []
+        for task in (
+            self._ordinary,
+            self._account_report,
+            getattr(self, "_fill_task", None),
+            getattr(self, "_source_task", None),
+            *self._quote_tasks.values(),
+        ):
+            if task is not None and not task.done():
+                tasks.append(task)
+        reader = getattr(self, "_reader", None)
+        if reader is not None and hasattr(reader, "pending_tasks"):
+            tasks.extend(reader.pending_tasks())
+        return tasks
 
     def cancel_inputs(self):
         self._ordinary_quote_retry = None

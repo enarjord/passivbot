@@ -28,6 +28,7 @@ _ORDINARY_DEFER_REASONS = {
     "ordinary_transport_unavailable",
     "prepared_market_inputs_unavailable",
     "prepared_strategy_inputs_expired",
+    "prepared_strategy_inputs_unavailable",
     "raw_balance_changed",
     "required_fill_facts_changed",
     "shutdown",
@@ -68,6 +69,7 @@ def observe_ordinary_defer(bot, details, now_ms):
             "current_account_inputs_unavailable": "account data not ready",
             "prepared_market_inputs_unavailable": "quotes unavailable for calculation",
             "prepared_strategy_inputs_expired": "prepared strategy inputs expired",
+            "prepared_strategy_inputs_unavailable": "strategy EMA inputs unavailable",
         }
         missing = defer["missing_surfaces"]
         cause = (
