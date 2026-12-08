@@ -742,6 +742,8 @@ class MonitorPublisher:
             if self._compression_abort.is_set():
                 return None
             os.utime(temp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+            if self._compression_abort.is_set():
+                return None
             os.replace(temp_path, gz_path)
             path.unlink(missing_ok=True)
             return gz_path
@@ -2202,17 +2204,39 @@ class MonitorPublisher:
                 allow_retention=False,
             )
 
+        start_error: Optional[Exception] = None
         with self._compression_lock:
             self._compression_closed = True
-            workers = [
-                thread
-                for thread in (
-                    self._compression_worker,
-                    self._compression_exiting_worker,
-                )
-                if thread is not None and thread is not current_thread
-            ]
+            prev_exiting = self._compression_exiting_worker
+            if (
+                self._retention_cap_recheck_pending
+                and not self._compression_abort.is_set()
+                and not self._compressing_paths
+                and not self._compression_queue
+                and self._compression_active_path is None
+                and self._retention_recheck_active_count == 0
+                and not self._retention_lock.locked()
+                and self._compression_worker is None
+            ):
+                start_error = self._ensure_compression_worker_locked()
+            workers: list[threading.Thread] = []
+            for thread in (
+                self._compression_worker,
+                self._compression_exiting_worker,
+                prev_exiting,
+            ):
+                if (
+                    thread is not None
+                    and thread is not current_thread
+                    and thread not in workers
+                ):
+                    workers.append(thread)
             self._compression_cond.notify_all()
+        if start_error is not None:
+            logging.error(
+                "[monitor] failed to start background compression worker for retention recheck during close: %s",
+                bounded_exception_type(start_error),
+            )
 
         with self._lock:
             self._write_manifest()

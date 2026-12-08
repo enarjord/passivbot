@@ -2649,7 +2649,7 @@ def test_monitor_retention_enforces_cap_after_compression_and_prunes_age_immedia
     _write_retention_file(expired_seg, size=200, mtime_ms=now_ms - 5 * 24 * 60 * 60 * 1000)
     recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     recent_older.write_bytes(os.urandom(1_800))
-    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(recent_older, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
 
     # Choose cap above (manifest + recent_older + post-rotation current.ndjson) so recent_older
     # is preserved while pending compression is in flight, yet below settled size once the
@@ -3009,7 +3009,7 @@ def test_monitor_deferred_cap_recheck_retries_after_retention_lock_contention(
 
     recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     recent_older.write_bytes(os.urandom(1_800))
-    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(recent_older, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
 
     manifest_size = publisher.manifest_path.stat().st_size
     publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
@@ -3120,7 +3120,7 @@ def test_monitor_close_returns_promptly_when_deferred_retention_unlink_stalls(
 
     recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     recent_older.write_bytes(os.urandom(1_800))
-    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(recent_older, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
     manifest_size = publisher.manifest_path.stat().st_size
     publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
 
@@ -3180,7 +3180,7 @@ def test_monitor_retention_inventory_avoids_double_counting_temp_moved_to_archiv
 
     older_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     older_archive.write_bytes(b"O" * 2_000)
-    os.utime(older_archive, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(older_archive, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
 
     temp_file = publisher.root / ".compression-late-race.tmp"
     temp_file.write_bytes(b"G" * 3_000)
@@ -3348,7 +3348,7 @@ def test_monitor_retention_inventory_retries_torn_scan_across_compression_handof
 
     older_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     older_archive.write_bytes(b"O" * 2_000)
-    os.utime(older_archive, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(older_archive, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
 
     # Stage > 4,000 bytes of highly compressible data in current.ndjson so the next
     # record_event() rotates it into a ~4,200-byte plain segment that compresses to < 400 bytes.
@@ -3555,7 +3555,7 @@ def test_monitor_flush_respects_timeout_when_settled_deferred_retention_unlink_s
 
     recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     recent_older.write_bytes(os.urandom(1_800))
-    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(recent_older, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
     manifest_size = publisher.manifest_path.stat().st_size
     publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
 
@@ -3669,7 +3669,7 @@ def test_monitor_retention_inventory_covers_current_to_rotated_rename(
 
     older_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
     older_archive.write_bytes(b"O" * 2_000)
-    os.utime(older_archive, (now_ms / 1000.0, now_ms / 1000.0))
+    os.utime(older_archive, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
 
     publisher.event_rotation_bytes = 2_000
     assert (
@@ -4200,3 +4200,183 @@ def test_monitor_gzip_aborts_publication_when_utime_fails(tmp_path, monkeypatch)
     assert len(plain_segments) == 1
     assert list(publisher.events_dir.glob("*.ndjson.gz")) == []
     assert list(publisher.root.glob(".compression-*.tmp")) == []
+
+
+def test_monitor_gzip_rechecks_abort_after_utime_before_publication(tmp_path, monkeypatch):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.001,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    publisher.event_rotation_bytes = 200
+    now_ms = int(time.time() * 1000)
+
+    utime_entered = threading.Event()
+    release_utime = threading.Event()
+    original_utime = monitor_publisher_module.os.utime
+    stalled = {"armed": True}
+
+    def stalled_utime(target, *args, **kwargs):
+        if (
+            stalled["armed"]
+            and Path(target).name.startswith(".compression-")
+            and Path(target).suffix == ".tmp"
+        ):
+            stalled["armed"] = False
+            utime_entered.set()
+            assert release_utime.wait(5.0)
+        return original_utime(target, *args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "utime", stalled_utime)
+    try:
+        assert (
+            publisher.record_event("utime.abort.stage", ("test",), {"blob": "A" * 500}, ts=now_ms)
+            is not None
+        )
+        assert (
+            publisher.record_event(
+                "utime.abort.rotate", ("test",), {"blob": "B" * 500}, ts=now_ms + 60_000
+            )
+            is not None
+        )
+        assert utime_entered.wait(2.0)
+
+        with publisher._compression_lock:
+            worker = publisher._compression_worker
+        assert worker is not None
+
+        t0 = time.monotonic()
+        publisher.close(timeout=0.02)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25
+        assert publisher._compression_abort.is_set() is True
+
+        # Simulate a replacement publisher pruning the expired plain archive before utime releases.
+        plain_segments = [
+            p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+        ]
+        assert len(plain_segments) == 1
+        plain_segments[0].unlink()
+
+        release_utime.set()
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+    finally:
+        release_utime.set()
+
+    # The aborted worker must not republish the deleted archive as .gz and must remove its temp.
+    assert list(publisher.events_dir.glob("*.ndjson.gz")) == []
+    assert list(publisher.root.glob(".compression-*.tmp")) == []
+
+
+def test_monitor_close_drains_settled_deferred_retention_before_clearing(tmp_path, monkeypatch):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    compression_finished = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        try:
+            return original_gzip_file(path)
+        finally:
+            compression_finished.set()
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "close.drain.stage",
+            ("test",),
+            {"hex": os.urandom(1_400).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    recent_older.write_bytes(os.urandom(1_800))
+    os.utime(recent_older, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
+
+    fg_inventory_entered = threading.Event()
+    release_fg_pass = threading.Event()
+    fail_next_inventory = {"armed": False}
+    original_inventory = publisher._retention_inventory
+
+    def failing_fg_inventory(**kwargs):
+        if fail_next_inventory["armed"]:
+            fail_next_inventory["armed"] = False
+            fg_inventory_entered.set()
+            assert release_fg_pass.wait(5.0)
+            raise RuntimeError("simulated transient foreground inventory error")
+        return original_inventory(**kwargs)
+
+    monkeypatch.setattr(publisher, "_retention_inventory", failing_fg_inventory)
+
+    fg_thread: threading.Thread | None = None
+    try:
+        assert (
+            publisher.record_event(
+                "close.drain.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+        assert publisher._retention_cap_recheck_pending is True
+
+        fail_next_inventory["armed"] = True
+        fg_thread = threading.Thread(
+            target=publisher._prune_retention,
+            kwargs={"now_ms": now_ms + 180_000, "force": True},
+            daemon=True,
+        )
+        fg_thread.start()
+        assert fg_inventory_entered.wait(2.0)
+
+        with publisher._compression_lock:
+            worker = publisher._compression_worker
+        assert worker is not None
+
+        release_compression.set()
+        assert compression_finished.wait(3.0)
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+
+        release_fg_pass.set()
+        fg_thread.join(timeout=3.0)
+        assert not fg_thread.is_alive()
+    finally:
+        release_compression.set()
+        release_fg_pass.set()
+        if fg_thread is not None:
+            fg_thread.join(timeout=2.0)
+
+    with publisher._compression_lock:
+        assert publisher._compression_worker is None
+        assert publisher._retention_cap_recheck_pending is True
+    assert recent_older.exists()
+
+    # Calling close() directly (without flush()) must drain the settled pending recheck within timeout.
+    publisher.close(timeout=5.0)
+
+    assert not recent_older.exists()
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
