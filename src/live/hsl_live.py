@@ -565,16 +565,45 @@ class OrdinaryScopeWave:
             result = result[0]
         if not isinstance(result, dict) or not bot.did_create_order(result):
             return False
+        from live.executor import create_reply_reports_failure
+
         identity = order["symbol"], reconciler.extract_order_exchange_id(result)
         return (
             bool(identity[1])
             and result.get("symbol") in (None, order["symbol"])
             # Orders resting before the wave cannot be this submission. Rows
-            # observed since then may be this order's own echo.
+            # observed since then may be this order's own echo, but not one
+            # naming a different client order.
             and identity not in self.existing_orders
             and identity not in self.acknowledged_creates
             and not reconciler.write_reply_conflicts_with_target(order, result)
+            and not create_reply_reports_failure(result)
+            and not any(
+                reconciler.extract_order_exchange_id(row) == identity[1]
+                and reconciler.write_reply_conflicts_with_target(
+                    order, row, check_exchange_id=False
+                )
+                for row in _open_order_rows(bot, order["symbol"])
+            )
         )
+
+    def create_guard_outcome(self, bot, order, result):
+        """Return failure-guard evidence for this wave's create reply.
+
+        A reply this wave cannot accept, and that is not a definitive
+        rejection, becomes ambiguous. The guard counts it as unconfirmed
+        instead of clearing the streak.
+        """
+        from live.executor import UNIDENTIFIED_CREATE_REPLY, definitive_create_rejection
+
+        if (
+            self.action != "create"
+            or not self.submitted_order(order)
+            or self.accepted_create(bot, order, result)
+            or definitive_create_rejection(bot, result, order=order)
+        ):
+            return {"result": result}
+        return {"error": RuntimeError(UNIDENTIFIED_CREATE_REPLY)}
 
     def clean_reply(self, bot, order, result):
         """Return whether a reply proves only an open-order change for this write."""
@@ -681,12 +710,30 @@ def bind_ordinary_scope_wave(bot, action, orders, snapshot):
         asyncio.get_running_loop().time() + min(interval, account_time_left), scopes,
         existing_orders=frozenset(
             (symbol, order_id)
-            for symbol, rows in bot.open_orders.items()
-            for row in rows or ()
-            if isinstance(row, dict)
-            and (order_id := reconciler.extract_order_exchange_id(row))
+            for symbol in {order["symbol"] for order in orders}
+            for row in _open_order_rows(bot, symbol)
+            if (order_id := reconciler.extract_order_exchange_id(row))
         ),
     )
+
+
+def create_guard_outcome(bot, order, result):
+    """Return create-failure-guard evidence for one transport-admitted create reply."""
+    wave = active_ordinary_scope_wave(bot)
+    if isinstance(wave, OrdinaryScopeWave):
+        return wave.create_guard_outcome(bot, order, result)
+    return {"result": result}
+
+
+def _open_order_rows(bot, symbol):
+    """Return the order rows of one open-order bucket, skipping malformed data.
+
+    Reconciliation and admission own the policy for a malformed bucket.
+    """
+    rows = bot.open_orders.get(symbol)
+    if not isinstance(rows, (list, tuple)):
+        return ()
+    return tuple(row for row in rows if isinstance(row, dict))
 
 
 @dataclass

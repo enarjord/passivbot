@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from exchanges.ccxt_bot import CCXTBot
+from exchanges.gateio import GateIOBot
 from live import executor, hsl_live, hsl_runtime, realized_close_admission
+from live.create_failure_guard import CreateFailureGuard
 from live.event_bus import EventTypes
 from live.market_snapshot import MarketSnapshot
 from passivbot import Passivbot
@@ -95,16 +97,21 @@ def scope_bot(monkeypatch, execution_shell):
         "invalidated", "expired_quote", "expired_account", "deadline", "new_hsl",
         "new_hsl_unrelated", "risk", "panic", "loss", "one_way", "gtc_sparse",
         "slow_wire", "bitunix", "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id",
+        "malformed_bucket", "raw_error", "gateio_canceled", "gateio_canceled_fill",
+        "client_mismatch", "echo_conflict",
     ],
 )
 async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenario):
-    if action == "cancel" and scenario in {
-        "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id",
-    }:
+    create_reply_scenarios = {
+        "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id", "raw_error",
+        "gateio_canceled", "gateio_canceled_fill", "client_mismatch", "echo_conflict",
+    }
+    if action == "cancel" and scenario in create_reply_scenarios:
         pytest.skip("create reply identity scenario")
     bot, owner, events = scope_bot
+    guard = bot._create_failure_guard = CreateFailureGuard()
     orders = [
-        dict(_order(name), symbol=symbol, position_side=side, id=name)
+        dict(_order(name), symbol=symbol, position_side=side, id=name, custom_id=name)
         for name, symbol, side in (
             ("first", SYMBOL, "long"),
             ("same-scope", SYMBOL, "long"),
@@ -131,10 +138,16 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         bot.tif = "gtc"
     elif scenario == "bitunix":
         bot.exchange = "bitunix"
+    elif scenario in {"gateio_canceled", "gateio_canceled_fill"}:
+        # Gate.io accepts any reply with a non-rejected status.
+        bot.did_create_order = GateIOBot.did_create_order.__get__(bot)
 
     bot.open_orders = {}
     for order in cancels:
         bot.open_orders.setdefault(order["symbol"], []).append(order.copy())
+    if scenario == "malformed_bucket":
+        # Reconciliation scopes a malformed bucket to its own symbol.
+        bot.open_orders["CCC/USDT:USDT"] = 1
     if scenario == "resting_id":
         # An order already resting before the wave cannot acknowledge a new create.
         bot.open_orders[SYMBOL] = [
@@ -178,8 +191,22 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
                 assert Passivbot._ws_order_update_is_self_echo(bot, [echo])
                 if scenario == "echo_row":
                     bot.open_orders.setdefault(symbol, []).append(echo)
+            if scenario == "echo_conflict":
+                # A concurrent open-order read shows this venue ID resting
+                # for a different client order.
+                bot.open_orders.setdefault(symbol, []).append(
+                    dict(result, clientOrderId="foreign")
+                )
             if scenario == "rejected":
                 result["status"] = "rejected"
+            elif scenario == "raw_error":
+                result.update(clientOrderId=name, info={"status": "error"})
+            elif scenario == "gateio_canceled":
+                result["status"] = "canceled"
+            elif scenario == "gateio_canceled_fill":
+                result.update(status="canceled", filled=0.125)
+            elif scenario == "client_mismatch":
+                result["clientOrderId"] = "foreign"
             elif scenario == "fill":
                 result["filled"] = 0.125
             elif scenario == "raw_fill":
@@ -235,11 +262,14 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         (cancels, creates, snapshot, observation), {"ordinary_execute": 0}, now=NOW
     ) is None
 
-    ambiguous = {
-        "ambiguous", "rejected", "fill", "raw_fill", "wrong_symbol", "duplicate_reply",
-        "resting_id",
+    # A reply that names no order, another order, a failure or a terminal state
+    # without a fill cannot acknowledge the submitted create.
+    unidentified = {
+        "ambiguous", "wrong_symbol", "duplicate_reply", "resting_id", "raw_error",
+        "gateio_canceled", "client_mismatch", "echo_conflict",
     }
-    continued = {"clean", "one_way", "id_only_post_only", "ws_echo"}
+    ambiguous = unidentified | {"rejected", "fill", "raw_fill", "gateio_canceled_fill"}
+    continued = {"clean", "one_way", "id_only_post_only", "ws_echo", "malformed_bucket"}
     expected = ["first"]
     stopped = {"gtc_sparse", "slow_wire", "echo_row"}
     if scenario in (ambiguous | continued | stopped) - {"one_way"}:
@@ -259,14 +289,21 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
     if action == "create" and scenario not in standalone:
         # An accepted create keeps its exchange reply, even when it stops the
         # wave or needs full confirmation. Only an unidentified reply is ambiguous.
-        unidentified = {"ambiguous", "wrong_symbol", "duplicate_reply", "resting_id"}
         assert [isinstance(result, RuntimeError) for result in wave_results[: len(sent)]] == [
             scenario in unidentified and name == "other-side" for name in sent
         ]
-        if scenario in {"ambiguous", "rejected", "wrong_symbol", "duplicate_reply", "resting_id"}:
+        if scenario in unidentified | {"rejected"}:
             assert bot.created == ["first"]
         else:
             assert bot.created == sent
+        # The failure streak follows the validated reply. An unidentified reply
+        # waits for exact client-ID confirmation instead of clearing the streak.
+        # The guard separately counts a terminal create reply as unconfirmed.
+        unconfirmed = unidentified | {"gateio_canceled_fill"}
+        assert guard.failures == (scenario in unconfirmed | {"rejected"})
+        assert list(guard.unconfirmed_ids) == (
+            [(SYMBOL, "other-side")] if scenario in unconfirmed else []
+        )
         if scenario in {"gtc_sparse", "id_only"}:
             # A stopped wave still requires exact zero-fill proof for each create.
             assert len(bot._write_fill_proofs) == len(sent)

@@ -208,6 +208,21 @@ def _write_result_contradicts_action(result, action: str) -> bool:
     return bool(statuses & _LIVE_ORDER_STATUSES)
 
 
+def create_reply_reports_failure(result) -> bool:
+    """Return whether a create reply reports failure or ended without a fill.
+
+    Such a reply cannot acknowledge a create, even when it names the order.
+    """
+    statuses = _write_result_statuses(result)
+    return bool(statuses & _FAILED_WRITE_STATUSES) or bool(
+        statuses & _NOT_RESTING_CREATE_STATUSES
+        and not write_reply_reports_fill_or_conflict(result)
+    )
+
+
+UNIDENTIFIED_CREATE_REPLY = "create reply did not identify the submitted order"
+
+
 def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bool:
     """Return whether a fill of this close could realize a budgeted loss."""
     if not _order_is_reduce_only(order):
@@ -2031,7 +2046,7 @@ async def _execute_scope_wave_serially(bot, orders, wave):
                 if not definitive_create_rejection(bot, result, order=order):
                     # Preserve the submitted identity. An apparent success
                     # can still describe a different order.
-                    result = RuntimeError("create reply did not identify the submitted order")
+                    result = RuntimeError(UNIDENTIFIED_CREATE_REPLY)
             elif not create and reports_success:
                 result = _UnconfirmedCancelResponse()
         results.append(result)
