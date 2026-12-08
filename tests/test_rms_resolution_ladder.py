@@ -957,8 +957,10 @@ def test_degraded_inputs_distinguishes_unavailable_and_dropped_from_recovery(mon
     }
     key = (SYMBOL, "forager", SPAN)
 
-    # degraded -> unavailable -> degraded -> complete -> degraded -> dropped
+    # degraded -> sustained unavailable -> degraded -> complete -> degraded -> dropped
     rms_directionality._record_degraded_inputs(bot, {key: quality}, {})
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    clock[0] += rms_directionality.DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS
     rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
     rms_directionality._record_degraded_inputs(bot, {key: quality}, {})
     rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
@@ -1825,3 +1827,287 @@ async def test_rms_coarse_wall_time_cap_isolation_and_15m_spacing(tmp_path, monk
         assert bot3.cm.rms_supplement_failures(sym_opt) == {"15m": "NetworkError"}
     finally:
         bot3.cm.close()
+
+
+# ---------------------------------------------------------------------------
+# Minute-rollover grace & degraded-input churn regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed_ms", [0, 5_000, 14_000, rms_directionality.CURRENT_ROLLOVER_GRACE_MS - 1])
+async def test_current_rms_rollover_grace_keeps_previous_closed_minute_without_held_entry_flap(
+    tmp_path, elapsed_ms
+):
+    import passivbot_rust as pbr
+    from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
+
+    # Complete exact 1m history ends at END (the immediately preceding closed minute),
+    # while the newly closed minute END + ONE_MIN_MS is still in flight at :00..:19.
+    manager = _manager(tmp_path, exact_minutes=range(COUNT))
+    rollover_end = END + ONE_MIN_MS
+    now = rollover_end + ONE_MIN_MS + elapsed_ms
+    manager._now_ms_callback = lambda: now
+    bot, pipeline, sink = _bot(manager, clock=lambda: now)
+    try:
+        current, ranking, missing = await read_required(
+            bot, [SYMBOL], {SYMBOL}, {SYMBOL: 0}
+        )
+        assert pipeline.flush()
+
+        # Current scope remains available using END with full exact lookback (no
+        # spurious degradation to COUNT-1), while Forager with max_age_ms=0 stays strict.
+        expected = pbr.calc_signed_rms_directionality(
+            _one_minute(range(COUNT))["c"].tolist(), SPAN
+        )
+        assert current == {SYMBOL: {SPAN: expected}}
+        assert ranking == {SYMBOL: {}}
+        assert missing == {SYMBOL: {"current": [], "forager": [SPAN]}}
+        assert manager.rms_input_quality(SYMBOL, "current", SPAN) is None
+        assert not _degraded_events(sink)
+
+        # Feed into real Rust orchestrator + held_entry_availability: held side
+        # keeps its entries with zero suppression flap.
+        adverse_bp = {
+            "risk_entry_cooldown_minutes": 0.0,
+            "entry_cooldown_min_duration_minutes": 0.0,
+            "entry_cooldown_max_duration_minutes": 60.0,
+            "entry_cooldown_weights_minutes": {
+                "exposure_ratio": 0.0,
+                "adverse_directionality": 10.0,
+            },
+            "rms_directionality_ema_span_minutes": SPAN,
+        }
+        sym = make_symbol(
+            0,
+            bid=100.0,
+            ask=100.0,
+            long_pos_size=1.0,
+            long_pos_price=100.0,
+            long_mode="normal",
+            long_bp=adverse_bp,
+        )
+        sym["allow_missing_strategy_inputs"] = True
+        sym["emas"]["m1"]["signed_rms_directionality"] = sorted(current[SYMBOL].items())
+        sym["rms_directionality_unavailable"] = missing.get(SYMBOL, {})
+        inp = make_input(
+            balance=1000.0,
+            global_bp=bot_params_pair(long_overrides=adverse_bp),
+            symbols=[sym],
+        )
+        out = compute(pbr, inp)
+        held_events = []
+        observer = SimpleNamespace(
+            _emit_live_event=lambda event_type, **kwargs: held_events.append(
+                LiveEvent(event_type, **kwargs)
+            )
+        )
+        assert held_entry_availability.observe(observer, out, inp, {0: SYMBOL}, now=0.0) == frozenset()
+        assert held_events == []
+
+        # As soon as the newly closed candle arrives during grace, cache-only
+        # reads invalidate the grace memo and immediately upgrade to rollover_end.
+        late = _one_minute([COUNT]).copy()
+        late["c"] *= 0.92
+        late["l"] = np.minimum(late["l"], late["c"])
+        manager._persist_batch(SYMBOL, late, timeframe="1m")
+        upgraded_current, upgraded_ranking, upgraded_missing = await read_required(
+            bot, [SYMBOL], {SYMBOL}, {SYMBOL: 0}
+        )
+        assert pipeline.flush()
+        assert upgraded_missing == {}
+        assert upgraded_current == upgraded_ranking
+        assert upgraded_current[SYMBOL][SPAN] != expected
+        assert manager.cached_rms_ema(SYMBOL, "current", SPAN)[1] == rollover_end
+    finally:
+        pipeline.close()
+        manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["past_grace_boundary", "past_grace_35s", "older_than_one_minute", "grace_expires_mid_read", "straddle_two_minutes_stale"],
+)
+async def test_current_rms_rollover_grace_fails_closed_after_expiry_or_stale_cache(tmp_path, case):
+    manager = _manager(tmp_path, exact_minutes=range(COUNT))
+    rollover_end = END + ONE_MIN_MS
+    if case == "past_grace_boundary":
+        # Seed a rollover-grace memo at :05 first to verify expiry never reuses it.
+        now_seed = rollover_end + ONE_MIN_MS + 5_000
+        manager._now_ms_callback = lambda: now_seed
+        bot_seed, pipe_seed, _ = _bot(manager, clock=lambda: now_seed)
+        try:
+            cur_seed, _, _ = await read_required(bot_seed, [SYMBOL], {SYMBOL}, {SYMBOL: 0})
+            assert pipe_seed.flush()
+            assert SPAN in cur_seed[SYMBOL]
+        finally:
+            pipe_seed.close()
+        ticks = [
+            rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS,
+            rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS,
+        ]
+    elif case == "past_grace_35s":
+        ticks = [rollover_end + ONE_MIN_MS + 35_000, rollover_end + ONE_MIN_MS + 35_000]
+    elif case == "older_than_one_minute":
+        # Within grace (:05), but cache ends at end - 2 * ONE_MIN_MS.
+        two_min_later = END + 2 * ONE_MIN_MS
+        ticks = [two_min_later + ONE_MIN_MS + 5_000, two_min_later + ONE_MIN_MS + 5_000]
+    elif case == "grace_expires_mid_read":
+        # Starts within grace (:19), finishes past grace (:21).
+        ticks = [
+            rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS - 1_000,
+            rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS + 1_000,
+        ]
+    else:
+        # Starts within grace (:05) using END (rollover_end - 1m), finishes in the
+        # next minute so END is now 2 minutes behind final_end -> must fail closed.
+        ticks = [
+            rollover_end + ONE_MIN_MS + 5_000,
+            rollover_end + 2 * ONE_MIN_MS + 5_000,
+        ]
+
+    manager._now_ms_callback = lambda: ticks[0]
+    clock = iter(ticks)
+    bot, pipeline, _ = _bot(manager, clock=lambda: next(clock))
+    try:
+        current, _, missing = await read_required(bot, [SYMBOL], {SYMBOL}, {SYMBOL: 0})
+        assert pipeline.flush()
+        assert current == {SYMBOL: {}}
+        assert missing[SYMBOL]["current"] == [SPAN]
+    finally:
+        pipeline.close()
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_no_degraded_input_churn_across_minute_rollover_with_in_flight_candle(
+    tmp_path, monkeypatch
+):
+    mono = [100.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: mono[0])
+
+    # Short/supplemented degraded history ending at END (minute COUNT - 1).
+    exact = range(COUNT - 300, COUNT)
+    manager = _manager(tmp_path, exact_minutes=exact, coarse=[(0, COUNT - 15, 15)])
+    rollover_end = END + ONE_MIN_MS
+    now = [END + ONE_MIN_MS + 55_000]  # :55 of previous minute -> end = END
+    manager._now_ms_callback = lambda: now[0]
+    bot, pipeline, sink = _bot(manager, clock=lambda: now[0])
+    try:
+        # 1. Before minute boundary (:55): initial degraded warning emitted once.
+        cur1, rank1, miss1 = await read_required(
+            bot, [SYMBOL], {SYMBOL}, {SYMBOL: 5 * ONE_MIN_MS}
+        )
+        assert pipeline.flush()
+        assert not miss1 and SPAN in cur1[SYMBOL] and SPAN in rank1[SYMBOL]
+        assert len(_degraded_events(sink)) == 1
+        assert _degraded_events(sink)[0].data["transition"] == "entered"
+
+        # 2. Cross minute boundary (:05, :12): newly closed candle still in flight.
+        #    Rollover grace keeps current scope available with identical kinds ->
+        #    zero clear/unavailable/re-enter churn.
+        for offset_s in (5, 12):
+            now[0] = rollover_end + ONE_MIN_MS + offset_s * 1_000
+            mono[0] += 7.0
+            cur_g, rank_g, miss_g = await read_required(
+                bot, [SYMBOL], {SYMBOL}, {SYMBOL: 5 * ONE_MIN_MS}
+            )
+            assert pipeline.flush()
+            assert not miss_g and SPAN in cur_g[SYMBOL] and SPAN in rank_g[SYMBOL]
+        assert len(_degraded_events(sink)) == 1
+
+        # 3. Newly closed candle arrives at :14: still degraded with identical kinds ->
+        #    still zero extra degraded-input events.
+        manager._persist_batch(SYMBOL, _one_minute([COUNT]), timeframe="1m")
+        now[0] = rollover_end + ONE_MIN_MS + 14_000
+        mono[0] += 2.0
+        cur_after, rank_after, miss_after = await read_required(
+            bot, [SYMBOL], {SYMBOL}, {SYMBOL: 5 * ONE_MIN_MS}
+        )
+        assert pipeline.flush()
+        assert not miss_after and SPAN in cur_after[SYMBOL] and SPAN in rank_after[SYMBOL]
+        assert manager.cached_rms_ema(SYMBOL, "current", SPAN)[1] == rollover_end
+        assert len(_degraded_events(sink)) == 1
+    finally:
+        pipeline.close()
+        manager.close()
+
+
+def test_degraded_inputs_debounce_transient_unavailable_while_preserving_genuine_transitions(
+    monkeypatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    short_q = {
+        "exact_1m_minutes": 60, "synthetic_15m_minutes": 0, "synthetic_1h_minutes": 0,
+        "bridged_minutes": 0, "lookback_minutes": 60, "ideal_lookback_minutes": COUNT,
+    }
+    coarse_q = {
+        "exact_1m_minutes": 60, "synthetic_15m_minutes": COUNT - 60, "synthetic_1h_minutes": 0,
+        "bridged_minutes": 0, "lookback_minutes": COUNT, "ideal_lookback_minutes": COUNT,
+    }
+    cur_key = (SYMBOL, "current", SPAN)
+    fgr_key = (SYMBOL, "forager", SPAN)
+
+    # Initial entry with both scopes degraded.
+    rms_directionality._record_degraded_inputs(bot, {cur_key: short_q, fgr_key: short_q}, {})
+    assert len(events) == 1 and events[0]["data"]["transition"] == "entered"
+
+    # Transient unavailability of cur_key (10s and 25s < debounce) followed by return
+    # with identical kinds produces zero clear/re-enter churn.
+    clock[0] = 10.0
+    rms_directionality._record_degraded_inputs(
+        bot, {fgr_key: short_q}, {}, unavailable={cur_key}
+    )
+    clock[0] = 35.0  # 25s elapsed since first unavailable (< 30s debounce)
+    rms_directionality._record_degraded_inputs(
+        bot, {fgr_key: short_q}, {}, unavailable={cur_key}
+    )
+    clock[0] = 38.0
+    rms_directionality._record_degraded_inputs(bot, {cur_key: short_q, fgr_key: short_q}, {})
+    assert len(events) == 1
+
+    # Returning from transient unavailability with CHANGED kinds still reports immediately.
+    clock[0] = 50.0
+    rms_directionality._record_degraded_inputs(
+        bot, {fgr_key: short_q}, {}, unavailable={cur_key}
+    )
+    clock[0] = 55.0
+    rms_directionality._record_degraded_inputs(bot, {cur_key: coarse_q, fgr_key: short_q}, {})
+    assert len(events) == 2
+    assert events[-1]["data"]["transition"] == "entered"
+    assert set(events[-1]["data"]["kinds"]) == {"short_lookback", "synthetic_15m"}
+
+    # Genuine recovery of fgr_key while cur_key is transiently unavailable must NOT
+    # emit a false "inputs complete again" summary.
+    clock[0] = 70.0
+    rms_directionality._record_degraded_inputs(
+        bot, {}, {}, complete={fgr_key}, unavailable={cur_key}
+    )
+    assert len(events) == 2
+
+    # Once cur_key stays unavailable past debounce, unavailable warning fires cleanly.
+    clock[0] = 70.0 + rms_directionality.DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS
+    rms_directionality._record_degraded_inputs(
+        bot, {}, {}, complete={fgr_key}, unavailable={cur_key}
+    )
+    assert len(events) == 3
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "warning", "unavailable", "unavailable",
+    )
+
+    # Genuine recovery to complete exact 1m always reports immediately (no debounce).
+    clock[0] = 120.0
+    rms_directionality._record_degraded_inputs(bot, {cur_key: short_q}, {})
+    clock[0] = 121.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={cur_key})
+    assert len(events) == 5
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "recovered", "cleared",
+    )

@@ -147,9 +147,12 @@ samples (current scope first) carries the symbol, scope, span, exact 1m, synthet
 bridged and lookback minutes, the ideal lookback, and bounded coarse-read failure types;
 `more_windows` counts the rest. A window entering or changing its kinds emits a warning, an
 unchanged set repeats at most every 15 minutes, recovery to complete exact-1m inputs emits one info
-record (`status=recovered`), loss of availability emits a warning (`status=unavailable`), and scope
-removal emits info (`transition=dropped`) without claiming complete inputs. Both levels project to
-the console and text log.
+record (`status=recovered`), sustained loss of availability emits a warning (`status=unavailable`)
+after a 30-second debounce window (so brief `degraded -> unavailable -> degraded` flickers with
+unchanged kinds do not churn warnings, and recovery summaries never claim inputs are complete while
+another tracked degraded window is still debounced), and scope removal emits info
+(`transition=dropped`) without claiming complete inputs. Both levels project to the console and
+text log.
 
 ## EMA Preparation Timings
 

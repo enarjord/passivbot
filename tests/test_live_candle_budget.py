@@ -6310,7 +6310,14 @@ async def test_ema_bundle_flat_forager_candidates_cache_only_for_emas_and_rms_an
             return 0
 
         async def get_rms_emas(
-            self, symbol, spans, *, end_ts, forager_max_age_ms, allow_remote_fetch
+            self,
+            symbol,
+            spans,
+            *,
+            end_ts,
+            forager_max_age_ms,
+            allow_remote_fetch,
+            current_max_age_ms=0,
         ):
             rms_calls.append((symbol, bool(allow_remote_fetch)))
             if symbol == pos_sym:

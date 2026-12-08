@@ -4075,7 +4075,7 @@ class CandlestickManager:
                 continue
             if (
                 changed_from_ts is not None
-                and int(value[2 if key[0] == _RMS_EMA_METRICS["forager"] else 1])
+                and int(value[2 if isinstance(value, _RmsEmaMemo) else 1])
                 < int(changed_from_ts)
             ):
                 retained[key] = value
@@ -12414,9 +12414,13 @@ class CandlestickManager:
         end_ts: int,
         forager_max_age_ms: int,
         allow_remote_fetch: bool,
+        current_max_age_ms: int = 0,
     ) -> dict[str, dict[float, Tuple[float, int]]]:
         """Replay completed one-minute closes through Rust's RMS estimator."""
-        ages = {"current": 0, "forager": forager_max_age_ms}
+        ages = {
+            "current": max(0, int(current_max_age_ms)),
+            "forager": max(0, int(forager_max_age_ms)),
+        }
         result: dict[str, dict[float, Tuple[float, int]]] = {
             scope: {} for scope in spans_by_scope
         }
@@ -12451,7 +12455,7 @@ class CandlestickManager:
                 continue
             previous_end = memo[2]
             if previous_end == end_ts:
-                if is_degraded:
+                if is_degraded or memo[1] < end_ts:
                     if is_coarse_dependent not in physical_clean:
                         physical_clean[is_coarse_dependent] = self._rms_physical_sources_clean(
                             symbol, index, check_coarse=is_coarse_dependent
@@ -12476,7 +12480,7 @@ class CandlestickManager:
         if all(span in result[scope] for scope, span in requests):
             return result
         counts = {span: self.rms_history_candle_count(span) for _, span in requests}
-        lookback = math.ceil(forager_max_age_ms / ONE_MIN_MS)
+        lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
         start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
         for attempt in range(3):

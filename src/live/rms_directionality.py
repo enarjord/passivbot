@@ -117,7 +117,15 @@ def _record_provisional_gaps(bot, windows, max_missing_minutes):
 
 
 DEGRADED_REMINDER_SECONDS = 15 * 60
+DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS = 30.0
+CURRENT_ROLLOVER_GRACE_MS = 20_000
 _DEGRADED_SAMPLE_LIMIT = 3
+
+
+def _current_rollover_max_age_ms(now_ms: int, end_ts: int) -> int:
+    """Allow the immediately preceding closed minute briefly after :00."""
+    elapsed_ms = now_ms - (end_ts + ONE_MIN_MS)
+    return ONE_MIN_MS if 0 <= elapsed_ms < CURRENT_ROLLOVER_GRACE_MS else 0
 
 
 def _degradation_kinds(quality):
@@ -162,38 +170,75 @@ def _record_degraded_inputs(
     """Report best-effort RMS windows on transition, with a bounded reminder."""
     state = getattr(bot, "_rms_degraded_input_state", None) or {}
     previous = state.get("kinds", {})
+    pending_unavailable = dict(state.get("pending_unavailable", {}))
     warned_at = state.get("warned_at")
+    now = time.monotonic()
     current = {key: _degradation_kinds(quality) for key, quality in degraded.items()}
     complete_set = set(complete)
     unavailable_set = set(unavailable)
-    entered = sorted((key for key in current if previous.get(key) != current[key]), key=_sample_order)
-    recovered = sorted(
-        (key for key in previous if key not in current and key in complete_set),
+    for key in current:
+        pending_unavailable.pop(key, None)
+    entered = sorted(
+        (key for key in current if previous.get(key) != current[key]),
         key=_sample_order,
     )
-    lost_availability = sorted(
-        (key for key in previous if key not in current and key in unavailable_set),
-        key=_sample_order,
-    )
-    dropped = sorted(
-        (
-            key
-            for key in previous
-            if key not in current and key not in complete_set and key not in unavailable_set
-        ),
-        key=_sample_order,
-    )
+    recovered = []
+    lost_availability = []
+    dropped = []
+    held_previous = {}
+    for key, prev_kinds in previous.items():
+        if key in current:
+            continue
+        if key in complete_set:
+            pending_unavailable.pop(key, None)
+            recovered.append(key)
+        elif key in unavailable_set:
+            first_unavail_at = pending_unavailable.get(key)
+            if first_unavail_at is None:
+                pending_unavailable[key] = now
+                held_previous[key] = prev_kinds
+            elif now - first_unavail_at >= DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS:
+                pending_unavailable.pop(key, None)
+                lost_availability.append(key)
+            else:
+                held_previous[key] = prev_kinds
+        else:
+            pending_unavailable.pop(key, None)
+            dropped.append(key)
+    pending_unavailable = {
+        key: ts for key, ts in pending_unavailable.items() if key in held_previous
+    }
+    recovered.sort(key=_sample_order)
+    lost_availability.sort(key=_sample_order)
+    dropped.sort(key=_sample_order)
     cleared = sorted(recovered + lost_availability + dropped, key=_sample_order)
-    now = time.monotonic()
+    next_kinds = {**held_previous, **current}
     reminder_due = bool(current) and (
         warned_at is None or now - warned_at >= DEGRADED_REMINDER_SECONDS
     )
+    # Never claim inputs are complete again while another tracked degraded
+    # window is still transiently unavailable inside its debounce window.
+    if not current and held_previous and not lost_availability:
+        bot._rms_degraded_input_state = {
+            "kinds": next_kinds,
+            "pending_unavailable": pending_unavailable,
+            "warned_at": warned_at,
+        }
+        return
     if not (entered or cleared or reminder_due):
-        bot._rms_degraded_input_state = {"kinds": current, "warned_at": warned_at}
+        bot._rms_degraded_input_state = {
+            "kinds": next_kinds,
+            "pending_unavailable": pending_unavailable,
+            "warned_at": warned_at,
+        }
         return
     if current:
         warned_at = now
-    bot._rms_degraded_input_state = {"kinds": current, "warned_at": warned_at}
+    bot._rms_degraded_input_state = {
+        "kinds": next_kinds,
+        "pending_unavailable": pending_unavailable,
+        "warned_at": warned_at,
+    }
     sample_keys = entered + sorted(
         (key for key in current if key not in set(entered)), key=_sample_order
     )
@@ -283,7 +328,9 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
         symbol: max(0, int((forager_age_by_symbol or {}).get(symbol, 0)))
         for symbol in symbols
     }
-    end = int(bot.get_exchange_time()) // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
+    start_now_ms = int(bot.get_exchange_time())
+    end = start_now_ms // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
+    current_max_age_ms = _current_rollover_max_age_ms(start_now_ms, end)
     observations = {}
     for symbol, spans in required.items():
         if not any(spans.values()):
@@ -295,6 +342,7 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
                 end_ts=end,
                 forager_max_age_ms=ages[symbol],
                 allow_remote_fetch=symbol not in cache_only_symbols,
+                current_max_age_ms=current_max_age_ms,
             )
         except (ccxt.NetworkError, OhlcvFetchError, OSError, TimeoutError) as exc:
             run_diagnostic_step(
@@ -303,12 +351,20 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
             )
         await asyncio.sleep(0)
 
-    final_end = int(bot.get_exchange_time()) // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
-    # Values were computed for `end`. A single minute boundary crossed while
-    # reading must not discard current-scope values, while a longer read is
-    # checked at its final end. Forager scope is always checked against
-    # `final_end` so scores never exceed their configured `forager_max_age_ms`.
-    current_reference_end = end if 0 <= final_end - end <= ONE_MIN_MS else final_end
+    final_now_ms = int(bot.get_exchange_time())
+    final_end = final_now_ms // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
+    # Values were computed for `end` (allowing `end - ONE_MIN_MS` for `current`
+    # briefly after `:00` while exchanges publish the newly closed 1m candle).
+    # Accept a one-minute lag against `final_end` only when a single minute
+    # boundary was crossed during the read or `final_now_ms` is still inside the
+    # rollover grace window (never accepting data two minutes old). Forager
+    # scope is always checked strictly against `final_end`.
+    if final_end - end == ONE_MIN_MS:
+        current_final_max_age_ms = ONE_MIN_MS
+    elif final_end == end:
+        current_final_max_age_ms = _current_rollover_max_age_ms(final_now_ms, final_end)
+    else:
+        current_final_max_age_ms = 0
     quality_of = getattr(bot.cm, "rms_input_quality", None)
     degraded = {}
     complete_windows = set()
@@ -319,13 +375,12 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
     for symbol, spans in required.items():
         for scope, values in observations.get(symbol, {}).items():
             output = current[symbol] if scope == "current" else ranking[symbol]
-            age_ms = 0 if scope == "current" else ages[symbol]
-            reference_end = current_reference_end if scope == "current" else final_end
+            age_ms = current_final_max_age_ms if scope == "current" else ages[symbol]
             for span, observation in values.items():
                 value, source_end = observation
                 # Earlier symbols may have been corrected during a later read.
                 if (
-                    0 <= reference_end - source_end <= age_ms
+                    0 <= final_end - source_end <= age_ms
                     and bot.cm.cached_rms_ema(symbol, scope, span) == observation
                 ):
                     output[span] = value
