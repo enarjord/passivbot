@@ -4019,7 +4019,20 @@ def plan_ema_unavailable_emission(
             newly_recovered.add(sym)
         else:
             departed_unrecovered.add(sym)
-    next_outstanding_syms = tuple(sorted(retained_unresolved | flat_candidate_sym_set))
+    prev_non_flat_syms = (
+        set(getattr(bot, "_managed_ema_unavailable_symbols", set()) or set())
+        | set(getattr(bot, "_held_post_prep_ema_unavailable_symbols", set()) or set())
+    )
+    transferred_stale_flat = {
+        sym
+        for sym in prev_non_flat_syms
+        if sym in safe_flat_set
+        and sym in all_unavailable_syms
+        and sym not in flat_candidate_sym_set
+    }
+    next_outstanding_syms = tuple(
+        sorted(retained_unresolved | flat_candidate_sym_set | transferred_stale_flat)
+    )
     all_recovered = tuple(
         sorted(
             (set(prev_recovered_syms) | newly_recovered)
@@ -4044,6 +4057,7 @@ def plan_ema_unavailable_emission(
         if flat_debug_sig:
             if (
                 flat_debug_sig != prev_debug_sig
+                or bool(transferred_stale_flat)
                 or prev_debug_emitted_at is None
                 or (current_now - float(prev_debug_emitted_at))
                 >= float(reminder_seconds)
@@ -4103,6 +4117,7 @@ def plan_ema_unavailable_emission(
         elif (
             flat_candidate_sig != prev_candidate_sig
             or next_outstanding_syms != prev_outstanding_syms
+            or bool(transferred_stale_flat)
         ):
             transition = "changed"
         elif (
@@ -4202,7 +4217,7 @@ def plan_ema_unavailable_emission(
         flat_item, flat_suppressed, next_state = _plan_flat_debug(
             kept_candidate_sig=(),
             kept_candidate_syms=(),
-            kept_outstanding_syms=(),
+            kept_outstanding_syms=next_outstanding_syms,
             kept_recovered_syms=(),
             kept_emitted_at=None,
             kept_suppressed=0,

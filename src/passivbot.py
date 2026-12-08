@@ -17060,6 +17060,7 @@ class Passivbot:
         )
         flat_state_committed = True
         flat_item_attempted = False
+        flat_admitted_symbols: set[str] = set()
         managed_required_rejected = False
         managed_structured_console_delivered = False
         managed_unavail_symbols_in_plan: set[str] = set()
@@ -17131,6 +17132,7 @@ class Passivbot:
                         sym in flat_candidate_symbols
                         and flat_item_attempted
                         and flat_state_committed
+                        and sym in flat_admitted_symbols
                     )
                     and (
                         sym in self._orchestrator_allow_missing_strategy_inputs_symbols
@@ -17213,12 +17215,20 @@ class Passivbot:
                     self._managed_ema_unavailable_symbols = set(effective_managed_syms)
                     if getattr(self, "_managed_ema_unavailable_published", None) is None:
                         self._managed_ema_unavailable_published = set()
-            if (
-                emission_item.is_flat_candidate
-                and structured_pipeline_configured
-                and not structured_enqueued
-            ):
-                flat_state_committed = False
+            if emission_item.is_flat_candidate:
+                if structured_pipeline_configured and not structured_enqueued:
+                    flat_state_committed = False
+                elif structured_enqueued or not structured_pipeline_configured:
+                    flat_admitted_symbols.update(
+                        sym
+                        for items in item_candidate_details.values()
+                        for sym, *_rest in items
+                    )
+                    flat_admitted_symbols.update(
+                        sym
+                        for syms in item_unavailable_reasons.values()
+                        for sym in syms
+                    )
             required_ema_unavailable_structured_console = bool(
                 emission_item.candidate_ema_unavailable_details
                 and console_delivered_ok
@@ -17606,7 +17616,11 @@ class Passivbot:
             unready_managed = {
                 sym
                 for sym in managed_active
-                if not (sym in flat_candidate_symbols and flat_state_committed)
+                if not (
+                    sym in flat_candidate_symbols
+                    and flat_state_committed
+                    and sym in flat_admitted_symbols
+                )
                 and (
                     sym in self._orchestrator_allow_missing_strategy_inputs_symbols
                     or sym in self._orchestrator_ema_unavailable_symbols
@@ -17687,7 +17701,11 @@ class Passivbot:
             unready_held = {
                 sym
                 for sym in held_active
-                if not (sym in flat_candidate_symbols and flat_state_committed)
+                if not (
+                    sym in flat_candidate_symbols
+                    and flat_state_committed
+                    and sym in flat_admitted_symbols
+                )
                 and (
                     sym in self._orchestrator_allow_missing_strategy_inputs_symbols
                     or sym in self._orchestrator_ema_unavailable_symbols

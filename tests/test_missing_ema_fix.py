@@ -6796,3 +6796,89 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert not any(
         "required EMA unavailable summary" in r.message for r in caplog.records
     )
+
+    # --- Case 5: Reverse transfer — managed ETH order removed into stale cache-only flat while BTC stays unchanged ---
+    failing_5 = {btc, eth}
+    bot5, pipe5, struct5, _cons5 = make_bot("bot_r15_5", failing_5)
+    bot5.open_orders[eth] = [
+        {
+            "id": "ord_eth_r15",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot5.active_symbols = [eth]
+    # Cycle 1: BTC fails in flat_candidates, ETH fails in managed (resting order).
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot5, [btc, eth], bot5.PB_modes)
+    assert pipe5.flush(timeout=2.0) is True
+    assert bot5._managed_ema_unavailable_symbols == {eth}
+
+    # Cycle 2: ETH order is removed, and stale candles put ETH in never_fetched_cache_only while BTC keeps failing!
+    bot5.open_orders[eth] = []
+    bot5.active_symbols = []
+    stale_syms = {eth}
+    now_ms_5 = int(time.time() * 1000)
+    bot5.cm.get_last_refresh_ms = lambda s: None if s in stale_syms else now_ms_5
+    bot5.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_syms else now_ms_5
+    bot5._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_syms else 0
+
+    real_emit_5 = pipe5.emit
+    reject_flat_5 = {"enabled": True}
+
+    def reject_flat_only_5(event, **kwargs):
+        if (
+            reject_flat_5["enabled"]
+            and getattr(event, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+            and (getattr(event, "data", None) or {}).get("scope") == "flat_candidates"
+        ):
+            return None
+        return real_emit_5(event, **kwargs)
+
+    pipe5.emit = reject_flat_only_5
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot5, [btc, eth], bot5.PB_modes)
+    assert pipe5.flush(timeout=2.0) is True
+    # Flat replacement was rejected -> managed MUST keep ETH (no retirement)!
+    assert bot5._managed_ema_unavailable_symbols == {eth}
+    ema5_rej = [e for e in struct5.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke5_rej, _ = replay("mon_r15_5_rej", "bot_r15_5", ema5_rej)
+    assert smoke5_rej["latest_unavailable_total"] == 2
+
+    # Cycle 3: Queue opens -> flat_candidates/changed admits with unavailable=[BTC, ETH], managed retires!
+    reject_flat_5["enabled"] = False
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot5, [btc, eth], bot5.PB_modes)
+    assert pipe5.flush(timeout=2.0) is True
+    assert bot5._managed_ema_unavailable_symbols == set()
+    assert bot5._managed_ema_unavailable_published == set()
+    assert eth in bot5._flat_candidate_ema_unavailable_state["outstanding_symbols"]
+    ema5_mid = [e for e in struct5.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke5_mid, perf5_mid = replay("mon_r15_5_mid", "bot_r15_5", ema5_mid)
+    assert smoke5_mid["latest_unavailable_total"] == 2
+    assert perf5_mid["latest"]["data"]["scope"] == "flat_candidates"
+    assert set(perf5_mid["latest"]["data"]["unavailable"]) == {btc, eth}
+
+    # Cycle 4: BTC recovers while ETH is still stale-skipped -> must NOT emit cleared yet!
+    failing_5.discard(btc)
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot5, [btc, eth], bot5.PB_modes)
+    assert pipe5.flush(timeout=2.0) is True
+    ema5_btc_ok = [e for e in struct5.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert not any(ev.data.get("transition") == "cleared" for ev in ema5_btc_ok)
+
+    # Cycle 5: ETH is reevaluated healthy -> flat clears both BTC and ETH, reports drop to 0 and recovered=True!
+    stale_syms.clear()
+    failing_5.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot5, [btc, eth], bot5.PB_modes)
+    assert pipe5.flush(timeout=2.0) is True
+    assert pipe5.close(timeout=2.0) is True
+    ema5_done = [e for e in struct5.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke5_done, perf5_done = replay("mon_r15_5_done", "bot_r15_5", ema5_done)
+    assert smoke5_done["latest_candidate_unavailable_total"] == 0
+    assert smoke5_done["latest_unavailable_total"] == 0
+    assert perf5_done["recovered"] is True
