@@ -90,6 +90,9 @@ class CandleSourceReader:
         for task in self._pending.values():
             task.cancel()
 
+    def pending_tasks(self):
+        return [task for task in self._pending.values() if not task.done()]
+
     @property
     def pending_reads(self):
         return sum(not task.done() for task in self._pending.values())

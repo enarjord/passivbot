@@ -66,8 +66,10 @@ contains no source paths, payload fragments, or other caller values.
 
 The same bounded `data` appears in `to_dict()` and the monitor event envelope. This construction-time
 budget is revalidated by serialization, monitor projection, context replacement, and pipeline
-emission so post-construction caller mutation cannot bypass redaction or size limits. Revalidation
-preserves existing aggregate budget metadata without double-counting it. The boundary is
+emission so post-construction caller mutation cannot bypass redaction or size limits. Unchanged
+canonical data reuses the already verified byte budget. Revalidation preserves existing aggregate
+budget metadata without double-counting it. Monitor projections retain both the legacy top-level
+payload fields and the canonical `payload._live_event.data` consumed by event queries. The boundary is
 diagnostic-only: it does not alter event identity, schema fields, routes, sinks, caller returns, or
 trading behavior. It applies only to canonical `LiveEvent.data`; direct legacy `MonitorPublisher`
 history, order, and raw-fill storage contracts remain unchanged.

@@ -161,7 +161,8 @@ async def test_reconciliation_trace_observes_protective_only():
 
 
 @pytest.mark.asyncio
-async def test_malformed_open_order_snapshot_blocks_every_account_action():
+@pytest.mark.parametrize("account_wide", [False, True])
+async def test_malformed_open_order_snapshot_blocks_only_known_scope(account_wide):
     malformed_symbol = "BTC/USDT:USDT"
     healthy_symbol = "ETH/USDT:USDT"
     stale_actual = _initial(healthy_symbol, price=90.0)
@@ -171,8 +172,9 @@ async def test_malformed_open_order_snapshot_blocks_every_account_action():
     bot.PB_modes["short"][malformed_symbol] = "normal"
 
     def snapshot(*_args, **_kwargs):
-        bot._malformed_actual_order_symbols = {malformed_symbol}
-        bot._malformed_actual_order_counts = {malformed_symbol: 1}
+        affected = reconciler.UNSCOPED_OPEN_ORDERS if account_wide else malformed_symbol
+        bot._malformed_actual_order_symbols = {affected}
+        bot._malformed_actual_order_counts = {affected: 1}
         return {malformed_symbol: [], healthy_symbol: [stale_actual]}
 
     bot._snapshot_actual_orders = snapshot
@@ -185,8 +187,8 @@ async def test_malformed_open_order_snapshot_blocks_every_account_action():
         apply_mode_filters=False,
     )
 
-    assert to_cancel == []
-    assert to_create == []
+    assert [order["symbol"] for order in to_cancel] == ([] if account_wide else [healthy_symbol])
+    assert [order["symbol"] for order in to_create] == ([] if account_wide else [healthy_symbol])
 
 
 class _CreateBot:

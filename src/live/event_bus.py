@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, deque
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,7 +16,7 @@ import uuid
 import weakref
 from typing import Any, Iterable, Mapping, Protocol
 
-from live.balance_composition import format_balance_composition_sample
+from live.balance_composition import balance_delta_is_material, format_balance_composition_sample
 from live.console_admission import ConsoleAdmission
 from live.diagnostic_safety import bounded_exception_type
 
@@ -263,6 +263,7 @@ class EventTypes:
     CLOSE_AVAILABILITY = "strategy.close_availability"
     HELD_ENTRY_AVAILABILITY = "strategy.held_entry_availability"
     RESTING_CLOSE_PRESERVED = "order.resting_close_preserved"
+    MALFORMED_OPEN_ORDERS = "order.malformed_open_orders"
     TRAILING_STATUS = "trailing.status"
     UNSTUCK_STATUS = "unstuck.status"
     UNSTUCK_SELECTION = "unstuck.selection"
@@ -382,6 +383,7 @@ class ReasonCodes:
     STARTUP_REFRESH_PENDING = "startup_refresh_pending"
     PERSISTENT_FEATURE_EXCLUSION = "persistent_feature_exclusion"
     NO_ENTRIES_WITH_FREE_SLOTS = "no_entries_with_free_slots"
+    NO_RESTING_CLOSE = "no_resting_close"
     FORAGER_ELIGIBILITY_MEMBERSHIP_CHANGED = "forager_eligibility_membership_changed"
     CONFIG_MARKET_UNSUPPORTED = "config_market_unsupported"
     CONFIG_ISOLATED_ONLY_MARKET_BLOCKED = "config_isolated_only_market_blocked"
@@ -438,6 +440,8 @@ class ReasonCodes:
     REALIZED_CLOSE_DUPLICATE_CLIENT_ORDER_ID = "realized_close_duplicate_client_order_id"
     REALIZED_CLOSE_CONFLICTING_RESTING_SIDE = "realized_close_conflicting_resting_side"
     REALIZED_CLOSE_UNKNOWN_RESTING_EXECUTION_TYPE = "realized_close_unknown_resting_execution_type"
+    REALIZED_CLOSE_INVALID_RESTING_ORDER = "realized_close_invalid_resting_order"
+    MALFORMED_OPEN_ORDER_SNAPSHOT = "malformed_open_order_snapshot"
     TRAILING_STATUS = "trailing_status"
     UNSTUCK_SELECTION = "unstuck_selection"
     UNSTUCK_STATUS = "unstuck_status"
@@ -629,6 +633,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.CLOSE_AVAILABILITY,
     EventTypes.HELD_ENTRY_AVAILABILITY,
     EventTypes.RESTING_CLOSE_PRESERVED,
+    EventTypes.MALFORMED_OPEN_ORDERS,
     EventTypes.TRAILING_STATUS,
     EventTypes.UNSTUCK_STATUS,
     EventTypes.UNSTUCK_SELECTION,
@@ -790,50 +795,47 @@ class _CanonicalLiveEventData(dict[str, Any]):
     """Private marker for data normalized by this module."""
 
 
-_LIVE_EVENT_BUDGET_REGISTRY_LOCK = threading.Lock()
-_LIVE_EVENT_BUDGET_REGISTRY: dict[
+# Weakref callbacks can run during garbage collection on the registering thread.
+_LIVE_EVENT_DATA_REGISTRY_LOCK = threading.RLock()
+_LIVE_EVENT_DATA_REGISTRY: dict[
     int,
     tuple[
         weakref.ReferenceType[_CanonicalLiveEventData],
-        tuple[int, ...],
+        dict[str, Any],
+        tuple[int, ...] | None,
     ],
 ] = {}
 
 
-def _discard_live_event_budget_metadata(
+def _discard_registered_live_event_data(
     data_id: int,
     data_ref: weakref.ReferenceType[_CanonicalLiveEventData],
 ) -> None:
-    with _LIVE_EVENT_BUDGET_REGISTRY_LOCK:
-        current = _LIVE_EVENT_BUDGET_REGISTRY.get(data_id)
+    with _LIVE_EVENT_DATA_REGISTRY_LOCK:
+        current = _LIVE_EVENT_DATA_REGISTRY.get(data_id)
         if current is not None and current[0] is data_ref:
-            _LIVE_EVENT_BUDGET_REGISTRY.pop(data_id, None)
+            _LIVE_EVENT_DATA_REGISTRY.pop(data_id, None)
 
 
 def _canonical_live_event_data(
-    value: Mapping[str, Any],
+    baseline: dict[str, Any],
     *,
-    budget_metadata: Mapping[str, int] | None = None,
+    budget_counters: tuple[int, ...] | None = None,
 ) -> _CanonicalLiveEventData:
-    canonical = _CanonicalLiveEventData(value)
-    if budget_metadata is None:
-        return canonical
-    metadata_values = tuple(
-        int(budget_metadata[field_name])
-        for field_name in _LIVE_EVENT_BUDGET_COUNTER_FIELDS
-    )
+    canonical = _CanonicalLiveEventData(_copy_canonical_live_event_value(baseline))
     canonical_id = id(canonical)
     canonical_ref = weakref.ref(
         canonical,
-        lambda data_ref: _discard_live_event_budget_metadata(
+        lambda data_ref: _discard_registered_live_event_data(
             canonical_id,
             data_ref,
         ),
     )
-    with _LIVE_EVENT_BUDGET_REGISTRY_LOCK:
-        _LIVE_EVENT_BUDGET_REGISTRY[canonical_id] = (
+    with _LIVE_EVENT_DATA_REGISTRY_LOCK:
+        _LIVE_EVENT_DATA_REGISTRY[canonical_id] = (
             canonical_ref,
-            metadata_values,
+            baseline,
+            budget_counters,
         )
     return canonical
 
@@ -846,6 +848,25 @@ def _copy_canonical_live_event_value(value: Any) -> Any:
     if isinstance(value, list):
         return [_copy_canonical_live_event_value(item) for item in value]
     return value
+
+
+def _matches_canonical_live_event_value(value: Any, baseline: Any) -> bool:
+    # Compare only built-in containers and scalar identities. Caller mutations
+    # can introduce cycles, custom equality, or values equal across JSON types.
+    if type(value) in (dict, _CanonicalLiveEventData) and type(baseline) is dict:
+        try:
+            return len(value) == len(baseline) and all(
+                key is expected_key and _matches_canonical_live_event_value(item, expected)
+                for (key, item), (expected_key, expected) in zip(value.items(), baseline.items())
+            )
+        except RuntimeError:
+            return False  # The caller changed the dictionary during comparison.
+    if type(value) is list and type(baseline) is list:
+        return len(value) == len(baseline) and all(
+            _matches_canonical_live_event_value(item, expected)
+            for item, expected in zip(value, baseline)
+        )
+    return value is baseline
 
 
 @dataclass
@@ -889,7 +910,7 @@ def _truncate_live_event_text(value: str, limit: int) -> str:
 def _bounded_live_event_key(key: object) -> tuple[str, bool, bool]:
     """Return key text, whether it was shortened, and whether its value must redact."""
     if isinstance(key, str):
-        value = key
+        value = str.__str__(key)
     elif key is None:
         value = "None"
     elif type(key) is bool:
@@ -951,6 +972,7 @@ def _bounded_live_event_value(
     if value is None or type(value) is bool:
         return value
     if isinstance(value, str):
+        value = str.__str__(value)
         if len(value) > LIVE_EVENT_MAX_STRING_CHARS:
             state.add("truncated_strings")
             return _truncate_live_event_text(value, LIVE_EVENT_MAX_STRING_CHARS)
@@ -1115,31 +1137,16 @@ def _live_event_budget_metadata(state: _LiveEventBudgetState) -> dict[str, int]:
     }
 
 
-def _existing_live_event_budget_metadata(
+def _existing_live_event_data(
     value: Mapping[str, Any] | None,
-) -> dict[str, int] | None:
-    if not isinstance(value, _CanonicalLiveEventData):
-        return None
-    with _LIVE_EVENT_BUDGET_REGISTRY_LOCK:
-        registered = _LIVE_EVENT_BUDGET_REGISTRY.get(id(value))
+) -> tuple[dict[str, Any] | None, tuple[int, ...] | None]:
+    if type(value) is not _CanonicalLiveEventData:
+        return None, None
+    with _LIVE_EVENT_DATA_REGISTRY_LOCK:
+        registered = _LIVE_EVENT_DATA_REGISTRY.get(id(value))
     if registered is None or registered[0]() is not value:
-        return None
-    metadata_values = registered[1]
-    if len(metadata_values) != len(_LIVE_EVENT_BUDGET_COUNTER_FIELDS):
-        return None
-    normalized = {"version": LIVE_EVENT_BUDGET_VERSION}
-    for field_name, field_value in zip(
-        _LIVE_EVENT_BUDGET_COUNTER_FIELDS,
-        metadata_values,
-    ):
-        if (
-            type(field_value) is not int
-            or field_value < 0
-            or field_value > LIVE_EVENT_BUDGET_COUNTER_MAX
-        ):
-            return None
-        normalized[field_name] = field_value
-    return normalized
+        return None, None
+    return registered[1], registered[2]
 
 
 def _live_event_json_size(value: Mapping[str, Any]) -> int:
@@ -1155,8 +1162,33 @@ def _live_event_json_size(value: Mapping[str, Any]) -> int:
 
 def bounded_live_event_data(value: Mapping[str, Any] | None) -> dict[str, Any]:
     """Return the canonical, non-mutating JSON-safe data payload for one LiveEvent."""
+    normalized, budget_counters = _validated_live_event_data(value)
+    return _canonical_live_event_data(normalized, budget_counters=budget_counters)
+
+
+def _live_event_output_data(value: Mapping[str, Any]) -> dict[str, Any]:
+    normalized, _ = _validated_live_event_data(value)
+    return _copy_canonical_live_event_value(normalized)
+
+
+def _validated_live_event_data(
+    value: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], tuple[int, ...] | None]:
+    baseline, budget_counters = _existing_live_event_data(value)
+    if baseline is not None and _matches_canonical_live_event_value(value, baseline):
+        return baseline, budget_counters
+    return _normalize_live_event_data(value, budget_counters)
+
+
+def _normalize_live_event_data(
+    value: Mapping[str, Any] | None, budget_counters: tuple[int, ...] | None,
+) -> tuple[dict[str, Any], tuple[int, ...] | None]:
     state = _LiveEventBudgetState()
-    existing_budget_metadata = _existing_live_event_budget_metadata(value)
+    existing_budget_metadata = (
+        dict(zip(_LIVE_EVENT_BUDGET_COUNTER_FIELDS, budget_counters, strict=True))
+        if budget_counters is not None
+        else None
+    )
     if isinstance(value, Mapping):
         normalized = _bounded_live_event_value(
             value,
@@ -1180,12 +1212,12 @@ def bounded_live_event_data(value: Mapping[str, Any] | None) -> dict[str, Any]:
         and not state.changed()
         and _live_event_json_size(normalized) <= LIVE_EVENT_MAX_DATA_BYTES
     ):
-        return _canonical_live_event_data(normalized)
+        return normalized, None
     payload = dict(normalized)
     metadata = _live_event_budget_metadata(state)
     payload[LIVE_EVENT_BUDGET_METADATA_KEY] = metadata
     if _live_event_json_size(payload) <= LIVE_EVENT_MAX_DATA_BYTES:
-        return _canonical_live_event_data(payload, budget_metadata=metadata)
+        return payload, tuple(metadata[field] for field in _LIVE_EVENT_BUDGET_COUNTER_FIELDS)
 
     state.add("byte_limited")
     keys = list(normalized)
@@ -1216,7 +1248,7 @@ def bounded_live_event_data(value: Mapping[str, Any] | None) -> dict[str, Any]:
         state.add("omitted_keys", retained_count)
         metadata = _live_event_budget_metadata(state)
         payload = {LIVE_EVENT_BUDGET_METADATA_KEY: metadata}
-    return _canonical_live_event_data(payload, budget_metadata=metadata)
+    return payload, tuple(metadata[field] for field in _LIVE_EVENT_BUDGET_COUNTER_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -1276,18 +1308,14 @@ class LiveEvent:
             if item.name != "data"
         }
         data["tags"] = list(self.tags)
-        data["data"] = _copy_canonical_live_event_value(
-            bounded_live_event_data(self.data)
-        )
+        data["data"] = _live_event_output_data(self.data)
         return data
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
     def to_monitor_event(self) -> tuple[str, tuple[str, ...], dict[str, Any]]:
-        canonical_data = _copy_canonical_live_event_value(
-            bounded_live_event_data(self.data)
-        )
+        canonical_data = _live_event_output_data(self.data)
         payload = dict(canonical_data)
         payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
             "schema_version": self.schema_version,
@@ -1307,7 +1335,7 @@ class LiveEvent:
             "status": self.status,
             "reason_code": self.reason_code,
             "message": self.message,
-            "data": dict(canonical_data),
+            "data": canonical_data,
             "raw_ref": self.raw_ref,
             "raw_hash": self.raw_hash,
             "ids": {key: getattr(self, key) for key in LIVE_EVENT_ID_KEYS},
@@ -1337,7 +1365,9 @@ class LiveEventContext:
 
     def apply(self, event: LiveEvent) -> LiveEvent:
         updates: dict[str, str | None] = {}
-        for key, value in asdict(self).items():
+        for item in fields(self):
+            key = item.name
+            value = getattr(self, key)
             if value is not None and getattr(event, key) is None:
                 updates[key] = value
         return replace(event, **updates) if updates else event
@@ -1479,6 +1509,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.CLOSE_AVAILABILITY: EventRoute(console=True, text=True),
     EventTypes.HELD_ENTRY_AVAILABILITY: EventRoute(console=True, text=True),
     EventTypes.RESTING_CLOSE_PRESERVED: EventRoute(console=True, text=True),
+    EventTypes.MALFORMED_OPEN_ORDERS: EventRoute(console=True, text=True),
     EventTypes.TRAILING_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_SELECTION: EventRoute(console=True, text=True),
@@ -1989,6 +2020,12 @@ def _console_rust_summary(event: LiveEvent) -> list[str]:
     error_type = _data_str(data, "error_type")
     if error_type:
         parts.append(f"error_type={error_type}")
+    missing_symbol = _data_str(data, "missing_ema_symbol")
+    if missing_symbol:
+        parts.append(f"symbol={missing_symbol}")
+    action = _data_str(data, "action")
+    if action:
+        parts.append(f"action={action}")
     return parts
 
 
@@ -3012,7 +3049,13 @@ def _console_sink_event_visible(event: LiveEvent) -> bool:
         data = event.data if isinstance(event.data, Mapping) else {}
         snapped_delta = _data_number(data, "balance_snapped_delta")
         # Missing or malformed materiality metadata must remain operator-visible.
-        return data.get("initial_snapshot") is True or snapped_delta is None or snapped_delta != 0.0
+        if data.get("initial_snapshot") is True or snapped_delta is None:
+            return True
+        previous = _data_number(data, "previous_balance_snapped")
+        current = _data_number(data, "balance_snapped")
+        if previous is None or current is None:
+            return snapped_delta != 0.0
+        return balance_delta_is_material(previous, current)
     return True
 
 
@@ -3460,12 +3503,22 @@ def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
     )
     group = _ema_unavailable_console_group(data)
     reason = group.get("reason")
+    action_raw = data.get("action")
+    action = (
+        _bounded_ema_console_text(action_raw, limit=32)
+        if isinstance(action_raw, str) and action_raw
+        else (
+            "scope_consumers_in_rust"
+            if reason == "position_opened_after_preparation"
+            else "mark_nontradable_until_fresh"
+        )
+    )
     parts = [
         "[ema] unavailable",
         f"n={count}",
         "group="
         + _bounded_ema_console_text(reason, limit=_EMA_UNAVAILABLE_CONSOLE_GROUP_LIMIT),
-        "action=mark_nontradable_until_fresh",
+        f"action={action}",
         f"sym={_ema_unavailable_console_symbol_preview(group)}",
     ]
     error_types = group.get("error_types")
@@ -3704,6 +3757,17 @@ def format_hsl_status_console(data: Mapping) -> str:
 
 
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type == EventTypes.MALFORMED_OPEN_ORDERS:
+        data = event.data
+        sample = ",".join(
+            f"{row['symbol']}:{row['count']}" for row in data["symbols"]
+        )
+        scope = "account" if data["account_wide"] else "affected symbols"
+        return (
+            f"[order] malformed open order snapshot; deferring {scope} | "
+            f"affected_symbols={data['symbol_count']} malformed={data['order_count']} "
+            f"symbols={sample} error_type={','.join(data['error_types'])}"
+        )
     if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
         return (
             f"[risk] ordinary planning starved | deferrals={event.data['deferral_count']} "
@@ -3721,6 +3785,7 @@ def format_console_event(event: LiveEvent) -> str:
         return (
             f"[risk] {event.symbol} {event.pside} {hold} expired | "
             f"clean_refreshes={event.data['clean_refreshes']} age={event.data['age_seconds']:.1f}s"
+            + (f" expiry={event.data['expiry']}" if "expiry" in event.data else "")
         )
     if event.event_type == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED:
         return (
@@ -3757,6 +3822,21 @@ def format_console_event(event: LiveEvent) -> str:
             return "\n".join(format_sides(sides))
     if event.event_type == EventTypes.HSL_STATUS and event.data.get("engine") == "hsl":
         return format_hsl_status_console(event.data)
+    if event.event_type == EventTypes.CYCLE_COMPLETED:
+        stall = event.data.get("ordinary_stall")
+        if isinstance(stall, Mapping):
+            elapsed = (_data_int(stall, "without_acceptance_ms") or 0) / 1000.0
+            surfaces = stall.get("missing_surfaces")
+            missing = ",".join(
+                _format_console_label(surface)
+                for surface in surfaces[:6] if isinstance(surface, str)
+            ) if isinstance(surfaces, list) else ""
+            return (
+                f"[health] ordinary planning stalled | no_accepted_plan={elapsed:.1f}s"
+                f" last_defer_phase={_format_console_label(_data_str(stall, 'phase') or 'unknown')}"
+                f" reason={_format_console_label(_data_str(stall, 'reason') or 'unknown')}"
+                f" missing={missing or '-'}"
+            )
     if (
         event.event_type == EventTypes.HEALTH_SUMMARY
         and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
@@ -4169,6 +4249,10 @@ class _EventPipelineSinkWriteTiming:
             setattr(self, max_field, max(int(getattr(self, max_field)), value_max_ns))
 
 
+_QUEUE_DROP_REPORT_INTERVAL_SECONDS = 5.0
+_QUEUE_DROP_REPORT_TYPE_LIMIT = 16
+
+
 class LiveEventPipeline:
     def __init__(
         self,
@@ -4193,6 +4277,7 @@ class LiveEventPipeline:
         self.text_sink = text_sink
         self.debug_profiles = normalize_live_event_debug_profiles(debug_profiles)
         self.drop_counters: Counter[str] = Counter()
+        self._unreported_queue_drops: Counter[str] = Counter()
         self.sink_error_counters: Counter[str] = Counter()
         self.degraded_events: deque[LiveEvent] = deque(maxlen=1_000)
         self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
@@ -4785,14 +4870,7 @@ class LiveEventPipeline:
                         )
                         with self._state_lock:
                             self.drop_counters[dropped_event_type] += 1
-                        self._record_degraded(
-                            reason_code=ReasonCodes.QUEUE_FULL,
-                            message=(
-                                "live event queue full; dropped "
-                                f"{dropped_event_type}"
-                            ),
-                            data={"dropped_event_type": dropped_event_type},
-                        )
+                            self._unreported_queue_drops[dropped_event_type] += 1
         if require_enqueue and not enqueued:
             return None
         if defer_sync_sinks_until_enqueued:
@@ -4840,10 +4918,24 @@ class LiveEventPipeline:
             interval_ms = 900_000
         if interval_ms <= 0 or (
             event.event_type == EventTypes.FORAGER_SELECTION and event.level == "warning"
+        ) or (
+            event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED
+            and event.level == "error"
+        ) or (
+            event.event_type == EventTypes.CYCLE_COMPLETED and "ordinary_stall" in event.data
         ):
-            # The forager observer rate-limits warnings per side and condition.
+            # These observers already limit warnings by episode or condition,
+            # and error-level Rust orchestrator failures must never be hidden.
             return True
-        key = (str(sink_name), event.event_type)
+        if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
+            key = (
+                str(sink_name),
+                event.event_type,
+                event.level,
+                str(event.data.get("action") or ""),
+            )
+        else:
+            key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
         with self._state_lock:
             last_ms = self._throttle_last_emit_ms.get(key)
@@ -4894,10 +4986,17 @@ class LiveEventPipeline:
         return True
 
     def _drain(self) -> None:
+        next_drop_report = 0.0
+        timeout = None
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=timeout)
+            except queue.Empty:
+                next_drop_report, timeout = self._report_queue_drops(next_drop_report)
+                continue
             try:
                 if item is None:
+                    self._report_queue_drops(0.0)
                     return
                 service_started_ns = time.monotonic_ns()
                 sink_write_timing = _EventPipelineSinkWriteTiming()
@@ -4913,6 +5012,9 @@ class LiveEventPipeline:
                         self._write_monitor_sink_in_worker(
                             sink, live_event, sink_write_timing
                         )
+                next_drop_report, timeout = self._report_queue_drops(
+                    next_drop_report, sink_write_timing
+                )
             finally:
                 if item is not None:
                     service_finished_ns = time.monotonic_ns()
@@ -5046,6 +5148,33 @@ class LiveEventPipeline:
                                 ),
                             )
                 self._queue.task_done()
+
+    def _report_queue_drops(
+        self, next_report: float, sink_write_timing: _EventPipelineSinkWriteTiming | None = None,
+    ) -> tuple[float, float | None]:
+        with self._state_lock:
+            if not self._unreported_queue_drops:
+                return next_report, None
+            now = time.monotonic()
+            if now < next_report:
+                return next_report, next_report - now
+            drops = self._unreported_queue_drops
+            self._unreported_queue_drops = Counter()
+        dropped_count = drops.total()
+        top_types = drops.most_common(_QUEUE_DROP_REPORT_TYPE_LIMIT)
+        self._record_degraded(
+            reason_code=ReasonCodes.QUEUE_FULL,
+            message=f"live event queue full; dropped {dropped_count} events",
+            data={
+                "dropped_event_type": top_types[0][0],
+                "dropped_count": dropped_count,
+                "dropped_event_types": [
+                    {"event_type": event_type, "count": count} for event_type, count in top_types
+                ],
+            },
+            sink_write_timing=sink_write_timing,
+        )
+        return time.monotonic() + _QUEUE_DROP_REPORT_INTERVAL_SECONDS, None
 
     def _write_console_sink(self, event: LiveEvent) -> bool:
         if self.console_sink is None:

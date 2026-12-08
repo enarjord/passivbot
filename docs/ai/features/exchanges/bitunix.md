@@ -130,6 +130,14 @@ a unique venue order ID from the placement response before continuing. Persist t
 as identity evidence and retain the reservation until authoritative recovery. An account
 update on the private order stream during the wave invalidates its permission.
 
+Bitunix uses its own ordinary waves. Both require HSL to be disabled and no planned panic or
+risk-critical create. The cancel wave requires an exact, fill-free singleton response per
+request and accepts only matching cancellation WebSocket echoes with explicit zero-fill
+evidence. The first request retains the normal queue and transport timeout in both waves.
+The close wave is limited to two certified reduce-only, post-only orders with
+independent symbols and position IDs, remaining position and open-order capacity, and current
+quotes. It requires fresh account and fill confirmation after the wave.
+
 The first independent close recorded alongside an unresolved attempt upgrades the journal to
 schema v3 in the same transaction. The upgrade retains pending requests and their venue
 observations. Use a schema v3-aware build with an upgraded journal.

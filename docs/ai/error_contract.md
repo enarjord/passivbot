@@ -68,6 +68,17 @@ unacknowledged or ambiguous outcome stops the batch and requires a fresh account
 read, as does completion of a submitted batch. Malformed or incomplete close
 batches are fatal.
 
+When a malformed resting open order belongs to a known symbol, defer reconciliation
+writes only on that symbol. This includes panic on the affected symbol because an
+unidentified resting order may add exposure after the close or reserve close quantity.
+Healthy symbols retain ordinary and protective admission. A malformed account container,
+an order bucket without a trustworthy symbol, or a row without an explicit symbol matching
+its bucket makes the account open-order surface unavailable. Report bounded counts and
+symbols through `order.malformed_open_orders`
+and record close deferral for each affected held side under bot management. The affected
+symbol remains blocked while the defect is present. The held-close watchdog escalates
+an uncovered side after ten minutes.
+
 Ordinary creates and cancels recheck current write admission at guarded
 transport boundaries after connector queueing. A denial before submission
 does not record an attempt or itself request post-write confirmation.
@@ -105,19 +116,32 @@ order or account update requires full confirmation. An exact echo of a create st
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
-A connector may explicitly support a bounded ordinary cancellation wave while HSL
-is disabled and no panic or risk-critical create is planned. Submit the selected
-cancels serially from one confirmed ordinary plan,
-with current write admission checked after transport queueing. A continuation may
-enter transport only before account expiry and within one configured execution-delay
-interval from the wave start. The initial cancellation and submitted requests retain their normal
-transport timeouts. Stop after an unacknowledged or ambiguous response, changed
-required facts, or newly applicable protection. When at least one member entered
-transport, request each member's confirmation after the wave. The wave admits only its cancels and
-ends when they finish. Creates in a cancelled symbol and position-side scope wait for a fresh
-ordinary plan. Every create waits if a cancellation spends realized-loss headroom. Other creates
-use normal connector admission, which still requires the current account cohort. This does not
-change the reconciliation or create-only replacement churn contracts.
+One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
+limit creates. Admit one write per independent exchange position scope, using
+symbol and position side in hedge mode and symbol in one-way mode. The configured
+batch capacity still applies. Before each request enters transport, recheck current
+account facts and expiry, the order's quote, write permission and HSL protection.
+Requests must enter within one configured execution-delay interval. Requests
+already in transport retain the connector's normal timeout.
+
+Stop the wave at the first unacknowledged, ambiguous, rejected, fill-bearing or
+contradictory response, changed required facts, denied admission or newly applicable
+HSL protection. Continuing after a limit create with no explicit zero-fill proof
+requires actual post-only submission. Request the union of confirmation surfaces
+once after the wave for the requests that entered transport. Every narrow confirmation
+still requires the exact per-order fill proof described above.
+
+An ordinary wave may run only when the plan has no panic or risk-critical create.
+Writes that can spend realized-loss headroom keep their existing admission and
+confirmation barriers. Confirm cancellations before further ordinary writes.
+A create in a cancelled scope always needs a fresh plan. Bitunix uses its
+[venue-specific cancellation and journaled close wave rules](features/exchanges/bitunix.md#recovery-of-ordinary-creations)
+with their stricter acknowledgement, capacity and protection constraints.
+
+The owner starts ordinary preparation once the required account confirmation has
+cleared. In-flight preparation can wake the next normal cycle early after a
+successful pass. Idle passes and repeated preparation deferrals preserve the
+execution-delay cadence, and exchange retry backoff takes precedence.
 
 An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
 candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
@@ -141,9 +165,18 @@ conservative fee and tick calculation prove the limit profitable. A loss-spendin
 its allocation under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
 order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
-Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
-reservation with no matching order or fill may expire after 600 seconds and three distinct clean
-open-order and fill refresh pairs. Panic follows its independent admission path.
+Terminal evidence requires subsequent authoritative account and fill confirmation. An ambiguous
+completed submission can expire after 600 seconds and three distinct clean open-order and fill
+refresh pairs. When testing absence, an unidentified fill cannot match a close if it predates
+submission or proves incompatible direction or scope. Exact identity evidence still takes
+precedence. At 1,800 seconds from submission, release a remaining ambiguous reservation even
+when fill coverage cannot prove absence. An exact working order still consumes its reservation
+and known terminal evidence retains its confirmation requirement. Expiry is reported in
+`risk.realized_close_reservation_expired`, including which rule released the reservation.
+Current position, fill readiness and account-wide loss accounting remain required by their
+respective gates. Malformed evidence that prevents accounting for shared headroom or the
+account's unstuck slot defers actions that need it and emits a bounded reason and symbol when
+available. Panic follows its independent admission path.
 
 Bitunix records the exact wire request before placement and rechecks transport admission after
 persisting it. A pending attempt blocks ordinary entries account-wide and ordinary creates in its
@@ -189,8 +222,12 @@ preconditions still apply across the batch. Candles and EMAs are required only f
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 
-A captured planning snapshot that fails its existing epoch, quote-presence, or quote-age checks
-is unavailable input, not a structural failure. The live owner defers before submitting that order
+Ordinary staged planning requires account surfaces to meet their pending confirmation epochs.
+The market snapshot must have a positive observation time and an epoch of at least one. Each
+required quote must be present, valid, and within the live quote safety TTL at capture and at
+subsequent snapshot checks. Advancing the account refresh epoch does not by itself expire quotes.
+A captured planning snapshot that fails its readiness checks becomes unavailable input.
+The live owner defers before submitting that order
 calculation to Rust or executing its exchange actions, then retries through normal scheduling.
 Preserve the rejected immutable cohort's readiness details even if a mutable provider has since
 refreshed. Direct protective planning scopes this known input failure to unavailable protective
@@ -201,7 +238,12 @@ A failed urgent candle refresh is therefore an availability observation, not an 
 planning barrier. Live Python may explicitly mark a symbol's known missing EMA inputs or one
 position side's trailing extrema as unavailable. Rust remains strict by default, including
 backtests, and may scope only that explicit live absence to forager selection, one-way arbitration,
-strategy, or unstuck consumers that need it. A structurally required trailing bundle paired with
+strategy, or unstuck consumers that need it. A position side that becomes held after its EMA bundle
+was requested is such known missing input for that plan; the next preparation requests its
+held-side spans. A live `MissingEmaError` from Rust is unavailable input on its first occurrence:
+the owner discards that ordinary plan as `prepared_strategy_inputs_unavailable` and re-prepares it
+through normal scheduling; a repeat on the immediately following fresh preparation escalates through
+the runtime failure policy rather than deferring unrelated ordinary orders indefinitely. A structurally required trailing bundle paired with
 `trailing_available=false` is inert transport data and must be rejected before any consuming
 strategy branch can read it.
 CPU backtests may explicitly mark only known, incomplete RMS Forager replay windows
@@ -223,8 +265,9 @@ the previous close is known, overlap repair is scheduled, and the gap is within 
 stale tails must not be persisted or treated as verified zero-volume or zero-range history. Within
 the configured active-tail bound, an explicitly supported provisional in-memory projection may use
 flat zero-volume rows for active strategy inputs while authoritative overlap repair continues.
-Every deferral that blocks T0/T1 protection or closes must have a finite deadline and an
-explicit degraded tier, or declare a fatal failure. Trailing anchor confirmation waits at most
+Deferrals that block T0/T1 protection or closes require a finite deadline and an explicit
+degraded tier, or a fatal failure. A structurally invalid open order in a known symbol follows
+the scoped deferral and watchdog contract above. Trailing anchor confirmation waits at most
 15 seconds for a post-snapshot fill refresh and matching position size. At expiry use the
 latest available fill, exchange position or first-observation timestamp and report degradation.
 The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available

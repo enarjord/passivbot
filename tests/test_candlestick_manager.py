@@ -9,6 +9,7 @@ import json
 import types
 import zlib
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from fractions import Fraction
 import pytest
 import numpy as np
@@ -28,6 +29,7 @@ from candlestick_manager import (
     _GAP_MAX_RETRIES,
     _GAP_PERSISTENT_RETRY_MS,
     _GATEIO_RECENT_1M_LIMIT_CANDLES,
+    _NativeRangeMemo,
     _floor_minute,
     fetch_candles_with_resolution_ladder,
     sanitize_remote_fetch_diagnostic,
@@ -2436,7 +2438,7 @@ async def test_tf_force_refresh_bypasses_partial_range_cache(monkeypatch, tmp_pa
     partial["bv"] = 1.0
     cache_key = (timeframe, start_ts, end_ts)
     cm._tf_range_cache[symbol] = OrderedDict(
-        [(cache_key, (partial, fixed_now_ms))]
+        [(cache_key, _NativeRangeMemo(partial, None))]
     )
 
     calls = {"fetch": 0}
@@ -2510,7 +2512,7 @@ async def test_tf_force_refresh_retains_disk_coverage_and_invalidates_tf_ema(
     stale_shorter = full[-3:].copy()
     stale_shorter["c"] = 1.5
     cm._tf_range_cache[symbol] = OrderedDict(
-        [(shorter_cache_key, (stale_shorter, fixed_now_ms))]
+        [(shorter_cache_key, _NativeRangeMemo(stale_shorter, None))]
     )
     calls = {"fetch": 0}
 
@@ -6836,8 +6838,8 @@ async def test_kucoin_malformed_rest_rows_are_unavailable(tmp_path, timeframe):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("publish_index", [False, True])
-async def test_native_range_and_ema_follow_sibling_correction_and_detach_rows(tmp_path, publish_index):
+@pytest.mark.parametrize("write_mode", ["local", "published", "unpublished", "in_place", "deleted"])
+async def test_native_range_and_ema_follow_shard_corrections(tmp_path, write_mode):
     period = 60 * ONE_MIN_MS
     end = 100 * period
     symbol = "BTC"
@@ -6850,7 +6852,9 @@ async def test_native_range_and_ema_follow_sibling_correction_and_detach_rows(tm
     writer._persist_batch(symbol, rows, timeframe="1h")
 
     async def read():
-        return await reader.get_candles(symbol, start_ts=end, end_ts=end, timeframe="1h")
+        return await reader.get_candles(
+            symbol, start_ts=end, end_ts=end, timeframe="1h", allow_remote_fetch=False,
+        )
 
     first = await read()
     assert first["c"].tolist() == [101]
@@ -6861,12 +6865,197 @@ async def test_native_range_and_ema_follow_sibling_correction_and_detach_rows(tm
 
     for field in ("o", "h", "l", "c"):
         rows[field] = 201
-    writer._save_shard(
-        symbol, writer._date_key(end), rows, timeframe="1h", defer_index=not publish_index
-    )
-    assert (await read())["c"].tolist() == [201]
+    day = writer._date_key(end)
+    if write_mode == "in_place":
+        path = writer._shard_path(symbol, day, timeframe="1h")
+        before = os.stat(path)
+        np.save(path, rows)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    elif write_mode == "deleted":
+        os.unlink(writer._shard_path(symbol, day, timeframe="1h"))
+    else:
+        manager = reader if write_mode == "local" else writer
+        manager._save_shard(symbol, day, rows, timeframe="1h", defer_index=write_mode == "unpublished")
+    assert (await read())["c"].tolist() == ([] if write_mode == "deleted" else [201])
     assert not any(key in reader._ema_cache.get(symbol, {}) for key in previous)
-    assert await reader.get_latest_ema_close(symbol, 1, timeframe="1h") == 201
+    ema = await reader.get_latest_ema_close(symbol, 1, timeframe="1h", allow_remote_fetch=False)
+    if write_mode == "deleted":
+        assert np.isnan(ema)
+    else:
+        assert ema == 201
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows bypasses file-identity reuse")
+async def test_native_warm_range_bypasses_disk_loader(tmp_path, monkeypatch):
+    hour = 60 * ONE_MIN_MS
+    start, end = 96 * hour, 168 * hour
+    clock = end + hour
+    manager = CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: clock
+    rows = _resolution_candles(*range(start // ONE_MIN_MS, end // ONE_MIN_MS + 1, 60))
+    manager._persist_batch("TEST", rows, timeframe="1h")
+    disk_loads = []
+    shard_reads = []
+    load_disk, load_shard = manager._load_from_disk, manager._load_shard
+
+    def count_disk(*args, **kwargs):
+        disk_loads.append(args)
+        return load_disk(*args, **kwargs)
+
+    def count_shard(*args, **kwargs):
+        shard_reads.append(args)
+        return load_shard(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_load_from_disk", count_disk)
+    monkeypatch.setattr(manager, "_load_shard", count_shard)
+    for _ in range(4):
+        result = await manager.get_candles(
+            "TEST", start_ts=start, end_ts=end, timeframe="1h", allow_remote_fetch=False,
+            max_age_ms=1,
+        )
+        np.testing.assert_array_equal(result, rows)
+        result["c"] = 0
+        clock += ONE_MIN_MS
+    assert len(disk_loads) == 1
+    assert len(shard_reads) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_prefix", [False, True])
+async def test_native_prefix_cooldown_preserves_tail_and_explicit_retries(tmp_path, monkeypatch, empty_prefix):
+    hour = 60 * ONE_MIN_MS
+    start, first, end = 96 * hour, 100 * hour, 104 * hour
+    clock = end + hour
+    manager = CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: clock
+    if empty_prefix:
+        manager._persist_batch(
+            "TEST", _resolution_candles(*range(first // ONE_MIN_MS, end // ONE_MIN_MS + 1, 60)),
+            timeframe="1h",
+        )
+    requests = []
+    disk_loads = []
+    load_disk = manager._load_from_disk
+
+    def count_disk(*args, **kwargs):
+        disk_loads.append(args)
+        return load_disk(*args, **kwargs)
+
+    async def fetch(symbol, since, limit, *, end_exclusive_ms, tf):
+        requests.append((since, end_exclusive_ms))
+        if empty_prefix and since < first:
+            return []
+        return [[ts, 100, 101, 99, 100, 1] for ts in range(max(first, since), end_exclusive_ms, hour)]
+
+    monkeypatch.setattr(manager, "_load_from_disk", count_disk)
+    monkeypatch.setattr(manager, "_ccxt_fetch_ohlcv_once", fetch)
+
+    async def read(last=end, **kwargs):
+        return await manager.get_candles("TEST", start_ts=start, end_ts=last, timeframe="1h", **kwargs)
+
+    out = await read()
+    assert out["ts"].tolist() == list(range(first, end + hour, hour))
+    assert requests == [(start, first + hour if empty_prefix else end + hour)]
+    disk_loads.clear()
+    np.testing.assert_array_equal(await read(), out)
+    assert len(disk_loads) == 1
+    assert len(requests) == 1
+    assert np.isnan(await manager.get_latest_ema_close("TEST", 6, timeframe="1h", allow_remote_fetch=False))
+
+    clock += hour
+    assert (await read(end + hour))["ts"].tolist() == list(range(first, end + 2 * hour, hour))
+    assert requests[-1] == (end, end + 2 * hour)
+
+    await read(force_refetch_gaps=True)
+    assert requests[-1] == (start, first + hour)
+    await read(max_age_ms=0)
+    assert requests[-1] == (start, end + hour)
+
+    clock += 24 * hour
+    count = len(requests)
+    await read()
+    assert len(requests) == count + 1
+    assert requests[-1] == (start, first + hour)
+
+
+@pytest.mark.asyncio
+async def test_native_fetch_lock_rechecks_unpublished_shard_creation(tmp_path, monkeypatch):
+    hour = 60 * ONE_MIN_MS
+    start, end = 119 * hour, 120 * hour  # Two UTC shards.
+    manager, writer = [
+        CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+        for _ in range(2)
+    ]
+    manager._now_ms_callback = lambda: end + hour
+    rows = _resolution_candles(start // ONE_MIN_MS, end // ONE_MIN_MS)
+    writer._persist_batch("TEST", rows[:1], timeframe="1h")
+
+    @asynccontextmanager
+    async def lock(symbol, timeframe):
+        writer._persist_batch(symbol, rows[1:], timeframe=timeframe, defer_index=True)
+        yield
+
+    async def unexpected_fetch(*args, **kwargs):
+        pytest.fail("canonical candles published during lock acquisition should avoid REST")
+
+    monkeypatch.setattr(manager, "_acquire_fetch_lock", lock)
+    monkeypatch.setattr(manager, "_fetch_ohlcv_paginated", unexpected_fetch)
+    result = await manager.get_candles("TEST", start_ts=start, end_ts=end, timeframe="1h")
+    np.testing.assert_array_equal(result, rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows ctime is creation time")
+async def test_native_range_observes_index_update_with_restored_mtime(tmp_path):
+    hour = 60 * ONE_MIN_MS
+    last = 100 * hour
+    manager = CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: last + hour
+    rows = _resolution_candles((last - hour) // ONE_MIN_MS, last // ONE_MIN_MS)
+    manager._persist_batch("TEST", rows, timeframe="1h")
+    assert await manager.get_latest_ema_close("TEST", 1, timeframe="1h") == rows["c"][-1]
+    path = Path(manager._index_path("TEST", timeframe="1h"))
+    before = path.stat()
+    index = json.loads(path.read_bytes())
+    shard = index["shards"][manager._date_key(last)]
+    checksum = str(shard["crc32"])
+    replacement_digit = "1" if checksum[0] != "1" else "2"
+    shard["crc32"] = int(replacement_digit + checksum[1:])
+    assert path.write_bytes(json.dumps(index, sort_keys=True).encode()) == before.st_size
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    result = await manager.get_candles("TEST", start_ts=last - hour, end_ts=last, timeframe="1h")
+    np.testing.assert_array_equal(result, rows)
+    assert not manager._ema_cache.get("TEST")
+
+
+@pytest.mark.asyncio
+async def test_empty_native_range_retries_after_short_timeframe_scoped_cooldown(tmp_path, monkeypatch):
+    hour = 60 * ONE_MIN_MS
+    start, end = 96 * hour, 100 * hour
+    clock = end + hour
+    manager = CandlestickManager(exchange=object(), exchange_name="demo", cache_dir=str(tmp_path))
+    manager._now_ms_callback = lambda: clock
+    fetched_timeframes = []
+
+    async def fetch(symbol, since, limit, *, end_exclusive_ms, tf):
+        fetched_timeframes.append(tf)
+        return []
+
+    monkeypatch.setattr(manager, "_ccxt_fetch_ohlcv_once", fetch)
+
+    async def read(timeframe="1h"):
+        result = await manager.get_candles("TEST", start_ts=start, end_ts=end, timeframe=timeframe)
+        assert result.size == 0
+
+    await read()
+    await read()
+    await read("15m")
+    assert fetched_timeframes == ["1h", "15m"]
+    clock += 5 * ONE_MIN_MS
+    await read()
+    assert fetched_timeframes == ["1h", "15m", "1h"]
 
 
 @pytest.mark.asyncio

@@ -192,9 +192,41 @@ async def test_monitor_relay_health_handler_reports_available_bots(tmp_path):
             "active": True,
             "status": "active",
             "last_activity_ts_ms": data["bots"][0]["last_activity_ts_ms"],
+            "last_cycle_age_ms": None,
+            "trading_stalled": None,
         }
     ]
     assert data["subscribers"]["bybit/user01"] == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_monitor_relay_distinguishes_fresh_heartbeat_from_stalled_trading(tmp_path, monkeypatch, legacy):
+    now = 1_800_000_000_000
+    root = _make_monitor_root(tmp_path, snapshot_ts_ms=now)
+    path = root / "bybit" / "user01" / "state.latest.json"
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    monkeypatch.setattr(relay, "_now_ms", lambda: now)
+
+    def update(cycle_age):
+        snapshot = json.loads(path.read_text())
+        meta = snapshot["meta"]
+        if legacy:
+            meta["current_cycle_ts_ms"] = now
+            snapshot["health"] = {"ordinary_progress": {"last_outer_cycle_age_ms": cycle_age}}
+        else:
+            meta.update(ts_ms=now, current_cycle_ts_ms=None if cycle_age is None else now - cycle_age)
+        _write_json(path, snapshot)
+        [bot] = relay.build_health_payload()["bots"]
+        assert bot["active"] is True
+        assert bot["last_cycle_age_ms"] == cycle_age
+        assert bot["trading_stalled"] is (cycle_age >= 300_000 if cycle_age is not None else None)
+        message = relay.build_snapshot_message(("bybit", "user01"), snapshot)
+        assert message["relay"]["trading_stalled"] is bot["trading_stalled"]
+
+    update(None)
+    update(300_000)
+    update(1)
+    update(None)  # A new runtime has no completed cycle yet.
 
 
 @pytest.mark.asyncio
@@ -404,20 +436,15 @@ def test_monitor_relay_retries_unfinished_current_rows(tmp_path, stream, split_a
     with path.open("ab") as file:
         file.write(second[:split])
 
-    initial = relay._read_updates(path)
-    expected = [2] if split_at == "newline" else []
-    assert [message["payload"]["number"] for message in initial] == expected
-    expected_offset = path.stat().st_size if split_at == "newline" else len(first)
-    assert relay._path_states[path].offset == expected_offset
+    assert relay._read_updates(path) == []
+    assert relay._path_states[path].offset == len(first)
     replay = relay._read_recent_entries(path, 2)
-    expected = [1, 2] if split_at == "newline" else [1]
-    assert [entry["payload"]["number"] for entry in replay] == expected
+    assert [entry["payload"]["number"] for entry in replay] == [1]
     assert not caplog.records
 
     with path.open("ab") as file:
         file.write(second[split:] + third)
-    expected = [3] if split_at == "newline" else [2, 3]
-    assert [message["payload"]["number"] for message in relay._read_updates(path)] == expected
+    assert [message["payload"]["number"] for message in relay._read_updates(path)] == [2, 3]
     assert relay._read_updates(path) == []
     assert relay._path_states[path].offset == path.stat().st_size
     replay = relay._read_recent_entries(path, 2)
@@ -450,7 +477,9 @@ def test_monitor_relay_resets_unfinished_row_after_file_replacement(tmp_path, re
     if replacement == "rotate":
         path.rename(path.with_name("rotated.ndjson"))
     path.write_bytes(b'{"seq":2}\n')
-    assert [message["seq"] for message in relay._read_updates(path)] == [2]
+    gap, entry = relay._read_updates(path)
+    assert gap == {"type": "resync_required", "reason": "current_segment_changed"}
+    assert entry["seq"] == 2
     assert relay._read_updates(path) == []
 
 
@@ -467,19 +496,19 @@ def test_monitor_relay_primes_at_start_of_unfinished_row(tmp_path, stream, compl
     path.write_bytes(first + second[:split])
 
     relay._prime_offsets()
-    assert relay._path_states[path].offset == (len(first) + len(second) if complete else len(first))
+    assert relay._path_states[path].offset == len(first)
     assert relay._read_updates(path) == []
 
     with path.open("ab") as file:
         file.write(second[split:] + b'\n{"ts":3}\n')
 
-    expected = [3] if complete else [2, 3]
-    assert [message["ts"] for message in relay._read_updates(path)] == expected
+    assert [message["ts"] for message in relay._read_updates(path)] == [2, 3]
     assert relay._read_updates(path) == []
     assert not caplog.records
 
 
-def test_monitor_relay_reads_rotation_from_new_file_start(tmp_path, monkeypatch, caplog):
+@pytest.mark.asyncio
+async def test_monitor_relay_signals_rotation_to_subscribers_before_new_rows(tmp_path, monkeypatch, caplog):
     monitor_root = _make_monitor_root(tmp_path)
     relay = create_monitor_relay_app(monitor_root=str(monitor_root))[RELAY_APP_KEY]
     relay._initial_prime_completed = True
@@ -503,7 +532,18 @@ def test_monitor_relay_reads_rotation_from_new_file_start(tmp_path, monkeypatch,
 
     monkeypatch.setattr("builtins.open", open_after_rotation)
 
-    assert [message["seq"] for message in relay._read_updates(path)] == [3, 4]
+    subscribed = relay.subscribe(("bybit", "user01"))
+    aggregate = relay.subscribe()
+    unrelated = relay.subscribe(("bybit", "user02"))
+    await relay.poll_once()
+    for queue in (subscribed, aggregate):
+        assert queue.get_nowait() == {
+            "type": "resync_required", "reason": "current_segment_changed",
+            "exchange": "bybit", "user": "user01",
+        }
+        assert [queue.get_nowait()["seq"] for _ in range(2)] == [3, 4]
+        assert queue.empty()
+    assert unrelated.empty()
     assert relay._read_updates(path) == []
     assert not caplog.records
 
@@ -535,7 +575,9 @@ def test_monitor_relay_resets_cursor_on_reused_file_identity(tmp_path, growth, p
     assert (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
     assert after.st_size == len(first) + growth
 
-    assert [message["seq"] for message in relay._read_updates(path)] == [2]
+    gap, entry = relay._read_updates(path)
+    assert gap == {"type": "resync_required", "reason": "current_segment_changed"}
+    assert entry["seq"] == 2
     assert relay._read_updates(path) == []
     assert not caplog.records
 
@@ -949,10 +991,10 @@ def test_relay_tail_matches_binary_line_iteration_across_utf8_chunks(tmp_path):
     large_row = {"payload": "é" * 65_536}
     rows = [{"payload": "old"}, large_row, {"payload": "final"}]
     tail.write_bytes(b"\n".join(json.dumps(row, ensure_ascii=False).encode() for row in rows))
-    assert relay._read_recent_entries(tail, 2) == rows[-2:]
+    assert relay._read_recent_entries(tail, 2) == rows[:2]
     with tail.open("ab") as handle:
         handle.write(b"\n" + b'{"partial"')
-    assert relay._read_recent_entries(tail, 2) == rows[-1:]
+    assert relay._read_recent_entries(tail, 2) == rows[-2:]
 
 
 def test_presence_refresh_evicts_json_for_vanished_bot(tmp_path):

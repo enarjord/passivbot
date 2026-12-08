@@ -221,46 +221,67 @@ def test_first_plan_is_logged_once_after_startup(caplog):
     assert caplog.messages.count("[boot] first ordinary plan accepted") == 1
 
 
-def test_slow_ordinary_preparation_warns_once_per_episode(caplog):
+def test_stuck_ordinary_preparation_without_defer_reports_stall_and_recovery(caplog):
     from live.console_health import (
         observe_ordinary_acceptance,
-        observe_ordinary_defer,
         observe_ordinary_outer_cycle,
         ordinary_progress_payload,
     )
+    from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEvent, LiveEventPipeline
+    from live.event_emitters import emit_live_cycle_completed
+
+    owner = SimpleNamespace(_ordinary=SimpleNamespace(done=lambda: False), _ordinary_started_ms=1_000)
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=ConsoleSummarySink())
+    bot = SimpleNamespace(
+        _hsl_live=owner,
+        _live_event_pipeline=pipeline,
+        _emit_live_event=lambda kind, **fields: pipeline.emit(LiveEvent(kind, **fields)),
+    )
+    caplog.set_level(logging.INFO)
+    observe_ordinary_outer_cycle(bot, 1_000, accepted=False)
+    assert not ordinary_progress_payload(bot, 300_999)["ordinary_progress"]["stalled"]
+    stall = observe_ordinary_outer_cycle(bot, 301_000, accepted=False)
+    assert observe_ordinary_outer_cycle(bot, 310_000, accepted=False) is None
+    assert ordinary_progress_payload(bot, 310_000)["ordinary_progress"]["stalled"]
+    assert readiness_payload(bot, 310_000)["ordinary_pending_age_ms"] == 309_000
+    emit_live_cycle_completed(
+        bot, cycle_id="cy_1", loop_start_ms=310_000, timings_ms={},
+        ordinary_pending=True, ordinary_pending_age_ms=309_000, ordinary_stall=stall,
+    )
+    assert pipeline.close()
+    assert caplog.text.count("ordinary planning stalled") == 1
+    assert "reason=preparation_pending" in caplog.text
+    [event] = structured.events
+    assert event.level == "warning"
+    assert event.data["ordinary_stalled"] is True
+    assert event.data["ordinary_pending_age_ms"] == 309_000
+    assert event.data["ordinary_stall"] == {
+        "without_acceptance_ms": 300_000,
+        "phase": "unknown",
+        "reason": "preparation_pending",
+        "missing_surfaces": [],
+    }
+
+    observe_ordinary_acceptance(bot, 315_000)
+    observe_ordinary_acceptance(bot, 316_000)
+    assert caplog.text.count("ordinary planning recovered") == 1
+    assert not ordinary_progress_payload(bot, 316_000)["ordinary_progress"]["stalled"]
+
+
+def test_pending_ordinary_stall_reports_true_pending_age_without_prior_wait_start():
+    from live.console_health import observe_ordinary_outer_cycle, ordinary_progress_payload
 
     owner = SimpleNamespace(_ordinary=SimpleNamespace(done=lambda: False), _ordinary_started_ms=1_000)
     bot = SimpleNamespace(_hsl_live=owner)
-    caplog.set_level(logging.INFO)
-    for started in (1_000, 321_000):
-        owner._ordinary_started_ms = started
-        for elapsed in (0, 299_999):
-            observe_ordinary_outer_cycle(bot, started + elapsed, accepted=False)
-        assert caplog.text.count("ordinary preparation still running") == int(started > 1_000)
-        for elapsed in (300_000, 310_000):
-            now = started + elapsed
-            observe_ordinary_outer_cycle(bot, now, accepted=False)
-            assert ordinary_progress_payload(bot, now)["ordinary_progress"]["stalled"] is False
-            assert readiness_payload(bot, now)["ordinary_pending_age_ms"] == elapsed
-        if started == 1_000:
-            observe_ordinary_acceptance(bot, 320_000)
-            assert "ordinary planning recovered" not in caplog.text
-
-    assert caplog.text.count("ordinary preparation still running | pending_age=300.0s") == 2
-    assert "ordinary planning stalled" not in caplog.text
-    # The rejected attempt can make progress stall even with its replacement pending.
-    observe_ordinary_defer(bot, {
-        "context": "ordinary preparation: account_facts_changed",
-        "defer_reason": "account_facts_changed",
-    }, 632_000)
-    for now in (633_000, 634_000):
-        observe_ordinary_outer_cycle(bot, now, accepted=False)
-    assert ordinary_progress_payload(bot, 634_000)["ordinary_progress"]["stalled"] is True
-    assert caplog.text.count("ordinary planning stalled") == 1
-    assert "last_defer_phase=preparation reason=account_facts_changed" in caplog.text
-    observe_ordinary_acceptance(bot, 635_000)
-    observe_ordinary_acceptance(bot, 636_000)
-    assert caplog.text.count("ordinary planning recovered") == 1
+    stall = observe_ordinary_outer_cycle(bot, 305_000, accepted=False)
+    assert stall == {
+        "without_acceptance_ms": 304_000,
+        "phase": "unknown",
+        "reason": "preparation_pending",
+        "missing_surfaces": [],
+    }
+    assert ordinary_progress_payload(bot, 305_000)["ordinary_progress"]["without_acceptance_ms"] == 304_000
 
 
 def test_startup_default_and_weight_details_stay_at_debug(caplog):
