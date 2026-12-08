@@ -518,3 +518,139 @@ def test_cli_fail_on_unattributed_returns_one(tmp_path: Path, capsys):
     )
     report = json.loads(capsys.readouterr().out)
     assert report["summary"]["first_ingestion_status_counts"] == {"unattributed": 1}
+
+
+def test_runtime_attribution_deduplicates_monitor_handoff_siblings(tmp_path: Path):
+    import gzip
+
+    monitor_root = tmp_path / "monitor"
+    history_dir = monitor_root / "bybit" / "alice" / "history"
+    history_dir.mkdir(parents=True)
+    fill_row = {
+        "stream": "fills",
+        "kind": "fill",
+        "exchange": "bybit",
+        "user": "alice",
+        "ts": 1_500,
+        "payload": {"id": "fill-handoff-1", "timestamp": 1_500, "symbol": "BTC/USDT:USDT"},
+    }
+    plain = history_dir / "fills.2026-06-25T00-00-00.ndjson"
+    gz = history_dir / "fills.2026-06-25T00-00-00.ndjson.gz"
+    line = json.dumps(fill_row) + "\n"
+    plain.write_text(line, encoding="utf-8")
+    with gzip.open(gz, "wt", encoding="utf-8") as handle:
+        handle.write(line)
+
+    report = build_runtime_attribution_report(
+        fill_roots=[],
+        runtime_roots=[],
+        monitor_roots=[monitor_root],
+        log_roots=[],
+    )
+    assert len(report["fills"]) == 1
+    assert report["fills"][0]["id"] == "fill-handoff-1"
+    assert report["scan"]["files_scanned"] == 1
+
+
+def test_runtime_attribution_preserves_segment_when_gzip_takes_over_during_discovery(
+    tmp_path: Path, monkeypatch
+):
+    import gzip
+
+    monitor_root = tmp_path / "monitor"
+    history_dir = monitor_root / "bybit" / "alice" / "history"
+    history_dir.mkdir(parents=True)
+    fill_row = {
+        "stream": "fills",
+        "kind": "fill",
+        "exchange": "bybit",
+        "user": "alice",
+        "ts": 1_500,
+        "payload": {
+            "id": "fill-handoff-discovery",
+            "timestamp": 1_500,
+            "symbol": "BTC/USDT:USDT",
+        },
+    }
+    plain = history_dir / "fills.2026-06-25T00-00-00.ndjson"
+    gz = history_dir / "fills.2026-06-25T00-00-00.ndjson.gz"
+    line = json.dumps(fill_row) + "\n"
+    plain.write_text(line, encoding="utf-8")
+
+    original_is_file = Path.is_file
+    handed_off = {"done": False}
+
+    def gated_is_file(self_path: Path) -> bool:
+        if self_path == plain and not handed_off["done"]:
+            handed_off["done"] = True
+            with gzip.open(gz, "wt", encoding="utf-8") as handle:
+                handle.write(line)
+            plain.unlink()
+        return original_is_file(self_path)
+
+    monkeypatch.setattr(Path, "is_file", gated_is_file)
+    report = build_runtime_attribution_report(
+        fill_roots=[],
+        runtime_roots=[],
+        monitor_roots=[monitor_root],
+        log_roots=[],
+    )
+    assert handed_off["done"] is True
+    assert not plain.exists()
+    assert gz.exists()
+    assert len(report["fills"]) == 1
+    assert report["fills"][0]["id"] == "fill-handoff-discovery"
+    assert report["scan"]["files_scanned"] == 1
+
+
+def test_runtime_attribution_sibling_fallback_charges_single_file_slot(
+    tmp_path: Path, monkeypatch
+):
+    import gzip
+    from live import runtime_attribution as ra_module
+
+    monitor_root = tmp_path / "monitor"
+    history_dir = monitor_root / "bybit" / "alice" / "history"
+    history_dir.mkdir(parents=True)
+    fill_row = {
+        "stream": "fills",
+        "kind": "fill",
+        "exchange": "bybit",
+        "user": "alice",
+        "ts": 1_600,
+        "payload": {
+            "id": "fill-handoff-budget",
+            "timestamp": 1_600,
+            "symbol": "BTC/USDT:USDT",
+        },
+    }
+    plain = history_dir / "fills.2026-06-25T00-00-00.ndjson"
+    gz = history_dir / "fills.2026-06-25T00-00-00.ndjson.gz"
+    line = json.dumps(fill_row) + "\n"
+    plain.write_text(line, encoding="utf-8")
+
+    original_read_bytes = ra_module.ScanBudget.read_bytes
+    handed_off = {"done": False}
+
+    def handoff_before_read(self_budget, target_path: Path) -> bytes:
+        if target_path == plain and not handed_off["done"]:
+            handed_off["done"] = True
+            with gzip.open(gz, "wt", encoding="utf-8") as handle:
+                handle.write(line)
+            plain.unlink()
+        return original_read_bytes(self_budget, target_path)
+
+    monkeypatch.setattr(ra_module.ScanBudget, "read_bytes", handoff_before_read)
+    report = build_runtime_attribution_report(
+        fill_roots=[],
+        runtime_roots=[],
+        monitor_roots=[monitor_root],
+        log_roots=[],
+        max_files=1,
+    )
+    assert handed_off["done"] is True
+    assert not plain.exists()
+    assert gz.exists()
+    assert len(report["fills"]) == 1
+    assert report["fills"][0]["id"] == "fill-handoff-budget"
+    assert report["scan"]["files_scanned"] == 1

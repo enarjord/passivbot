@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import json
 import logging
@@ -66,6 +67,7 @@ class Allocation:
     losses: dict
     priority: dict
     fill_cutoff_ms: int
+    balance_raw: float
 
 
 def _executable_close_qty(row, qty_abs):
@@ -256,6 +258,17 @@ def bind(bot, inputs, allocations, snapshot):
     gate_enabled = policy["loss_gate_enabled"]
     if not gate_enabled and not policy["auto_unstuck_allowed"]:
         return
+    balance_raw = inputs["balance_raw"]
+    if (
+        isinstance(balance_raw, bool)
+        or not isinstance(balance_raw, (int, float))
+        or not math.isfinite(balance_raw)
+        or balance_raw <= 0
+    ):
+        raise FatalBotException(
+            "Realized close allocation requires a positive finite raw balance"
+        )
+    balance_raw = float(balance_raw)
     cap = policy["loss_gate_max_drawdown_fraction"]
     memory = bot._realized_loss_memory_diagnostics
     headroom = None
@@ -267,7 +280,7 @@ def bind(bot, inputs, allocations, snapshot):
             if cap == 0 or ("drawdown" in memory and memory["drawdown"] is None)
             else Fraction(
                 native.calc_loss_gate_headroom_v9(
-                    inputs["balance_raw"], True, cap, policy["realized_pnl_drawdown"]
+                    balance_raw, True, cap, policy["realized_pnl_drawdown"]
                 )
             )
         )
@@ -304,6 +317,7 @@ def bind(bot, inputs, allocations, snapshot):
         losses,
         priorities,
         memory["now"],
+        balance_raw,
     )
 
 
@@ -555,12 +569,57 @@ def _matches_attempt(attempt, order):
     )
 
 
+def _working_attempt_order(bot, attempt):
+    snapshot = getattr(bot, "open_orders", None)
+    orders = snapshot.get(attempt.symbol) if isinstance(snapshot, dict) else None
+    if not isinstance(orders, list):
+        return None
+    reduce_only_resolver = getattr(
+        bot, "_canonical_open_order_reduce_only", reconciler.extract_order_reduce_only
+    )
+    for row in orders:
+        if not isinstance(row, dict):
+            continue
+        if (
+            row.get("symbol") == attempt.symbol
+            and row.get("position_side") == attempt.pside
+            and _matches_attempt(attempt, row)
+            and reduce_only_resolver(row) is True
+            and reconciler.extract_order_remaining_qty(row) is not None
+        ):
+            return row
+    return None
+
+
 def _attempt_is_working(bot, attempt):
-    snapshot = bot.open_orders
+    snapshot = getattr(bot, "open_orders", None)
     orders = snapshot.get(attempt.symbol) if isinstance(snapshot, dict) else None
     return isinstance(orders, list) and any(
         _matches_attempt(attempt, row) and row.get("position_side") == attempt.pside
         for row in orders
+    )
+
+
+def matches_tracked_unstuck(bot, order):
+    """Return True when ``order`` matches an active tracked unstuck submission."""
+    if not isinstance(order, dict):
+        return False
+    attempts = getattr(
+        getattr(bot, "_create_failure_guard", None), "realized_close_attempts", None
+    )
+    if not isinstance(attempts, dict) or not attempts:
+        return False
+    order_pside = str(order.get("position_side") or "").strip().lower()
+    order_side = str(order.get("side") or "").strip().lower()
+    return any(
+        attempt.unstuck
+        and (not order_pside or attempt.pside == order_pside)
+        and (
+            order_side not in ("buy", "sell")
+            or order_side == ("sell" if attempt.pside == "long" else "buy")
+        )
+        and _matches_attempt(attempt, order)
+        for attempt in attempts.values()
     )
 
 
@@ -580,33 +639,57 @@ def fill_exchange_order_ids(fill):
                     yield str(row[key])
 
 
-def _require_terminal_confirmation(bot, attempt):
+def _require_terminal_confirmation(bot, attempt, *, request_confirmation=True):
     ledger = bot._ensure_freshness_ledger()
     target_epoch = ledger.epoch + 1
     attempt.confirmation = TerminalConfirmation(
         ledger, target_epoch, getattr(bot, "_trailing_fill_refresh_started_generation", 0)
     )
-    bot._request_authoritative_confirmation(ACCOUNT_SURFACES, min_epoch=target_epoch)
+    if not request_confirmation:
+        return
+    requester = getattr(bot, "_request_authoritative_confirmation", None)
+    if not callable(requester):
+        return
+    from live.executor import _callable_accepts_keyword
+
+    if _callable_accepts_keyword(requester, "min_epoch"):
+        requester(ACCOUNT_SURFACES, min_epoch=target_epoch)
+    else:
+        requester(ACCOUNT_SURFACES)
 
 
-def _same_fill_qty(allocation, attempt, observed, expected):
+def _same_fill_qty(allocation, attempt, observed, expected, *, bot=None):
     if observed == expected:
         return True
-    if min(observed, expected) <= 0 or attempt.symbol not in allocation.symbols:
+    if min(observed, expected) <= 0:
+        return False
+    step = None
+    if allocation is not None and attempt.symbol in allocation.symbols:
+        step = allocation.symbols[attempt.symbol]["exchange"]["qty_step"]
+    elif bot is not None:
+        qty_steps = getattr(bot, "qty_steps", None)
+        if isinstance(qty_steps, dict):
+            step = qty_steps.get(attempt.symbol)
+    if (
+        type(step) not in (int, float)
+        or not math.isfinite(step)
+        or step <= 0
+    ):
         return False
     # Canonical fills can sum venue quantities in binary floats. Accept only
     # representation error well below one executable lot.
-    step = allocation.symbols[attempt.symbol]["exchange"]["qty_step"]
     precision = min(math.ulp(float(expected)) * 4.0, step / 1024.0)
     return abs(observed - expected) <= Fraction(precision)
 
 
 def _terminal_confirmed(bot, allocation, attempt, filled):
     if attempt.terminal_fill_qty is None or not _same_fill_qty(
-        allocation, attempt, filled, attempt.terminal_fill_qty
+        allocation, attempt, filled, attempt.terminal_fill_qty, bot=bot
     ):
         return False
     confirmation = attempt.confirmation
+    if confirmation is None:
+        return False
     ledger = confirmation.ledger
     return (
         ledger is bot._ensure_freshness_ledger()
@@ -616,10 +699,236 @@ def _terminal_confirmed(bot, allocation, attempt, filled):
     )
 
 
+def _sum_attempt_fills(events, attempts):
+    filled = {key: Fraction() for key in attempts}
+    attempts_by_order_id = {
+        (attempt.symbol, attempt.exchange_id): key
+        for key, attempt in attempts.items()
+        if attempt.exchange_id
+    }
+    if len(attempts_by_order_id) != sum(
+        bool(attempt.exchange_id) for attempt in attempts.values()
+    ):
+        raise _ReservationEvidenceError(
+            ReasonCodes.REALIZED_CLOSE_DUPLICATE_EXCHANGE_ORDER_ID
+        )
+    seen_fills = set()
+    for fill in events:
+        client_id = reconciler.canonical_passivbot_custom_id(fill.client_order_id)
+        key = (fill.symbol, client_id)
+        if key in attempts or (attempts_by_order_id and not client_id):
+            order_ids = set(fill_exchange_order_ids(fill))
+            if not client_id and len(order_ids) == 1:
+                key = attempts_by_order_id.get((fill.symbol, next(iter(order_ids))))
+            elif key in attempts and order_ids:
+                exchange_id = attempts[key].exchange_id
+                if exchange_id and exchange_id not in order_ids:
+                    raise _ReservationEvidenceError(
+                        ReasonCodes.REALIZED_CLOSE_CONFLICTING_FILL_IDENTITY, fill.symbol
+                    )
+                if len(order_ids) > 1:
+                    # Canonical fills may coalesce multiple real orders into
+                    # one quantity and a representative client ID.
+                    raise _ReservationEvidenceError(
+                        ReasonCodes.REALIZED_CLOSE_AMBIGUOUS_FILL_IDENTITY, fill.symbol
+                    )
+        if key in attempts and fill.id not in seen_fills:
+            attempt = attempts[key]
+            if (
+                fill.position_side == attempt.pside
+                and fill.timestamp >= attempt.timestamp - LOOKUP_HISTORY_OVERLAP_MS
+            ):
+                filled[key] += Fraction(str(abs(fill.qty)))
+                seen_fills.add(fill.id)
+    return filled
+
+
+def _prune_settled_attempts(bot, attempts, ledger):
+    """Prune working or authoritatively confirmed terminal attempts during recovery."""
+    pending = getattr(bot, "_authoritative_pending_confirmations", None) or {}
+    open_orders_confirmed = ledger.surface_epoch("open_orders") >= int(
+        pending.get("open_orders", 0) or 0
+    )
+    if open_orders_confirmed:
+        for key, attempt in list(attempts.items()):
+            if not attempt.submission_complete or attempt.terminal_fill_qty is not None:
+                continue
+            working = _working_attempt_order(bot, attempt)
+            if working is None:
+                continue
+            if attempt.unstuck and not _native_order_type(working).startswith(
+                "close_unstuck_"
+            ):
+                # Keep the attempt as the sole source of unstuck classification
+                # when the venue stripped the client order ID from open orders.
+                continue
+            del attempts[key]
+    if not attempts:
+        return
+    manager = getattr(bot, "_pnls_manager", None)
+    if manager is None or not callable(getattr(manager, "get_events", None)):
+        return
+    allocation = getattr(bot, "_realized_close_allocation", None)
+    fill_interval = getattr(bot, "_hsl_fill_capture_interval", None)
+    exchange_time = getattr(bot, "get_exchange_time", None)
+    end_ms = max(
+        fill_interval[1]
+        if isinstance(fill_interval, tuple) and len(fill_interval) >= 2
+        else 0,
+        allocation.fill_cutoff_ms if allocation is not None else 0,
+        int(exchange_time()) if callable(exchange_time) else 0,
+    )
+    start_ms = max(
+        0,
+        min(attempt.timestamp for attempt in attempts.values())
+        - LOOKUP_HISTORY_OVERLAP_MS,
+    )
+    try:
+        events = manager.get_events(start_ms=start_ms, end_ms=end_ms)
+        filled = _sum_attempt_fills(events, attempts)
+    except (_ReservationEvidenceError, AttributeError, KeyError, TypeError, ValueError):
+        return
+    for key, attempt in list(attempts.items()):
+        if not attempt.submission_complete or _attempt_is_working(bot, attempt):
+            continue
+        fully_filled = _same_fill_qty(
+            allocation, attempt, filled[key], attempt.qty, bot=bot
+        )
+        if (attempt.terminal_fill_qty is None and fully_filled) or _terminal_confirmed(
+            bot, allocation, attempt, filled[key]
+        ):
+            del attempts[key]
+
+
+_TERMINAL_ZERO_REMAINING_STATUSES = frozenset(
+    {"expired", "canceled", "cancelled", "failed", "rejected"}
+)
+_INCREMENTAL_FILL_FIELDS = frozenset({"fillSz"})
+
+
+def _same_evidence_qty(
+    observed: Fraction,
+    expected: Fraction,
+    *,
+    bot=None,
+    allocation=None,
+    attempt=None,
+) -> bool:
+    if attempt is None:
+        return observed == expected
+    return _same_fill_qty(allocation, attempt, observed, expected, bot=bot)
+
+
+def _row_raw_fill_contradicts_filled(
+    row: dict,
+    filled: Fraction,
+    *,
+    bot=None,
+    allocation=None,
+    attempt=None,
+) -> bool:
+    from live import executor
+
+    for source in (row, row.get("info")):
+        if not isinstance(source, dict):
+            continue
+        for key in executor._WRITE_REPLY_FILL_FIELDS:
+            value = source.get(key)
+            if value in (None, ""):
+                continue
+            if source is not row and key == "filled" and isinstance(value, dict):
+                if filled == 0:
+                    return True
+                value = value.get("totalSz")
+                if value in (None, ""):
+                    return True
+            if isinstance(value, bool):
+                return True
+            try:
+                quantity = Decimal(str(value))
+            except InvalidOperation:
+                return True
+            if not quantity.is_finite() or quantity < 0:
+                return True
+            raw_qty = Fraction(quantity)
+            if key in _INCREMENTAL_FILL_FIELDS:
+                if filled == 0:
+                    if raw_qty != 0:
+                        return True
+                elif raw_qty > filled and not _same_evidence_qty(
+                    raw_qty, filled, bot=bot, allocation=allocation, attempt=attempt
+                ):
+                    return True
+            elif not _same_evidence_qty(
+                raw_qty, filled, bot=bot, allocation=allocation, attempt=attempt
+            ):
+                return True
+    return False
+
+
+def _row_remaining_contradicts_filled(
+    row: dict,
+    filled: Fraction,
+    *,
+    status: str,
+    bot=None,
+    allocation=None,
+    attempt=None,
+) -> bool:
+    remaining, amount = row.get("remaining"), row.get("amount")
+    if remaining in (None, "") or amount in (None, ""):
+        return False
+    if isinstance(remaining, bool) or isinstance(amount, bool):
+        return True
+    try:
+        rem_dec = Decimal(str(remaining))
+        amt_dec = Decimal(str(amount))
+    except InvalidOperation:
+        return True
+    if (
+        not (rem_dec.is_finite() and amt_dec.is_finite())
+        or amt_dec <= 0
+        or rem_dec < 0
+        or rem_dec > amt_dec
+    ):
+        return True
+    amt_frac = Fraction(amt_dec)
+    derived_filled = amt_frac - Fraction(rem_dec)
+    if _same_evidence_qty(
+        derived_filled, filled, bot=bot, allocation=allocation, attempt=attempt
+    ):
+        return False
+    # Canceled/expired/rejected rows may report remaining == 0 (e.g. Bybit leavesQty=0).
+    if rem_dec == 0 and status in _TERMINAL_ZERO_REMAINING_STATUSES:
+        return not (
+            filled <= amt_frac
+            or _same_evidence_qty(
+                amt_frac, filled, bot=bot, allocation=allocation, attempt=attempt
+            )
+        )
+    return True
+
+
+def _row_remaining_contradicts_zero_fill(row: dict) -> bool:
+    status = str(row.get("status") or "").strip().lower() or "canceled"
+    return _row_remaining_contradicts_filled(row, Fraction(0), status=status)
+
+
+def _cancel_reply_has_clean_zero_fill(bot, response: dict) -> bool:
+    from live import executor
+
+    return (
+        reconciler._open_row_zero_fill(bot, response) is True
+        and not executor.write_reply_reports_fill_or_conflict(response)
+        and not _row_remaining_contradicts_zero_fill(response)
+    )
+
+
 def _terminal_quantity(bot, attempt, row):
     if not _matches_attempt(attempt, row):
         return None
-    if str(row.get("status") or "").lower() not in (
+    status = str(row.get("status") or "").strip().lower()
+    if status not in (
         "closed", "filled", "expired", "canceled", "cancelled", "failed", "rejected",
     ):
         return None
@@ -635,7 +944,16 @@ def _terminal_quantity(bot, attempt, row):
     if type(filled) not in (int, float) or not math.isfinite(filled):
         return None
     filled = Fraction(str(filled))
-    return filled if 0 <= filled <= attempt.qty else None
+    if not (0 <= filled <= attempt.qty):
+        return None
+    allocation = getattr(bot, "_realized_close_allocation", None)
+    if _row_raw_fill_contradicts_filled(
+        row, filled, bot=bot, allocation=allocation, attempt=attempt
+    ) or _row_remaining_contradicts_filled(
+        row, filled, status=status, bot=bot, allocation=allocation, attempt=attempt
+    ):
+        return None
+    return filled
 
 
 def _expire_unresolved(bot, attempts, now):
@@ -686,6 +1004,9 @@ async def recover(bot):
     for attempt in attempts.values():
         if attempt.confirmation is not None and attempt.confirmation.ledger is not ledger:
             _require_terminal_confirmation(bot, attempt)
+    _prune_settled_attempts(bot, attempts, ledger)
+    if not attempts:
+        return
     now = time.monotonic()
     _expire_unresolved(bot, attempts, now)
     if now < getattr(guard, "next_realized_close_lookup", 0.0):
@@ -820,41 +1141,7 @@ def _reservations(bot, allocation):
         start_ms=max(0, min(attempt.timestamp for attempt in attempts.values()) - LOOKUP_HISTORY_OVERLAP_MS),
         end_ms=allocation.fill_cutoff_ms,
     )
-    filled = {key: Fraction() for key in attempts}
-    attempts_by_order_id = {
-        (attempt.symbol, attempt.exchange_id): key
-        for key, attempt in attempts.items() if attempt.exchange_id
-    }
-    if len(attempts_by_order_id) != sum(bool(attempt.exchange_id) for attempt in attempts.values()):
-        raise _ReservationEvidenceError(ReasonCodes.REALIZED_CLOSE_DUPLICATE_EXCHANGE_ORDER_ID)
-    seen_fills = set()
-    for fill in events:
-        client_id = reconciler.canonical_passivbot_custom_id(fill.client_order_id)
-        key = (fill.symbol, client_id)
-        if key in attempts or (attempts_by_order_id and not client_id):
-            order_ids = set(fill_exchange_order_ids(fill))
-            if not client_id and len(order_ids) == 1:
-                key = attempts_by_order_id.get((fill.symbol, next(iter(order_ids))))
-            elif key in attempts and order_ids:
-                exchange_id = attempts[key].exchange_id
-                if exchange_id and exchange_id not in order_ids:
-                    raise _ReservationEvidenceError(
-                        ReasonCodes.REALIZED_CLOSE_CONFLICTING_FILL_IDENTITY, fill.symbol
-                    )
-                if len(order_ids) > 1:
-                    # Canonical fills may coalesce multiple real orders into
-                    # one quantity and a representative client ID.
-                    raise _ReservationEvidenceError(
-                        ReasonCodes.REALIZED_CLOSE_AMBIGUOUS_FILL_IDENTITY, fill.symbol
-                    )
-        if key in attempts and fill.id not in seen_fills:
-            attempt = attempts[key]
-            if (
-                fill.position_side == attempt.pside
-                and fill.timestamp >= attempt.timestamp - LOOKUP_HISTORY_OVERLAP_MS
-            ):
-                filled[key] += Fraction(str(abs(fill.qty)))
-                seen_fills.add(fill.id)
+    filled = _sum_attempt_fills(events, attempts)
     for key, attempt in list(attempts.items()):
         remaining = attempt.qty - filled[key]
         fully_filled = _same_fill_qty(allocation, attempt, filled[key], attempt.qty)
@@ -961,6 +1248,38 @@ def proven_profitable_passive_close(bot, order):
         return False
 
 
+def _current_raw_balance(bot):
+    getter = getattr(bot, "get_raw_balance", None)
+    if not callable(getter):
+        return None
+    balance = getter()
+    if (
+        isinstance(balance, bool)
+        or not isinstance(balance, (int, float))
+        or not math.isfinite(balance)
+    ):
+        return None
+    return float(balance)
+
+
+def requires_exact_raw_balance(bot, order) -> bool:
+    """Return whether creating this order depends on the plan's exact raw balance."""
+    if not order.get("reduce_only"):
+        return False
+    order_type = _native_order_type(order)
+    if order_type.startswith("close_panic_"):
+        return False
+    if order_type.startswith("close_unstuck_") or order_type.startswith(
+        "close_auto_reduce_twel_"
+    ):
+        return True
+    if not bot._loss_gate_enabled():
+        return False
+    if proven_profitable_passive_close(bot, order):
+        return False
+    return spends_headroom(bot, order, resting=False)
+
+
 def permits(bot, order):
     """Check the next write under the ordinary connector's account lock."""
     if not order.get("reduce_only") or _native_order_type(order).startswith("close_panic_"):
@@ -1003,6 +1322,16 @@ def permits(bot, order):
     loss = allocation.losses[_order_key(order)]
     if not loss and not unstuck:
         return True
+    current_balance = _current_raw_balance(bot)
+    bound_balance = getattr(allocation, "balance_raw", None)
+    if (
+        current_balance is None
+        or isinstance(bound_balance, bool)
+        or not isinstance(bound_balance, (int, float))
+        or not math.isfinite(bound_balance)
+        or current_balance != float(bound_balance)
+    ):
+        return False
     try:
         reserved, resting_unstuck = _reservations(bot, allocation)
     except _ReservationEvidenceError as exc:
@@ -1058,6 +1387,8 @@ def submitted(bot, order):
         return
     allocation = bot._realized_close_allocation if gate_enabled else None
     loss = allocation.losses[_order_key(order)] if allocation is not None else Fraction()
+    if not unstuck and allocation is not None and not loss:
+        return
     key = _identity(order)
     if not key[1]:
         raise FatalBotException("Reserved close creation requires an exact client order ID")
@@ -1105,6 +1436,73 @@ def result(bot, order, *, response=None, error=None):
         attempt.terminal_fill_qty = _terminal_quantity(bot, attempt, evidence)
     if attempt.terminal_fill_qty is not None:
         _require_terminal_confirmation(bot, attempt)
+
+
+def cancel_result(bot, order, *, response=None, request_confirmation=True):
+    """Record explicit terminal cancel evidence for any matching tracked close attempt."""
+    if not isinstance(order, dict):
+        return
+    attempts = getattr(
+        getattr(bot, "_create_failure_guard", None), "realized_close_attempts", None
+    )
+    if not attempts:
+        return
+    if isinstance(response, list) and len(response) == 1:
+        response = response[0]
+    if not isinstance(response, dict):
+        return
+    from live import executor
+
+    if (
+        not bot.did_cancel_order(response, order)
+        or reconciler.write_reply_conflicts_with_target(order, response)
+        or executor._write_result_contradicts_action(response, "cancel")
+        or bot._cancel_result_requires_full_authoritative_confirmation(response)
+    ):
+        return
+    order_pside = order.get("position_side")
+    matches = [
+        attempt
+        for attempt in attempts.values()
+        if _matches_attempt(attempt, order)
+        and (order_pside in (None, "") or attempt.pside == order_pside)
+    ]
+    if not matches:
+        return
+    from utils import utc_ms
+
+    now_ms = int(utc_ms())
+    reply_client_id = reconciler.canonical_passivbot_custom_id(
+        reconciler.extract_order_custom_id(response)
+    )
+    has_clean_zero_fill = _cancel_reply_has_clean_zero_fill(bot, response)
+    for attempt in matches:
+        if reply_client_id and reply_client_id != attempt.client_id:
+            continue
+        if response.get("symbol") not in (None, "", attempt.symbol):
+            continue
+        attempt.submission_complete = True
+        attempt.completed_ms = max(attempt.completed_ms, now_ms)
+        attempt.exchange_id = (
+            reconciler.extract_order_exchange_id(response)
+            or reconciler.extract_order_exchange_id(order)
+            or attempt.exchange_id
+        )
+        if attempt.terminal_fill_qty is not None or not has_clean_zero_fill:
+            continue
+        evidence = {**response, "symbol": attempt.symbol}
+        if not str(evidence.get("status") or "").strip():
+            evidence["status"] = "canceled"
+        evidence["filled"] = 0
+        if not reply_client_id:
+            evidence["clientOrderId"] = attempt.wire_client_id
+        terminal_qty = _terminal_quantity(bot, attempt, evidence)
+        if terminal_qty is None:
+            continue
+        attempt.terminal_fill_qty = terminal_qty
+        _require_terminal_confirmation(
+            bot, attempt, request_confirmation=request_confirmation
+        )
 
 
 def wave_allowed(bot):

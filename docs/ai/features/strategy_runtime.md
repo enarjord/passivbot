@@ -581,10 +581,11 @@ reads upgrading cache-only degraded memos) only within the existing candidate ag
 checked at the final cutoff, including when a symbol moves from cache-only to
 remote-enabled planning. After a remote candle timeout, try the canonical local window.
 Canonical 1m updates (and, for coarse-dependent degraded memos, 15m/1h updates) invalidate
-affected observations and all ages are rechecked at the final decision cutoff. Cooldown
-requires an authoritative-ending window at the latest completed minute (using the same live
-best-effort ladder when full 1m history is incomplete). Their values remain separate in the
-input envelope. Missing
+affected observations and all ages are rechecked at the final decision cutoff. Cooldown requires an authoritative-ending window at the latest completed minute—allowing a bounded
+20-second minute-rollover grace window after `:00` where the immediately preceding closed minute
+(`end - 60s`) remains acceptable while the newly closed 1m candle is in flight, failing closed once
+grace expires (using the same live best-effort ladder when full 1m history is incomplete). Their
+values remain separate in the input envelope. Missing
 RMS is scoped to the consuming entry or ranking branch; closes remain independent.
 Live `rms_directionality_unavailable` carries separate `current` and `forager` span
 lists. RMS transport failures must not set the generic missing-strategy-input
@@ -619,7 +620,8 @@ supplementation and bias-corrected short-run replay per [the error contract](../
 and [the candlestick manager contract](candlestick_manager.md), always requiring an
 authoritative 1m endpoint within scope age. Ranking uses an authoritative-ending window
 whose end is within the existing forager age allowance checked at the final cutoff.
-Current-scope cooldown requires the latest completed minute and reads a scope-specific cache.
+Current-scope cooldown requires the latest completed minute (within its bounded 20-second
+minute-rollover grace window after `:00`) and reads a scope-specific cache.
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 

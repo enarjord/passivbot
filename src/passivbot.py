@@ -11590,31 +11590,33 @@ class Passivbot:
                 return keys
 
             def event_structure(event: object) -> tuple[object, ...]:
-                source_ids = tuple(
-                    sorted(
-                        str(value)
-                        for value in getattr(event, "source_ids", None) or ()
-                        if value
-                    )
-                )
+                raw_source_ids = getattr(event, "source_ids", None)
+                if raw_source_ids:
+                    if len(raw_source_ids) == 1:
+                        first_sid = raw_source_ids[0]
+                        source_ids = (str(first_sid),) if first_sid else ()
+                    else:
+                        source_ids = tuple(
+                            sorted(str(value) for value in raw_source_ids if value)
+                        )
+                else:
+                    source_ids = ()
                 if not source_ids:
                     event_id = str(getattr(event, "id", "") or "")
                     source_ids = (event_id,) if event_id else ()
-                structural_fields = (
-                    "timestamp",
-                    "symbol",
-                    "side",
-                    "qty",
-                    "price",
-                    "pb_order_type",
-                    "position_side",
-                    "client_order_id",
-                    "psize",
-                    "pprice",
-                    "c_mult",
-                )
-                return (source_ids,) + tuple(
-                    getattr(event, field, None) for field in structural_fields
+                return (
+                    source_ids,
+                    getattr(event, "timestamp", None),
+                    getattr(event, "symbol", None),
+                    getattr(event, "side", None),
+                    getattr(event, "qty", None),
+                    getattr(event, "price", None),
+                    getattr(event, "pb_order_type", None),
+                    getattr(event, "position_side", None),
+                    getattr(event, "client_order_id", None),
+                    getattr(event, "psize", None),
+                    getattr(event, "pprice", None),
+                    getattr(event, "c_mult", None),
                 )
 
             def index_existing_fills(events: list):
@@ -11622,21 +11624,25 @@ class Passivbot:
                 by_source_id: dict[str, tuple[tuple[object, ...], object | None]] = {}
                 existing_source_ids: set[str] = set()
                 for event in events:
+                    pnl_source = str(getattr(event, "pnl_source", "") or "").lower()
                     needs_enrichment = fill_event_pnl_pending(
                         event
-                    ) or bool(FillEventsManager.synthetic_pnl_events([event]))
+                    ) or pnl_source.startswith("synthetic_")
                     summary = (event_structure(event), event if needs_enrichment else None)
                     event_id = getattr(event, "id", None)
                     if event_id:
                         by_id[str(event_id)] = summary
                     source_ids = getattr(event, "source_ids", None)
                     if source_ids:
-                        for source_id in (str(value) for value in source_ids if value):
-                            existing_source_ids.add(source_id)
-                            by_source_id[source_id] = summary
+                        for value in source_ids:
+                            if value:
+                                source_id = str(value)
+                                existing_source_ids.add(source_id)
+                                by_source_id[source_id] = summary
                     elif event_id:
+                        sid = str(event_id)
                         existing_source_ids.add(event_id)
-                        by_source_id[str(event_id)] = summary
+                        by_source_id[sid] = summary
                 return by_id, by_source_id, existing_source_ids
 
             def collect_enriched_events() -> list[tuple[object, object]]:
@@ -11710,6 +11716,9 @@ class Passivbot:
 
             # Check whether the cache proves the configured fill-history
             # lookback before fill-dependent planning.
+            before_proof_digest = getattr(
+                getattr(self._pnls_manager, "_empty_refresh_proof", None), "digest", None
+            )
             events = self._pnls_manager.get_events()
             before_events_count = len(events)
             existing_by_id, existing_by_source_id, existing_source_ids = index_existing_fills(
@@ -11992,6 +12001,17 @@ class Passivbot:
 
             # Find and log new events (those not in cache before refresh)
             all_events = self._pnls_manager.get_events()
+            after_proof_digest = getattr(
+                getattr(self._pnls_manager, "_empty_refresh_proof", None), "digest", None
+            )
+            tape_unchanged_by_proof = (
+                refresh_work is not None
+                and refresh_work.replay_reused
+                and not degraded_repair_attempted
+                and before_proof_digest is not None
+                and after_proof_digest == before_proof_digest
+                and len(all_events) == before_events_count
+            )
             guard = getattr(self, "_create_failure_guard", None)
             if guard is not None and fill_fetch_completed:
                 guard.confirm(
@@ -12001,7 +12021,8 @@ class Passivbot:
                         for event in reversed(all_events)
                     ),
                 )
-            flush_enriched_events()
+            if not tape_unchanged_by_proof:
+                flush_enriched_events()
             # Trailing fill confirmation only needs proof that a fill-cache
             # refresh completed after the position snapshot. Keep this
             # separate from the planning-authoritative fills generation below.
@@ -12009,7 +12030,8 @@ class Passivbot:
             # when an enabled live risk feature consumes realized PnL.
             if fill_fetch_completed:
                 self._trailing_fill_fetch_generation = fill_refresh_attempt_generation
-            flush_new_fill_events()
+            if not tape_unchanged_by_proof:
+                flush_new_fill_events()
             # Certify only an ordered post-position tail with no new or
             # structurally corrected fills awaiting account confirmation.
             if fill_fetch_completed and not account_confirmation_requested:
@@ -12066,9 +12088,26 @@ class Passivbot:
                 coverage_ready_after = True
             fills_ready = coverage_ready_after and (pnls_safe or not post_pnl_required)
             if fills_ready:
-                self._record_authoritative_surface(
-                    "fills", self._fill_events_signature(all_events)
-                )
+                cached_sig = getattr(self, "_cached_fill_events_signature", None)
+                if (
+                    after_proof_digest is not None
+                    and cached_sig is not None
+                    and cached_sig[0] is self._pnls_manager
+                    and cached_sig[1] == after_proof_digest
+                    and len(cached_sig[2]) == len(all_events)
+                ):
+                    fill_signature = cached_sig[2]
+                else:
+                    fill_signature = self._fill_events_signature(all_events)
+                    if after_proof_digest is not None:
+                        self._cached_fill_events_signature = (
+                            self._pnls_manager,
+                            after_proof_digest,
+                            fill_signature,
+                        )
+                    else:
+                        self._cached_fill_events_signature = None
+                self._record_authoritative_surface("fills", fill_signature)
                 recovery = getattr(
                     getattr(self, "cca", None), "ordinary_create_recovery", None
                 )
@@ -12420,35 +12459,73 @@ class Passivbot:
         minimum = self._staged_planner_surface_min_epochs({"fills"})["fills"]
         return ledger.surface_epoch("fills") >= minimum
 
+    _FILL_RISK_TRANSIENT_REASONS = frozenset({"fills_unconfirmed"})
+    _FILL_RISK_WARNING_GRACE_SECONDS = 30.0
+
+    def _clear_fill_risk_degradation(self, consumer):
+        first_seen = getattr(self, "_fill_risk_first_seen", None)
+        if first_seen:
+            for key in [k for k in first_seen if k[0] == consumer]:
+                del first_seen[key]
+        reports = getattr(self, "_fill_risk_reports", None)
+        if reports:
+            reports.pop(consumer, None)
+
     def _report_fill_risk_degradation(self, consumer, reason, **data):
-        reports = getattr(self, "_fill_risk_reports", {})
         now = time.monotonic()
+        first_seen = getattr(self, "_fill_risk_first_seen", {})
+        for key in [k for k in first_seen if k[0] == consumer and k[1] != reason]:
+            del first_seen[key]
+        if reason in self._FILL_RISK_TRANSIENT_REASONS:
+            key = (consumer, reason)
+            started = first_seen.get(key)
+            if started is None or now < started:
+                started = first_seen[key] = now
+            self._fill_risk_first_seen = first_seen
+            level = (
+                "warning"
+                if now - started >= self._FILL_RISK_WARNING_GRACE_SECONDS
+                else "debug"
+            )
+        else:
+            level = "warning"
+        reports = getattr(self, "_fill_risk_reports", {})
         last = reports.get(consumer)
-        if last and last[0] == reason and last[1] == data and now - last[2] < 60:
+        if (
+            last
+            and last[0] == reason
+            and last[1] == data
+            and (len(last) < 4 or last[3] == level)
+            and now - last[2] < 60
+        ):
             return
-        reports[consumer] = (reason, data, now)
+        reports[consumer] = (reason, data, now, level)
         self._fill_risk_reports = reports
         self._emit_live_event(
-            EventTypes.RISK_INPUT_STATUS, level="warning", component="risk.fill_history",
+            EventTypes.RISK_INPUT_STATUS, level=level, component="risk.fill_history",
             status="degraded", reason_code=reason,
             message=f"{consumer} restricted by unavailable fill history ({reason})",
             data={"consumer": consumer, **data},
         )
 
-    def _cooldown_history_ready(self, start_ms, now_ms):
+    def _cooldown_history_unavailable_reason(self, start_ms, now_ms) -> str | None:
         if not self._fills_confirmed_for_risk():
-            return False
+            return "fills_unconfirmed"
         try:
             self._assert_pnl_history_coverage_for_risk(
                 context="entry cooldown", start_ms=start_ms, end_ms=now_ms
             )
-        except FillHistoryCoverageUnavailable:
-            return False
-        return True
+        except FillHistoryCoverageUnavailable as exc:
+            return exc.reason_code
+        return None
+
+    def _cooldown_history_ready(self, start_ms, now_ms):
+        return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
+        reasons = set()
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12462,17 +12539,23 @@ class Passivbot:
                     continue
                 if minutes not in readiness:
                     start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_ready(start, now_ms)
-                if not readiness[minutes]:
+                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[minutes]
+                if reason is not None:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
+                    reasons.add(reason)
         if blocked:
+            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(reasons)[0]
             self._report_fill_risk_degradation(
-                "entry_cooldown", "fill_history_unconfirmed_or_uncovered",
+                "entry_cooldown", reason,
                 affected_count=len(blocked), affected=blocked[:8],
             )
+        else:
+            self._clear_fill_risk_degradation("entry_cooldown")
 
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
@@ -12483,6 +12566,7 @@ class Passivbot:
     def _get_realized_loss_memory(self) -> dict | None:
         """Replay the account's canonical net-realized fills from the fixed origin."""
         if not self._orchestrator_uses_realized_pnl():
+            self._clear_fill_risk_degradation("realized_loss_memory")
             self._realized_loss_memory_diagnostics = None
             return None
         now_ms = int(self.get_exchange_time())
@@ -12547,6 +12631,7 @@ class Passivbot:
                 "(attenuation is not an economic error bound)",
                 origin, span, memory["prefix_attenuation"],
             )
+        self._clear_fill_risk_degradation("realized_loss_memory")
         self._realized_loss_memory_diagnostics = memory
         return memory
 
@@ -13101,6 +13186,7 @@ class Passivbot:
         self, out: dict, idx_to_symbol: dict[int, str],
         *,
         active_entry_cooldowns: set[tuple[int, str]] | None = None,
+        orchestrator_input: dict | None = None,
     ) -> None:
         """Emit throttled Rust-owned forager score and hysteresis diagnostics."""
         diagnostics = out.get("diagnostics", {}) if isinstance(out, dict) else {}
@@ -13109,9 +13195,17 @@ class Passivbot:
         if not isinstance(selections, list) or not selections:
             self._forager_health_state = {}
             return
+        twel_saturated = forager_health.twel_saturated_from_orchestrator_input(
+            orchestrator_input
+        )
         health_inputs = {
             selection["pside"]: {
                 **selection,
+                **(
+                    {"twel_saturated": twel_saturated[selection["pside"]]}
+                    if selection["pside"] in twel_saturated
+                    else {}
+                ),
                 "forager_mode": selection["ranking_required"] or (
                     hasattr(self, "approved_coins_minus_ignored_coins")
                     and self.is_forager_mode(selection["pside"])
@@ -18268,7 +18362,8 @@ class Passivbot:
         # Python only proves the realized-PnL inputs are safe to expose; Rust
         # uses one account memory for both realized-loss policies.
         realized_memory = self._get_realized_loss_memory()
-        auto_unstuck_allowed = realized_memory is not None and self._auto_unstuck_configured_live()
+        auto_unstuck_configured = self._auto_unstuck_configured_live()
+        auto_unstuck_allowed = realized_memory is not None and auto_unstuck_configured
         now_ms = int(self.get_exchange_time())
         self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
@@ -18287,6 +18382,9 @@ class Passivbot:
             loss_gate_enabled
             and realized_memory is None
             and configured_loss_gate_cap > 0.0
+        )
+        auto_unstuck_degraded = bool(
+            auto_unstuck_configured and realized_memory is None
         )
         loss_gate_cap = (
             0.0
@@ -18501,6 +18599,12 @@ class Passivbot:
                 idx_to_symbol,
                 realized_loss_budget_degraded=realized_loss_budget_degraded,
             )
+            reconciler.observe_degraded_unstuck_psides(
+                self,
+                out,
+                idx_to_symbol,
+                auto_unstuck_degraded=auto_unstuck_degraded,
+            )
             self._consecutive_missing_ema_defers = 0
         except Exception as e:
             elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
@@ -18593,7 +18697,11 @@ class Passivbot:
         else:
             Passivbot._log_min_effective_cost_blocks(self, out, idx_to_symbol)
         Passivbot._log_forager_selection_diagnostics(
-            self, out, idx_to_symbol, active_entry_cooldowns=active_entry_cooldowns
+            self,
+            out,
+            idx_to_symbol,
+            active_entry_cooldowns=active_entry_cooldowns,
+            orchestrator_input=input_dict,
         )
         if hasattr(self, "_apply_orchestrator_symbol_states"):
             self._apply_orchestrator_symbol_states(
@@ -18988,6 +19096,7 @@ class Passivbot:
         return_unfiltered_create: bool = False,
         close_unavailable_psides: Iterable[str] = (),
         degraded_loss_gate_blocked_closes: Iterable[dict] = (),
+        degraded_unstuck_psides: Iterable[str] = (),
     ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
         """Return cancel/create lists for a single symbol after mode filtering."""
         return reconciler.reconcile_symbol_orders(
@@ -19000,6 +19109,7 @@ class Passivbot:
             return_unfiltered_create=return_unfiltered_create,
             close_unavailable_psides=close_unavailable_psides,
             degraded_loss_gate_blocked_closes=degraded_loss_gate_blocked_closes,
+            degraded_unstuck_psides=degraded_unstuck_psides,
         )
 
     def _annotate_order_deltas(

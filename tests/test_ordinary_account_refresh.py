@@ -82,7 +82,11 @@ async def test_hsl_disabled_ordinary_waits_for_existing_account_refresh(monkeypa
         assert owner._account_matches(plan[3], fixture.clock[0])
         assert quote_epochs == [0, 1]
         assert not fixture.defers
+        # Sub-tolerance raw-balance jitter does not invalidate the ordinary plan.
         bot.get_raw_balance = lambda: 1000.002
+        assert owner._account_mismatch_reason(plan[3], fixture.clock[0]) is None
+        # Material raw-balance drift (>= 0.1%) still invalidates as raw_balance_changed.
+        bot.get_raw_balance = lambda: 1002.0
         assert owner._account_mismatch_reason(plan[3], fixture.clock[0]) == "raw_balance_changed"
     elif change in {"fill_receipt", "candle_receipt"}:
         assert plan is not None and owner._account_matches(plan[3], fixture.clock[0])

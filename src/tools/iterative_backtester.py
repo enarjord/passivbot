@@ -92,7 +92,7 @@ class ExchangeDataset:
     mss: Dict[str, Any]
     btc_usd_prices: np.ndarray
     timestamps: Optional[np.ndarray]
-    cache_dir: str
+    cache_dir: Optional[str]
 
 
 @dataclass
@@ -699,7 +699,7 @@ class IterativeBacktestSession:
                 timestamps,
             ) = await prepare_hlcvs_mss(config, exchange)
             config["backtest"]["coins"][exchange] = coins
-            config["backtest"]["cache_dir"][exchange] = str(cache_dir)
+            config["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
             datasets[exchange] = ExchangeDataset(
                 exchange=exchange,
                 coins=coins,
@@ -707,7 +707,7 @@ class IterativeBacktestSession:
                 mss=mss,
                 btc_usd_prices=btc_usd_prices,
                 timestamps=timestamps,
-                cache_dir=str(cache_dir),
+                cache_dir=str(cache_dir) if cache_dir is not None else None,
             )
         else:
             for exchange in self.backtest_exchanges:
@@ -722,7 +722,7 @@ class IterativeBacktestSession:
                     timestamps,
                 ) = await prepare_hlcvs_mss(exchange_config, exchange)
                 config["backtest"]["coins"][exchange] = coins
-                config["backtest"]["cache_dir"][exchange] = str(cache_dir)
+                config["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
                 datasets[exchange] = ExchangeDataset(
                     exchange=exchange,
                     coins=coins,
@@ -730,7 +730,7 @@ class IterativeBacktestSession:
                     mss=mss,
                     btc_usd_prices=btc_usd_prices,
                     timestamps=timestamps,
-                    cache_dir=str(cache_dir),
+                    cache_dir=str(cache_dir) if cache_dir is not None else None,
                 )
         return datasets
 

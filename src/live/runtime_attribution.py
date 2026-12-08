@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from live.event_bus import LIVE_EVENT_MONITOR_PAYLOAD_KEY
+from live.event_file_rows import (
+    event_segment_logical_key,
+    event_segment_sibling,
+    resolve_event_segment_file,
+)
 
 
 SCHEMA_VERSION = 1
@@ -70,23 +75,33 @@ class ScanBudget:
 
     def read_bytes(self, path: Path) -> bytes:
         resolved = path.resolve()
-        if resolved not in self._seen:
-            if self.files_scanned >= self.max_files:
-                raise AttributionScanLimitError(
-                    f"scan exceeds max_files={self.max_files}; narrow the input roots"
-                )
-            self._seen.add(resolved)
-            self.files_scanned += 1
+        is_new = resolved not in self._seen
+        if is_new and self.files_scanned >= self.max_files:
+            raise AttributionScanLimitError(
+                f"scan exceeds max_files={self.max_files}; narrow the input roots"
+            )
         size = path.stat().st_size
         if size > self.max_bytes_per_file:
+            if is_new:
+                self._seen.add(resolved)
+                self.files_scanned += 1
             raise AttributionScanLimitError(
                 f"file exceeds max_bytes_per_file={self.max_bytes_per_file}: {path}"
             )
         if path.suffix == ".gz":
             with gzip.open(path, "rb") as handle:
+                if is_new:
+                    self._seen.add(resolved)
+                    self.files_scanned += 1
+                    is_new = False
                 data = handle.read(self.max_bytes_per_file + 1)
         else:
-            data = path.read_bytes()
+            with path.open("rb") as handle:
+                if is_new:
+                    self._seen.add(resolved)
+                    self.files_scanned += 1
+                    is_new = False
+                data = handle.read(self.max_bytes_per_file + 1)
         charged_bytes = max(size, len(data))
         if self.bytes_scanned + charged_bytes > self.max_total_bytes:
             raise AttributionScanLimitError(
@@ -109,19 +124,37 @@ class ScanBudget:
             )
 
 
-def _iter_files(roots: Sequence[Path], predicate) -> Iterable[tuple[Path, Path]]:
+def _iter_files(
+    roots: Sequence[Path],
+    predicate,
+    *,
+    allow_event_segment_sibling: bool = False,
+) -> Iterable[tuple[Path, Path]]:
     seen: set[Path] = set()
     for root in roots:
         root = Path(root).expanduser()
-        candidates = [root] if root.is_file() else sorted(root.rglob("*")) if root.exists() else []
+        if root.is_file():
+            candidates = [root]
+        elif root.exists():
+            candidates = sorted(root.rglob("*"))
+        elif allow_event_segment_sibling:
+            sibling = resolve_event_segment_file(root)
+            candidates = [sibling] if sibling is not None else []
+        else:
+            candidates = []
         for path in candidates:
-            if not path.is_file() or not predicate(path):
+            active_path = (
+                resolve_event_segment_file(path)
+                if allow_event_segment_sibling
+                else (path if path.is_file() else None)
+            )
+            if active_path is None or not predicate(active_path):
                 continue
-            resolved = path.resolve()
+            resolved = active_path.resolve()
             if resolved in seen:
                 continue
             seen.add(resolved)
-            yield root, path
+            yield root, active_path
 
 
 def _scope_from_path(root: Path, path: Path) -> tuple[str, str]:
@@ -181,24 +214,38 @@ def _safe_json_bytes(path: Path, budget: ScanBudget) -> Any:
 
 
 def _safe_ndjson(path: Path, budget: ScanBudget) -> Iterable[dict[str, Any]]:
+    active_path = path
     try:
-        raw = budget.read_bytes(path)
-        if len(raw) > budget.max_bytes_per_file:
-            raise AttributionScanLimitError(
-                f"decompressed file exceeds max_bytes_per_file={budget.max_bytes_per_file}: {path}"
-            )
+        raw = budget.read_bytes(active_path)
+    except FileNotFoundError:
+        sibling = event_segment_sibling(active_path)
+        if sibling is None:
+            budget.warn(active_path, "FileNotFoundError")
+            return
+        active_path = sibling
+        try:
+            raw = budget.read_bytes(active_path)
+        except AttributionScanLimitError:
+            raise
+        except Exception as exc:
+            budget.warn(active_path, type(exc).__name__)
+            return
     except AttributionScanLimitError:
         raise
     except Exception as exc:
-        budget.warn(path, type(exc).__name__)
+        budget.warn(active_path, type(exc).__name__)
         return
+    if len(raw) > budget.max_bytes_per_file:
+        raise AttributionScanLimitError(
+            f"decompressed file exceeds max_bytes_per_file={budget.max_bytes_per_file}: {active_path}"
+        )
     for line_number, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
         if not line.strip():
             continue
         try:
             value = json.loads(line)
         except Exception:
-            budget.warn(path, f"invalid_json_line:{line_number}")
+            budget.warn(active_path, f"invalid_json_line:{line_number}")
             continue
         if isinstance(value, dict):
             yield value
@@ -396,12 +443,24 @@ def _collect_monitor(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     runtimes: list[dict[str, Any]] = []
     fills: list[dict[str, Any]] = []
+    chosen_entries: dict[tuple[Path, str], tuple[Path, Path]] = {}
+    ordered_keys: list[tuple[Path, str]] = []
     for root, path in _iter_files(
         roots,
         lambda item: item.name == "manifest.json"
         or item.name.endswith(".ndjson")
         or item.name.endswith(".ndjson.gz"),
+        allow_event_segment_sibling=True,
     ):
+        key = event_segment_logical_key(path)
+        existing = chosen_entries.get(key)
+        if existing is None:
+            chosen_entries[key] = (root, path)
+            ordered_keys.append(key)
+        elif path.name.endswith(".gz") and not existing[1].name.endswith(".gz"):
+            chosen_entries[key] = (root, path)
+    for key in ordered_keys:
+        root, path = chosen_entries[key]
         exchange, user = _scope_from_path(root, path)
         scope = _resolve_filtered_scope(exchange, user, accepted_exchanges, accepted_users)
         if scope is None:

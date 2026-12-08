@@ -272,7 +272,9 @@ def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bo
     """Return whether a fill of this close could realize a budgeted loss."""
     if not _order_is_reduce_only(order):
         return False
-    if "unstuck" in _order_pb_type(order):
+    if "unstuck" in _order_pb_type(order) or (
+        resting and realized_close_admission.matches_tracked_unstuck(bot, order)
+    ):
         return True
     if not bot._loss_gate_enabled():
         return False
@@ -1797,6 +1799,15 @@ async def execute_order_plan(
                 0,
                 len(before_churn_admission) - len(to_create_mod),
             )
+        to_create_mod, exact_balance_deferred = (
+            hsl_live.filter_stale_exact_raw_balance_creates(bot, to_create_mod)
+        )
+        if exact_balance_deferred:
+            _observe_close_create_defer(
+                bot, exact_balance_deferred, "raw_balance_changed"
+            )
+            if order_wave is not None:
+                order_wave["deferred_create"] += len(exact_balance_deferred)
         before_capacity = to_create_mod
         if market_panics:
             to_create_mod.sort(key=lambda order: not bot._is_market_execution_order(order))
@@ -2617,6 +2628,7 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
         )
         if ambiguous_terminal_state:
             bot.state_change_detected_by_symbol.add(order["symbol"])
+        raw_cancel_response = dict(ex)
         normalized_fields: dict[str, list[str]] = {}
         for key in order:
             if key not in ex:
@@ -2645,6 +2657,9 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                 result=ex,
             )
         else:
+            realized_close_admission.cancel_result(
+                bot, order, response=raw_cancel_response
+            )
             if wave and wave.get("close_replacement_candidates"):
                 run_diagnostic_step(
                     "observe close replacement cancel acknowledgment",
