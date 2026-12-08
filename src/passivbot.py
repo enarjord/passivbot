@@ -18268,7 +18268,8 @@ class Passivbot:
         # Python only proves the realized-PnL inputs are safe to expose; Rust
         # uses one account memory for both realized-loss policies.
         realized_memory = self._get_realized_loss_memory()
-        auto_unstuck_allowed = realized_memory is not None and self._auto_unstuck_configured_live()
+        auto_unstuck_configured = self._auto_unstuck_configured_live()
+        auto_unstuck_allowed = realized_memory is not None and auto_unstuck_configured
         now_ms = int(self.get_exchange_time())
         self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
@@ -18287,6 +18288,9 @@ class Passivbot:
             loss_gate_enabled
             and realized_memory is None
             and configured_loss_gate_cap > 0.0
+        )
+        auto_unstuck_degraded = bool(
+            auto_unstuck_configured and realized_memory is None
         )
         loss_gate_cap = (
             0.0
@@ -18500,6 +18504,12 @@ class Passivbot:
                 out,
                 idx_to_symbol,
                 realized_loss_budget_degraded=realized_loss_budget_degraded,
+            )
+            reconciler.observe_degraded_unstuck_psides(
+                self,
+                out,
+                idx_to_symbol,
+                auto_unstuck_degraded=auto_unstuck_degraded,
             )
             self._consecutive_missing_ema_defers = 0
         except Exception as e:
@@ -18988,6 +18998,7 @@ class Passivbot:
         return_unfiltered_create: bool = False,
         close_unavailable_psides: Iterable[str] = (),
         degraded_loss_gate_blocked_closes: Iterable[dict] = (),
+        degraded_unstuck_psides: Iterable[str] = (),
     ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
         """Return cancel/create lists for a single symbol after mode filtering."""
         return reconciler.reconcile_symbol_orders(
@@ -19000,6 +19011,7 @@ class Passivbot:
             return_unfiltered_create=return_unfiltered_create,
             close_unavailable_psides=close_unavailable_psides,
             degraded_loss_gate_blocked_closes=degraded_loss_gate_blocked_closes,
+            degraded_unstuck_psides=degraded_unstuck_psides,
         )
 
     def _annotate_order_deltas(

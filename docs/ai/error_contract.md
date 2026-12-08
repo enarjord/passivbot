@@ -174,8 +174,13 @@ the current exchange position basis and a
 conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
 its allocation under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
-order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
-Terminal evidence requires subsequent authoritative account and fill confirmation. An ambiguous
+order use one reservation. Zero-loss non-unstuck closes that require no headroom do not record
+transport reservation attempts. Exact working, terminal or fill evidence can reconcile a
+reservation, and regular recovery prunes settled working and confirmed terminal attempts without
+waiting for a subsequent loss-spending create. A clean cancellation carrying explicit terminal fill
+proof records that terminal quantity on any matching tracked attempt, while sparse cancellations
+without fill proof retain lookup recovery. Terminal evidence requires subsequent authoritative
+account and fill confirmation. An ambiguous
 completed submission can expire after 600 seconds and three distinct clean open-order and fill
 refresh pairs. When testing absence, an unidentified fill cannot match a close if it predates
 submission or proves incompatible direction or scope. Exact identity evidence still takes
@@ -388,14 +393,20 @@ PnL, Rust marks at most one preferred protective reducer per position side as
 `loss_gate_exhausted` (superseding competing reducers with the same precedence used when headroom
 is available), and reconciliation preserves already-resting reduce-only limit closes that match
 Rust's `loss_gate_exhausted` candidates one-to-one in cohort within
-`order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes). Both
-`close_unavailable` and degraded-cap preservation share one per-side remaining held-size budget
-that charges kept actual closes, planned creates, and post-reconciliation
-`order_match_tolerance_fraction` substitutions so combined resting and created closes never exceed
-`abs(pos_size)`. `close_unavailable` preserves resting strategy closes only; protective reducers
-(WEL, TWEL, unstuck, and panic) remain under current Rust single-reducer authority across both
-preservation passes. Resting closes whose price or quantity drifted outside tolerance are cancelled
-normally. A contradictory cache or invalid native result remains a contract failure.
+`order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes). While
+realized PnL is transiently unavailable and auto-unstuck is configured, Rust marks eligible held
+non-panic, non-manual unstuck sides as `planning_disabled`, and reconciliation preserves at most one
+already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order across the account on
+such a side when no panic, WEL, or TWEL reducer (admitted, kept, or blocked as
+`loss_gate_exhausted`) supersedes it. `close_unavailable`, degraded-cap, and degraded-unstuck
+preservation share one per-side remaining held-size budget that charges kept actual closes, planned
+creates, and post-reconciliation `order_match_tolerance_fraction` substitutions so combined resting
+and created closes never exceed `abs(pos_size)`. `close_unavailable` preserves resting strategy
+closes only; protective reducers (WEL, TWEL, unstuck, and panic) remain under current Rust
+single-reducer authority across all preservation passes. Resting closes whose price or quantity
+drifted outside tolerance (for degraded-cap candidates) or that exceed the remaining held-size
+budget or single-slot unstuck constraint are cancelled normally. A contradictory cache or invalid
+native result remains a contract failure.
 
 Unavailable HSL permission selects take-profit-only planning with active entry cancellation.
 Explicit manual mode remains operator-owned. HSL uses its best-effort historical reconstruction
@@ -412,7 +423,7 @@ violate an explicit ownership or safety policy.
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, and matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
+| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero, and at most one already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order is preserved account-wide on an eligible side while configured auto-unstuck is transiently deferred by unavailable realized PnL. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |

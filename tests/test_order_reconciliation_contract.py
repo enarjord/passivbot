@@ -2287,3 +2287,330 @@ def test_close_unavailable_excludes_protective_reducers_and_enforces_single_redu
     kept_dup = [o for o in (wel_resting, twel_resting) if o not in to_cancel_dup]
     assert len(kept_dup) == 1
     assert len(to_cancel_dup) == 1
+
+
+def _degraded_unstuck_out(
+    *,
+    symbols: tuple[tuple[int, str, str], ...] = ((0, "long", "planning_disabled"),),
+    orders: list[dict] | None = None,
+    close_allocations: list[dict] | None = None,
+):
+    return {
+        "orders": list(orders or ()),
+        "diagnostics": {
+            "close_allocations": list(close_allocations or ()),
+            "unstuck": [
+                {"symbol_idx": idx, "pside": pside, "reason": reason}
+                for idx, pside, reason in symbols
+            ],
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss_gate_enabled", [False, True])
+async def test_degraded_unstuck_preserves_bot_owned_resting_close_and_recovers_cleanly(
+    loss_gate_enabled,
+):
+    from live.event_bus import EventTypes, LiveEvent, ReasonCodes, format_console_event
+    from passivbot import Passivbot
+
+    symbol = "BTC/USDT:USDT"
+    resting_unstuck = _degraded_resting_close(
+        symbol, order_id="unstuck-1", qty=1.5, price=96.0, pb_order_type="close_unstuck_long"
+    )
+    external_close = _degraded_resting_close(
+        symbol, order_id="manual-1", qty=0.5, price=95.5, pb_order_type="unknown"
+    )
+    external_close["custom_id"] = ""
+
+    bot = _SnapshotBot([resting_unstuck, external_close])
+    bot._loss_gate_enabled = lambda: loss_gate_enabled
+    bot._order_churn_gate_enabled_for_connector = False
+    bot.active_symbols = [symbol]
+    bot.positions = {symbol: {"long": {"size": 4.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.002}[key]
+    bot._current_planning_snapshot = None
+    bot._hsl_planning_wave = None
+    bot._hsl_live = SimpleNamespace(bind=lambda *a, **kw: None)
+    bot._snapshot_actual_orders = lambda *a, **kw: {
+        symbol: [dict(resting_unstuck), dict(external_close)]
+    }
+    bot._reconcile_symbol_orders = Passivbot._reconcile_symbol_orders.__get__(bot)
+    bot._apply_mode_filters = lambda sym, c, cr: (c, cr)
+    bot._annotate_order_deltas = Passivbot._annotate_order_deltas.__get__(bot)
+    bot._apply_order_match_tolerance = Passivbot._apply_order_match_tolerance.__get__(bot)
+    bot._sort_orders_at_market_prices = lambda orders, *_a, **_kw: orders
+    events = []
+    bot._emit_live_event = lambda kind, **kwargs: events.append(LiveEvent(kind, **kwargs))
+
+    degraded_flag = True
+
+    async def calc_ideal():
+        reconciler.observe_degraded_unstuck_psides(
+            bot,
+            _degraded_unstuck_out(),
+            {0: symbol},
+            auto_unstuck_degraded=degraded_flag,
+        )
+        return {}
+
+    # Cycle 1: realized PnL unavailable -> bot-owned resting close_unstuck_long is preserved,
+    # external/unmarked close is cancelled.
+    cancels, creates = await reconciler.calc_orders_to_cancel_and_create(
+        bot, calculate_ideal_orders=calc_ideal, sort_prices={symbol: 96.0}
+    )
+    assert creates == []
+    assert [o["id"] for o in cancels] == ["manual-1"]
+    (preservation,) = events
+    assert preservation.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+    assert preservation.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED
+    assert "realized-PnL unavailable (unstuck)" in format_console_event(preservation)
+
+    # Cycle 2 (unchanged): event is deduplicated.
+    cancels2, creates2 = await reconciler.calc_orders_to_cancel_and_create(
+        bot, calculate_ideal_orders=calc_ideal, sort_prices={symbol: 96.0}
+    )
+    assert creates2 == [] and [o["id"] for o in cancels2] == ["manual-1"]
+    assert len(events) == 1
+
+    # Cycle 3: realized PnL recovered -> Rust is authoritative, unstuck cancels cleanly.
+    degraded_flag = False
+    cancels3, creates3 = await reconciler.calc_orders_to_cancel_and_create(
+        bot, calculate_ideal_orders=calc_ideal, sort_prices={symbol: 96.0}
+    )
+    assert creates3 == []
+    assert {o["id"] for o in cancels3} == {"unstuck-1", "manual-1"}
+
+
+def test_degraded_unstuck_preserves_stripped_client_id_tracked_attempt():
+    from fractions import Fraction
+    from live import realized_close_admission as admission
+
+    symbol = "BTC/USDT:USDT"
+    stripped = _degraded_resting_close(
+        symbol, order_id="u-stripped", qty=1.0, price=96.0, pb_order_type="unknown"
+    )
+    stripped["custom_id"] = ""
+    bot = _SnapshotBot([stripped])
+    bot._loss_gate_enabled = lambda: False
+    bot.positions = {symbol: {"long": {"size": 4.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot._create_failure_guard = SimpleNamespace(
+        realized_close_attempts={
+            (symbol, "orig-unstuck"): admission.SubmittedClose(
+                symbol, "long", "orig-unstuck", Fraction(1), Fraction(1), 96.0,
+                "limit", True, True, 1_000, "orig-unstuck", exchange_id="u-stripped",
+                submission_complete=True,
+            )
+        }
+    )
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+    to_cancel, to_create = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol,
+        [stripped],
+        [],
+        keys,
+        apply_mode_filters=False,
+        degraded_unstuck_psides={"long"},
+    )
+    assert to_cancel == [] and to_create == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "disabled_in_config",
+        "rust_reason_disabled",
+        "flat_position",
+        "panic_mode",
+        "manual_mode",
+        "panic_ideal",
+        "wel_admitted",
+        "wel_loss_gate_exhausted",
+        "twel_loss_gate_exhausted",
+        "market_order",
+    ],
+)
+def test_degraded_unstuck_preservation_excludes_ineligible_and_superseded_cases(case):
+    symbol = "BTC/USDT:USDT"
+    order_type = "market" if case == "market_order" else "limit"
+    resting = _degraded_resting_close(
+        symbol,
+        order_id="unstuck-1",
+        qty=1.5,
+        price=96.0,
+        pb_order_type="close_unstuck_long",
+        order_type=order_type,
+    )
+    bot = _SnapshotBot([resting])
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {symbol: {"long": {"size": 0.0 if case == "flat_position" else 4.0}}}
+    mode = {"panic_mode": "panic", "manual_mode": "manual"}.get(case, "normal")
+    bot.PB_modes = {"long": {symbol: mode}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.0}[key]
+
+    rust_orders = []
+    close_allocations = []
+    ideal_orders = []
+    if case == "panic_ideal":
+        ideal_orders.append(
+            _degraded_resting_close(
+                symbol, order_id="panic-1", qty=4.0, price=90.0, pb_order_type="close_panic_long"
+            )
+        )
+        rust_orders.append(
+            {
+                "symbol_idx": 0, "pside": "long", "order_type": "close_panic_long",
+                "qty": -4.0, "price": 90.0, "execution_type": "limit",
+            }
+        )
+    elif case == "wel_admitted":
+        ideal_orders.append(
+            _degraded_resting_close(
+                symbol, order_id="wel-1", qty=1.0, price=95.0,
+                pb_order_type="close_auto_reduce_wel_long",
+            )
+        )
+        rust_orders.append(
+            {
+                "symbol_idx": 0, "pside": "long", "order_type": "close_auto_reduce_wel_long",
+                "qty": -1.0, "price": 95.0, "execution_type": "limit",
+            }
+        )
+    elif case in ("wel_loss_gate_exhausted", "twel_loss_gate_exhausted"):
+        reducer = (
+            "close_auto_reduce_wel_long"
+            if case == "wel_loss_gate_exhausted"
+            else "close_auto_reduce_twel_long"
+        )
+        close_allocations.append(
+            {
+                "symbol_idx": 0,
+                "pside": "long",
+                "order_type": reducer,
+                "execution_type": "limit",
+                "proposed_qty": -1.5,
+                "final_qty": 0.0,
+                "price": 95.0,
+                "outcome": "blocked",
+                "reason": "loss_gate_exhausted",
+            }
+        )
+
+    out = _degraded_unstuck_out(
+        symbols=((0, "long", "disabled" if case == "rust_reason_disabled" else "planning_disabled"),),
+        orders=rust_orders,
+        close_allocations=close_allocations,
+    )
+    degraded_pairs = reconciler.observe_degraded_unstuck_psides(
+        bot, out, {0: symbol}, auto_unstuck_degraded=(case != "disabled_in_config")
+    )
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot, out, {0: symbol}, realized_loss_budget_degraded=bool(close_allocations)
+    )
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+    to_cancel, _ = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol,
+        [resting],
+        ideal_orders,
+        keys,
+        apply_mode_filters=False,
+        degraded_loss_gate_blocked_closes=blocked.get(symbol, ()),
+        degraded_unstuck_psides={p for s, p in degraded_pairs if s == symbol},
+    )
+    assert to_cancel == [resting]
+
+
+@pytest.mark.asyncio
+async def test_degraded_unstuck_enforces_account_wide_single_slot_and_shared_held_size_budget():
+    from passivbot import Passivbot
+
+    sym_a, sym_b = "AAA/USDT:USDT", "BBB/USDT:USDT"
+    u_a_near = _degraded_resting_close(
+        sym_a, order_id="ua-near", qty=2.01, price=95.0, pb_order_type="close_unstuck_long"
+    )
+    u_a_far = _degraded_resting_close(
+        sym_a, order_id="ua-far", qty=1.0, price=96.0, pb_order_type="close_unstuck_long"
+    )
+    u_b = _degraded_resting_close(
+        sym_b, order_id="ub-1", qty=1.0, price=50.0, pb_order_type="close_unstuck_long"
+    )
+    resting_grid_a = {
+        "id": "grid-a-409",
+        "symbol": sym_a,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 4.09,
+        "amount": 5.0,
+        "filled": 0.91,
+        "remaining": 4.09,
+        "price": 105.0,
+        "reduce_only": True,
+        "type": "limit",
+        "pb_order_type": "close_grid_long",
+        "custom_id": "0x0002grid",
+    }
+    planned_grid_a = {
+        "symbol": sym_a,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 3.99,
+        "price": 105.0,
+        "reduce_only": True,
+        "type": "limit",
+        "pb_order_type": "close_grid_long",
+        "custom_id": "0x0002ideal",
+    }
+
+    bot = _SnapshotBot([u_a_near, u_a_far, resting_grid_a, u_b])
+    bot._loss_gate_enabled = lambda: False
+    bot._order_churn_gate_enabled_for_connector = False
+    bot.active_symbols = [sym_a, sym_b]
+    bot.positions = {
+        sym_a: {"long": {"size": 6.0, "price": 100.0}},
+        sym_b: {"long": {"size": 5.0, "price": 55.0}},
+    }
+    bot.PB_modes = {"long": {sym_a: "normal", sym_b: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.05}[key]
+    bot._reconcile_symbol_orders = Passivbot._reconcile_symbol_orders.__get__(bot)
+    bot._apply_mode_filters = lambda sym, c, cr: (c, cr)
+    bot._annotate_order_deltas = Passivbot._annotate_order_deltas.__get__(bot)
+    bot._apply_order_match_tolerance = Passivbot._apply_order_match_tolerance.__get__(bot)
+    bot._sort_orders_at_market_prices = lambda orders, *_a, **_kw: orders
+    bot._snapshot_actual_orders = lambda *a, **kw: {
+        sym_a: [dict(u_a_near), dict(u_a_far), dict(resting_grid_a)],
+        sym_b: [dict(u_b)],
+    }
+
+    out = _degraded_unstuck_out(
+        symbols=((0, "long", "planning_disabled"), (1, "long", "planning_disabled"))
+    )
+    degraded_pairs = reconciler.observe_degraded_unstuck_psides(
+        bot, out, {0: sym_a, 1: sym_b}, auto_unstuck_degraded=True
+    )
+    to_cancel, to_create = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot,
+        {sym_a: [dict(planned_grid_a)], sym_b: []},
+        apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={sym_a: 95.0, sym_b: 50.0},
+        degraded_unstuck=degraded_pairs,
+    )
+    cancel_ids = {o["id"] for o in to_cancel}
+    # Account-wide single-slot: only ua-near is preserved; ua-far and ub-1 cancel.
+    assert "ua-near" not in cancel_ids
+    assert "ua-far" in cancel_ids
+    assert "ub-1" in cancel_ids
+    # Shared held-size budget: 2.01 (ua-near) + 4.09 (grid-a-409) = 6.10 > 6.00,
+    # so tolerance matching rejects expanding 4.09->3.99 and replaces grid-a-409 with 3.99.
+    assert "grid-a-409" in cancel_ids
+    assert len(to_create) == 1 and to_create[0]["qty"] == pytest.approx(3.99)
+    assert 2.01 + to_create[0]["qty"] == pytest.approx(6.0)

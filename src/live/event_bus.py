@@ -3854,6 +3854,8 @@ def format_console_event(event: LiveEvent) -> str:
         cause = (
             "realized-loss budget degraded"
             if event.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+            else "realized-PnL unavailable (unstuck)"
+            if event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED
             else "close unavailable"
         )
         return (

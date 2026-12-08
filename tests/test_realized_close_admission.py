@@ -1294,3 +1294,158 @@ def test_hyperliquid_live_sequence_rounds_non_idempotent_prices_once(
     assert admission.permits(bot, close)
     assert not admission.permits(bot, {**close, "price": twice})
     assert not admission.permits(bot, {**close, "price": native_price})
+
+
+def test_gtc_zero_loss_non_unstuck_close_does_not_leak_attempts(native):
+    bot, _ = _kucoin_bot()
+    bot._loss_gate_enabled = lambda: True
+    for idx in range(5):
+        close = {
+            **_close("A", pside="long", identifier=f"gtc-tp-{idx}", order_type="grid"),
+            "price": 105.0,
+            "loss": 0.0,
+        }
+        assert not admission.proven_profitable_passive_close(bot, close)
+        _bind(bot, [close], cap=0.01, post_only=False)
+        assert admission.permits(bot, close)
+        admission.submitted(bot, close)
+        assert not admission._attempts(bot)
+
+    # Zero-loss unstuck closes still record an attempt to enforce the account-wide slot.
+    unstuck = {
+        **_close("A", pside="long", identifier="gtc-unstuck-0", order_type="unstuck"),
+        "price": 105.0,
+        "loss": 0.0,
+    }
+    _bind(bot, [unstuck], cap=0.01, post_only=False)
+    assert admission.permits(bot, unstuck)
+    admission.submitted(bot, unstuck)
+    assert len(admission._attempts(bot)) == 1
+
+
+@pytest.mark.asyncio
+async def test_recover_prunes_working_and_confirmed_terminal_attempts_without_new_loss_create(
+    native,
+):
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    bot._request_authoritative_confirmation = lambda *args, **kwargs: None
+
+    # 1. Working loss-spending close waits for open_orders confirmation, then prunes in recover().
+    lossy = _close("A", pside="long", identifier="lossy-1", order_type="grid")
+    _bind(bot, [lossy], cap=0.01)
+    assert admission.permits(bot, lossy)
+    admission.submitted(bot, lossy)
+    admission.result(bot, lossy, response={"id": "ex-1", "status": "open"})
+    bot.open_orders = {"A": [{**lossy, "id": "ex-1"}]}
+    bot._authoritative_pending_confirmations = {"open_orders": ledger.epoch + 1}
+    await admission.recover(bot)
+    assert len(admission._attempts(bot)) == 1
+
+    ledger.begin_epoch()
+    ledger.stamp("open_orders", now_ms=1_001)
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+
+    # 2. Stripped-client-id working unstuck keeps its attempt in recover() for attribution.
+    unstuck = _close("A", pside="long", identifier="unstuck-1", order_type="unstuck")
+    bot.open_orders = {}
+    _bind(bot, [unstuck], cap=0.01)
+    assert admission.permits(bot, unstuck)
+    admission.submitted(bot, unstuck)
+    admission.result(bot, unstuck, response={"id": "ex-u1", "status": "open"})
+    bot.open_orders = {
+        "A": [{**unstuck, "id": "ex-u1", "custom_id": "", "pb_order_type": ""}]
+    }
+    await admission.recover(bot)
+    assert len(admission._attempts(bot)) == 1
+
+    # 3. Terminal-confirmed zero-fill attempt prunes in recover() with no future permits() call.
+    bot.open_orders = {}
+    bot._authoritative_pending_confirmations = {}
+    bot._trailing_fill_refresh_started_generation = 1
+    rejected = _close("B", pside="short", identifier="rej-1", order_type="grid")
+    _bind(bot, [rejected], cap=0.01)
+    admission.submitted(bot, rejected)
+    admission.result(bot, rejected, response={"status": "rejected", "filled": 0})
+    assert ("B", "rej-1") in admission._attempts(bot)
+    await admission.recover(bot)
+    assert ("B", "rej-1") in admission._attempts(bot)
+
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_002)
+    bot._hsl_fill_capture_interval = (1_001, 1_002)
+    bot._trailing_fill_refresh_generation = 2
+    await admission.recover(bot)
+    assert ("B", "rej-1") not in admission._attempts(bot)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_clean_zero_fill_cancel_releases_tracked_unstuck_attempt_after_confirmation(
+    native, gate_enabled
+):
+    from passivbot import Passivbot
+
+    bot, _ = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    for name in (
+        "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    initial = _close("A", pside="long", identifier="unstuck-a", order_type="unstuck")
+    next_unstuck = _close("B", pside="short", identifier="unstuck-b", order_type="unstuck")
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    assert admission.permits(bot, initial)
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-1", "status": "open"})
+
+    # Venue strips custom_id on open orders so the attempt stays for unstuck attribution.
+    stripped = {**initial, "id": "u-1", "custom_id": "", "pb_order_type": "unknown"}
+    bot.open_orders = {"A": [stripped]}
+    assert admission.matches_tracked_unstuck(bot, stripped)
+    await admission.recover(bot)
+    assert len(admission._attempts(bot)) == 1
+
+    # Sparse cancel ack omitting fill fields must NOT falsely mark terminal_fill_qty = 0.
+    admission.cancel_result(
+        bot, stripped, response={"id": "u-1", "symbol": "A", "status": "canceled", "info": {}}
+    )
+    (attempt,) = admission._attempts(bot).values()
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+
+    # Clean zero-fill cancel ack marks terminal_fill_qty = 0 and requests confirmation.
+    admission.cancel_result(
+        bot, stripped, response={"id": "u-1", "symbol": "A", "status": "canceled", "filled": 0}
+    )
+    assert attempt.terminal_fill_qty == Fraction(0)
+    assert len(confirmations) == 1
+    assert confirmations[0][0] == set(ACCOUNT_SURFACES)
+
+    # Order removed from open orders, but before authoritative fill refresh settles,
+    # a second unstuck order remains blocked.
+    bot.open_orders = {}
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    # Once authoritative account + fill refresh settles with 0 fill, recover() prunes
+    # the cancelled attempt and the next unstuck order is admitted cleanly.
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)
