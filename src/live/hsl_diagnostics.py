@@ -208,6 +208,7 @@ def record(bot, wave):
                                 r["availability"],
                                 r["unavailable_reason"] or "",
                                 r["estimated"],
+                                _raw_pending(r),
                             )
                             for r in rows
                         ]
@@ -277,8 +278,12 @@ def flush_pending_samples(bot, replacement=None):
     if replacement is None:
         del bot._hsl_pending_diagnostic_samples
     for data, signature in samples:
-        if (replacement is not None and replacement["observation_status"] == "current"
-                and replacement["console_state"] == data["console_state"]):
+        if (
+            hsl_observation_can_be_superseded(data)
+            and replacement is not None
+            and replacement["observation_status"] == "current"
+            and replacement["console_state"] == data["console_state"]
+        ):
             data["console_replaced_observation"] = True
         _emit_status(bot, data, signature)
     samples.clear()

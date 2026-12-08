@@ -53,11 +53,12 @@ the initial guard rejection is recorded in `cycle.completed.ordinary_admission`.
 
 ## Live Read Progress And Failures
 
-An unreplaced HSL freshness loss without RED, unavailable account inputs, unavailable scopes, or
-a candle source failure uses a single compact warning (`WARNING`/`degraded`). When a pure expiry
-is immediately superseded by an equivalent current observation, it remains durable in the structured
-event stream at `DEBUG` with non-degraded (`succeeded`) status while retaining its full prior
-observation and freshness fields. Recovery and status transitions retain their existing visibility.
+An unreplaced HSL freshness loss without RED, raw-RED-pending scopes, unavailable account inputs,
+unavailable scopes, or a candle source failure uses a single compact warning (`WARNING`/`degraded`).
+When a pure expiry is immediately superseded by an equivalent current observation, it remains
+durable in the structured event stream at `DEBUG` with non-degraded (`succeeded`) status while
+retaining its full prior observation and freshness fields. Recovery and status transitions retain
+their existing visibility.
 
 `ema.rms_read_failed` records bounded RMS candle-read exception types and a single
 symbol sample, without exception text. The first failure per exception type and each

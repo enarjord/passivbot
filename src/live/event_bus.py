@@ -3967,6 +3967,7 @@ def hsl_observation_can_be_superseded(data: Mapping) -> bool:
     """Recognize expiry without a concurrent account, candle, or scope warning."""
     counts = data.get("counts")
     sources = data.get("candle_sources")
+    raw_pending = data.get("raw_pending_scope_count", 0)
     return (
         data.get("observation_status") == "stale"
         and data.get("stale_reasons") == ["input_expired"]
@@ -3977,6 +3978,8 @@ def hsl_observation_can_be_superseded(data: Mapping) -> bool:
         and counts["red"] == 0
         and type(counts.get("unavailable")) is int
         and counts["unavailable"] == 0
+        and type(raw_pending) is int
+        and raw_pending == 0
         and isinstance(sources, Mapping)
         and type(sources.get("failure_count")) is int
         and sources["failure_count"] == 0
@@ -4031,7 +4034,7 @@ class ConsoleSummarySink:
         if (
             state is not None
             and (
-                (event.level == "debug" and event.status in {"succeeded", "degraded"})
+                (event.level == "debug" and event.status == "succeeded")
                 or (event.level == "warning" and event.status == "degraded")
             )
             and event.data.get("console_replaced_observation") is True

@@ -288,6 +288,8 @@ def test_replaced_observation_is_durable_and_does_not_fake_current_outage():
         ),
         (dict(counts=dict(red=0, unavailable=1)), logging.WARNING),
         (dict(candle_sources=dict(failure_count=1)), logging.WARNING),
+        (dict(raw_pending_scope_count=1), logging.WARNING),
+        (dict(raw_pending_scope_count="1"), logging.WARNING),
     ],
 )
 def test_replacement_marker_only_compacts_pure_expiry(change, expected_level):

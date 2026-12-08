@@ -1284,6 +1284,16 @@ def test_superseded_pure_expiry_emits_debug_non_degraded_without_console_or_smok
         {"candle_sources": {"failure_count": 1, "failures": [], "omitted_failures": 0}},
         {"counts": {"green": 0, "red": 1, "inactive": 0, "unavailable": 0, "estimated": 0}},
         {"counts": {"green": 0, "red": 0, "inactive": 0, "unavailable": 1, "estimated": 0}},
+        {
+            "counts": {"green": 1, "red": 0, "inactive": 0, "unavailable": 0, "estimated": 1},
+            "raw_pending_scope_count": 1,
+        },
+        {
+            "counts": {"green": 1, "red": 0, "inactive": 0, "unavailable": 0, "estimated": 0},
+            "raw_pending_scope_count": 1,
+        },
+        {"raw_pending_scope_count": None},
+        {"raw_pending_scope_count": True},
     ],
 )
 def test_superseded_marker_never_downgrades_non_pure_expiry(observed, mutation):
@@ -1304,3 +1314,114 @@ def test_superseded_marker_never_downgrades_non_pure_expiry(observed, mutation):
     assert is_problem_event(
         {"event_type": "hsl.status", "level": emitted["level"], "status": emitted["status"]}
     )
+
+
+@pytest.mark.parametrize("path", ["immediate", "queued"])
+@pytest.mark.parametrize(
+    ("prior_raw", "next_raw", "expect_superseded"),
+    [
+        (0.02, 0.10, False),  # pending entry on estimated GREEN
+        (0.10, 0.02, False),  # pending clearance on estimated GREEN
+        (0.10, 0.10, False),  # unchanged estimated raw-RED-pending scope
+        (0.02, 0.02, True),   # pure-expiry control (no raw-RED-pending)
+    ],
+)
+def test_raw_pending_expiry_replacement_preserves_warning_and_problem_visibility(
+    observed, monkeypatch, path, prior_raw, next_raw, expect_superseded
+):
+    import utils
+    from live.problem_events import is_problem_event
+
+    bot, owner, wave, events = observed()
+    clock = [NOW]
+    monkeypatch.setattr(utils, "utc_ms", lambda: clock[0])
+
+    def estimated_green_wave(raw_fraction, *, ts):
+        native = json.loads(wave.decisions[0].payload)
+        native["decision"].update(
+            action="normal",
+            red_at=None,
+            flat_at=None,
+            signal_raw_fraction=raw_fraction,
+            signal_ema_fraction=0.02,
+        )
+        decision = replace(
+            wave.decisions[0],
+            action="normal",
+            reasons=("snapshot_skew",),
+            payload=json.dumps(native),
+        )
+        return replace(
+            wave,
+            captured_ms=ts,
+            position_observed_ms=ts,
+            mark_observed_ms=(ts,),
+            decisions=(decision,),
+        )
+
+    initial_wave = estimated_green_wave(prior_raw, ts=NOW)
+    owner.report(initial_wave)
+    events.clear()
+
+    clock[0] = NOW + 20_000
+    for surface in ("balance", "positions", "open_orders"):
+        bot.freshness_ledger.stamp(surface, now_ms=clock[0])
+    fresh_wave = estimated_green_wave(next_raw, ts=clock[0])
+
+    if path == "queued":
+        bot._hsl_pending_diagnostic_samples = []
+        owner.report(initial_wave)
+        owner.report(fresh_wave)
+        diagnostics.flush_pending_samples(bot)
+    else:
+        owner.report(fresh_wave)
+
+    stale_events = [
+        item[1] for item in events if item[1]["data"]["observation_status"] == "stale"
+    ]
+    current_events = [
+        item[1] for item in events if item[1]["data"]["observation_status"] == "current"
+    ]
+    assert len(stale_events) == 1
+    assert len(current_events) == 1
+    stale_event = stale_events[0]
+    current_event = current_events[0]
+
+    assert stale_event["data"]["stale_reasons"] == ["input_expired"]
+    assert bool(stale_event["data"].get("console_replaced_observation")) is expect_superseded
+    expected_pair = ("debug", "succeeded") if expect_superseded else ("warning", "degraded")
+    assert (stale_event["level"], stale_event["status"]) == expected_pair
+    assert is_problem_event(
+        {
+            "event_type": "hsl.status",
+            "level": stale_event["level"],
+            "status": stale_event["status"],
+        }
+    ) is (not expect_superseded)
+    assert current_event["level"] == "info"
+    assert current_event["status"] == ("degraded" if next_raw > 0.06 else "succeeded")
+
+
+def test_raw_pending_expired_fallback_logging_stays_warning(observed, monkeypatch, caplog):
+    import logging
+
+    bot, _, _, events = observed(flat=True)
+    data = diagnostics.snapshot(bot, now_ms=NOW)
+    data.update(
+        observation_status="stale",
+        stale_reasons=["input_expired"],
+        console_replaced_observation=True,
+        raw_pending_scope_count=1,
+        counts={"green": 1, "red": 0, "inactive": 0, "unavailable": 0, "estimated": 1},
+    )
+    errors = iter((0, 1))
+    monkeypatch.setattr(diagnostics, "_console_sink_error_count", lambda _: next(errors))
+
+    with caplog.at_level(logging.DEBUG):
+        diagnostics._emit_status(bot, data, "raw-pending-fallback")
+
+    emitted = events[-1][1]
+    assert (emitted["level"], emitted["status"]) == ("warning", "degraded")
+    records = [record for record in caplog.records if "[risk] HSL" in record.message]
+    assert records
+    assert {record.levelno for record in records} == {logging.WARNING}

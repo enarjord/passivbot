@@ -301,9 +301,8 @@ their existing cadence.
 
 A prior GREEN/inactive HSL observation may expire immediately before an unchanged fresh observation
 replaces it. The producer marks only this proven replacement case; the superseded sample remains durable
-with its original freshness fields at DEBUG and non-degraded (`succeeded`) status unless an independent
-degradation applies. Its console projection uses DEBUG for replaced samples and retains a bounded count and maximum sample age until the next visible transition. This age is not an outage duration. Unreplaced stale
-observations, RED, unavailable scopes, account-generation changes, unavailable account inputs, candle source failures, and changed semantic state retain WARNING/degraded severity and remain immediate. Estimation
+with its original freshness fields at DEBUG and non-degraded (`succeeded`) status. Its console projection uses DEBUG for replaced samples and retains a bounded count and maximum sample age until the next visible transition. This age is not an outage duration. Unreplaced stale
+observations, RED, raw-RED-pending scopes, unavailable scopes, account-generation changes, unavailable account inputs, candle source failures, and changed semantic state retain WARNING/degraded severity and remain immediate. Estimation
 provenance is labelled separately from freshness reasons. No trading authority uses these fields.
 
 Mode changes into and out of protective or unavailable-input states remain immediate;
