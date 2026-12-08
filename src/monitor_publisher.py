@@ -757,6 +757,8 @@ class MonitorPublisher:
                         chunk = src.read(_COMPRESSION_COPY_CHUNK_BYTES)
                         if not chunk:
                             break
+                        if self._compression_aborted():
+                            raise _CompressionAborted()
                         dst.write(chunk)
             if self._compression_aborted():
                 return None
@@ -1068,9 +1070,14 @@ class MonitorPublisher:
                     continue
                 child_dirs: list[Path] = []
                 with entries:
-                    if check_abort and self._compression_aborted():
-                        break
-                    for entry in entries:
+                    entries_iter = iter(entries)
+                    while True:
+                        if check_abort and self._compression_aborted():
+                            break
+                        try:
+                            entry = next(entries_iter)
+                        except StopIteration:
+                            break
                         if check_abort and self._compression_aborted():
                             break
                         path = Path(entry.path)
@@ -1081,13 +1088,19 @@ class MonitorPublisher:
                                 child_dirs.append(path)
                         except OSError:
                             pass
+                        if check_abort and self._compression_aborted():
+                            break
                         try:
                             file_stat = entry.stat()
                         except FileNotFoundError:
                             continue
+                        if check_abort and self._compression_aborted():
+                            break
                         if not stat.S_ISREG(file_stat.st_mode):
                             continue
                         is_symlink = entry.is_symlink()
+                        if check_abort and self._compression_aborted():
+                            break
                         is_temp = self._is_compression_temp_path(path)
                         if is_temp:
                             if (
@@ -1099,11 +1112,17 @@ class MonitorPublisher:
                                         continue
                                 except FileNotFoundError:
                                     continue
+                                if check_abort and self._compression_aborted():
+                                    break
                             is_active_temp = path in active_temp_paths
                             if not is_active_temp:
                                 with self._compression_lock:
                                     is_active_temp = path in self._compression_temp_paths
-                            if is_active_temp or not path.exists():
+                            if is_active_temp:
+                                continue
+                            if check_abort and self._compression_aborted():
+                                break
+                            if not path.exists():
                                 continue
                         is_compressing = False
                         if not is_temp:
@@ -1118,12 +1137,17 @@ class MonitorPublisher:
                                     is_compressing = path in self._compressing_paths
                                 if is_compressing:
                                     compressing_paths.add(path)
-                                elif (
-                                    not path.exists()
-                                    and path.with_suffix(path.suffix + ".gz").exists()
-                                ):
-                                    scan_torn = True
-                                    continue
+                                else:
+                                    if check_abort and self._compression_aborted():
+                                        break
+                                    if (
+                                        not path.exists()
+                                        and path.with_suffix(
+                                            path.suffix + ".gz"
+                                        ).exists()
+                                    ):
+                                        scan_torn = True
+                                        continue
                         inode_key = (
                             (file_stat.st_dev, file_stat.st_ino)
                             if file_stat.st_ino and not is_symlink
@@ -1138,6 +1162,8 @@ class MonitorPublisher:
                                 )
                         elif inode_key is not None and inode_key in counted_temp_inodes:
                             temp_path, temp_size = counted_temp_inodes[inode_key]
+                            if check_abort and self._compression_aborted():
+                                break
                             try:
                                 temp_stat = temp_path.stat()
                                 temp_moved = (
@@ -1168,6 +1194,8 @@ class MonitorPublisher:
                                 moved_size = 0
                                 current_entries = counted_current_inodes[inode_key]
                                 for idx, (curr_path, curr_size) in enumerate(current_entries):
+                                    if check_abort and self._compression_aborted():
+                                        break
                                     try:
                                         curr_stat = curr_path.stat()
                                         curr_moved = (
@@ -1182,6 +1210,8 @@ class MonitorPublisher:
                                         moved_index = idx
                                         moved_size = curr_size
                                         break
+                                if check_abort and self._compression_aborted():
+                                    break
                                 if moved_index is not None:
                                     total_bytes += file_stat.st_size - moved_size
                                     current_entries.pop(moved_index)

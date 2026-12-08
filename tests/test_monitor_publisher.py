@@ -3901,7 +3901,7 @@ def test_monitor_rotation_rollback_wakes_waiting_flush(tmp_path, monkeypatch, ki
         return publisher._rotate_history_if_needed("candles", now_ms=now_ms + 120_000)
 
     rotate_thread = threading.Thread(target=run_rotate, daemon=True)
-    flush_result: dict[str, Any] = {}
+    flush_result: dict[str, object] = {}
     try:
         rotate_thread.start()
         assert touch_entered.wait(2.0)
@@ -5194,3 +5194,194 @@ def test_monitor_close_positive_timeout_enforces_deadline_in_active_gzip_and_ret
 
     assert pub2._compression_abort.is_set() is True
     assert len(scandir_calls) == 1
+
+    # Case 3: active gzip source read returns a chunk after close deadline while manifest write is blocked -> GzipFile.write() is not called and temp file is cleaned up.
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", original_scandir)
+    clock["now"] = 300.0
+    pub3 = _make_publisher(
+        tmp_path / "copy_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    seg3 = pub3.events_dir / "2026-06-25T00-00-03.33333333.ndjson"
+    seg3.write_text('{"seq":3}\n', encoding="utf-8")
+
+    read_entered = threading.Event()
+    release_read = threading.Event()
+    manifest3_entered = threading.Event()
+    release_manifest3 = threading.Event()
+    gzip_write_calls = {"count": 0}
+    original_open = Path.open
+    original_gzip_write = monitor_publisher_module.gzip.GzipFile.write
+    original_write_manifest3 = pub3._write_manifest
+
+    class _GatedReader:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def fileno(self):
+            return self._inner.fileno()
+
+        def read(self, size=-1):
+            read_entered.set()
+            assert release_read.wait(5.0)
+            return self._inner.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    def gated_open(self_path: Path, mode="r", *args, **kwargs):
+        handle = original_open(self_path, mode, *args, **kwargs)
+        if self_path == seg3 and mode == "rb":
+            return _GatedReader(handle)
+        return handle
+
+    def tracked_gzip_write(self_gz, data):
+        gzip_write_calls["count"] += 1
+        return original_gzip_write(self_gz, data)
+
+    def gated_manifest3(*args, **kwargs):
+        manifest3_entered.set()
+        assert release_manifest3.wait(5.0)
+        return original_write_manifest3(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", gated_open)
+    monkeypatch.setattr(
+        monitor_publisher_module.gzip.GzipFile, "write", tracked_gzip_write
+    )
+    worker3 = None
+    try:
+        pub3._compress_rotated(seg3)
+        assert read_entered.wait(2.0)
+        with pub3._compression_lock:
+            worker3 = pub3._compression_worker
+        assert worker3 is not None
+
+        monkeypatch.setattr(pub3, "_write_manifest", gated_manifest3)
+        close3 = threading.Thread(target=lambda: pub3.close(timeout=1.0), daemon=True)
+        close3.start()
+        assert manifest3_entered.wait(2.0)
+
+        clock["now"] = 302.0
+        release_read.set()
+        worker3.join(timeout=3.0)
+        assert not worker3.is_alive()
+
+        release_manifest3.set()
+        close3.join(timeout=3.0)
+        assert not close3.is_alive()
+    finally:
+        release_read.set()
+        release_manifest3.set()
+
+    assert pub3._compression_abort.is_set() is True
+    assert gzip_write_calls["count"] == 0
+    assert not seg3.with_suffix(".ndjson.gz").exists()
+    assert seg3.exists()
+    assert not list(pub3.root.glob(".compression-*.tmp"))
+
+    # Case 4: retention pauses in first entry's stat() while close(timeout=1.0) is blocked in _write_manifest() -> scandir iterator is not advanced again and is explicitly closed.
+    monkeypatch.setattr(Path, "open", original_open)
+    monkeypatch.setattr(
+        monitor_publisher_module.gzip.GzipFile, "write", original_gzip_write
+    )
+    clock["now"] = 400.0
+    pub4 = _make_publisher(
+        tmp_path / "iter_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    stat_entered = threading.Event()
+    release_stat = threading.Event()
+    manifest4_entered = threading.Event()
+    release_manifest4 = threading.Event()
+    iter_next_calls = {"count": 0}
+    iter_closed = {"count": 0}
+    original_write_manifest4 = pub4._write_manifest
+
+    class _TrackedEntry:
+        def __init__(self, real_entry, should_gate: bool):
+            self._real = real_entry
+            self._should_gate = should_gate
+            self.path = real_entry.path
+            self.name = real_entry.name
+
+        def is_dir(self, *args, **kwargs):
+            return self._real.is_dir(*args, **kwargs)
+
+        def is_symlink(self):
+            return self._real.is_symlink()
+
+        def stat(self, *args, **kwargs):
+            if self._should_gate:
+                stat_entered.set()
+                assert release_stat.wait(5.0)
+            return self._real.stat(*args, **kwargs)
+
+    class _TrackedScandir:
+        def __init__(self, real_iter):
+            self._real = real_iter
+            self._iter = iter(real_iter)
+
+        def __enter__(self):
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            iter_closed["count"] += 1
+            return self._real.__exit__(*exc)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            iter_next_calls["count"] += 1
+            entry = next(self._iter)
+            return _TrackedEntry(entry, should_gate=(iter_next_calls["count"] == 1))
+
+    def tracked_scandir(directory):
+        return _TrackedScandir(original_scandir(directory))
+
+    def gated_manifest4(*args, **kwargs):
+        manifest4_entered.set()
+        assert release_manifest4.wait(5.0)
+        return original_write_manifest4(*args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", tracked_scandir)
+    worker4 = None
+    try:
+        with pub4._compression_lock:
+            pub4._retention_cap_recheck_pending = True
+            pub4._retention_cap_recheck_now_ms = now_ms
+            assert pub4._ensure_compression_worker_locked() is None
+            worker4 = pub4._compression_worker
+        assert worker4 is not None
+        assert stat_entered.wait(2.0)
+
+        monkeypatch.setattr(pub4, "_write_manifest", gated_manifest4)
+        close4 = threading.Thread(target=lambda: pub4.close(timeout=1.0), daemon=True)
+        close4.start()
+        assert manifest4_entered.wait(2.0)
+
+        clock["now"] = 402.0
+        release_stat.set()
+        worker4.join(timeout=3.0)
+        assert not worker4.is_alive()
+
+        release_manifest4.set()
+        close4.join(timeout=3.0)
+        assert not close4.is_alive()
+    finally:
+        release_stat.set()
+        release_manifest4.set()
+
+    assert pub4._compression_abort.is_set() is True
+    assert iter_next_calls["count"] == 1
+    assert iter_closed["count"] == 1
