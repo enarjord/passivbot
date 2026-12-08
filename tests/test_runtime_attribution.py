@@ -518,3 +518,35 @@ def test_cli_fail_on_unattributed_returns_one(tmp_path: Path, capsys):
     )
     report = json.loads(capsys.readouterr().out)
     assert report["summary"]["first_ingestion_status_counts"] == {"unattributed": 1}
+
+
+def test_runtime_attribution_deduplicates_monitor_handoff_siblings(tmp_path: Path):
+    import gzip
+
+    monitor_root = tmp_path / "monitor"
+    history_dir = monitor_root / "bybit" / "alice" / "history"
+    history_dir.mkdir(parents=True)
+    fill_row = {
+        "stream": "fills",
+        "kind": "fill",
+        "exchange": "bybit",
+        "user": "alice",
+        "ts": 1_500,
+        "payload": {"id": "fill-handoff-1", "timestamp": 1_500, "symbol": "BTC/USDT:USDT"},
+    }
+    plain = history_dir / "fills.2026-06-25T00-00-00.ndjson"
+    gz = history_dir / "fills.2026-06-25T00-00-00.ndjson.gz"
+    line = json.dumps(fill_row) + "\n"
+    plain.write_text(line, encoding="utf-8")
+    with gzip.open(gz, "wt", encoding="utf-8") as handle:
+        handle.write(line)
+
+    report = build_runtime_attribution_report(
+        fill_roots=[],
+        runtime_roots=[],
+        monitor_roots=[monitor_root],
+        log_roots=[],
+    )
+    assert len(report["fills"]) == 1
+    assert report["fills"][0]["id"] == "fill-handoff-1"
+    assert report["scan"]["files_scanned"] == 1

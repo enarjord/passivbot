@@ -2067,7 +2067,7 @@ def test_monitor_async_compression_deduplicates_serializes_and_protects_from_ret
         event_rotation_mib=0.00001,
         compress_rotated_segments=True,
         retain_days=0.0,
-        max_total_bytes=0,
+        max_total_bytes=10_000,
     )
     seg1 = publisher.events_dir / "2026-01-01T00-00-01.ndjson"
     seg2 = publisher.events_dir / "2026-01-01T00-00-02.ndjson"
@@ -2777,3 +2777,391 @@ def test_monitor_async_compression_backpressure_records_durable_structured_telem
     serialized = json.dumps(degraded_rows)
     for secret_path_fragment in (segs[3].name, history_seg.name, str(tmp_path)):
         assert secret_path_fragment not in serialized
+
+
+def test_monitor_retiring_worker_does_not_clear_successor_queue_or_state(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        compress_rotated_segments=True,
+    )
+    publisher.event_rotation_bytes = 64
+
+    retiring_worker_ref: dict[str, threading.Thread | None] = {"thread": None}
+    retiring_paused = threading.Event()
+    release_retiring = threading.Event()
+    successor_started = threading.Event()
+    release_successor = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    original_lock = publisher._compression_lock
+
+    class PausingRetiringLock:
+        def __enter__(self):
+            return original_lock.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            should_pause = (
+                retiring_worker_ref["thread"] is not None
+                and threading.current_thread() is retiring_worker_ref["thread"]
+                and publisher._compression_worker is None
+                and not retiring_paused.is_set()
+            )
+            res = original_lock.__exit__(exc_type, exc, tb)
+            if should_pause:
+                retiring_paused.set()
+                assert release_retiring.wait(5.0)
+            return res
+
+        def __getattr__(self, name):
+            return getattr(original_lock, name)
+
+    wrapped_lock = PausingRetiringLock()
+    publisher._compression_lock = wrapped_lock
+    publisher._compression_cond = threading.Condition(original_lock)
+
+    gzip_calls = {"count": 0}
+
+    def tracked_gzip(path: Path):
+        gzip_calls["count"] += 1
+        call_num = gzip_calls["count"]
+        if call_num == 1:
+            retiring_worker_ref["thread"] = threading.current_thread()
+            return original_gzip_file(path)
+        if call_num == 2:
+            successor_started.set()
+            assert release_successor.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", tracked_gzip)
+
+    try:
+        # Trigger first rotation -> worker W1 compresses seg1 and pauses right before outer finally.
+        assert (
+            publisher.record_event("one", ("test",), {"blob": "a" * 128}, ts=1_000)
+            is not None
+        )
+        assert (
+            publisher.record_event("two", ("test",), {"blob": "b" * 128}, ts=2_000)
+            is not None
+        )
+        assert retiring_paused.wait(3.0)
+        worker1 = retiring_worker_ref["thread"]
+        assert worker1 is not None
+
+        # While W1 is paused right before outer finally, trigger two more rotations so
+        # replacement worker W2 starts on seg2 and has seg3 queued.
+        assert (
+            publisher.record_event("three", ("test",), {"blob": "c" * 128}, ts=3_000)
+            is not None
+        )
+        assert successor_started.wait(3.0)
+        assert (
+            publisher.record_event("four", ("test",), {"blob": "d" * 128}, ts=4_000)
+            is not None
+        )
+        with original_lock:
+            worker2 = publisher._compression_worker
+            assert worker2 is not None
+            assert worker2 is not worker1
+            queued_before = list(publisher._compression_queue)
+            active_before = publisher._compression_active_path
+            assert active_before is not None
+            assert len(queued_before) == 1
+
+        # Release retiring W1 so its outer finally runs while W2 is live.
+        release_retiring.set()
+        worker1.join(timeout=3.0)
+        assert not worker1.is_alive()
+
+        # W1 must NOT have wiped W2's worker slot, active path, queued segment, or protections.
+        with original_lock:
+            assert publisher._compression_worker is worker2
+            assert publisher._compression_active_path == active_before
+            assert list(publisher._compression_queue) == queued_before
+            assert active_before in publisher._compressing_paths
+            assert queued_before[0] in publisher._compressing_paths
+
+        # flush() must still wait while W2 is blocked on seg2.
+        assert publisher.flush(timeout=0.05) is False
+    finally:
+        release_retiring.set()
+        release_successor.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    gz_files = sorted(publisher.events_dir.glob("*.ndjson.gz"))
+    plain_rotated = [
+        p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+    ]
+    assert len(gz_files) == 3
+    assert plain_rotated == []
+
+
+def test_monitor_retention_rechecks_cap_when_all_candidates_are_pending_compression(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "entropy.only",
+            ("test",),
+            {"hex": os.urandom(2_400).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    # No other deletion candidates exist: only manifest, current.ndjson, and the single
+    # pending high-entropy rotated segment (whose .gz will still exceed max_total_bytes).
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + 800
+
+    try:
+        assert (
+            publisher.record_event(
+                "entropy.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+
+        plain_rotated = [
+            p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+        ]
+        assert len(plain_rotated) == 1
+        assert publisher._retention_cap_recheck_pending is True
+    finally:
+        release_compression.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    assert list(publisher.events_dir.glob("*.ndjson.gz")) == []
+    assert [
+        p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+    ] == []
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_deferred_cap_recheck_retries_after_retention_lock_contention(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    compression_finished = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        try:
+            return original_gzip_file(path)
+        finally:
+            compression_finished.set()
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "entropy.contention",
+            ("test",),
+            {"hex": os.urandom(1_400).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    recent_older.write_bytes(os.urandom(1_800))
+    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
+
+    fg_inventory_captured = threading.Event()
+    release_fg_pass = threading.Event()
+    original_inventory = publisher._retention_inventory
+    pause_next_inventory = {"armed": False}
+
+    def gated_inventory(**kwargs):
+        result = original_inventory(**kwargs)
+        if pause_next_inventory["armed"]:
+            pause_next_inventory["armed"] = False
+            fg_inventory_captured.set()
+            assert release_fg_pass.wait(5.0)
+        return result
+
+    monkeypatch.setattr(publisher, "_retention_inventory", gated_inventory)
+
+    fg_thread: threading.Thread | None = None
+    try:
+        # Rotate so initial retention arms _retention_cap_recheck_pending while seg1 is paused.
+        assert (
+            publisher.record_event(
+                "entropy.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+        assert publisher._retention_cap_recheck_pending is True
+
+        # Start a foreground retention pass that captures the uncompressed inventory and
+        # holds _retention_lock while compression finishes and tries to run its deferred recheck.
+        pause_next_inventory["armed"] = True
+        fg_thread = threading.Thread(
+            target=publisher._prune_retention,
+            kwargs={"now_ms": now_ms + 180_000, "force": True},
+            daemon=True,
+        )
+        fg_thread.start()
+        assert fg_inventory_captured.wait(2.0)
+
+        with publisher._compression_lock:
+            worker = publisher._compression_worker
+        assert worker is not None
+
+        # Release compression while foreground still holds _retention_lock: worker finishes
+        # compression, hits _retention_lock contention, re-arms recheck, and retires.
+        release_compression.set()
+        assert compression_finished.wait(3.0)
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+
+        # Unpause foreground pass; it must detect the re-armed recheck and prune before releasing.
+        release_fg_pass.set()
+        fg_thread.join(timeout=3.0)
+        assert not fg_thread.is_alive()
+    finally:
+        release_compression.set()
+        release_fg_pass.set()
+        if fg_thread is not None:
+            fg_thread.join(timeout=2.0)
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    assert not recent_older.exists()
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_close_returns_promptly_when_deferred_retention_unlink_stalls(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "entropy.stall",
+            ("test",),
+            {"hex": os.urandom(1_400).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    recent_older.write_bytes(os.urandom(1_800))
+    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
+
+    unlink_entered = threading.Event()
+    release_unlink = threading.Event()
+    original_path_unlink = Path.unlink
+
+    def stalled_unlink(self_path: Path, missing_ok: bool = False):
+        if self_path == recent_older:
+            unlink_entered.set()
+            assert release_unlink.wait(5.0)
+        return original_path_unlink(self_path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stalled_unlink)
+
+    worker_ref: threading.Thread | None = None
+    try:
+        assert (
+            publisher.record_event(
+                "entropy.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+        with publisher._compression_lock:
+            worker_ref = publisher._compression_worker
+        assert worker_ref is not None
+        assert publisher._retention_cap_recheck_pending is True
+
+        release_compression.set()
+        assert unlink_entered.wait(3.0)
+
+        started_close = time.monotonic()
+        publisher.close(timeout=0.02)
+        elapsed = time.monotonic() - started_close
+        assert elapsed < 0.5
+    finally:
+        release_compression.set()
+        release_unlink.set()
+        if worker_ref is not None:
+            worker_ref.join(timeout=3.0)

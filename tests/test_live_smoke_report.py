@@ -10215,3 +10215,69 @@ def test_live_smoke_report_repository_metadata_is_observational_on_git_error(
         "tracked_changes": None,
         "error": "not_a_git_repo",
     }
+
+
+def test_live_smoke_report_deduplicates_plain_and_gzip_handoff_siblings(tmp_path):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.started",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+        for row in rotated_rows:
+            handle.write(json.dumps(row) + "\n")
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+    )
+    monitor = report["monitor"]
+    assert monitor["records_total"] == 3
+    assert monitor["live_events"] == 3
+    assert monitor["event_types"]["cycle.started"] == 1
+    assert monitor["event_types"]["cycle.completed"] == 2
+    assert monitor["file_discovery"]["event_segments"] == 2
+    assert monitor["files_scanned"] == 2
+    assert monitor["scan_cost"]["files_read"] == 2
+    assert monitor["scan_cost"]["records_read"] == 3
+
+    # Also verify direct window-selection deduplicates plain + .gz handoff siblings.
+    predecessor = events_dir / "2026-06-24T23-00-00.ndjson.gz"
+    with gzip.open(predecessor, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(rotated_rows[0]) + "\n")
+    selected, selection_report, selection_issues = (
+        smoke_report_module._select_event_segments_for_window(
+            [predecessor, plain_rotated, gz_rotated, events_dir / "current.ndjson"],
+            since_ms=1_782_345_600_000,
+            until_ms=1_782_345_610_000,
+            max_files_per_bot=10,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert selection_issues == []
+    assert selection_report["complete"] is True
+    assert selected == [gz_rotated, events_dir / "current.ndjson"]

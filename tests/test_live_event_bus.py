@@ -5010,3 +5010,93 @@ def test_pipeline_reports_monitor_compression_backpressure_via_event_stream_and_
     assert len(persisted_degraded) >= 1
     assert persisted_degraded[0]["data"]["sink"] == "monitor"
     assert str(tmp_path) not in json.dumps(persisted_degraded)
+
+
+def test_pipeline_wakes_when_idle_for_direct_monitor_history_compression_backpressure(
+    tmp_path, monkeypatch
+):
+    from monitor_publisher import MonitorPublisher
+
+    publisher = MonitorPublisher(
+        exchange="bybit",
+        user="user01",
+        root_dir=str(tmp_path),
+        snapshot_interval_seconds=1.0,
+        checkpoint_interval_minutes=0.0,
+        event_rotation_mib=0.00001,
+        event_rotation_minutes=60.0,
+        retain_days=7.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+        retain_price_ticks=False,
+        retain_candles=False,
+        retain_fills=True,
+        price_tick_min_interval_ms=1000,
+        emit_completed_candles=False,
+        include_raw_fill_payloads=False,
+    )
+    publisher._compression_queue_max_size = 1
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    paused_once = {"done": False}
+
+    def blocked_first_gzip(path):
+        if not paused_once["done"]:
+            paused_once["done"] = True
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_first_gzip)
+
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(
+        monitor_sinks=[MonitorEventSink(publisher, publisher_phase_timing=True)],
+        console_sink=console,
+    )
+
+    try:
+        # Pipeline is completely idle (no events emitted via pipeline.emit).
+        # Trigger 3 direct history rotations while compression is blocked on the first:
+        # 1st rotated -> active, 2nd rotated -> queued (1/1 full), 3rd rotated -> skipped!
+        for idx in range(4):
+            assert (
+                publisher.record_history_entry(
+                    "fills",
+                    "fill",
+                    {"idx": idx, "blob": "h" * 128},
+                    ts=1_700_000_000_000 + idx * 1_000,
+                    symbol="BTC/USDT:USDT",
+                )
+                is not None
+            )
+            if idx == 1:
+                assert compression_started.wait(2.0)
+
+        # Without emitting any live event and without closing the pipeline,
+        # sink.degraded(monitor_compression_queue_full) must appear promptly.
+        deadline = time.monotonic() + 2.0
+        matched = []
+        while time.monotonic() < deadline:
+            matched = [
+                ev
+                for ev in list(pipeline.degraded_events)
+                if ev.event_type == EventTypes.SINK_DEGRADED
+                and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+            ]
+            if matched:
+                break
+            time.sleep(0.02)
+
+        assert len(matched) == 1
+        assert matched[0].data["sink"] == "monitor"
+        assert matched[0].data["skipped_count"] >= 1
+        assert matched[0].data["skipped_segment_category"] == "history"
+        assert pipeline.health_snapshot()["event_pipeline_processed_count"] == 0
+    finally:
+        release_compression.set()
+
+    assert pipeline.close(timeout=5.0) is True
+    publisher.close(timeout=5.0)

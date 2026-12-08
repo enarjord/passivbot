@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from live.event_bus import LIVE_EVENT_MONITOR_PAYLOAD_KEY
+from live.event_file_rows import event_segment_logical_key, event_segment_sibling
 
 
 SCHEMA_VERSION = 1
@@ -181,24 +182,38 @@ def _safe_json_bytes(path: Path, budget: ScanBudget) -> Any:
 
 
 def _safe_ndjson(path: Path, budget: ScanBudget) -> Iterable[dict[str, Any]]:
+    active_path = path
     try:
-        raw = budget.read_bytes(path)
-        if len(raw) > budget.max_bytes_per_file:
-            raise AttributionScanLimitError(
-                f"decompressed file exceeds max_bytes_per_file={budget.max_bytes_per_file}: {path}"
-            )
+        raw = budget.read_bytes(active_path)
+    except FileNotFoundError:
+        sibling = event_segment_sibling(active_path)
+        if sibling is None:
+            budget.warn(active_path, "FileNotFoundError")
+            return
+        active_path = sibling
+        try:
+            raw = budget.read_bytes(active_path)
+        except AttributionScanLimitError:
+            raise
+        except Exception as exc:
+            budget.warn(active_path, type(exc).__name__)
+            return
     except AttributionScanLimitError:
         raise
     except Exception as exc:
-        budget.warn(path, type(exc).__name__)
+        budget.warn(active_path, type(exc).__name__)
         return
+    if len(raw) > budget.max_bytes_per_file:
+        raise AttributionScanLimitError(
+            f"decompressed file exceeds max_bytes_per_file={budget.max_bytes_per_file}: {active_path}"
+        )
     for line_number, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
         if not line.strip():
             continue
         try:
             value = json.loads(line)
         except Exception:
-            budget.warn(path, f"invalid_json_line:{line_number}")
+            budget.warn(active_path, f"invalid_json_line:{line_number}")
             continue
         if isinstance(value, dict):
             yield value
@@ -396,12 +411,23 @@ def _collect_monitor(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     runtimes: list[dict[str, Any]] = []
     fills: list[dict[str, Any]] = []
+    chosen_entries: dict[tuple[Path, str], tuple[Path, Path]] = {}
+    ordered_keys: list[tuple[Path, str]] = []
     for root, path in _iter_files(
         roots,
         lambda item: item.name == "manifest.json"
         or item.name.endswith(".ndjson")
         or item.name.endswith(".ndjson.gz"),
     ):
+        key = event_segment_logical_key(path)
+        existing = chosen_entries.get(key)
+        if existing is None:
+            chosen_entries[key] = (root, path)
+            ordered_keys.append(key)
+        elif path.name.endswith(".gz") and not existing[1].name.endswith(".gz"):
+            chosen_entries[key] = (root, path)
+    for key in ordered_keys:
+        root, path = chosen_entries[key]
         exchange, user = _scope_from_path(root, path)
         scope = _resolve_filtered_scope(exchange, user, accepted_exchanges, accepted_users)
         if scope is None:

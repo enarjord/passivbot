@@ -4301,6 +4301,7 @@ class _EventPipelineSinkWriteTiming:
 
 _QUEUE_DROP_REPORT_INTERVAL_SECONDS = 5.0
 _QUEUE_DROP_REPORT_TYPE_LIMIT = 16
+_COMPRESSION_BACKPRESSURE_WAKEUP = object()
 
 
 class LiveEventPipeline:
@@ -4333,12 +4334,13 @@ class LiveEventPipeline:
         self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
         self._throttle_last_emit_ms: dict[tuple[Any, ...], int] = {}
         self._throttle_last_signature: dict[tuple[Any, ...], Any] = {}
-        self._queue: queue.Queue[_QueuedLiveEvent | None] = queue.Queue(
+        self._queue: queue.Queue[_QueuedLiveEvent | object | None] = queue.Queue(
             maxsize=queue_maxsize
         )
         self._stop = threading.Event()
         self._enqueue_lock = threading.RLock()
         self._state_lock = threading.RLock()
+        self._compression_wakeup_queued = False
         self._timing_window_started_ns = time.monotonic_ns()
         self._timing_processed_count = 0
         self._timing_queue_wait_ns_total = 0
@@ -4396,10 +4398,28 @@ class LiveEventPipeline:
                 sink.publisher, "_set_compression_backpressure_managed", None
             )
             if callable(setter):
-                setter(True)
+                try:
+                    setter(
+                        True,
+                        wake_callback=self._wake_for_compression_backpressure,
+                    )
+                except TypeError:
+                    setter(True)
                 self._managed_compression_publishers.append(sink.publisher)
         if start:
             self.start()
+
+    def _wake_for_compression_backpressure(self) -> None:
+        with self._enqueue_lock:
+            if self._stop.is_set() or self._worker is None:
+                return
+            if self._compression_wakeup_queued:
+                return
+            try:
+                self._queue.put_nowait(_COMPRESSION_BACKPRESSURE_WAKEUP)
+            except queue.Full:
+                return
+            self._compression_wakeup_queued = True
 
     def _detach_managed_compression_publishers(self) -> None:
         with self._state_lock:
@@ -4409,7 +4429,15 @@ class LiveEventPipeline:
             setter = getattr(publisher, "_set_compression_backpressure_managed", None)
             if callable(setter):
                 try:
-                    setter(False)
+                    setter(
+                        False,
+                        wake_callback=self._wake_for_compression_backpressure,
+                    )
+                except TypeError:
+                    try:
+                        setter(False)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
 
@@ -4422,6 +4450,13 @@ class LiveEventPipeline:
             daemon=True,
         )
         self._worker.start()
+        for publisher in self._managed_compression_publishers:
+            checker = getattr(
+                publisher, "has_unreported_compression_backpressure", None
+            )
+            if callable(checker) and checker():
+                self._wake_for_compression_backpressure()
+                break
 
     def route_for(self, event: LiveEvent) -> EventRoute:
         return self.routes.get(event.event_type, DEFAULT_ROUTE)
@@ -5205,6 +5240,21 @@ class LiveEventPipeline:
                     self._report_queue_drops(0.0)
                     self._report_monitor_compression_backpressure(0.0)
                     return
+                if item is _COMPRESSION_BACKPRESSURE_WAKEUP:
+                    with self._enqueue_lock:
+                        self._compression_wakeup_queued = False
+                    next_drop_report, drop_timeout = self._report_queue_drops(
+                        next_drop_report
+                    )
+                    next_compression_report, compression_timeout = (
+                        self._report_monitor_compression_backpressure(
+                            next_compression_report
+                        )
+                    )
+                    timeout = self._min_optional_timeout(
+                        drop_timeout, compression_timeout
+                    )
+                    continue
                 service_started_ns = time.monotonic_ns()
                 sink_write_timing = _EventPipelineSinkWriteTiming()
                 live_event = item.event
@@ -5229,7 +5279,7 @@ class LiveEventPipeline:
                 )
                 timeout = self._min_optional_timeout(drop_timeout, compression_timeout)
             finally:
-                if item is not None:
+                if isinstance(item, _QueuedLiveEvent):
                     service_finished_ns = time.monotonic_ns()
                     queue_wait_ns = max(
                         0, int(service_started_ns) - int(item.enqueued_ns)

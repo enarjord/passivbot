@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from live.event_bus import EventTypes, LIVE_EVENT_ID_KEYS, LIVE_EVENT_MONITOR_PAYLOAD_KEY
-from live.event_file_rows import event_file_rows
+from live.event_file_rows import deduplicate_event_segments, event_file_rows
 from live.problem_events import is_hard_problem_event, is_problem_event
 
 EVENT_ID_KEYS = LIVE_EVENT_ID_KEYS
@@ -156,11 +156,8 @@ def _discover_event_files(
             bot_path_pruning_applied=bool(bot_path_filter),
             opaque_bot_id_full_scan=opaque_bot_full_scan,
         )
-    files: list[Path] = []
     candidate_files = 0
-    event_segments = 0
-    rotated_skipped = 0
-    scope_pruned = 0
+    discovered_segments: list[Path] = []
     for candidate in path.rglob("*.ndjson*"):
         if not candidate.is_file():
             continue
@@ -170,7 +167,13 @@ def _discover_event_files(
             and _is_event_segment(candidate)
         ):
             continue
-        event_segments += 1
+        discovered_segments.append(candidate)
+    logical_segments = deduplicate_event_segments(discovered_segments)
+    files: list[Path] = []
+    event_segments = len(logical_segments)
+    rotated_skipped = 0
+    scope_pruned = 0
+    for candidate in logical_segments:
         if not _monitor_path_scope_matches_under_root(
             path,
             candidate,
