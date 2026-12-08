@@ -264,7 +264,7 @@ _FORAGER_FEATURE_UNAVAILABLE_NUMERIC_FIELDS = (
 )
 _EMA_UNAVAILABLE_NUMERIC_FIELDS = ("optional_drop_count", "suppressed_cycles")
 _EMA_UNAVAILABLE_TRANSITIONS = frozenset(
-    ("entered", "changed", "reminder", "cleared")
+    ("entered", "changed", "reminder", "cleared", "retired")
 )
 _EMA_FALLBACK_NUMERIC_FIELDS = (
     "close_recovered_count",
@@ -2650,6 +2650,9 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
     transition = data.get("transition")
     if isinstance(transition, str) and transition in _EMA_UNAVAILABLE_TRANSITIONS:
         out["transition"] = transition
+    scope = data.get("scope")
+    if isinstance(scope, str) and scope in {"flat_candidates", "managed"}:
+        out["scope"] = scope
     for key in _EMA_UNAVAILABLE_NUMERIC_FIELDS:
         value = _non_negative_number(data.get(key))
         if value is not None:
@@ -3405,10 +3408,11 @@ class _ForagerEmaReadinessAccumulator:
             is_recovery = (
                 str(status or "").lower() == "recovered" or transition == "cleared"
             )
+            is_retired = not is_recovery and transition == "retired"
             if is_recovery:
                 state["ema_recovered_events"] = int(state["ema_recovered_events"]) + 1
                 self._add_counter(state["ema_cleared_symbols"], data.get("cleared"))
-            else:
+            elif not is_retired:
                 state["ema_unavailable_events"] = (
                     int(state["ema_unavailable_events"]) + 1
                 )

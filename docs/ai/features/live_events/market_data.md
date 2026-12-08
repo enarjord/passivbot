@@ -93,7 +93,8 @@ or reason change (`transition=changed`), and full recovery once every outstandin
 in-scope candidate has been reevaluated with no remaining unavailability (`level=info`,
 `status=recovered`, `transition=cleared` with a bounded `cleared` symbol sample; stale-skipped
 `never_fetched_cache_only` symbols stay in the outstanding episode across cycles even when other
-candidates fail or recover, and out-of-scope removals do not trigger recovery) emit immediately
+candidates fail or recover, while out-of-scope departures emit a debug `transition=retired` event
+to clear flat readiness snapshots without claiming recovery) emit immediately
 across structured, console, and text sinks, while an unchanged set is suppressed for 30 minutes
 before emitting one periodic reminder (`transition=reminder` with bounded `suppressed_cycles`).
 Flat-candidate transition and cooldown checkpoints advance only after structured queue admission

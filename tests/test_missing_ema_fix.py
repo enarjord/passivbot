@@ -3987,7 +3987,7 @@ async def test_flat_forager_candidate_ema_unavailable_throttles_unchanged_and_em
         assert cleared.level == "info"
         assert cleared.status == "recovered"
         assert cleared.data["transition"] == "cleared"
-        assert cleared.data["cleared"]["sample"] == [young2]
+        assert cleared.data["cleared"]["sample"] == [young1, young2]
         assert cleared.data["candidate_unavailable"]["count"] == 0
 
         # 7. Subsequent healthy cycles emit nothing.
@@ -4566,8 +4566,9 @@ async def test_flat_candidate_stale_skip_never_fetched_does_not_emit_false_clear
         flat_candidate_symbols=set(),
         now=110.0,
     )
-    assert dropped_plan.emit is False
-    assert dropped_plan.transition is None
+    assert dropped_plan.emit is True
+    assert dropped_plan.transition == "retired"
+    assert dropped_plan.cleared_symbols == ()
     assert dropped_plan.cleared_symbols == ()
 
     assert bot._live_event_pipeline.close(timeout=2.0) is True
@@ -4850,3 +4851,49 @@ def test_flat_candidate_stale_skip_retained_when_sibling_fails_and_recovers():
     assert p4.emit is True
     assert p4.transition == "cleared"
     assert p4.cleared_symbols == (sym_a, sym_b)
+
+
+def test_flat_candidate_promoted_to_managed_emits_retired_without_recovery():
+    from live import event_emitters
+
+    class StubBot:
+        pass
+
+    bot = StubBot()
+    sym = "PROMO/USDT:USDT"
+
+    p1 = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={
+            "cache_only_fetch_failed": [
+                (sym, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={"cache_only_fetch_failed": [sym]},
+        flat_candidate_symbols={sym},
+        managed_symbols=set(),
+        evaluated_symbols=set(),
+        now=100.0,
+    )
+    assert p1.transition == "entered"
+    bot._flat_candidate_ema_unavailable_state = p1.next_state
+
+    # Next cycle: sym acquires an open order -> managed, still failing the same EMA.
+    p2 = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={
+            "flat_active_required_ema_unavailable": [
+                (sym, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={"flat_active_required_ema_unavailable": [sym]},
+        flat_candidate_symbols=set(),
+        managed_symbols={sym},
+        evaluated_symbols=set(),
+        now=130.0,
+    )
+    assert p2.transition == "retired"
+    assert [
+        (item.is_flat_candidate, item.transition) for item in p2.emissions
+    ] == [(True, "retired"), (False, None)]
+    assert p2.cleared_symbols == ()

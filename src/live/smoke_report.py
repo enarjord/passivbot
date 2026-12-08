@@ -2318,6 +2318,10 @@ def _ema_readiness_group(
     payload = data if isinstance(data, dict) else {}
     ids = _event_ids(live_event)
     is_recovered = _is_ema_readiness_recovery_event(live_event, payload)
+    is_retired = (
+        not is_recovered
+        and str(payload.get("transition") or "").lower() == "retired"
+    )
     cleared_symbols = (
         _summary_symbol_sample(
             payload.get("cleared"),
@@ -2334,6 +2338,7 @@ def _ema_readiness_group(
         "changed",
         "reminder",
         "cleared",
+        "retired",
     }:
         scope = "flat_candidates"
     else:
@@ -2345,7 +2350,7 @@ def _ema_readiness_group(
         "status": live_event.get("status"),
         "level": live_event.get("level"),
         "component": live_event.get("component"),
-        "count": 0 if is_recovered else 1,
+        "count": 0 if (is_recovered or is_retired) else 1,
         "recovered_count": 1 if is_recovered else 0,
         "recovered": bool(is_recovered),
         "latest_ts": row.get("ts"),
@@ -2463,11 +2468,39 @@ def _summarize_ema_readiness_health(
         }
         for group in ordered[:EMA_READINESS_GROUP_LIMIT]
     ]
+    def _group_pos(group: dict[str, Any]) -> tuple[Any, ...]:
+        return _sort_event_position_key(
+            ts=group.get("latest_ts"),
+            seq=group.get("latest_seq"),
+            path=group.get("latest_path") or "",
+            line_no=int(group.get("latest_line") or 0),
+        )
+
+    newest_scoped_by_bot_reason: dict[tuple[Any, Any], tuple[Any, ...]] = {}
+    for group in groups.values():
+        if group.get("scope") in {"flat_candidates", "managed"}:
+            br_key = (group.get("bot"), group.get("reason_code"))
+            pos = _group_pos(group)
+            prev_pos = newest_scoped_by_bot_reason.get(br_key)
+            if prev_pos is None or pos > prev_pos:
+                newest_scoped_by_bot_reason[br_key] = pos
+
+    active_latest_groups = [
+        group
+        for group in groups.values()
+        if not (
+            group.get("scope") is None
+            and (group.get("bot"), group.get("reason_code")) in newest_scoped_by_bot_reason
+            and newest_scoped_by_bot_reason[(group.get("bot"), group.get("reason_code"))]
+            >= _group_pos(group)
+        )
+    ]
+
     recovered_total = sum(
         int(group.get("recovered_count") or 0) for group in groups.values()
     )
     recovered_groups = sum(
-        1 for group in groups.values() if bool(group.get("recovered"))
+        1 for group in active_latest_groups if bool(group.get("recovered"))
     )
     summary: dict[str, Any] = {
         "total": sum(int(group.get("count", 0)) for group in groups.values()),
@@ -2476,29 +2509,30 @@ def _summarize_ema_readiness_health(
         "bots": len({group.get("bot") for group in groups.values()}),
         "latest_candidate_unavailable_total": sum(
             int(group.get("latest_candidate_unavailable_count") or 0)
-            for group in groups.values()
+            for group in active_latest_groups
         ),
         "latest_unavailable_total": sum(
-            int(group.get("latest_unavailable_count") or 0) for group in groups.values()
+            int(group.get("latest_unavailable_count") or 0)
+            for group in active_latest_groups
         ),
         "latest_optional_drop_total": sum(
             int(group.get("latest_optional_drop_count") or 0)
-            for group in groups.values()
+            for group in active_latest_groups
         ),
         "latest_candidate_reason_counts": _sum_counter_maps(
-            group.get("candidate_reason_counts") for group in groups.values()
+            group.get("candidate_reason_counts") for group in active_latest_groups
         ),
         "latest_unavailable_reason_counts": _sum_counter_maps(
-            group.get("unavailable_reason_counts") for group in groups.values()
+            group.get("unavailable_reason_counts") for group in active_latest_groups
         ),
         "latest_candidate_reason_symbols": _sum_reason_symbol_summaries(
-            group.get("candidate_reason_symbols") for group in groups.values()
+            group.get("candidate_reason_symbols") for group in active_latest_groups
         ),
         "latest_unavailable_reason_symbols": _sum_reason_symbol_summaries(
-            group.get("unavailable_reason_symbols") for group in groups.values()
+            group.get("unavailable_reason_symbols") for group in active_latest_groups
         ),
         "latest_candidate_error_type_counts": _sum_counter_maps(
-            group.get("candidate_error_type_counts") for group in groups.values()
+            group.get("candidate_error_type_counts") for group in active_latest_groups
         ),
         "groups": compact_groups,
     }

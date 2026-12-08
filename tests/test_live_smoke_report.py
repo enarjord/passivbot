@@ -3043,6 +3043,126 @@ def test_live_smoke_report_keeps_flat_and_managed_ema_readiness_independent(tmp_
     assert by_scope["managed"]["latest_candidate_unavailable_count"] == 1
 
 
+def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_history(tmp_path):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            # Pre-upgrade unscoped warning for BTC.
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=900,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_0"},
+                data={
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+            # Flat candidate enters.
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_1"},
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+            # Next cycle: BTC promoted to managed -> flat scope emits retired, managed emits degraded.
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=3,
+                ts=2000,
+                status="skipped",
+                level="debug",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "retired",
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "candidate_unavailable_groups": [],
+                    "unavailable_reasons": [],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=4,
+                ts=2001,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "managed",
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+        ],
+    )
+
+    report = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health = report["ema_readiness_health"]
+    # Historical degraded events preserved (3: seq 1, 2, 4; retired seq 3 not counted as degraded or recovered).
+    assert health["total"] == 3
+    assert "recovered_total" not in health
+    assert "recovered_groups" not in health
+    # Latest totals count only the active managed group (1), neither the superseded unscoped group nor retired flat group.
+    assert health["latest_candidate_unavailable_total"] == 1
+    assert health["latest_unavailable_total"] == 1
+
+
 def test_live_smoke_report_summarizes_forager_feature_health(tmp_path):
     binance_events = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     gateio_events = tmp_path / "monitor" / "gateio" / "gateio_01" / "events"

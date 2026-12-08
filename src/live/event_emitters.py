@@ -3828,7 +3828,7 @@ _FLAT_CANDIDATE_EMA_UNAVAILABLE_REASONS = frozenset(
     )
 )
 _EMA_UNAVAILABLE_TRANSITIONS = frozenset(
-    ("entered", "changed", "reminder", "cleared")
+    ("entered", "changed", "reminder", "cleared", "retired")
 )
 
 
@@ -4136,7 +4136,7 @@ def plan_ema_unavailable_emission(
                 "candidate_sig": flat_candidate_sig,
                 "candidate_symbols": flat_candidate_syms,
                 "outstanding_symbols": next_outstanding_syms,
-                "recovered_symbols": (),
+                "recovered_symbols": all_recovered,
                 "last_emitted_at": current_now,
                 "suppressed_cycles": 0,
                 "debug_sig": flat_debug_sig,
@@ -4179,14 +4179,24 @@ def plan_ema_unavailable_emission(
                 "debug_emitted_at": current_now if flat_debug_sig else None,
             }
         else:
-            flat_item, flat_suppressed, next_state = _plan_flat_debug(
-                kept_candidate_sig=(),
-                kept_candidate_syms=(),
-                kept_outstanding_syms=(),
-                kept_recovered_syms=(),
-                kept_emitted_at=None,
-                kept_suppressed=0,
+            flat_item = EmaUnavailableEmissionItem(
+                optional_ema_drops=flat_optional_drops,
+                candidate_ema_unavailable_details={},
+                ema_unavailable_reasons=flat_unavailable_reasons,
+                is_flat_candidate=True,
+                transition="retired",
+                suppressed_cycles=prev_suppressed,
             )
+            next_state = {
+                "candidate_sig": (),
+                "candidate_symbols": (),
+                "outstanding_symbols": (),
+                "recovered_symbols": (),
+                "last_emitted_at": None,
+                "suppressed_cycles": 0,
+                "debug_sig": flat_debug_sig,
+                "debug_emitted_at": current_now if flat_debug_sig else None,
+            }
     else:
         flat_item, flat_suppressed, next_state = _plan_flat_debug(
             kept_candidate_sig=(),
@@ -4280,16 +4290,24 @@ def _emit_ema_unavailable_event_delivery_unchecked(
         and cleared_sample is not None
         and int(cleared_sample.get("count") or 0) > 0
     )
+    is_retired_scope = bool(
+        safe_transition == "retired" and not candidate_symbols
+    )
     if not (
         optional_count
         or candidate_symbols
         or unavailable_symbols
         or is_cleared_recovery
+        or is_retired_scope
     ):
         return False, False
     if is_cleared_recovery:
         level = "info"
         status = "recovered"
+        reason_code = ReasonCodes.REQUIRED_EMA_UNAVAILABLE
+    elif is_retired_scope:
+        level = "debug"
+        status = "skipped"
         reason_code = ReasonCodes.REQUIRED_EMA_UNAVAILABLE
     else:
         level = "warning" if candidate_symbols else "debug"
@@ -4299,7 +4317,7 @@ def _emit_ema_unavailable_event_delivery_unchecked(
             if candidate_symbols or unavailable_symbols
             else ReasonCodes.OPTIONAL_EMA_DROPPED
         )
-        if safe_transition == "cleared":
+        if safe_transition in {"cleared", "retired"}:
             safe_transition = None
     optional_summary = []
     for (ema_type, drop_reason_code, error_type), items in sorted(
