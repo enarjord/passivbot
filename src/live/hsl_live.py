@@ -258,6 +258,12 @@ def connector_write(action):
                             )
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
+                            elif action == "cancel" and not isinstance(
+                                result, executor.DeferredOrderCancellation
+                            ):
+                                realized_close_admission.cancel_result(
+                                    bot, order, response=result, request_confirmation=False
+                                )
                             if batch is not None:
                                 if action == "create":
                                     batch.needs_refresh = not bot.did_create_order(result)

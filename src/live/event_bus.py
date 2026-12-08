@@ -3433,10 +3433,26 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
         unavailable_windows = _data_int(data, "unavailable_windows") or 0
         recovered_windows = _data_int(data, "recovered_windows") or 0
         dropped_windows = _data_int(data, "dropped_windows") or 0
+        pending_unavailable_windows = _data_int(data, "pending_unavailable_windows") or 0
         if transition == "unavailable" or (unavailable_windows > 0 and recovered_windows == 0):
             return (
                 f"[ema] RMS directionality best-effort windows now unavailable | "
                 f"unavailable={unavailable_windows or cleared} sample={symbol}"
+            )
+        if transition == "partial_cleared" or pending_unavailable_windows > 0:
+            parts = []
+            if recovered_windows:
+                parts.append(f"recovered={recovered_windows}")
+            if dropped_windows:
+                parts.append(f"dropped={dropped_windows}")
+            if not parts:
+                parts.append(f"cleared={cleared}")
+            if pending_unavailable_windows:
+                parts.append(f"pending_unavailable={pending_unavailable_windows}")
+            parts.append(f"sample={symbol}")
+            return (
+                "[ema] RMS directionality best-effort windows partially cleared | "
+                + " ".join(parts)
             )
         if transition == "dropped":
             return (
@@ -3854,6 +3870,8 @@ def format_console_event(event: LiveEvent) -> str:
         cause = (
             "realized-loss budget degraded"
             if event.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+            else "realized-PnL unavailable (unstuck)"
+            if event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED
             else "close unavailable"
         )
         return (
