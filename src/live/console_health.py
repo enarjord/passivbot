@@ -2,6 +2,8 @@
 import logging
 import re
 
+from live.event_bus import ReasonCodes
+
 
 _ORDINARY_STALL_MS = 300_000
 _ORDINARY_DEFER_NOTICE_MS = 30_000
@@ -191,8 +193,13 @@ def readiness_payload(bot, now_ms):
                    in (('long', 'sell'), ('short', 'buy')))}
     reasons = getattr(bot, '_orchestrator_trailing_unavailable_reasons', {}) or {}
     unavailable_sides = getattr(bot, '_orchestrator_trailing_unavailable_psides', {}) or {}
-    blocked = {(symbol, side) for symbol, side in held if reasons.get(symbol)
-               and (not unavailable_sides.get(symbol) or side in unavailable_sides[symbol])}
+    trailing_blocked = {(symbol, side) for symbol, side in held if reasons.get(symbol)
+                        and (not unavailable_sides.get(symbol) or side in unavailable_sides[symbol])}
+    close_availability = getattr(bot, '_monitor_close_availability', {}) or {}
+    policy_blocked = {
+        pair for pair in held
+        if close_availability.get(pair) == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    }
     # Reuse the native strategy diagnostic; never infer "waiting" from zero orders.
     build = getattr(bot, '_build_trailing_status_items', None)
     items = build() if callable(build) else []
@@ -201,8 +208,13 @@ def readiness_payload(bot, now_ms):
                in ('waiting_threshold', 'waiting_retracement')}
     counts = dict(resting=0, waiting=0, blocked=0, unknown=0)
     for pair in held:
-        category = ('blocked' if pair in blocked else 'resting' if pair in resting else
-                    'waiting' if pair in waiting else 'unknown')
+        category = (
+            'blocked' if pair in trailing_blocked else
+            'resting' if pair in resting else
+            'blocked' if pair in policy_blocked else
+            'waiting' if pair in waiting else
+            'unknown'
+        )
         counts[category] += 1
     ledger = getattr(getattr(bot, 'freshness_ledger', None), 'surfaces', {})
     pending = getattr(bot, '_authoritative_pending_confirmations', {}) or {}
@@ -234,8 +246,8 @@ def readiness_payload(bot, now_ms):
     ordinary_observation = snapshot(bot, now_ms=now_ms)
     restricted = [row for row in ordinary_observation.get('scopes', [])
                   if row['held'] and row['effective_mode'] != 'normal']
-    return dict(trailing_wait_count=len({symbol for symbol, _ in active} | {symbol for symbol, _ in blocked}),
-                trailing_wait_overflow_count=len({symbol for symbol, _ in blocked} - set(waits)),
+    return dict(trailing_wait_count=len({symbol for symbol, _ in active} | {symbol for symbol, _ in trailing_blocked}),
+                trailing_wait_overflow_count=len({symbol for symbol, _ in trailing_blocked} - set(waits)),
                 trailing_wait_samples=details,
                 trailing_wait_max_ms=max((row['age_ms'] for row in details), default=None),
                 ordinary_pending_age_ms=_ordinary_pending_age_ms(bot, now_ms),
