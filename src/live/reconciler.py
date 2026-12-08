@@ -4006,6 +4006,13 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             malformed_actual_symbols,
             unscoped_malformed=unscoped_malformed,
         )
+    if not unstuck_slot_claimed and apply_mode_filters:
+        unstuck_slot_claimed = any(
+            _is_bot_owned_unstuck_close(bot, order)
+            and _mode_filter_forbids_order_cancel(bot, symbol, order)
+            for symbol, symbol_orders in actual_orders.items()
+            for order in symbol_orders
+        )
     for symbol, symbol_orders in actual_orders.items():
         ideal_list = (
             ideal_orders.get(symbol, []) if isinstance(ideal_orders, dict) else []
@@ -5586,6 +5593,40 @@ def apply_order_match_tolerance(
 
     remaining_cancel = [o for i, o in enumerate(to_cancel) if i not in used_cancel]
     return remaining_cancel, kept_create, skipped
+
+
+def _mode_filter_forbids_order_cancel(bot, symbol: str, order: dict) -> bool:
+    """Return True when mode filtering leaves ``order`` uncancelable (operator-owned)."""
+    if not isinstance(order, dict):
+        return False
+    pside = str(order.get("position_side") or "").strip().lower()
+    if pside not in ("long", "short"):
+        return False
+    pb_modes = getattr(bot, "PB_modes", None)
+    if not isinstance(pb_modes, dict):
+        return False
+    pside_modes = pb_modes.get(pside)
+    if not isinstance(pside_modes, dict):
+        return False
+    mode = pside_modes.get(symbol)
+    if mode == "manual":
+        authorized_ema_entry_cancellation_order_keys = set(
+            getattr(bot, "_orchestrator_ema_entry_cancellation_order_keys", set())
+            or set()
+        )
+        if (
+            authorized_ema_entry_cancellation_order_keys
+            and not order.get("reduce_only")
+            and bool(
+                ema_entry_cancellation_order_keys(order)
+                & authorized_ema_entry_cancellation_order_keys
+            )
+        ):
+            return False
+        return True
+    if mode == "tp_only":
+        return not bool(order.get("reduce_only"))
+    return False
 
 
 def apply_mode_filters(

@@ -1709,3 +1709,143 @@ async def test_positive_terminal_lookup_conflict_rejects_row_and_keeps_recovery_
     await admission.recover(bot)
     assert not admission._attempts(bot)
     assert admission.permits(bot, next_unstuck)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_terminal_quantity_precision_matches_terminal_confirmed_at_large_quantities(
+    native, gate_enabled
+):
+    bot, fills = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    bot.qty_steps = {"A": 0.1, "B": 0.1}
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    large_qty = 1_000_000_000.0
+    initial = _close(
+        "A", pside="long", identifier="unstuck-large", qty=large_qty, order_type="unstuck"
+    )
+    next_unstuck = _close(
+        "B", pside="short", identifier="unstuck-next", qty=1.0, order_type="unstuck"
+    )
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    bot._realized_close_allocation.symbols["A"]["long"]["position"]["size"] = large_qty
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-large", "status": "open"})
+    (attempt,) = admission._attempts(bot).values()
+
+    base_row = {
+        "id": "u-large",
+        "symbol": "A",
+        "side": "sell",
+        "reduceOnly": True,
+        "status": "canceled",
+    }
+    # At qty_step=0.1 and filled=800_000_000.0, a 0.5 (5-lot) disagreement in raw
+    # cumExecQty or amount - remaining exceeds _same_fill_qty()'s tolerance and must
+    # be rejected so terminal_fill_qty does not pin the reservation permanently.
+    conflicting_both = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "amount": 1_000_000_000.0,
+        "remaining": 199_999_999.5,
+        "info": {"cumExecQty": "800000000.5"},
+    }
+    conflicting_raw_only = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "info": {"cumExecQty": "800000000.5"},
+    }
+    conflicting_remaining_only = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "amount": 1_000_000_000.0,
+        "remaining": 199_999_999.5,
+    }
+    conflicting_sub_lot = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "info": {"cumExecQty": "800000000.0005"},
+    }
+    assert admission._terminal_quantity(bot, attempt, conflicting_both) is None
+    assert admission._terminal_quantity(bot, attempt, conflicting_raw_only) is None
+    assert admission._terminal_quantity(bot, attempt, conflicting_remaining_only) is None
+    assert admission._terminal_quantity(bot, attempt, conflicting_sub_lot) is None
+
+    # Representation-only float noise (0.1 + 0.2 == 0.30000000000000004) remains accepted
+    # and agrees with _same_fill_qty() / _terminal_confirmed().
+    noisy_filled = 0.1 + 0.2
+    noisy_row = {
+        **base_row,
+        "filled": noisy_filled,
+        "amount": 1.0,
+        "remaining": 0.7,
+        "info": {"cumExecQty": "0.3", "fillSz": "0.3"},
+    }
+    noisy_qty = admission._terminal_quantity(bot, attempt, noisy_row)
+    assert noisy_qty == Fraction(str(noisy_filled))
+    assert admission._same_fill_qty(
+        bot._realized_close_allocation, attempt, Fraction("0.3"), noisy_qty, bot=bot
+    )
+
+    # End-to-end recovery: conflicting large-quantity lookup leaves terminal_fill_qty
+    # unset so a subsequent consistent lookup resolves and prunes cleanly.
+    bot.open_orders = {}
+    lookup_responses = [
+        conflicting_both,
+        {
+            **base_row,
+            "filled": 800_000_000.5,
+            "amount": 1_000_000_000.0,
+            "remaining": 199_999_999.5,
+            "info": {"cumExecQty": "800000000.5"},
+        },
+    ]
+    lookup_calls = []
+
+    async def fetch_order(order_id, symbol):
+        lookup_calls.append((order_id, symbol))
+        return lookup_responses.pop(0)
+
+    bot.realized_close_lookup_routes = (
+        lambda symbol, exchange_id, client_id, **_: [(fetch_order, (exchange_id, symbol), False)]
+    )
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    await admission.recover(bot)
+    assert lookup_calls == [("u-large", "A")]
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+
+    bot._create_failure_guard.next_realized_close_lookup = 0.0
+    attempt.next_lookup = 0.0
+    await admission.recover(bot)
+    assert lookup_calls == [("u-large", "A"), ("u-large", "A")]
+    assert attempt.terminal_fill_qty == Fraction("800000000.5")
+    assert len(confirmations) == 1
+
+    fills.append(
+        SimpleNamespace(
+            symbol="A",
+            position_side="long",
+            client_order_id="",
+            id="fill-u-large",
+            qty=-800_000_000.5,
+            timestamp=1_002,
+            raw=[{"data": {"order": "u-large"}}],
+        )
+    )
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)

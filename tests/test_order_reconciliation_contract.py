@@ -2989,3 +2989,192 @@ async def test_legacy_exact_matching_does_not_match_unstuck_against_wel_ideal():
     assert filter_orders([unknown_row], [unstuck_row], legacy_keys) == ([unknown_row], [unstuck_row])
     assert filter_orders([unstuck_row], [dict(unstuck_row)], legacy_keys) == ([], [])
     assert filter_orders([unknown_row], [grid_ideal], legacy_keys) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_degraded_unstuck_slot_claimed_by_manual_mode_resting_unstuck_order():
+    from fractions import Fraction
+    from live import realized_close_admission as admission
+    from passivbot import Passivbot
+
+    sym_a, sym_b = "AAA/USDT:USDT", "BBB/USDT:USDT"
+
+    def _tagged_unstuck(symbol, order_id, price):
+        return {
+            **_degraded_resting_close(
+                symbol, order_id=order_id, qty=1.0, price=price, pb_order_type="close_unstuck_long"
+            ),
+            "custom_id": _client_id("close_unstuck_long"),
+        }
+
+    def _make_bot(
+        orders_a,
+        orders_b,
+        *,
+        long_modes,
+        short_modes=None,
+        tracked_attempts=None,
+    ):
+        bot = _SnapshotBot([*orders_a, *orders_b])
+        bot._loss_gate_enabled = lambda: False
+        bot._order_churn_gate_enabled_for_connector = False
+        bot.active_symbols = [sym_a, sym_b]
+        bot.open_orders = {
+            sym_a: [dict(row) for row in orders_a],
+            sym_b: [dict(row) for row in orders_b],
+        }
+        bot.positions = {
+            sym_a: {"long": {"size": 4.0, "price": 100.0}},
+            sym_b: {"long": {"size": 4.0, "price": 52.0}},
+        }
+        bot.PB_modes = {
+            "long": dict(long_modes),
+            "short": dict(short_modes or {sym_a: "normal", sym_b: "normal"}),
+        }
+        bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.0}[key]
+        bot._snapshot_actual_orders = Passivbot._snapshot_actual_orders.__get__(bot)
+        bot._reconcile_symbol_orders = Passivbot._reconcile_symbol_orders.__get__(bot)
+        bot._apply_mode_filters = Passivbot._apply_mode_filters.__get__(bot)
+        bot._annotate_order_deltas = Passivbot._annotate_order_deltas.__get__(bot)
+        bot._apply_order_match_tolerance = Passivbot._apply_order_match_tolerance.__get__(bot)
+        bot._sort_orders_at_market_prices = lambda orders, *_a, **_kw: orders
+        if tracked_attempts is not None:
+            bot._create_failure_guard = SimpleNamespace(
+                realized_close_attempts=tracked_attempts
+            )
+        return bot
+
+    out_both = _degraded_unstuck_out(
+        symbols=((0, "long", "planning_disabled"), (1, "long", "planning_disabled"))
+    )
+
+    # 1. AAA (normal, eligible degraded unstuck) + BBB (manual, sorting after AAA, tagged unstuck):
+    # BBB's manual unstuck claims the account-wide slot upfront so AAA is cancelled and only BBB rests.
+    bot_ab = _make_bot(
+        [_tagged_unstuck(sym_a, "ua-1", 95.0)],
+        [_tagged_unstuck(sym_b, "ub-manual", 50.0)],
+        long_modes={sym_a: "normal", sym_b: "manual"},
+    )
+    degraded_ab = reconciler.observe_degraded_unstuck_psides(
+        bot_ab,
+        _degraded_unstuck_out(symbols=((0, "long", "planning_disabled"),)),
+        {0: sym_a, 1: sym_b},
+        auto_unstuck_degraded=True,
+    )
+    to_cancel_ab, to_create_ab = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_ab,
+        {sym_a: [], sym_b: []},
+        apply_mode_filters=True,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={sym_a: 95.0, sym_b: 50.0},
+        degraded_unstuck=degraded_ab,
+    )
+    assert to_create_ab == []
+    assert [o["id"] for o in to_cancel_ab] == ["ua-1"]
+
+    # 2. Reversed order: AAA (manual, tagged unstuck) + BBB (normal, eligible degraded unstuck):
+    # BBB is cancelled and only AAA's manual unstuck remains resting.
+    bot_ba = _make_bot(
+        [_tagged_unstuck(sym_a, "ua-manual", 95.0)],
+        [_tagged_unstuck(sym_b, "ub-1", 50.0)],
+        long_modes={sym_a: "manual", sym_b: "normal"},
+    )
+    degraded_ba = reconciler.observe_degraded_unstuck_psides(
+        bot_ba,
+        _degraded_unstuck_out(symbols=((1, "long", "planning_disabled"),)),
+        {0: sym_a, 1: sym_b},
+        auto_unstuck_degraded=True,
+    )
+    to_cancel_ba, to_create_ba = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_ba,
+        {sym_a: [], sym_b: []},
+        apply_mode_filters=True,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={sym_a: 95.0, sym_b: 50.0},
+        degraded_unstuck=degraded_ba,
+    )
+    assert to_create_ba == []
+    assert [o["id"] for o in to_cancel_ba] == ["ub-1"]
+
+    # 3. Manual BBB holds an untagged tracked resting unstuck (stripped custom_id):
+    # matches_tracked_unstuck() still claims the slot so AAA is cancelled.
+    stripped_b = {
+        "id": "ub-tracked-manual",
+        "symbol": sym_b,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 1.0,
+        "amount": 1.0,
+        "remaining": 1.0,
+        "price": 50.0,
+        "reduce_only": True,
+        "type": "limit",
+        "custom_id": "",
+        "info": {},
+    }
+    bot_tracked = _make_bot(
+        [_tagged_unstuck(sym_a, "ua-1", 95.0)],
+        [stripped_b],
+        long_modes={sym_a: "normal", sym_b: "manual"},
+        tracked_attempts={
+            (sym_b, "orig-unstuck-b"): admission.SubmittedClose(
+                sym_b, "long", "orig-unstuck-b", Fraction(1), Fraction(1), 50.0,
+                "limit", True, True, 1_000, "orig-unstuck-b", exchange_id="ub-tracked-manual",
+                submission_complete=True,
+            )
+        },
+    )
+    to_cancel_tracked, to_create_tracked = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_tracked,
+        {sym_a: [], sym_b: []},
+        apply_mode_filters=True,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={sym_a: 95.0, sym_b: 50.0},
+        degraded_unstuck=degraded_ab,
+    )
+    assert to_create_tracked == []
+    assert [o["id"] for o in to_cancel_tracked] == ["ua-1"]
+
+    # 4. Negative control: manual BBB holding a non-unstuck grid close does NOT claim the unstuck slot.
+    grid_b = {
+        **_degraded_resting_close(
+            sym_b, order_id="gb-manual", qty=1.0, price=55.0, pb_order_type="close_grid_long"
+        ),
+        "custom_id": _client_id("close_grid_long"),
+    }
+    bot_grid = _make_bot(
+        [_tagged_unstuck(sym_a, "ua-1", 95.0)],
+        [grid_b],
+        long_modes={sym_a: "normal", sym_b: "manual"},
+    )
+    to_cancel_grid, to_create_grid = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_grid,
+        {sym_a: [], sym_b: []},
+        apply_mode_filters=True,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={sym_a: 95.0, sym_b: 50.0},
+        degraded_unstuck=degraded_ab,
+    )
+    assert to_create_grid == []
+    assert to_cancel_grid == []
+
+    # 5. Pside isolation: BBB manual only on short does NOT block cancelling BBB's normal long unstuck.
+    bot_pside = _make_bot(
+        [_tagged_unstuck(sym_a, "ua-1", 95.0)],
+        [_tagged_unstuck(sym_b, "ub-normal-long", 50.0)],
+        long_modes={sym_a: "normal", sym_b: "normal"},
+        short_modes={sym_a: "normal", sym_b: "manual"},
+    )
+    degraded_both = reconciler.observe_degraded_unstuck_psides(
+        bot_pside, out_both, {0: sym_a, 1: sym_b}, auto_unstuck_degraded=True
+    )
+    to_cancel_pside, to_create_pside = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_pside,
+        {sym_a: [], sym_b: []},
+        apply_mode_filters=True,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={sym_a: 95.0, sym_b: 50.0},
+        degraded_unstuck=degraded_both,
+    )
+    assert to_create_pside == []
+    assert [o["id"] for o in to_cancel_pside] == ["ub-normal-long"]

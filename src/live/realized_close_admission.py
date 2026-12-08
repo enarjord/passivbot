@@ -793,15 +793,27 @@ _TERMINAL_ZERO_REMAINING_STATUSES = frozenset(
 _INCREMENTAL_FILL_FIELDS = frozenset({"fillSz"})
 
 
-def _same_evidence_qty(a: Fraction, b: Fraction) -> bool:
-    if a == b:
-        return True
-    if a == 0 or b == 0:
-        return False
-    return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=0.0)
+def _same_evidence_qty(
+    observed: Fraction,
+    expected: Fraction,
+    *,
+    bot=None,
+    allocation=None,
+    attempt=None,
+) -> bool:
+    if attempt is None:
+        return observed == expected
+    return _same_fill_qty(allocation, attempt, observed, expected, bot=bot)
 
 
-def _row_raw_fill_contradicts_filled(row: dict, filled: Fraction) -> bool:
+def _row_raw_fill_contradicts_filled(
+    row: dict,
+    filled: Fraction,
+    *,
+    bot=None,
+    allocation=None,
+    attempt=None,
+) -> bool:
     from live import executor
 
     for source in (row, row.get("info")):
@@ -830,15 +842,25 @@ def _row_raw_fill_contradicts_filled(row: dict, filled: Fraction) -> bool:
                 if filled == 0:
                     if raw_qty != 0:
                         return True
-                elif raw_qty > filled and not _same_evidence_qty(raw_qty, filled):
+                elif raw_qty > filled and not _same_evidence_qty(
+                    raw_qty, filled, bot=bot, allocation=allocation, attempt=attempt
+                ):
                     return True
-            elif not _same_evidence_qty(raw_qty, filled):
+            elif not _same_evidence_qty(
+                raw_qty, filled, bot=bot, allocation=allocation, attempt=attempt
+            ):
                 return True
     return False
 
 
 def _row_remaining_contradicts_filled(
-    row: dict, filled: Fraction, *, status: str
+    row: dict,
+    filled: Fraction,
+    *,
+    status: str,
+    bot=None,
+    allocation=None,
+    attempt=None,
 ) -> bool:
     remaining, amount = row.get("remaining"), row.get("amount")
     if remaining in (None, "") or amount in (None, ""):
@@ -859,11 +881,18 @@ def _row_remaining_contradicts_filled(
         return True
     amt_frac = Fraction(amt_dec)
     derived_filled = amt_frac - Fraction(rem_dec)
-    if _same_evidence_qty(derived_filled, filled):
+    if _same_evidence_qty(
+        derived_filled, filled, bot=bot, allocation=allocation, attempt=attempt
+    ):
         return False
     # Canceled/expired/rejected rows may report remaining == 0 (e.g. Bybit leavesQty=0).
     if rem_dec == 0 and status in _TERMINAL_ZERO_REMAINING_STATUSES:
-        return not (filled <= amt_frac or _same_evidence_qty(filled, amt_frac))
+        return not (
+            filled <= amt_frac
+            or _same_evidence_qty(
+                amt_frac, filled, bot=bot, allocation=allocation, attempt=attempt
+            )
+        )
     return True
 
 
@@ -904,8 +933,11 @@ def _terminal_quantity(bot, attempt, row):
     filled = Fraction(str(filled))
     if not (0 <= filled <= attempt.qty):
         return None
-    if _row_raw_fill_contradicts_filled(row, filled) or _row_remaining_contradicts_filled(
-        row, filled, status=status
+    allocation = getattr(bot, "_realized_close_allocation", None)
+    if _row_raw_fill_contradicts_filled(
+        row, filled, bot=bot, allocation=allocation, attempt=attempt
+    ) or _row_remaining_contradicts_filled(
+        row, filled, status=status, bot=bot, allocation=allocation, attempt=attempt
     ):
         return None
     return filled
