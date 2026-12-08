@@ -5050,3 +5050,147 @@ def test_monitor_retention_inventory_closes_scandir_iterator_when_open_races_wit
     assert entries_seen["count"] == 0
     assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
     publisher.close(timeout=1.0)
+
+
+def test_monitor_close_positive_timeout_enforces_deadline_in_active_gzip_and_retention_during_manifest_checkpoint(
+    tmp_path, monkeypatch
+):
+    clock = {"now": 100.0}
+    monkeypatch.setattr(monitor_publisher_module.time, "monotonic", lambda: clock["now"])
+
+    # Case 1: active gzip paused in os.utime() while close(timeout=1.0) is blocked in _write_manifest().
+    pub1 = _make_publisher(
+        tmp_path / "gzip_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    seg = pub1.events_dir / "2026-06-25T00-00-01.11111111.ndjson"
+    seg.write_text('{"seq":1}\n', encoding="utf-8")
+
+    utime_entered = threading.Event()
+    release_utime = threading.Event()
+    manifest1_entered = threading.Event()
+    release_manifest1 = threading.Event()
+    replace_called = {"count": 0}
+
+    original_utime = monitor_publisher_module.os.utime
+    original_replace = monitor_publisher_module.os.replace
+    original_write_manifest1 = pub1._write_manifest
+
+    def gated_utime(path, *args, **kwargs):
+        if Path(path).name.startswith(".compression-"):
+            utime_entered.set()
+            assert release_utime.wait(5.0)
+        return original_utime(path, *args, **kwargs)
+
+    def tracked_replace(src, dst):
+        if Path(dst) == seg.with_suffix(".ndjson.gz"):
+            replace_called["count"] += 1
+        return original_replace(src, dst)
+
+    def gated_manifest1(*args, **kwargs):
+        manifest1_entered.set()
+        assert release_manifest1.wait(5.0)
+        return original_write_manifest1(*args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "utime", gated_utime)
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", tracked_replace)
+
+    worker1 = None
+    try:
+        pub1._compress_rotated(seg)
+        assert utime_entered.wait(2.0)
+        with pub1._compression_lock:
+            worker1 = pub1._compression_worker
+        assert worker1 is not None
+
+        monkeypatch.setattr(pub1, "_write_manifest", gated_manifest1)
+        close1 = threading.Thread(target=lambda: pub1.close(timeout=1.0), daemon=True)
+        close1.start()
+        assert manifest1_entered.wait(2.0)
+
+        # Advance controlled clock past the recorded close deadline while manifest write stays blocked.
+        clock["now"] = 102.0
+        release_utime.set()
+        worker1.join(timeout=3.0)
+        assert not worker1.is_alive()
+
+        release_manifest1.set()
+        close1.join(timeout=3.0)
+        assert not close1.is_alive()
+    finally:
+        release_utime.set()
+        release_manifest1.set()
+
+    assert pub1._compression_abort.is_set() is True
+    assert replace_called["count"] == 0
+    assert not seg.with_suffix(".ndjson.gz").exists()
+    assert seg.exists()
+
+    # Case 2: active background retention scandir() fails after deadline while close(timeout=1.0) is blocked in _write_manifest().
+    monkeypatch.setattr(monitor_publisher_module.os, "utime", original_utime)
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", original_replace)
+    clock["now"] = 200.0
+
+    pub2 = _make_publisher(
+        tmp_path / "retention_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    scandir_entered = threading.Event()
+    release_scandir = threading.Event()
+    manifest2_entered = threading.Event()
+    release_manifest2 = threading.Event()
+    scandir_calls: list[Path] = []
+    original_scandir = monitor_publisher_module.os.scandir
+    original_write_manifest2 = pub2._write_manifest
+
+    def gated_scandir(directory):
+        scandir_calls.append(Path(directory))
+        if len(scandir_calls) == 1:
+            scandir_entered.set()
+            assert release_scandir.wait(5.0)
+            raise OSError("simulated scandir error after deadline")
+        return original_scandir(directory)
+
+    def gated_manifest2(*args, **kwargs):
+        manifest2_entered.set()
+        assert release_manifest2.wait(5.0)
+        return original_write_manifest2(*args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", gated_scandir)
+    worker2 = None
+    try:
+        with pub2._compression_lock:
+            pub2._retention_cap_recheck_pending = True
+            pub2._retention_cap_recheck_now_ms = now_ms
+            assert pub2._ensure_compression_worker_locked() is None
+            worker2 = pub2._compression_worker
+        assert worker2 is not None
+        assert scandir_entered.wait(2.0)
+
+        monkeypatch.setattr(pub2, "_write_manifest", gated_manifest2)
+        close2 = threading.Thread(target=lambda: pub2.close(timeout=1.0), daemon=True)
+        close2.start()
+        assert manifest2_entered.wait(2.0)
+
+        clock["now"] = 202.0
+        release_scandir.set()
+        worker2.join(timeout=3.0)
+        assert not worker2.is_alive()
+
+        release_manifest2.set()
+        close2.join(timeout=3.0)
+        assert not close2.is_alive()
+    finally:
+        release_scandir.set()
+        release_manifest2.set()
+
+    assert pub2._compression_abort.is_set() is True
+    assert len(scandir_calls) == 1

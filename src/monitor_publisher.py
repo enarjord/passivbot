@@ -733,6 +733,12 @@ class MonitorPublisher:
             return True
         return False
 
+    def _compression_aborted(self) -> bool:
+        if self._compression_abort.is_set():
+            return True
+        with self._compression_lock:
+            return self._compression_close_deadline_expired_locked()
+
     def _gzip_file(self, path: Path) -> Optional[Path]:
         gz_path = path.with_suffix(path.suffix + ".gz")
         temp_path = self.root / f".compression-{uuid.uuid4().hex}.tmp"
@@ -746,19 +752,19 @@ class MonitorPublisher:
                 src_stat = os.fstat(src.fileno())
                 with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
                     while True:
-                        if self._compression_abort.is_set():
+                        if self._compression_aborted():
                             raise _CompressionAborted()
                         chunk = src.read(_COMPRESSION_COPY_CHUNK_BYTES)
                         if not chunk:
                             break
                         dst.write(chunk)
-            if self._compression_abort.is_set():
+            if self._compression_aborted():
                 return None
             os.utime(temp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
-            if self._compression_abort.is_set():
+            if self._compression_aborted():
                 return None
             os.replace(temp_path, gz_path)
-            if self._compression_abort.is_set():
+            if self._compression_aborted():
                 return gz_path
             path.unlink(missing_ok=True)
             return gz_path
@@ -780,7 +786,7 @@ class MonitorPublisher:
 
     def _run_compression_task(self, path: Path) -> None:
         try:
-            if self._compression_abort.is_set():
+            if self._compression_aborted():
                 return
             gz_path = path.with_suffix(path.suffix + ".gz")
             if not path.exists() and gz_path.exists():
@@ -860,7 +866,7 @@ class MonitorPublisher:
                             self._compression_cond.notify_all()
                 elif recheck_now_ms is not None:
                     try:
-                        if not self._compression_abort.is_set():
+                        if not self._compression_aborted():
                             self._prune_retention(
                                 now_ms=recheck_now_ms,
                                 force=True,
@@ -982,14 +988,12 @@ class MonitorPublisher:
                 return False
         current_thread = threading.current_thread()
         with self._compression_lock:
+            is_bg_worker = (
+                current_thread is self._compression_worker
+                or current_thread is self._compression_exiting_worker
+            )
             if (
-                (
-                    self._compression_abort.is_set()
-                    and (
-                        current_thread is self._compression_worker
-                        or current_thread is self._compression_exiting_worker
-                    )
-                )
+                (is_bg_worker and self._compression_close_deadline_expired_locked())
                 or path in self._compressing_paths
                 or path in self._compression_temp_paths
             ):
@@ -1021,7 +1025,7 @@ class MonitorPublisher:
         candidates: list[tuple[Path, int, float]] = []
         scan_torn = False
         for _scan_attempt in range(1 + _RETENTION_INVENTORY_MAX_RETRIES):
-            if check_abort and self._compression_abort.is_set():
+            if check_abort and self._compression_aborted():
                 break
             base_protected = {
                 self.manifest_path,
@@ -1043,7 +1047,7 @@ class MonitorPublisher:
             scan_torn = False
             pending_dirs = deque([self.root])
             while pending_dirs:
-                if check_abort and self._compression_abort.is_set():
+                if check_abort and self._compression_aborted():
                     break
                 directory = pending_dirs.popleft()
                 if directory in candidate_dirs:
@@ -1051,7 +1055,7 @@ class MonitorPublisher:
                         compressing_paths = set(self._compressing_paths)
                 entries = None
                 for _attempt in range(2):
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     try:
                         entries = os.scandir(directory)
@@ -1059,15 +1063,15 @@ class MonitorPublisher:
                     except OSError:
                         continue
                 if entries is None:
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     continue
                 child_dirs: list[Path] = []
                 with entries:
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     for entry in entries:
-                        if check_abort and self._compression_abort.is_set():
+                        if check_abort and self._compression_aborted():
                             break
                         path = Path(entry.path)
                         if on_entry is not None:
@@ -1208,7 +1212,7 @@ class MonitorPublisher:
                             if on_candidate is not None:
                                 on_candidate()
                 pending_dirs.extend(child_dirs)
-            if check_abort and self._compression_abort.is_set():
+            if check_abort and self._compression_aborted():
                 break
             with self._compression_lock:
                 gen_after = self._compression_generation
@@ -1380,7 +1384,7 @@ class MonitorPublisher:
             try:
                 max_passes = 4
                 for pass_idx in range(max_passes):
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     cutoff_ms = now_ms - int(
                         self.retain_days * 24.0 * 60.0 * 60.0 * 1000.0
@@ -1420,7 +1424,7 @@ class MonitorPublisher:
                                 "inventory",
                                 max(0, time.monotonic_ns() - inventory_started_ns),
                             )
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     age_filter_started_ns = (
                         time.monotonic_ns() if on_phase is not None else None
@@ -1429,7 +1433,7 @@ class MonitorPublisher:
                         if self.retain_days >= 0.0:
                             survivors = []
                             for path, size, mtime in candidates:
-                                if check_abort and self._compression_abort.is_set():
+                                if check_abort and self._compression_aborted():
                                     break
                                 if int(mtime * 1000.0) < cutoff_ms:
                                     age_unlink_started_ns = (
@@ -1467,7 +1471,7 @@ class MonitorPublisher:
                                 max(0, time.monotonic_ns() - age_filter_started_ns),
                             )
 
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     cap_prune_started_ns = (
                         time.monotonic_ns() if on_phase is not None else None
@@ -1481,7 +1485,7 @@ class MonitorPublisher:
                                 0, total_bytes - pending_compression_bytes
                             )
                             for path, size, _mtime in survivors:
-                                if check_abort and self._compression_abort.is_set():
+                                if check_abort and self._compression_aborted():
                                     break
                                 if effective_bytes <= self.max_total_bytes:
                                     break
@@ -1527,7 +1531,7 @@ class MonitorPublisher:
                                 max(0, time.monotonic_ns() - cap_prune_started_ns),
                             )
 
-                    if check_abort and self._compression_abort.is_set():
+                    if check_abort and self._compression_aborted():
                         break
                     recheck_immediately = False
                     with self._compression_lock:
