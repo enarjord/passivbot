@@ -8141,6 +8141,36 @@ def test_loss_gate_reopening_does_not_reset_unrelated_deferral_stall_timer():
     assert fields["data"]["stalled_seconds"] >= 600.0
 
 
+def test_repeated_blocked_plans_do_not_reset_ongoing_independent_deferral_timer():
+    from passivbot_monitor import observe_held_close_liveness, observe_planned_close_availability
+
+    symbol = "BTC/USDT:USDT"
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol: {"long": {"size": 2}}},
+        fetched_open_orders=[],
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    pair = {"symbol_idx": 0, "pside": "long"}
+    blocked_out = {
+        "orders": [],
+        "diagnostics": {
+            "close_availability": [{**pair, "status": "evaluated_no_orders"}],
+            "loss_gate_blocks": [pair],
+        },
+    }
+    for t in range(0, 720, 60):
+        observe_planned_close_availability(bot, blocked_out, {0: symbol}, realized_loss_budget_degraded=False)
+        bot._held_close_deferrals = {(symbol, "long"): (t, "account_facts_changed")}
+        observe_held_close_liveness(bot, now=t)
+    assert len(events) == 1
+    kind, fields = events[0]
+    assert kind == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert fields["data"]["blocking_reason"] == "account_facts_changed"
+    assert fields["data"]["stalled_seconds"] >= 600.0
+
+
 @pytest.mark.parametrize(
     "mode_setup,should_alarm",
     [
