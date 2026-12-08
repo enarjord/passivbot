@@ -2501,7 +2501,9 @@ def test_monitor_close_returns_promptly_when_os_replace_stalls(
         assert not worker_ref.is_alive()
 
     assert seg1.with_suffix(".ndjson.gz").exists()
-    assert not seg1.exists()
+    # Because abort was signaled before os.replace() returned, the worker skips unlinking seg1
+    # so it cannot delete a replacement publisher's file; readers deduplicate the sibling pair.
+    assert seg1.exists()
     assert seg2.exists()
     assert not seg2.with_suffix(".ndjson.gz").exists()
     assert not list(publisher.root.glob(".compression-*.tmp"))
@@ -4562,3 +4564,169 @@ def test_monitor_aborted_background_retention_stops_before_deleting_additional_a
     # background retention pass must stop and NOT delete the second archive.
     assert not first_archive.exists()
     assert second_archive.exists()
+
+
+def test_monitor_gzip_skips_source_unlink_after_abort_preserving_replacement_file(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.001,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    publisher.event_rotation_bytes = 200
+    now_ms = int(time.time() * 1000)
+
+    replace_done = threading.Event()
+    release_after_replace = threading.Event()
+    original_replace = monitor_publisher_module.os.replace
+    target_holder: dict[str, Path | None] = {"plain": None, "gz": None}
+
+    def gated_replace(src, dst):
+        result = original_replace(src, dst)
+        dst_path = Path(dst)
+        if dst_path.parent == publisher.events_dir and dst_path.name.endswith(".ndjson.gz"):
+            target_holder["gz"] = dst_path
+            target_holder["plain"] = dst_path.with_suffix("")
+            replace_done.set()
+            assert release_after_replace.wait(5.0)
+        return result
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", gated_replace)
+    try:
+        assert (
+            publisher.record_event("post.replace.stage", ("test",), {"blob": "A" * 500}, ts=now_ms)
+            is not None
+        )
+        assert (
+            publisher.record_event(
+                "post.replace.rotate", ("test",), {"blob": "B" * 500}, ts=now_ms + 60_000
+            )
+            is not None
+        )
+        assert replace_done.wait(2.0)
+
+        with publisher._compression_lock:
+            worker = publisher._compression_worker
+        assert worker is not None
+
+        publisher.close(timeout=0.01)
+        assert publisher._compression_abort.is_set() is True
+
+        # Replacement publisher deletes expired siblings and writes fresh data to the same plain name.
+        plain_path = target_holder["plain"]
+        gz_path = target_holder["gz"]
+        assert plain_path is not None and gz_path is not None
+        gz_path.unlink()
+        plain_path.unlink()
+        plain_path.write_text('{"replacement": true}\n', encoding="utf-8")
+
+        release_after_replace.set()
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+    finally:
+        release_after_replace.set()
+
+    # The aborted worker must NOT unlink the replacement publisher's newly written plain archive.
+    assert plain_path.exists()
+    assert plain_path.read_text(encoding="utf-8") == '{"replacement": true}\n'
+
+
+def test_monitor_close_does_not_start_deferred_worker_after_expired_deadline(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    archive.write_bytes(os.urandom(1_800))
+    os.utime(archive, (1.0, 1.0))
+    publisher.max_total_bytes = publisher.manifest_path.stat().st_size + 500
+
+    with publisher._compression_lock:
+        publisher._retention_cap_recheck_pending = True
+        publisher._retention_cap_recheck_now_ms = now_ms
+
+    original_write_manifest = publisher._write_manifest
+
+    def slow_manifest(*args, **kwargs):
+        time.sleep(0.03)
+        return original_write_manifest(*args, **kwargs)
+
+    started_worker = {"called": False}
+    original_ensure = publisher._ensure_compression_worker_locked
+
+    def spy_ensure():
+        started_worker["called"] = True
+        return original_ensure()
+
+    monkeypatch.setattr(publisher, "_write_manifest", slow_manifest)
+    monkeypatch.setattr(publisher, "_ensure_compression_worker_locked", spy_ensure)
+
+    publisher.close(timeout=0.01)
+
+    assert started_worker["called"] is False
+    assert publisher._compression_abort.is_set() is True
+    assert publisher._retention_cap_recheck_pending is False
+    assert archive.exists()
+
+
+def test_monitor_background_retention_inventory_stops_scanning_after_abort(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    # Create several nested subdirectories so an uncancelled inventory would perform many scandirs.
+    for idx in range(5):
+        sub = publisher.events_dir / f"sub_{idx}"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "item.ndjson.gz").write_bytes(b"X" * 100)
+
+    first_scandir_entered = threading.Event()
+    release_first_scandir = threading.Event()
+    scandir_calls: list[Path] = []
+    original_scandir = monitor_publisher_module.os.scandir
+
+    def gated_scandir(directory):
+        scandir_calls.append(Path(directory))
+        if len(scandir_calls) == 1:
+            first_scandir_entered.set()
+            assert release_first_scandir.wait(5.0)
+        return original_scandir(directory)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", gated_scandir)
+    try:
+        with publisher._compression_lock:
+            publisher._retention_cap_recheck_pending = True
+            publisher._retention_cap_recheck_now_ms = now_ms
+            assert publisher._ensure_compression_worker_locked() is None
+            worker = publisher._compression_worker
+        assert worker is not None
+        assert first_scandir_entered.wait(2.0)
+
+        publisher.close(timeout=0.02)
+        assert publisher._compression_abort.is_set() is True
+
+        release_first_scandir.set()
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+    finally:
+        release_first_scandir.set()
+
+    # Only the already-started first scandir ran; no further directories or retries were scanned.
+    assert len(scandir_calls) == 1

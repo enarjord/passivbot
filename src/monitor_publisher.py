@@ -745,6 +745,8 @@ class MonitorPublisher:
             if self._compression_abort.is_set():
                 return None
             os.replace(temp_path, gz_path)
+            if self._compression_abort.is_set():
+                return gz_path
             path.unlink(missing_ok=True)
             return gz_path
         except _CompressionAborted:
@@ -1004,6 +1006,8 @@ class MonitorPublisher:
         candidates: list[tuple[Path, int, float]] = []
         scan_torn = False
         for _scan_attempt in range(1 + _RETENTION_INVENTORY_MAX_RETRIES):
+            if check_abort and self._compression_abort.is_set():
+                break
             base_protected = {
                 self.manifest_path,
                 self.state_latest_path,
@@ -1024,6 +1028,8 @@ class MonitorPublisher:
             scan_torn = False
             pending_dirs = deque([self.root])
             while pending_dirs:
+                if check_abort and self._compression_abort.is_set():
+                    break
                 directory = pending_dirs.popleft()
                 if directory in candidate_dirs:
                     with self._compression_lock:
@@ -1040,6 +1046,8 @@ class MonitorPublisher:
                 child_dirs: list[Path] = []
                 with entries:
                     for entry in entries:
+                        if check_abort and self._compression_abort.is_set():
+                            break
                         path = Path(entry.path)
                         if on_entry is not None:
                             on_entry()
@@ -1179,6 +1187,8 @@ class MonitorPublisher:
                             if on_candidate is not None:
                                 on_candidate()
                 pending_dirs.extend(child_dirs)
+            if check_abort and self._compression_abort.is_set():
+                break
             with self._compression_lock:
                 gen_after = self._compression_generation
             if gen_after != gen_before:
@@ -2177,6 +2187,17 @@ class MonitorPublisher:
                     self._retention_cap_recheck_pending
                     and not self._compression_abort.is_set()
                 )
+                has_pending_work = (
+                    bool(self._compression_queue)
+                    or self._compression_active_path is not None
+                    or self._retention_recheck_active_count > 0
+                    or (recheck_pending and not self._compression_closed)
+                )
+                if not has_pending_work:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
                 if (
                     recheck_pending
                     and not self._compression_closed
@@ -2190,17 +2211,6 @@ class MonitorPublisher:
                     start_error = self._ensure_compression_worker_locked()
                     if start_error is not None:
                         break
-                has_pending_work = (
-                    bool(self._compression_queue)
-                    or self._compression_active_path is not None
-                    or self._retention_recheck_active_count > 0
-                    or (recheck_pending and not self._compression_closed)
-                )
-                if not has_pending_work:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return False
                 self._compression_cond.wait(timeout=remaining)
         if start_error is not None:
             logging.error(
@@ -2265,6 +2275,22 @@ class MonitorPublisher:
                     self._retention_cap_recheck_pending
                     and not self._compression_abort.is_set()
                 )
+                has_pending_work = (
+                    bool(self._compression_queue)
+                    or self._compression_active_path is not None
+                    or self._retention_recheck_active_count > 0
+                    or recheck_pending
+                    or (
+                        self._compression_worker is not None
+                        and self._compression_worker is not current_thread
+                    )
+                )
+                if not has_pending_work:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
                 if (
                     recheck_pending
                     and not self._compressing_paths
@@ -2282,22 +2308,6 @@ class MonitorPublisher:
                         workers.append(self._compression_worker)
                     if start_error is not None:
                         break
-                has_pending_work = (
-                    bool(self._compression_queue)
-                    or self._compression_active_path is not None
-                    or self._retention_recheck_active_count > 0
-                    or recheck_pending
-                    or (
-                        self._compression_worker is not None
-                        and self._compression_worker is not current_thread
-                    )
-                )
-                if not has_pending_work:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    timed_out = True
-                    break
                 self._compression_cond.wait(timeout=remaining)
         if start_error is not None:
             logging.error(
