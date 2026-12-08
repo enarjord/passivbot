@@ -655,6 +655,36 @@ def _monitor_recent_orders_payload(
 CLOSE_STALL_SECONDS = 600
 
 
+def observe_planned_close_availability(
+    bot, out, idx_to_symbol, *, realized_loss_budget_degraded
+):
+    """Record close coverage expectations from one validated native result."""
+    diagnostics = out["diagnostics"]
+    current = {
+        (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
+        for row in diagnostics.get("close_availability", ())
+    }
+    admitted = {
+        (idx_to_symbol[order["symbol_idx"]], order["pside"])
+        for order in out["orders"]
+        if order["order_type"].startswith("close_")
+    }
+    for pair in admitted:
+        if current.get(pair) != "close_unavailable":
+            current[pair] = "evaluated_with_orders"
+
+    for row in diagnostics["loss_gate_blocks"]:
+        pair = idx_to_symbol[row["symbol_idx"]], row["pside"]
+        if pair in admitted or current.get(pair) == "close_unavailable":
+            continue
+        if realized_loss_budget_degraded:
+            current[pair] = ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED
+        else:
+            current[pair] = ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+
+    bot._monitor_close_availability = current
+
+
 def _close_availability(bot, symbol, pside):
     pair = symbol, pside
     status = getattr(bot, "_monitor_close_availability", {}).get(pair)
@@ -663,22 +693,23 @@ def _close_availability(bot, symbol, pside):
     transition = getattr(bot, "_close_availability_log_state", {}).get(pair)
     if status is None:
         status = transition[0] if transition is not None else "not_reported"
-    unavailable = status == "close_unavailable"
+    unavailable = status in {"close_unavailable", ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED}
+    policy_blocked = status == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
     trailing_sides = getattr(bot, "_orchestrator_trailing_unavailable_psides", {})
     reasons = (
         getattr(bot, "_orchestrator_trailing_unavailable_reasons", {}).get(symbol, ())
-        if unavailable and pside in trailing_sides.get(symbol, ())
+        if status == "close_unavailable" and pside in trailing_sides.get(symbol, ())
         else ()
     )
     if isinstance(reasons, str):
         reasons = (reasons,)
     return {
         "close_available": (
-            False if unavailable else True if status.startswith("evaluated_") else None
+            False if unavailable else True if policy_blocked or status.startswith("evaluated_") else None
         ),
         "close_availability_status": status,
         "close_availability_reason": (
-            (reasons[0] if reasons else "close_unavailable") if unavailable else None
+            (reasons[0] if reasons else status) if unavailable or policy_blocked else None
         ),
         "close_availability_input_reasons": list(reasons)[:6],
         "degraded_threshold_only": transition is not None and transition[1],
@@ -801,7 +832,9 @@ def observe_held_close_liveness(bot, *, now=None):
             reason = availability["close_availability_reason"]
         elif pair in deferrals:
             reason = deferrals[pair][1]
-        elif availability["close_availability_status"] in {"waiting_threshold", "evaluated_none"}:
+        elif availability["close_availability_status"] in {
+            "waiting_threshold", "evaluated_none", ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+        }:
             continue
         else:
             reason = ReasonCodes.NO_RESTING_CLOSE

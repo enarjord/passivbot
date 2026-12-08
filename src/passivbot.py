@@ -18121,6 +18121,13 @@ class Passivbot:
                     "prepared_strategy_inputs_unavailable"
                 ) from e
             raise
+        run_diagnostic_step(
+            "observe planned close availability",
+            lambda: pb_monitor.observe_planned_close_availability(
+                self, out, idx_to_symbol,
+                realized_loss_budget_degraded=realized_loss_budget_degraded,
+            ),
+        )
         elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
         output_hash = payload_hash_raw(out_json)
         self._emit_rust_orchestrator_returned_event(
