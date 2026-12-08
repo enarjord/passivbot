@@ -69,7 +69,11 @@ Queue-full drops update in-memory health counters immediately. The event worker 
 `sink.degraded` summary at most every five seconds during operation and flushes pending counts on
 orderly shutdown. It reports the total since the last summary in `dropped_count`,
 up to sixteen per-type counts in `dropped_event_types`, and the most frequent label in
-`dropped_event_type`. Queue-full and pipeline-closing diagnostics use only canonical registered
+`dropped_event_type`. Monitor background compression queue saturation follows the same bounded
+summary cadence with `reason_code=monitor_compression_queue_full`, reporting `skipped_count`,
+`skipped_total`, queue depth/capacity, and bounded segment category counts (`events`, `history`,
+`checkpoints`, `other`) without file paths, and exposing current compression counters in health
+snapshots. Queue-full and pipeline-closing diagnostics use only canonical registered
 event types or `unknown_event`. Monitor-delivery and generic emitter fallback warnings follow the same bounded event-type
 and exception-type rule. These diagnostics remain isolated from event routing, queue semantics,
 sink timing/counters, caller return values, and trading behavior.

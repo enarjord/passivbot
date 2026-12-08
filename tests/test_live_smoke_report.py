@@ -10215,3 +10215,270 @@ def test_live_smoke_report_repository_metadata_is_observational_on_git_error(
         "tracked_changes": None,
         "error": "not_a_git_repo",
     }
+
+
+def test_live_smoke_report_deduplicates_plain_and_gzip_handoff_siblings(tmp_path):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.started",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+        for row in rotated_rows:
+            handle.write(json.dumps(row) + "\n")
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+    )
+    monitor = report["monitor"]
+    assert monitor["records_total"] == 3
+    assert monitor["live_events"] == 3
+    assert monitor["event_types"]["cycle.started"] == 1
+    assert monitor["event_types"]["cycle.completed"] == 2
+    assert monitor["file_discovery"]["event_segments"] == 2
+    assert monitor["files_scanned"] == 2
+    assert monitor["scan_cost"]["files_read"] == 2
+    assert monitor["scan_cost"]["records_read"] == 3
+
+    # Also verify direct window-selection deduplicates plain + .gz handoff siblings.
+    predecessor = events_dir / "2026-06-24T23-00-00.ndjson.gz"
+    with gzip.open(predecessor, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(rotated_rows[0]) + "\n")
+    selected, selection_report, selection_issues = (
+        smoke_report_module._select_event_segments_for_window(
+            [predecessor, plain_rotated, gz_rotated, events_dir / "current.ndjson"],
+            since_ms=1_782_345_600_000,
+            until_ms=1_782_345_610_000,
+            max_files_per_bot=10,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert selection_issues == []
+    assert selection_report["complete"] is True
+    assert selected == [gz_rotated, events_dir / "current.ndjson"]
+
+
+def test_live_smoke_report_preserves_segment_when_gzip_takes_over_during_discovery(
+    tmp_path, monkeypatch
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.started",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    original_is_file = Path.is_file
+    handed_off = {"done": False}
+
+    def gated_is_file(self_path: Path) -> bool:
+        if self_path == plain_rotated and not handed_off["done"]:
+            handed_off["done"] = True
+            with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+                for row in rotated_rows:
+                    handle.write(json.dumps(row) + "\n")
+            plain_rotated.unlink()
+        return original_is_file(self_path)
+
+    monkeypatch.setattr(Path, "is_file", gated_is_file)
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+    )
+    assert handed_off["done"] is True
+    assert not plain_rotated.exists()
+    assert gz_rotated.exists()
+    monitor = report["monitor"]
+    assert monitor["records_total"] == 3
+    assert monitor["live_events"] == 3
+    assert monitor["event_types"]["cycle.started"] == 1
+    assert monitor["event_types"]["cycle.completed"] == 2
+    assert monitor["file_discovery"]["event_segments"] == 2
+    assert monitor["files_scanned"] == 2
+
+
+def test_live_smoke_report_window_segment_selection_includes_full_terminal_timestamp_bucket(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    predecessor = events_dir / "1970-01-01T00-00-01.aaaaaaaa.ndjson.gz"
+    later_in_sec_lower_uuid = events_dir / "1970-01-01T00-00-02.00000001.ndjson.gz"
+    earlier_in_sec_higher_uuid = events_dir / "1970-01-01T00-00-02.ffff0001.ndjson.gz"
+    next_sec = events_dir / "1970-01-01T00-00-03.11111111.ndjson.gz"
+    current_path = events_dir / "current.ndjson"
+
+    events_dir.mkdir(parents=True, exist_ok=True)
+    for path, rows in (
+        (
+            predecessor,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=1,
+                    ts=1_500,
+                    ids={"cycle_id": "pred"},
+                )
+            ],
+        ),
+        (
+            earlier_in_sec_higher_uuid,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=2,
+                    ts=2_100,
+                    ids={"cycle_id": "in_window"},
+                )
+            ],
+        ),
+        (
+            later_in_sec_lower_uuid,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=3,
+                    ts=2_600,
+                    ids={"cycle_id": "after_window"},
+                )
+            ],
+        ),
+        (
+            next_sec,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=4,
+                    ts=3_100,
+                    ids={"cycle_id": "next_sec"},
+                )
+            ],
+        ),
+    ):
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+    _write_ndjson(
+        current_path,
+        [
+            _monitor_row(
+                event_type="cycle.completed",
+                seq=5,
+                ts=4_000,
+                ids={"cycle_id": "cur"},
+            )
+        ],
+    )
+
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+        since_ms=2_001,
+        until_ms=2_500,
+        select_event_segments_for_window=True,
+        max_window_event_files_per_bot=10,
+        max_window_event_files_total=10,
+        max_window_event_bytes_total=1_000_000,
+    )
+    assert report["ok"] is True
+    assert report["event_window"]["segment_selection"]["complete"] is True
+    assert report["event_window"]["segment_selection"]["files_selected"] == 2
+    assert report["event_window"]["events_considered"] == 1
+    assert report["monitor"]["event_types"]["cycle.completed"] == 1
+
+    # Verify all terminal-bucket files are charged to max_files_per_bot (both UUID and legacy).
+    selected_limited, report_limited, issues_limited = (
+        smoke_report_module._select_event_segments_for_window(
+            [
+                predecessor,
+                later_in_sec_lower_uuid,
+                earlier_in_sec_higher_uuid,
+                next_sec,
+                current_path,
+            ],
+            since_ms=2_001,
+            until_ms=2_500,
+            max_files_per_bot=1,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert selected_limited == []
+    assert report_limited["complete"] is False
+    assert any(
+        issue["code"] == "event_window_segment_limit_exceeded"
+        for issue in issues_limited
+    )
+
+    legacy_dir = tmp_path / "legacy_monitor" / "bybit" / "bybit_01" / "events"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_pred = legacy_dir / "1970-01-01T00-00-01.ndjson.gz"
+    legacy_first = legacy_dir / "1970-01-01T00-00-02.ndjson.gz"
+    legacy_second = legacy_dir / "1970-01-01T00-00-02.1.ndjson.gz"
+    legacy_current = legacy_dir / "current.ndjson"
+    for p in (legacy_pred, legacy_first, legacy_second):
+        with gzip.open(p, "wt", encoding="utf-8") as handle:
+            handle.write("{}\n")
+    _write_ndjson(legacy_current, [])
+    selected_legacy, report_legacy, issues_legacy = (
+        smoke_report_module._select_event_segments_for_window(
+            [legacy_pred, legacy_first, legacy_second, legacy_current],
+            since_ms=2_001,
+            until_ms=2_500,
+            max_files_per_bot=10,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert issues_legacy == []
+    assert report_legacy["complete"] is True
+    assert selected_legacy == sorted(
+        [legacy_first, legacy_second], key=lambda path: (str(path.parent), path.name)
+    )

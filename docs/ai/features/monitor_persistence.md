@@ -154,10 +154,29 @@ The final rename, cancellation check, and compression reservation are synchroniz
 publication and retention. Checkpoints retain the same captured sequence as the latest snapshot.
 
 Rotation creates and timestamps the new current event or history segment before compressing the
-previous segment. The previous inode remains linked until the new file exists. Compression runs outside the
-publisher lock and atomically publishes the finished archive before removing the uncompressed
-segment. Retention skips archives being compressed and inventories files outside the publisher lock.
-Retention removes abandoned compression temporary files after a one-hour grace period.
+previous segment. The previous inode remains linked until the new file exists. Compression runs
+asynchronously on a bounded single-worker background thread outside the publisher lock, deduplicates
+in-flight paths, isolates per-task filesystem errors, guards worker retirement by thread ownership,
+and atomically publishes the finished archive before removing the uncompressed segment without
+holding publisher or compression locks across blocking filesystem I/O. Rotated segment readers
+deduplicate plain and `.gz` siblings during the post-rename/pre-unlink handoff (preferring `.gz`
+with clean sibling fallback on `FileNotFoundError`). If the bounded queue is full, segments stay
+uncompressed and backpressure is recorded in publisher `health_stats()` and emitted as a
+rate-limited `sink.degraded` event with `reason_code=monitor_compression_queue_full` and bounded
+category counts (waking an idle attached `LiveEventPipeline` for direct history/checkpoint writes,
+or emitting directly to the durable event stream with a fallback warning when standalone).
+`flush(timeout=...)` and `close(timeout=...)` bound waiting on asynchronous compression and
+deferred retention maintenance within `timeout` without blocking on stalled compression or
+retention unlink I/O, while keeping synchronous manifest checkpointing (matching the existing
+checkpoint durability contract and internal-restart abandonment path). `close()` flushes pending
+standalone backpressure without inline retention, checkpoints the manifest, drains/joins pending
+compression within `timeout`, aborts remaining work, and cleans up stranded compression state and
+temporary files. Retention excludes active
+compression temp files from retained bytes, protects queued/in-flight archives, prunes age-expired
+segments immediately, schedules post-compression byte-cap rechecks whenever pending compression
+bytes leave total retained bytes above cap (retrying contended rechecks once settled), inventories
+and unlinks candidates outside the publisher lock, and removes abandoned compression temporary
+files after a one-hour grace period.
 
 Retention protects current files, counts regular files in managed roots, and deletes only direct
 non-current candidates using strict age and oldest-first cap pruning. Races must preserve that

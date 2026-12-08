@@ -20,7 +20,11 @@ from live.event_bus import (
     startup_timing_phase,
     utc_ms,
 )
-from live.event_file_rows import event_file_rows
+from live.event_file_rows import (
+    deduplicate_event_segments,
+    event_file_rows,
+    event_segment_sibling,
+)
 from live.event_query import (
     _limit_recent_event_files_per_bot,
     discover_event_files_with_metadata,
@@ -8010,20 +8014,31 @@ def _event_segment_end_upper_ms(path: Path) -> int | None:
 
 
 def _event_segment_scan_bytes(path: Path) -> int | None:
-    try:
-        file_size = int(path.stat().st_size)
-        if not path.name.endswith(".gz"):
+    def _read_scan_bytes(target: Path) -> int | None:
+        file_size = int(target.stat().st_size)
+        if not target.name.endswith(".gz"):
             return file_size
         if file_size < 4:
             return None
-        with path.open("rb") as stream:
+        with target.open("rb") as stream:
             stream.seek(-4, 2)
             trailer = stream.read(4)
+        if len(trailer) != 4:
+            return None
+        return int.from_bytes(trailer, byteorder="little", signed=False)
+
+    try:
+        return _read_scan_bytes(path)
+    except FileNotFoundError:
+        sibling = event_segment_sibling(path)
+        if sibling is None:
+            return None
+        try:
+            return _read_scan_bytes(sibling)
+        except OSError:
+            return None
     except OSError:
         return None
-    if len(trailer) != 4:
-        return None
-    return int.from_bytes(trailer, byteorder="little", signed=False)
 
 
 def _current_event_segment_started_ms(path: Path) -> int | None:
@@ -8065,6 +8080,7 @@ def _select_event_segments_for_window(
     if max_total_bytes <= 0:
         raise ValueError("max_window_event_bytes_total must be positive")
 
+    files = deduplicate_event_segments(files)
     grouped: dict[Path, list[Path]] = defaultdict(list)
     for path in files:
         grouped[path.parent].append(path)
@@ -8106,13 +8122,17 @@ def _select_event_segments_for_window(
         if predecessor_indexes:
             first_overlap_index = predecessor_indexes[-1] + 1
             group_selected: list[Path] = []
-            end_covered = False
+            terminal_end_upper_ms: int | None = None
             for end_upper_ms, path in rotated_rows[first_overlap_index:]:
+                if terminal_end_upper_ms is not None:
+                    if end_upper_ms != terminal_end_upper_ms:
+                        break
+                    group_selected.append(path)
+                    continue
                 group_selected.append(path)
                 if end_upper_ms >= until_ms:
-                    end_covered = True
-                    break
-            if not end_covered:
+                    terminal_end_upper_ms = end_upper_ms
+            if terminal_end_upper_ms is None:
                 group_selected.append(current_files[0])
         else:
             current_started_ms = _current_event_segment_started_ms(current_files[0])

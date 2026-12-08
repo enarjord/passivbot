@@ -6370,3 +6370,113 @@ def test_live_performance_report_redacts_file_paths_for_valid_events(monkeypatch
         "~/passivbot/monitor/binance/binance_01/events/current.ndjson"
     ]
     assert "/Users/operator" not in rendered
+
+
+def test_live_performance_report_deduplicates_plain_and_gzip_handoff_siblings(tmp_path):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot_1"},
+            data={"elapsed_ms": 100},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot_2"},
+            data={"elapsed_ms": 200},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+            data={"elapsed_ms": 300},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+        for row in rotated_rows:
+            handle.write(json.dumps(row) + "\n")
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    report = build_live_performance_report(
+        tmp_path / "monitor",
+        include_rotated=True,
+    )
+    assert report["ok"] is True
+    assert report["records_total"] == 3
+    assert report["live_events"] == 3
+    assert report["file_discovery"]["event_segments"] == 2
+    assert len(report["files"]) == 2
+    assert any(path.endswith("2026-06-25T00-00-00.ndjson.gz") for path in report["files"])
+    assert not any(path.endswith("2026-06-25T00-00-00.ndjson") for path in report["files"])
+
+
+def test_live_performance_report_preserves_segment_when_gzip_takes_over_during_discovery(
+    tmp_path, monkeypatch
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot_1"},
+            data={"elapsed_ms": 100},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot_2"},
+            data={"elapsed_ms": 200},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+            data={"elapsed_ms": 300},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    original_is_file = Path.is_file
+    handed_off = {"done": False}
+
+    def gated_is_file(self_path: Path) -> bool:
+        if self_path == plain_rotated and not handed_off["done"]:
+            handed_off["done"] = True
+            with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+                for row in rotated_rows:
+                    handle.write(json.dumps(row) + "\n")
+            plain_rotated.unlink()
+        return original_is_file(self_path)
+
+    monkeypatch.setattr(Path, "is_file", gated_is_file)
+    report = build_live_performance_report(
+        tmp_path / "monitor",
+        include_rotated=True,
+    )
+    assert handed_off["done"] is True
+    assert not plain_rotated.exists()
+    assert gz_rotated.exists()
+    assert report["ok"] is True
+    assert report["records_total"] == 3
+    assert report["live_events"] == 3
+    assert report["file_discovery"]["event_segments"] == 2
+    assert len(report["files"]) == 2
+    assert any(path.endswith("2026-06-25T00-00-00.ndjson.gz") for path in report["files"])
