@@ -1949,4 +1949,3 @@ def test_periodic_history_idle_returns_false_without_fill_manager():
     )
     owner = hsl_live.Owner(bot)
     assert owner._periodic_history_idle(100.0) is False
-
