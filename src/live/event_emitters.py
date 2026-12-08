@@ -5,7 +5,8 @@ import hashlib
 import math
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Set as AbstractSet
+from dataclasses import dataclass
 from time import monotonic
 from typing import Any
 
@@ -2256,14 +2257,38 @@ def _safe_ema_symbol(value: Any) -> str:
     return "unknown"
 
 
-def _ema_symbol_sample(symbols: Any, *, limit: int = 12) -> dict[str, Any]:
+def _ema_symbol_sample(
+    symbols: Any,
+    *,
+    limit: int = 12,
+    priority_symbols: Iterable[str] | None = None,
+) -> dict[str, Any]:
     if symbols is None:
         return _symbol_sample((), limit=limit)
     try:
         values = (_safe_ema_symbol(symbol) for symbol in symbols)
     except TypeError:
         values = (_safe_ema_symbol(symbols),)
-    return _symbol_sample(values, limit=limit)
+    if not priority_symbols:
+        return _symbol_sample(values, limit=limit)
+    unique = sorted({str(symbol) for symbol in values})
+    unique_set = set(unique)
+    prioritized = sorted(
+        {
+            _safe_ema_symbol(symbol)
+            for symbol in priority_symbols
+            if _safe_ema_symbol(symbol) in unique_set
+        }
+    )
+    prioritized_set = set(prioritized)
+    ordered = prioritized + [
+        symbol for symbol in unique if symbol not in prioritized_set
+    ]
+    return {
+        "count": len(ordered),
+        "sample": ordered[:limit],
+        "truncated": max(0, len(ordered) - limit),
+    }
 
 
 def _ema_span_sample(spans: Any, *, limit: int = 8) -> list[float]:
@@ -2361,6 +2386,7 @@ def _candidate_unavailable_summary(
     values: dict[str, list[tuple]] | None,
     *,
     limit: int = 8,
+    priority_symbols: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for reason, items in sorted((values or {}).items())[:limit]:
@@ -2384,7 +2410,9 @@ def _candidate_unavailable_summary(
         out.append(
             {
                 "reason": _safe_ema_reason_code(reason),
-                "symbols": _ema_symbol_sample(symbols),
+                "symbols": _ema_symbol_sample(
+                    symbols, priority_symbols=priority_symbols
+                ),
                 "error_types": error_types[:4],
                 "ema_types": [
                     {"ema_type": key, "count": int(count)}
@@ -2449,13 +2477,16 @@ def _reason_symbol_summary(
     values: dict[str, list[str]] | None,
     *,
     limit: int = 8,
+    priority_symbols: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for reason, symbols in sorted((values or {}).items())[:limit]:
         out.append(
             {
                 "reason": _safe_ema_reason_code(reason),
-                "symbols": _ema_symbol_sample(symbols),
+                "symbols": _ema_symbol_sample(
+                    symbols, priority_symbols=priority_symbols
+                ),
             }
         )
     return out
@@ -2635,11 +2666,6 @@ def _emit_rust_orchestrator_returned_event_unchecked(
             sorted(diagnostics) if isinstance(diagnostics, dict) else []
         )
         availability = diagnostics.get("close_availability", []) if isinstance(diagnostics, dict) else []
-        if idx_to_symbol is not None:
-            bot._monitor_close_availability = {
-                (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
-                for row in availability
-            }
         if availability:
             data["close_availability_count"] = len(availability)
             data["close_availability"] = [
@@ -3725,7 +3751,9 @@ def _console_sink_error_count(bot: Any) -> int | None:
         return None
 
 
-def _emit_ema_warning_event(bot: Any, event_type: str, **kwargs: Any) -> bool:
+def _emit_ema_warning_event_delivery(
+    bot: Any, event_type: str, **kwargs: Any
+) -> tuple[bool, bool]:
     console_errors_before = _console_sink_error_count(bot)
     emitted = bot._emit_live_event(
         event_type,
@@ -3733,13 +3761,21 @@ def _emit_ema_warning_event(bot: Any, event_type: str, **kwargs: Any) -> bool:
         defer_sync_sinks_until_enqueued=True,
         **kwargs,
     )
+    enqueued = emitted is not None
     console_errors_after = _console_sink_error_count(bot)
-    console_ok = (
+    console_ok = enqueued and (
         console_errors_before is None
         or console_errors_after is None
         or console_errors_after == console_errors_before
     )
-    return emitted is not None and console_ok
+    return enqueued, console_ok
+
+
+def _emit_ema_warning_event(bot: Any, event_type: str, **kwargs: Any) -> bool:
+    enqueued, console_ok = _emit_ema_warning_event_delivery(
+        bot, event_type, **kwargs
+    )
+    return bool(enqueued and console_ok)
 
 
 def _emit_ema_fallback_used_event_unchecked(
@@ -3804,7 +3840,516 @@ def emit_ema_fallback_used_event(bot: Any, *args: Any, **kwargs: Any) -> bool:
         return False
 
 
-def _emit_ema_unavailable_event_unchecked(
+FLAT_CANDIDATE_EMA_UNAVAILABLE_REMINDER_SECONDS = 30 * 60.0
+_FLAT_CANDIDATE_EMA_UNAVAILABLE_REASONS = frozenset(
+    (
+        "cache_only_fetch_failed",
+        "candidate_required_ema_unavailable",
+        "never_fetched_cache_only",
+        "missing_volume",
+        "missing_log_range",
+        "missing_volume+missing_log_range",
+        "incomplete",
+    )
+)
+_EMA_UNAVAILABLE_TRANSITIONS = frozenset(
+    ("entered", "changed", "reminder", "cleared", "retired")
+)
+
+
+@dataclass(frozen=True)
+class EmaUnavailableEmissionItem:
+    optional_ema_drops: dict[tuple[str, str, str], list[tuple[str, float]]]
+    candidate_ema_unavailable_details: dict[str, list[tuple]]
+    ema_unavailable_reasons: dict[str, list[str]]
+    is_flat_candidate: bool = False
+    transition: str | None = None
+    cleared_symbols: tuple[str, ...] = ()
+    suppressed_cycles: int = 0
+
+
+@dataclass(frozen=True)
+class EmaUnavailableEmissionPlan:
+    emit: bool
+    suppressed: bool
+    transition: str | None = None
+    cleared_symbols: tuple[str, ...] = ()
+    suppressed_cycles: int = 0
+    next_state: dict[str, Any] | None = None
+    emissions: tuple[EmaUnavailableEmissionItem, ...] = ()
+
+
+def plan_ema_unavailable_emission(
+    bot: Any,
+    *,
+    optional_ema_drops: (
+        dict[tuple[str, str, str], list[tuple[str, float]]] | None
+    ) = None,
+    candidate_ema_unavailable_details: dict[str, list[tuple]] | None = None,
+    ema_unavailable_reasons: dict[str, list[str]] | None = None,
+    flat_candidate_symbols: AbstractSet[str] = frozenset(),
+    managed_symbols: AbstractSet[str] = frozenset(),
+    evaluated_symbols: AbstractSet[str] | None = None,
+    now: float | None = None,
+    reminder_seconds: float = FLAT_CANDIDATE_EMA_UNAVAILABLE_REMINDER_SECONDS,
+) -> EmaUnavailableEmissionPlan:
+    """Throttle unchanged flat-candidate EMA unavailability independently of managed diagnostics."""
+    current_now = monotonic() if now is None else float(now)
+    candidate_details = candidate_ema_unavailable_details or {}
+    unavailable_reasons = ema_unavailable_reasons or {}
+    optional_drops = optional_ema_drops or {}
+    managed_set = set(managed_symbols)
+    flat_set = set(flat_candidate_symbols) - managed_set
+    safe_flat_set = {_safe_ema_symbol(sym) for sym in flat_set}
+    safe_evaluated_flat_set = (
+        safe_flat_set
+        if evaluated_symbols is None
+        else {_safe_ema_symbol(sym) for sym in (set(evaluated_symbols) & flat_set)}
+    )
+
+    non_flat_candidate_details: dict[str, list[tuple]] = {}
+    flat_candidate_details: dict[str, list[tuple]] = {}
+    flat_candidate_entries: set[
+        tuple[str, str, str, tuple[str, ...], tuple[float, ...]]
+    ] = set()
+    all_unavailable_syms: set[str] = set()
+
+    for reason, items in candidate_details.items():
+        if not items:
+            continue
+        reason_is_flat = str(reason) in _FLAT_CANDIDATE_EMA_UNAVAILABLE_REASONS
+        for item in items:
+            raw_sym = (
+                item[0]
+                if isinstance(item, (list, tuple)) and len(item) >= 1
+                else item
+            )
+            sym, error_type, ema_types, spans = _candidate_detail_tuple(item)
+            all_unavailable_syms.add(sym)
+            if (
+                not reason_is_flat
+                or raw_sym in managed_set
+                or raw_sym not in flat_set
+            ):
+                non_flat_candidate_details.setdefault(reason, []).append(item)
+            else:
+                flat_candidate_details.setdefault(reason, []).append(item)
+                flat_candidate_entries.add(
+                    (_safe_ema_reason_code(reason), sym, error_type, ema_types, spans)
+                )
+
+    non_flat_unavailable_reasons: dict[str, list[str]] = {}
+    flat_unavailable_reasons: dict[str, list[str]] = {}
+    flat_reason_entries: dict[str, set[str]] = {}
+    for reason, syms in unavailable_reasons.items():
+        if not syms:
+            continue
+        reason_is_flat = str(reason) in _FLAT_CANDIDATE_EMA_UNAVAILABLE_REASONS
+        for raw_sym in syms:
+            safe_sym = _safe_ema_symbol(raw_sym)
+            all_unavailable_syms.add(safe_sym)
+            if (
+                not reason_is_flat
+                or raw_sym in managed_set
+                or raw_sym not in flat_set
+            ):
+                non_flat_unavailable_reasons.setdefault(reason, []).append(raw_sym)
+            else:
+                flat_unavailable_reasons.setdefault(reason, []).append(raw_sym)
+                flat_reason_entries.setdefault(_safe_ema_reason_code(reason), set()).add(
+                    safe_sym
+                )
+
+    non_flat_optional_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
+    flat_optional_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
+    flat_optional_entries: dict[tuple[str, str, str], set[tuple[str, float]]] = {}
+    for key, items in optional_drops.items():
+        if not items:
+            continue
+        ema_type, drop_reason, error_type = key
+        for raw_sym, raw_span in items:
+            if raw_sym in managed_set or raw_sym not in flat_set:
+                non_flat_optional_drops.setdefault(key, []).append((raw_sym, raw_span))
+            else:
+                flat_optional_drops.setdefault(key, []).append((raw_sym, raw_span))
+                span = _safe_finite_float(raw_span)
+                if span is not None:
+                    flat_optional_entries.setdefault(
+                        (
+                            str(ema_type),
+                            _safe_ema_reason_code(drop_reason),
+                            _safe_ema_error_type(error_type),
+                        ),
+                        set(),
+                    ).add((_safe_ema_symbol(raw_sym), span))
+
+    non_flat_item = (
+        EmaUnavailableEmissionItem(
+            optional_ema_drops=non_flat_optional_drops,
+            candidate_ema_unavailable_details=non_flat_candidate_details,
+            ema_unavailable_reasons=non_flat_unavailable_reasons,
+            is_flat_candidate=False,
+            transition=None,
+        )
+        if (
+            non_flat_optional_drops
+            or non_flat_candidate_details
+            or non_flat_unavailable_reasons
+        )
+        else None
+    )
+
+    flat_candidate_sig = tuple(sorted(flat_candidate_entries))
+    flat_candidate_syms = tuple(sorted({entry[1] for entry in flat_candidate_sig}))
+    flat_reason_sig = tuple(
+        sorted(
+            (reason, tuple(sorted(syms)))
+            for reason, syms in flat_reason_entries.items()
+            if syms
+        )
+    )
+    flat_optional_sig = tuple(
+        sorted(
+            (key, tuple(sorted(items)))
+            for key, items in flat_optional_entries.items()
+            if items
+        )
+    )
+    flat_debug_sig = (
+        (flat_reason_sig, flat_optional_sig)
+        if (flat_reason_sig or flat_optional_sig)
+        else ()
+    )
+
+    raw_state = getattr(bot, "_flat_candidate_ema_unavailable_state", None)
+    state = raw_state if isinstance(raw_state, dict) else {}
+    prev_candidate_sig = tuple(state.get("candidate_sig") or ())
+    prev_candidate_syms = tuple(state.get("candidate_symbols") or ())
+    prev_outstanding_syms = tuple(
+        state.get("outstanding_symbols") or prev_candidate_syms
+    )
+    prev_recovered_syms = tuple(state.get("recovered_symbols") or ())
+    prev_emitted_at = state.get("last_emitted_at")
+    prev_suppressed = int(state.get("suppressed_cycles") or 0)
+    prev_debug_sig = state.get("debug_sig") or ()
+    prev_debug_emitted_at = state.get("debug_emitted_at")
+    prev_published_unavail_tuple = tuple(
+        state.get("published_unavailable_symbols") or prev_outstanding_syms
+    )
+    safe_managed_set = {_safe_ema_symbol(sym) for sym in managed_set}
+    prev_non_flat_syms = {
+        _safe_ema_symbol(sym)
+        for sym in (
+            getattr(bot, "_managed_ema_unavailable_symbols", set()) or set()
+        )
+    } | {
+        _safe_ema_symbol(sym)
+        for sym in (
+            getattr(bot, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+        )
+    }
+    non_flat_syms: set[str] = set()
+    if non_flat_item is not None:
+        for items in non_flat_item.candidate_ema_unavailable_details.values():
+            for sym, *_rest in items:
+                non_flat_syms.add(_safe_ema_symbol(sym))
+        for syms in non_flat_item.ema_unavailable_reasons.values():
+            non_flat_syms.update(_safe_ema_symbol(sym) for sym in syms)
+    prev_flat_syms = (
+        set(prev_candidate_syms)
+        | set(prev_outstanding_syms)
+        | set(prev_published_unavail_tuple)
+    )
+    flat_promotes_to_managed = bool(
+        (prev_flat_syms & (non_flat_syms | safe_managed_set | prev_non_flat_syms))
+        or (prev_flat_syms - safe_flat_set)
+    )
+
+    flat_candidate_sym_set = set(flat_candidate_syms)
+    retained_unresolved: set[str] = set()
+    newly_recovered: set[str] = set()
+    departed_unrecovered: set[str] = set()
+    for sym in prev_outstanding_syms:
+        if sym in flat_candidate_sym_set:
+            continue
+        if sym in safe_flat_set and (
+            sym in all_unavailable_syms or sym not in safe_evaluated_flat_set
+        ):
+            retained_unresolved.add(sym)
+        elif sym in safe_evaluated_flat_set and sym not in all_unavailable_syms:
+            newly_recovered.add(sym)
+        else:
+            departed_unrecovered.add(sym)
+    flat_unavailable_syms = {
+        _safe_ema_symbol(sym)
+        for syms in flat_unavailable_reasons.values()
+        for sym in syms
+    }
+    transferred_stale_flat = {
+        sym
+        for sym in prev_non_flat_syms
+        if sym in safe_flat_set
+        and sym in all_unavailable_syms
+        and sym not in flat_candidate_sym_set
+    }
+    next_outstanding_syms = tuple(
+        sorted(retained_unresolved | flat_candidate_sym_set | transferred_stale_flat)
+    )
+    published_flat_unavail_tuple = tuple(
+        sorted(flat_unavailable_syms | flat_candidate_sym_set)
+    )
+    all_recovered = tuple(
+        sorted(
+            (set(prev_recovered_syms) | newly_recovered)
+            - all_unavailable_syms
+            - set(next_outstanding_syms)
+        )
+    )
+
+    flat_item: EmaUnavailableEmissionItem | None = None
+    flat_suppressed = False
+    next_state: dict[str, Any]
+
+    def _plan_flat_debug(
+        *,
+        kept_candidate_sig: tuple,
+        kept_candidate_syms: tuple[str, ...],
+        kept_outstanding_syms: tuple[str, ...],
+        kept_recovered_syms: tuple[str, ...],
+        kept_emitted_at: Any,
+        kept_suppressed: int,
+    ) -> tuple[EmaUnavailableEmissionItem | None, bool, dict[str, Any]]:
+        if flat_debug_sig:
+            if (
+                flat_debug_sig != prev_debug_sig
+                or bool(transferred_stale_flat)
+                or prev_debug_emitted_at is None
+                or (current_now - float(prev_debug_emitted_at))
+                >= float(reminder_seconds)
+            ):
+                return (
+                    EmaUnavailableEmissionItem(
+                        optional_ema_drops=flat_optional_drops,
+                        candidate_ema_unavailable_details={},
+                        ema_unavailable_reasons=flat_unavailable_reasons,
+                        is_flat_candidate=True,
+                        transition=None,
+                    ),
+                    False,
+                    {
+                        "candidate_sig": kept_candidate_sig,
+                        "candidate_symbols": kept_candidate_syms,
+                        "outstanding_symbols": kept_outstanding_syms,
+                        "recovered_symbols": kept_recovered_syms,
+                        "last_emitted_at": kept_emitted_at,
+                        "suppressed_cycles": kept_suppressed,
+                        "debug_sig": flat_debug_sig,
+                        "debug_emitted_at": current_now,
+                        "published_unavailable_symbols": published_flat_unavail_tuple,
+                    },
+                )
+            return (
+                None,
+                True,
+                {
+                    "candidate_sig": kept_candidate_sig,
+                    "candidate_symbols": kept_candidate_syms,
+                    "outstanding_symbols": kept_outstanding_syms,
+                    "recovered_symbols": kept_recovered_syms,
+                    "last_emitted_at": kept_emitted_at,
+                    "suppressed_cycles": kept_suppressed,
+                    "debug_sig": prev_debug_sig,
+                    "debug_emitted_at": prev_debug_emitted_at,
+                    "published_unavailable_symbols": prev_published_unavail_tuple,
+                },
+            )
+        return (
+            None,
+            False,
+            {
+                "candidate_sig": kept_candidate_sig,
+                "candidate_symbols": kept_candidate_syms,
+                "outstanding_symbols": kept_outstanding_syms,
+                "recovered_symbols": kept_recovered_syms,
+                "last_emitted_at": kept_emitted_at,
+                "suppressed_cycles": kept_suppressed,
+                "debug_sig": (),
+                "debug_emitted_at": None,
+                "published_unavailable_symbols": (),
+            },
+        )
+
+    if flat_candidate_sig:
+        if not prev_candidate_sig and not prev_outstanding_syms:
+            transition = "entered"
+        elif (
+            flat_candidate_sig != prev_candidate_sig
+            or next_outstanding_syms != prev_outstanding_syms
+            or bool(transferred_stale_flat)
+            or flat_promotes_to_managed
+        ):
+            transition = "changed"
+        elif (
+            prev_emitted_at is None
+            or (current_now - float(prev_emitted_at)) >= float(reminder_seconds)
+        ):
+            transition = "reminder"
+        else:
+            transition = None
+        if transition is None:
+            flat_suppressed = True
+            next_state = {
+                "candidate_sig": prev_candidate_sig,
+                "candidate_symbols": prev_candidate_syms,
+                "outstanding_symbols": next_outstanding_syms,
+                "recovered_symbols": all_recovered,
+                "last_emitted_at": prev_emitted_at,
+                "suppressed_cycles": min(prev_suppressed + 1, 999_999_999),
+                "debug_sig": prev_debug_sig,
+                "debug_emitted_at": prev_debug_emitted_at,
+                "published_unavailable_symbols": prev_published_unavail_tuple,
+            }
+        else:
+            flat_item = EmaUnavailableEmissionItem(
+                optional_ema_drops=flat_optional_drops,
+                candidate_ema_unavailable_details=flat_candidate_details,
+                ema_unavailable_reasons=flat_unavailable_reasons,
+                is_flat_candidate=True,
+                transition=transition,
+                suppressed_cycles=prev_suppressed,
+            )
+            next_state = {
+                "candidate_sig": flat_candidate_sig,
+                "candidate_symbols": flat_candidate_syms,
+                "outstanding_symbols": next_outstanding_syms,
+                "recovered_symbols": all_recovered,
+                "last_emitted_at": current_now,
+                "suppressed_cycles": 0,
+                "debug_sig": flat_debug_sig,
+                "debug_emitted_at": current_now if flat_debug_sig else None,
+                "published_unavailable_symbols": published_flat_unavail_tuple,
+            }
+    elif prev_candidate_sig or prev_outstanding_syms:
+        retained_sig = tuple(
+            sorted(
+                entry for entry in prev_candidate_sig if entry[1] in retained_unresolved
+            )
+        )
+        retained_syms = tuple(sorted({entry[1] for entry in retained_sig}))
+        remaining_flat_outstanding = tuple(
+            sorted(set(next_outstanding_syms) | flat_unavailable_syms)
+        )
+        if remaining_flat_outstanding:
+            flat_item, flat_suppressed, next_state = _plan_flat_debug(
+                kept_candidate_sig=retained_sig,
+                kept_candidate_syms=retained_syms,
+                kept_outstanding_syms=remaining_flat_outstanding,
+                kept_recovered_syms=all_recovered,
+                kept_emitted_at=prev_emitted_at,
+                kept_suppressed=prev_suppressed,
+            )
+        elif all_recovered and not departed_unrecovered:
+            flat_item = EmaUnavailableEmissionItem(
+                optional_ema_drops=flat_optional_drops,
+                candidate_ema_unavailable_details={},
+                ema_unavailable_reasons=flat_unavailable_reasons,
+                is_flat_candidate=True,
+                transition="cleared",
+                cleared_symbols=all_recovered,
+                suppressed_cycles=prev_suppressed,
+            )
+            next_state = {
+                "candidate_sig": (),
+                "candidate_symbols": (),
+                "outstanding_symbols": (),
+                "recovered_symbols": (),
+                "last_emitted_at": None,
+                "suppressed_cycles": 0,
+                "debug_sig": flat_debug_sig,
+                "debug_emitted_at": current_now if flat_debug_sig else None,
+                "published_unavailable_symbols": (),
+            }
+        else:
+            flat_item = EmaUnavailableEmissionItem(
+                optional_ema_drops=flat_optional_drops,
+                candidate_ema_unavailable_details={},
+                ema_unavailable_reasons=flat_unavailable_reasons,
+                is_flat_candidate=True,
+                transition="retired",
+                suppressed_cycles=prev_suppressed,
+            )
+            next_state = {
+                "candidate_sig": (),
+                "candidate_symbols": (),
+                "outstanding_symbols": (),
+                "recovered_symbols": (),
+                "last_emitted_at": None,
+                "suppressed_cycles": 0,
+                "debug_sig": flat_debug_sig,
+                "debug_emitted_at": current_now if flat_debug_sig else None,
+                "published_unavailable_symbols": (),
+            }
+    elif prev_published_unavail_tuple and not flat_unavailable_syms:
+        flat_item = EmaUnavailableEmissionItem(
+            optional_ema_drops=flat_optional_drops,
+            candidate_ema_unavailable_details={},
+            ema_unavailable_reasons=flat_unavailable_reasons,
+            is_flat_candidate=True,
+            transition="retired",
+            suppressed_cycles=0,
+        )
+        next_state = {
+            "candidate_sig": (),
+            "candidate_symbols": (),
+            "outstanding_symbols": (),
+            "recovered_symbols": (),
+            "last_emitted_at": None,
+            "suppressed_cycles": 0,
+            "debug_sig": flat_debug_sig,
+            "debug_emitted_at": current_now if flat_debug_sig else None,
+            "published_unavailable_symbols": (),
+        }
+    else:
+        flat_item, flat_suppressed, next_state = _plan_flat_debug(
+            kept_candidate_sig=(),
+            kept_candidate_syms=(),
+            kept_outstanding_syms=next_outstanding_syms,
+            kept_recovered_syms=(),
+            kept_emitted_at=None,
+            kept_suppressed=0,
+        )
+
+    emissions_list: list[EmaUnavailableEmissionItem] = []
+    non_flat_has_unavailability = bool(non_flat_syms)
+    if non_flat_has_unavailability:
+        if flat_item is not None and (
+            flat_item.transition == "retired" or flat_promotes_to_managed
+        ):
+            emissions_list.append(non_flat_item)
+            emissions_list.append(flat_item)
+        else:
+            if flat_item is not None:
+                emissions_list.append(flat_item)
+            if non_flat_item is not None:
+                emissions_list.append(non_flat_item)
+    else:
+        if non_flat_item is not None:
+            emissions_list.append(non_flat_item)
+        if flat_item is not None:
+            emissions_list.append(flat_item)
+    emissions = tuple(emissions_list)
+    return EmaUnavailableEmissionPlan(
+        emit=bool(emissions),
+        suppressed=bool(flat_suppressed),
+        transition=flat_item.transition if flat_item is not None else None,
+        cleared_symbols=flat_item.cleared_symbols if flat_item is not None else (),
+        suppressed_cycles=flat_item.suppressed_cycles if flat_item is not None else 0,
+        next_state=next_state,
+        emissions=emissions,
+    )
+
+
+def _emit_ema_unavailable_event_delivery_unchecked(
     bot: Any,
     *,
     optional_ema_drops: (
@@ -3813,7 +4358,12 @@ def _emit_ema_unavailable_event_unchecked(
     candidate_ema_unavailable_details: dict[str, list[tuple]] | None = None,
     ema_unavailable_reasons: dict[str, list[str]] | None = None,
     action: str | None = None,
-) -> bool:
+    transition: str | None = None,
+    cleared_symbols: Iterable[str] | None = None,
+    suppressed_cycles: int | None = None,
+    scope: str | None = None,
+    priority_symbols: Iterable[str] | None = None,
+) -> tuple[bool, bool]:
     optional_count = sum(len(items) for items in (optional_ema_drops or {}).values())
     candidate_symbols = {
         _safe_ema_symbol(symbol)
@@ -3827,15 +4377,64 @@ def _emit_ema_unavailable_event_unchecked(
         for items in (ema_unavailable_reasons or {}).values()
         for symbol in items
     }
-    if not (optional_count or candidate_symbols or unavailable_symbols):
-        return False
-    level = "warning" if candidate_symbols else "debug"
-    status = "degraded" if candidate_symbols or unavailable_symbols else "skipped"
-    reason_code = (
-        ReasonCodes.REQUIRED_EMA_UNAVAILABLE
-        if candidate_symbols or unavailable_symbols
-        else ReasonCodes.OPTIONAL_EMA_DROPPED
+    safe_transition = (
+        str(transition)
+        if isinstance(transition, str) and transition in _EMA_UNAVAILABLE_TRANSITIONS
+        else None
     )
+    effective_cleared_symbols = (
+        [
+            symbol
+            for symbol in cleared_symbols
+            if _safe_ema_symbol(symbol) not in candidate_symbols
+            and _safe_ema_symbol(symbol) not in unavailable_symbols
+        ]
+        if safe_transition == "cleared" and cleared_symbols
+        else []
+    )
+    cleared_sample = (
+        _ema_symbol_sample(effective_cleared_symbols)
+        if effective_cleared_symbols
+        else None
+    )
+    is_cleared_recovery = bool(
+        safe_transition == "cleared"
+        and not candidate_symbols
+        and not unavailable_symbols
+        and cleared_sample is not None
+        and int(cleared_sample.get("count") or 0) > 0
+    )
+    is_retired_scope = bool(
+        safe_transition == "retired"
+        and not candidate_symbols
+        and not unavailable_symbols
+    )
+    if not (
+        optional_count
+        or candidate_symbols
+        or unavailable_symbols
+        or is_cleared_recovery
+        or is_retired_scope
+    ):
+        return False, False
+    if is_cleared_recovery:
+        level = "info"
+        status = "recovered"
+        reason_code = ReasonCodes.REQUIRED_EMA_UNAVAILABLE
+    elif is_retired_scope:
+        level = "debug"
+        status = "skipped"
+        reason_code = ReasonCodes.REQUIRED_EMA_UNAVAILABLE
+    else:
+        level = "warning" if candidate_symbols else "debug"
+        status = "degraded" if candidate_symbols or unavailable_symbols else "skipped"
+        reason_code = (
+            ReasonCodes.REQUIRED_EMA_UNAVAILABLE
+            if candidate_symbols or unavailable_symbols
+            else ReasonCodes.OPTIONAL_EMA_DROPPED
+        )
+        if safe_transition in {"cleared", "retired"}:
+            safe_transition = None
     optional_summary = []
     for (ema_type, drop_reason_code, error_type), items in sorted(
         (optional_ema_drops or {}).items()
@@ -3856,22 +4455,41 @@ def _emit_ema_unavailable_event_unchecked(
     data = {
         "optional_drop_count": int(optional_count),
         "optional_drop_groups": optional_summary,
-        "candidate_unavailable": _ema_symbol_sample(candidate_symbols),
-        "candidate_unavailable_groups": _candidate_unavailable_summary(
-            candidate_ema_unavailable_details
+        "candidate_unavailable": _ema_symbol_sample(
+            candidate_symbols, priority_symbols=priority_symbols
         ),
-        "unavailable": _ema_symbol_sample(unavailable_symbols),
-        "unavailable_reasons": _reason_symbol_summary(ema_unavailable_reasons),
+        "candidate_unavailable_groups": _candidate_unavailable_summary(
+            candidate_ema_unavailable_details, priority_symbols=priority_symbols
+        ),
+        "unavailable": _ema_symbol_sample(
+            unavailable_symbols, priority_symbols=priority_symbols
+        ),
+        "unavailable_reasons": _reason_symbol_summary(
+            ema_unavailable_reasons, priority_symbols=priority_symbols
+        ),
     }
     if isinstance(action, str) and action:
         data["action"] = action[:48]
+    if isinstance(scope, str) and scope in {
+        "flat_candidates",
+        "managed",
+        "held_post_prep",
+    }:
+        data["scope"] = scope
+    if safe_transition is not None:
+        data["transition"] = safe_transition
+    if is_cleared_recovery and cleared_sample is not None:
+        data["cleared"] = cleared_sample
+    safe_suppressed = _safe_int(suppressed_cycles)
+    if safe_suppressed is not None and safe_suppressed > 0:
+        data["suppressed_cycles"] = min(int(safe_suppressed), 999_999_999)
     if live_event_debug_profile_enabled(bot, "ema"):
         data["debug_profile"] = "ema"
         data["debug"] = _ema_unavailable_debug_summary(
             candidate_ema_unavailable_details,
             ema_unavailable_reasons,
         )
-    return _emit_ema_warning_event(
+    return _emit_ema_warning_event_delivery(
         bot,
         EventTypes.EMA_UNAVAILABLE,
         level=level,
@@ -3884,16 +4502,33 @@ def _emit_ema_unavailable_event_unchecked(
     )
 
 
+def _emit_ema_unavailable_event_unchecked(
+    bot: Any, *args: Any, **kwargs: Any
+) -> bool:
+    enqueued, console_ok = _emit_ema_unavailable_event_delivery_unchecked(
+        bot, *args, **kwargs
+    )
+    return bool(enqueued and console_ok)
+
+
 def emit_ema_unavailable_event(bot: Any, *args: Any, **kwargs: Any) -> bool:
+    enqueued = False
+    console_ok = False
     try:
-        return _emit_ema_unavailable_event_unchecked(bot, *args, **kwargs)
+        enqueued, console_ok = _emit_ema_unavailable_event_delivery_unchecked(
+            bot, *args, **kwargs
+        )
     except Exception as exc:
         logging.debug(
             "[event] failed to emit %s error_type=%s",
             EventTypes.EMA_UNAVAILABLE,
             _bounded_exception_type(exc),
         )
-        return False
+    try:
+        setattr(bot, "_last_ema_unavailable_delivery", (bool(enqueued), bool(console_ok)))
+    except Exception:
+        pass
+    return bool(enqueued and console_ok)
 
 
 def _event_client_order_id(bot, order):

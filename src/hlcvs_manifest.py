@@ -8,6 +8,7 @@ import platform
 import subprocess
 import sys
 import time
+import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -384,7 +385,10 @@ def _verify_array_artifact(cache_dir: Path, name: str, entry: dict[str, Any]) ->
         ) from exc
     if not path.exists():
         raise HlcvsManifestError(f"HLCV manifest file is missing: {path}")
-    actual = load_numpy_artifact(path)
+    try:
+        actual = load_numpy_artifact(path)
+    except (EOFError, zlib.error) as exc:
+        raise HlcvsManifestError(f"HLCV manifest array artifact cannot be decoded: {name}") from exc
     actual_hash = hash_logical_array(actual)
     if actual_hash != entry.get("sha256"):
         raise HlcvsManifestError(

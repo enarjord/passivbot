@@ -79,8 +79,12 @@ Borrowed BTC prices do not inherit that run's coin-only offline coverage proof; 
 offline BTC-collateral replay must still establish its required local BTC coverage.
 If the preserved cache differs from the current replay, the run records no dataset
 paths or cache hashes in `dataset.json`. Its results remain available, but candle
-replay through dataset artifacts is unavailable for that uncached run. Truncated
-compressed benchmark artifacts are discarded and refreshed from the current USD inputs.
+replay through dataset artifacts is unavailable for that uncached run. Download reports,
+iterative backtests and reproduction runs also preserve this absent cache reference as
+`null`. Truncated or deflate-corrupt compressed benchmark artifacts are discarded and
+refreshed from the current USD inputs; independently valid BTC prices and timestamps
+remain usable if only the old candles are corrupt. Cache identity comparisons use
+bounded temporary memory even for large candle arrays.
 
 ## Public candle acquisition
 

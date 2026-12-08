@@ -270,6 +270,9 @@ PROBLEM_EVENT_DATA_KEYS: dict[str, tuple[str, ...]] = {
         "candidate_unavailable_groups",
         "unavailable",
         "unavailable_reasons",
+        "transition",
+        "cleared",
+        "suppressed_cycles",
     ),
     EventTypes.STATE_REFRESH_PROGRESS: (
         "plan",
@@ -2295,6 +2298,14 @@ def _sum_counter_maps(values: Iterable[Any]) -> dict[str, int]:
     return dict(counts.most_common())
 
 
+def _is_ema_readiness_recovery_event(
+    live_event: dict[str, Any], payload: dict[str, Any]
+) -> bool:
+    status = str(live_event.get("status") or "").lower()
+    transition = str(payload.get("transition") or "").lower()
+    return status == "recovered" or transition == "cleared"
+
+
 def _ema_readiness_group(
     *,
     bot_key: str,
@@ -2306,13 +2317,54 @@ def _ema_readiness_group(
     data = live_event.get("data")
     payload = data if isinstance(data, dict) else {}
     ids = _event_ids(live_event)
+    has_current_unavail = bool(
+        _count_from_summary(payload.get("candidate_unavailable")) > 0
+        or _count_from_summary(payload.get("unavailable")) > 0
+    )
+    is_recovered = (
+        not has_current_unavail
+        and _is_ema_readiness_recovery_event(live_event, payload)
+    )
+    is_retired = (
+        not is_recovered
+        and not has_current_unavail
+        and str(payload.get("transition") or "").lower() == "retired"
+    )
+    cleared_symbols = (
+        _summary_symbol_sample(
+            payload.get("cleared"),
+            limit=EMA_READINESS_REASON_SYMBOL_SAMPLE_LIMIT,
+        )
+        if is_recovered
+        else None
+    )
+    raw_scope = payload.get("scope")
+    if isinstance(raw_scope, str) and raw_scope in {
+        "flat_candidates",
+        "managed",
+        "held_post_prep",
+    }:
+        scope = raw_scope
+    elif isinstance(payload.get("transition"), str) and payload.get("transition") in {
+        "entered",
+        "changed",
+        "reminder",
+        "cleared",
+        "retired",
+    }:
+        scope = "flat_candidates"
+    else:
+        scope = None
     return {
         "bot": bot_key,
         "reason_code": live_event.get("reason_code"),
+        "scope": scope,
         "status": live_event.get("status"),
         "level": live_event.get("level"),
         "component": live_event.get("component"),
-        "count": 1,
+        "count": 0 if (is_recovered or is_retired) else 1,
+        "recovered_count": 1 if is_recovered else 0,
+        "recovered": bool(is_recovered),
         "latest_ts": row.get("ts"),
         "latest_seq": row.get("seq"),
         "latest_path": str(path),
@@ -2339,6 +2391,7 @@ def _ema_readiness_group(
         "candidate_error_type_counts": _candidate_error_type_counts(
             payload.get("candidate_unavailable_groups")
         ),
+        "latest_cleared_symbols": cleared_symbols or None,
         "latest_ids": {
             key: ids.get(key)
             for key in ("cycle_id", "snapshot_id", "plan_id", "action_id")
@@ -2355,13 +2408,16 @@ def _merge_ema_readiness_group(
     key = (
         group.get("bot"),
         group.get("reason_code"),
-        group.get("status"),
+        group.get("scope"),
     )
     existing = groups.get(key)
     if existing is None:
         groups[key] = group
         return
-    existing["count"] = int(existing.get("count", 0)) + 1
+    existing["count"] = int(existing.get("count", 0)) + int(group.get("count", 0))
+    existing["recovered_count"] = int(existing.get("recovered_count", 0)) + int(
+        group.get("recovered_count", 0)
+    )
     current_key = _sort_event_position_key(
         ts=group.get("latest_ts"),
         seq=group.get("latest_seq"),
@@ -2376,8 +2432,10 @@ def _merge_ema_readiness_group(
     )
     if current_key > existing_key:
         for field in (
+            "status",
             "level",
             "component",
+            "recovered",
             "latest_ts",
             "latest_seq",
             "latest_path",
@@ -2390,6 +2448,7 @@ def _merge_ema_readiness_group(
             "candidate_reason_symbols",
             "unavailable_reason_symbols",
             "candidate_error_type_counts",
+            "latest_cleared_symbols",
             "latest_ids",
             "latest_data",
         ):
@@ -2399,6 +2458,8 @@ def _merge_ema_readiness_group(
 def _summarize_ema_readiness_health(
     groups: dict[tuple[Any, ...], dict[str, Any]],
     event_type_counts: Counter[str],
+    *,
+    latest_start_pos_by_bot: dict[str, tuple[Any, ...]] | None = None,
 ) -> dict[str, Any]:
     ordered = sorted(
         groups.values(),
@@ -2416,42 +2477,97 @@ def _summarize_ema_readiness_health(
             for key, value in group.items()
             if key not in {"latest_path", "latest_line", "latest_seq"}
             and value not in (None, {}, [])
+            and not (key == "recovered" and value is False)
+            and not (key == "recovered_count" and int(value or 0) <= 0)
         }
         for group in ordered[:EMA_READINESS_GROUP_LIMIT]
     ]
-    return {
+    def _group_pos(group: dict[str, Any]) -> tuple[Any, ...]:
+        return _sort_event_position_key(
+            ts=group.get("latest_ts"),
+            seq=group.get("latest_seq"),
+            path=group.get("latest_path") or "",
+            line_no=int(group.get("latest_line") or 0),
+        )
+
+    start_positions = latest_start_pos_by_bot or {}
+
+    def _is_current_run_group(group: dict[str, Any]) -> bool:
+        start_pos = start_positions.get(group.get("bot"))
+        if start_pos is None:
+            return True
+        return _group_pos(group) >= start_pos
+
+    current_run_groups = [
+        group for group in groups.values() if _is_current_run_group(group)
+    ]
+
+    newest_scoped_by_bot_reason: dict[tuple[Any, Any], tuple[Any, ...]] = {}
+    for group in current_run_groups:
+        scope = group.get("scope")
+        if scope in {"flat_candidates", "managed"}:
+            br_key = (group.get("bot"), group.get("reason_code"))
+            pos = _group_pos(group)
+            prev_pos = newest_scoped_by_bot_reason.get(br_key)
+            if prev_pos is None or pos > prev_pos:
+                newest_scoped_by_bot_reason[br_key] = pos
+
+    active_latest_groups = [
+        group
+        for group in current_run_groups
+        if not (
+            group.get("scope") is None
+            and (group.get("bot"), group.get("reason_code")) in newest_scoped_by_bot_reason
+            and newest_scoped_by_bot_reason[(group.get("bot"), group.get("reason_code"))]
+            >= _group_pos(group)
+        )
+    ]
+
+    recovered_total = sum(
+        int(group.get("recovered_count") or 0) for group in groups.values()
+    )
+    recovered_groups = sum(
+        1 for group in active_latest_groups if bool(group.get("recovered"))
+    )
+    summary: dict[str, Any] = {
         "total": sum(int(group.get("count", 0)) for group in groups.values()),
         "groups_truncated": len(ordered) > EMA_READINESS_GROUP_LIMIT,
         "event_types": dict(event_type_counts.most_common()),
         "bots": len({group.get("bot") for group in groups.values()}),
         "latest_candidate_unavailable_total": sum(
             int(group.get("latest_candidate_unavailable_count") or 0)
-            for group in groups.values()
+            for group in active_latest_groups
         ),
         "latest_unavailable_total": sum(
-            int(group.get("latest_unavailable_count") or 0) for group in groups.values()
+            int(group.get("latest_unavailable_count") or 0)
+            for group in active_latest_groups
         ),
         "latest_optional_drop_total": sum(
             int(group.get("latest_optional_drop_count") or 0)
-            for group in groups.values()
+            for group in active_latest_groups
         ),
         "latest_candidate_reason_counts": _sum_counter_maps(
-            group.get("candidate_reason_counts") for group in groups.values()
+            group.get("candidate_reason_counts") for group in active_latest_groups
         ),
         "latest_unavailable_reason_counts": _sum_counter_maps(
-            group.get("unavailable_reason_counts") for group in groups.values()
+            group.get("unavailable_reason_counts") for group in active_latest_groups
         ),
         "latest_candidate_reason_symbols": _sum_reason_symbol_summaries(
-            group.get("candidate_reason_symbols") for group in groups.values()
+            group.get("candidate_reason_symbols") for group in active_latest_groups
         ),
         "latest_unavailable_reason_symbols": _sum_reason_symbol_summaries(
-            group.get("unavailable_reason_symbols") for group in groups.values()
+            group.get("unavailable_reason_symbols") for group in active_latest_groups
         ),
         "latest_candidate_error_type_counts": _sum_counter_maps(
-            group.get("candidate_error_type_counts") for group in groups.values()
+            group.get("candidate_error_type_counts") for group in active_latest_groups
         ),
         "groups": compact_groups,
     }
+    if recovered_total > 0:
+        summary["recovered_total"] = recovered_total
+    if recovered_groups > 0:
+        summary["recovered_groups"] = recovered_groups
+    return summary
 
 
 def _forager_feature_health_group(
@@ -8184,6 +8300,7 @@ def _scan_events(
     cache_health_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     fill_refresh_health_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     ema_readiness_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    ema_readiness_latest_start_pos: dict[str, tuple[Any, ...]] = {}
     ema_readiness_event_type_counts: Counter[str] = Counter()
     forager_feature_health_groups: dict[tuple[str, str], dict[str, Any]] = {}
     forager_feature_health_event_type_counts: Counter[str] = Counter()
@@ -8425,6 +8542,16 @@ def _scan_events(
                                 line_no=line_no,
                             ),
                         )
+                    if event_type == EventTypes.BOT_STARTED:
+                        start_pos = _sort_event_position_key(
+                            ts=row.get("ts"),
+                            seq=row.get("seq"),
+                            path=str(path),
+                            line_no=int(line_no),
+                        )
+                        prev_start = ema_readiness_latest_start_pos.get(bot_key)
+                        if prev_start is None or start_pos > prev_start:
+                            ema_readiness_latest_start_pos[bot_key] = start_pos
                     if event_type == EventTypes.EMA_UNAVAILABLE:
                         ema_readiness_event_type_counts[str(event_type)] += 1
                         _merge_ema_readiness_group(
@@ -8779,6 +8906,7 @@ def _scan_events(
         "ema_readiness_health": _summarize_ema_readiness_health(
             ema_readiness_groups,
             ema_readiness_event_type_counts,
+            latest_start_pos_by_bot=ema_readiness_latest_start_pos,
         ),
         "forager_feature_health": _summarize_forager_feature_health(
             forager_feature_health_groups,
@@ -10811,6 +10939,13 @@ def summarize_live_smoke_report_brief(report: dict[str, Any]) -> dict[str, Any]:
         ),
         "event_types": ema_readiness_health.get("event_types") or {},
     }
+    for key in (
+        "recovered_total",
+        "recovered_groups",
+    ):
+        value = _count_value(ema_readiness_health.get(key))
+        if value > 0:
+            ema_readiness_brief[key] = value
     for key in (
         "latest_candidate_reason_counts",
         "latest_unavailable_reason_counts",

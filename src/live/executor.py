@@ -208,6 +208,66 @@ def _write_result_contradicts_action(result, action: str) -> bool:
     return bool(statuses & _LIVE_ORDER_STATUSES)
 
 
+def _write_reply_reports_positive_fill(result) -> bool:
+    """Return True only when a write reply carries valid finite positive fill evidence."""
+    if not isinstance(result, dict):
+        return False
+    saw_fill_field = False
+    saw_positive = False
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        for key in _WRITE_REPLY_FILL_FIELDS:
+            value = source.get(key)
+            if value in (None, ""):
+                continue
+            saw_fill_field = True
+            try:
+                quantity = Decimal(str(value))
+            except InvalidOperation:
+                return False
+            if not quantity.is_finite() or quantity < 0:
+                return False
+            if quantity > 0:
+                saw_positive = True
+    if saw_fill_field:
+        return saw_positive
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        raw_amount = source.get("amount")
+        raw_remaining = source.get("remaining")
+        if raw_amount in (None, "") or raw_remaining in (None, ""):
+            continue
+        try:
+            amount = Decimal(str(raw_amount))
+            remaining = Decimal(str(raw_remaining))
+        except InvalidOperation:
+            return False
+        if not (amount.is_finite() and remaining.is_finite()):
+            return False
+        if amount <= 0 or remaining < 0 or remaining > amount:
+            return False
+        if remaining < amount:
+            return True
+    return False
+
+
+def create_reply_reports_failure(result) -> bool:
+    """Return whether a create reply reports failure or ended without a fill.
+
+    Such a reply cannot acknowledge a create, even when it names the order.
+    """
+    statuses = _write_result_statuses(result)
+    return bool(statuses & _FAILED_WRITE_STATUSES) or bool(
+        statuses & _NOT_RESTING_CREATE_STATUSES
+        and not _write_reply_reports_positive_fill(result)
+    )
+
+
+UNIDENTIFIED_CREATE_REPLY = "create reply did not identify the submitted order"
+
+
 def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bool:
     """Return whether a fill of this close could realize a budgeted loss."""
     if not _order_is_reduce_only(order):
@@ -2012,8 +2072,9 @@ async def _execute_scope_wave_serially(bot, orders, wave):
             raise
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
-        acknowledged = wave.acknowledge(bot, order, result)
-        if not acknowledged and not isinstance(
+        proceed = wave.acknowledge(bot, order, result)
+        # An accepted create keeps its exchange reply even when the wave stops.
+        if not proceed and not wave.accepted_submission(order) and not isinstance(
             result, (DeferredOrderCreation, DeferredOrderCancellation)
         ):
             reports_success = (
@@ -2029,12 +2090,12 @@ async def _execute_scope_wave_serially(bot, orders, wave):
             if create and not isinstance(result, (Exception, DeferredOrderCreation)):
                 if not definitive_create_rejection(bot, result, order=order):
                     # Preserve the submitted identity. An apparent success
-                    # can still describe a fill or a different order.
-                    result = RuntimeError("create reply did not confirm a resting order")
+                    # can still describe a different order.
+                    result = RuntimeError(UNIDENTIFIED_CREATE_REPLY)
             elif not create and reports_success:
                 result = _UnconfirmedCancelResponse()
         results.append(result)
-        if not acknowledged:
+        if not proceed:
             results.extend(deferred() for _ in orders[index + 1 :])
             break
     return results

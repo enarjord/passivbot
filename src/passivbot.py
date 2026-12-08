@@ -113,6 +113,7 @@ from live.console_health import (
 from live.event_bus import (
     ConsoleSummarySink,
     EventTypes,
+    format_ema_unavailable_console,
     format_entry_distance_percent,
     format_forager_eligibility_console,
     format_market_snapshot_diagnostic_console,
@@ -1173,6 +1174,21 @@ class Passivbot:
             and callable(getattr(pipeline, "emit", None))
             and getattr(pipeline, "console_sink", None) is not None
         )
+
+    @staticmethod
+    def _format_ema_unavailable_cleared_legacy_console(
+        cleared_symbols: Iterable[str],
+        *,
+        suppressed_cycles: int = 0,
+    ) -> str:
+        """Format the bounded legacy clear fallback from the structured console formatter."""
+        payload: dict[str, Any] = {
+            "transition": "cleared",
+            "cleared": live_event_emitters._ema_symbol_sample(cleared_symbols),
+        }
+        if int(suppressed_cycles or 0) > 0:
+            payload["suppressed_cycles"] = int(suppressed_cycles)
+        return format_ema_unavailable_console(payload)
 
     @staticmethod
     def _format_forager_eligibility_legacy_console_summary(
@@ -14982,6 +14998,11 @@ class Passivbot:
         candidate_ema_unavailable_details: dict[
             str, list[tuple[str, str, tuple[str, ...], tuple[float, ...]]]
         ] = {}
+        held_missing_input_details: dict[
+            str, list[tuple[str, str, tuple[str, ...], tuple[float, ...]]]
+        ] = {}
+        held_missing_input_logs: list[tuple[str, str, str]] = []
+        held_missing_input_symbols: set[str] = set()
         optional_ema_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
         close_ema_recoveries: dict[str, list[tuple[float, int]]] = {}
         close_ema_fallbacks: dict[str, list[tuple[float, int, int, str, str]]] = {}
@@ -16639,14 +16660,13 @@ class Passivbot:
                         self._orchestrator_allow_missing_strategy_inputs_symbols.add(
                             sym
                         )
-                        log_ema_issue(
-                            ("strategy_inputs_unavailable", sym),
-                            logging.WARNING,
-                            "[ema] strategy inputs unavailable %s action=scope_consumers_in_rust error_type=%s | %s",
-                            Passivbot._log_symbol(sym),
-                            ema_error_type(exc),
-                            ema_candle_health_context(sym),
-                            interval_ms=15 * 60 * 1000,
+                        error_type, ema_types, spans = candidate_ema_detail(exc)
+                        held_missing_input_details.setdefault(
+                            "required_missing", []
+                        ).append((sym, error_type, ema_types, spans))
+                        held_missing_input_symbols.add(sym)
+                        held_missing_input_logs.append(
+                            (sym, ema_error_type(exc), ema_candle_health_context(sym))
                         )
                         return (
                             close,
@@ -16988,59 +17008,373 @@ class Passivbot:
             ]
             if alerting_items:
                 alerting_optional_ema_drops[key] = alerting_items
-        ema_unavailable_event_emitted = bool(
-            Passivbot._emit_ema_unavailable_event(
-                self,
-                optional_ema_drops=alerting_optional_ema_drops,
-                candidate_ema_unavailable_details=candidate_ema_unavailable_details,
-                ema_unavailable_reasons=ema_unavailable_reasons,
+        flat_candidate_symbols = {
+            s
+            for s in symbols
+            if s not in managed_priority_set
+            and (s in cache_only_symbols or candidate_only_forager_symbol(s))
+        }
+        errored_symbols = {sym for sym, _err in errors}
+        evaluated_flat_symbols = {
+            s
+            for s in flat_candidate_symbols
+            if s not in cache_only_never_fetched
+            and s not in errored_symbols
+            and s not in self._orchestrator_allow_missing_strategy_inputs_symbols
+        }
+        if held_missing_input_details:
+            plan_candidate_details = {
+                reason: list(items)
+                for reason, items in candidate_ema_unavailable_details.items()
+            }
+            plan_unavailable_reasons = {
+                reason: list(syms)
+                for reason, syms in ema_unavailable_reasons.items()
+            }
+            for reason, items in held_missing_input_details.items():
+                plan_candidate_details.setdefault(reason, []).extend(items)
+                plan_unavailable_reasons.setdefault(reason, []).extend(
+                    sym for sym, *_rest in items
+                )
+        else:
+            plan_candidate_details = candidate_ema_unavailable_details
+            plan_unavailable_reasons = ema_unavailable_reasons
+        non_flat_diagnostic_symbols = {
+            s for s in symbols if s not in flat_candidate_symbols
+        }
+        ema_unavailable_plan = live_event_emitters.plan_ema_unavailable_emission(
+            self,
+            optional_ema_drops=alerting_optional_ema_drops,
+            candidate_ema_unavailable_details=plan_candidate_details,
+            ema_unavailable_reasons=plan_unavailable_reasons,
+            flat_candidate_symbols=flat_candidate_symbols,
+            managed_symbols=non_flat_diagnostic_symbols,
+            evaluated_symbols=evaluated_flat_symbols,
+        )
+        structured_pipeline = getattr(self, "_live_event_pipeline", None)
+        if structured_pipeline is None:
+            structured_pipeline = getattr(self, "live_event_pipeline", None)
+        structured_pipeline_configured = bool(
+            structured_pipeline is not None
+            and callable(getattr(structured_pipeline, "emit", None))
+        )
+        structured_console_available = (
+            Passivbot._ema_unavailable_structured_console_available(self)
+        )
+        flat_state_committed = True
+        flat_item_attempted = False
+        flat_admitted_symbols: set[str] = set()
+        managed_required_rejected = False
+        managed_structured_console_delivered = False
+        managed_unavail_symbols_in_plan: set[str] = set()
+        managed_unavail_symbols_admitted: set[str] = set()
+        carried_pending_flat: set[str] = set()
+        prev_flat_state_raw = getattr(
+            self, "_flat_candidate_ema_unavailable_state", None
+        )
+        prev_flat_tracked_syms: set[str] = set()
+        if isinstance(prev_flat_state_raw, dict):
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("candidate_symbols") or ()
             )
-        )
-        required_ema_unavailable_structured_console = bool(
-            candidate_ema_unavailable_details
-            and ema_unavailable_event_emitted
-            and Passivbot._ema_unavailable_structured_console_available(self)
-        )
-        if (
-            candidate_ema_unavailable_details
-            and not required_ema_unavailable_structured_console
-        ):
-            parts = []
-            all_symbols: set[str] = set()
-            for reason, items in sorted(candidate_ema_unavailable_details.items()):
-                unique_symbols = sorted(
-                    {symbol for symbol, _error_type, _ema_types, _spans in items}
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("outstanding_symbols") or ()
+            )
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("published_unavailable_symbols") or ()
+            )
+        symbols_set = set(symbols)
+        for emission_item in ema_unavailable_plan.emissions:
+            if (
+                emission_item.is_flat_candidate
+                and managed_required_rejected
+                and (
+                    emission_item.transition == "retired"
+                    or bool(prev_flat_tracked_syms & managed_unavail_symbols_in_plan)
                 )
-                all_symbols.update(unique_symbols)
-                error_types = sorted(
-                    {error_type for _symbol, error_type, _ema_types, _spans in items}
+            ):
+                flat_state_committed = False
+                continue
+            if emission_item.is_flat_candidate:
+                flat_item_attempted = True
+            item_candidate_details = emission_item.candidate_ema_unavailable_details
+            item_unavailable_reasons = emission_item.ema_unavailable_reasons
+            is_managed_required_unavail = bool(
+                not emission_item.is_flat_candidate
+                and (
+                    any(item_candidate_details.values())
+                    or any(item_unavailable_reasons.values())
                 )
-                ema_types = sorted(
-                    {
-                        ema_type
-                        for _symbol, _error_type, item_ema_types, _spans in items
-                        for ema_type in item_ema_types
-                    }
+            )
+            effective_managed_syms: set[str] = set()
+            prev_managed_tracked: set[str] = set()
+            if is_managed_required_unavail:
+                managed_item_syms = {
+                    sym
+                    for items in item_candidate_details.values()
+                    for sym, *_rest in items
+                } | {
+                    sym
+                    for syms in item_unavailable_reasons.values()
+                    for sym in syms
+                }
+                prev_managed_active = set(
+                    getattr(self, "_managed_ema_unavailable_symbols", set()) or set()
                 )
-                parts.append(
-                    "%s:n=%d symbols=%s error_types=%s ema_types=%s"
-                    % (
-                        reason,
-                        len(unique_symbols),
-                        Passivbot._log_symbols(unique_symbols, limit=10),
-                        ",".join(error_types[:4]),
-                        ",".join(ema_types[:4]) or "-",
+                raw_prev_managed_pub = getattr(
+                    self, "_managed_ema_unavailable_published", None
+                )
+                prev_managed_pub = (
+                    set(prev_managed_active)
+                    if raw_prev_managed_pub is None
+                    else set(raw_prev_managed_pub)
+                )
+                prev_managed_tracked = prev_managed_active | prev_managed_pub
+                carried_managed = sorted(
+                    sym
+                    for sym in prev_managed_active
+                    if sym not in managed_item_syms
+                    and not (
+                        sym in flat_candidate_symbols
+                        and flat_item_attempted
+                        and flat_state_committed
+                        and sym in flat_admitted_symbols
+                    )
+                    and (
+                        sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                        or sym in ema_unavailable_symbols
+                        or (sym not in symbols_set and self.has_position(symbol=sym))
                     )
                 )
-            log_ema_issue(
-                ("required_ema_unavailable_summary",),
-                logging.WARNING,
-                "[ema] required EMA unavailable summary | unavailable=%d groups=%d action=scope_unavailable_inputs | %s",
-                len(all_symbols),
-                len(candidate_ema_unavailable_details),
-                "; ".join(parts[:4]),
-                interval_ms=15 * 60 * 1000,
+                if not flat_item_attempted:
+                    carried_pending_flat.update(
+                        sym for sym in carried_managed if sym in flat_candidate_symbols
+                    )
+                if carried_managed:
+                    item_candidate_details = {
+                        reason: list(items)
+                        for reason, items in item_candidate_details.items()
+                    }
+                    item_unavailable_reasons = {
+                        reason: list(syms)
+                        for reason, syms in item_unavailable_reasons.items()
+                    }
+                    item_candidate_details.setdefault("required_missing", []).extend(
+                        (sym, "MissingRequiredEma", (), ()) for sym in carried_managed
+                    )
+                    item_unavailable_reasons.setdefault("required_missing", []).extend(
+                        carried_managed
+                    )
+                effective_managed_syms = managed_item_syms | set(carried_managed)
+            emit_kwargs: dict[str, Any] = {
+                "optional_ema_drops": emission_item.optional_ema_drops,
+                "candidate_ema_unavailable_details": item_candidate_details,
+                "ema_unavailable_reasons": item_unavailable_reasons,
+                "scope": (
+                    "flat_candidates"
+                    if emission_item.is_flat_candidate
+                    else "managed"
+                ),
+            }
+            if (
+                is_managed_required_unavail
+                and effective_managed_syms
+                and effective_managed_syms
+                <= self._orchestrator_allow_missing_strategy_inputs_symbols
+            ):
+                emit_kwargs["action"] = "scope_consumers_in_rust"
+            managed_needs_entered = False
+            if is_managed_required_unavail:
+                prev_managed_pending_entered = bool(
+                    getattr(self, "_managed_ema_unavailable_pending_entered", False)
+                )
+                managed_needs_entered = bool(
+                    not prev_managed_active
+                    or not prev_managed_pub
+                    or prev_managed_pending_entered
+                )
+                if managed_needs_entered:
+                    if emission_item.transition is None:
+                        emit_kwargs["transition"] = "entered"
+                else:
+                    newly_affected_managed = sorted(
+                        effective_managed_syms - prev_managed_pub
+                    )
+                    if newly_affected_managed:
+                        emit_kwargs["priority_symbols"] = newly_affected_managed
+                    if (
+                        emission_item.transition is None
+                        and effective_managed_syms != prev_managed_pub
+                    ):
+                        emit_kwargs["transition"] = "changed"
+            if emission_item.transition is not None:
+                emit_kwargs["transition"] = emission_item.transition
+            if emission_item.cleared_symbols:
+                emit_kwargs["cleared_symbols"] = emission_item.cleared_symbols
+            if emission_item.suppressed_cycles > 0:
+                emit_kwargs["suppressed_cycles"] = emission_item.suppressed_cycles
+            try:
+                self._last_ema_unavailable_delivery = None
+            except Exception:
+                pass
+            item_event_emitted = bool(
+                Passivbot._emit_ema_unavailable_event(self, **emit_kwargs)
             )
+            delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+            if isinstance(delivery, tuple) and len(delivery) == 2:
+                structured_enqueued = bool(delivery[0])
+                console_delivered_ok = bool(delivery[1])
+            else:
+                structured_enqueued = item_event_emitted
+                console_delivered_ok = item_event_emitted
+            if is_managed_required_unavail:
+                managed_unavail_symbols_in_plan.update(effective_managed_syms)
+                if structured_enqueued or not structured_pipeline_configured:
+                    managed_unavail_symbols_admitted.update(effective_managed_syms)
+                if (
+                    console_delivered_ok
+                    and structured_console_available
+                    and emit_kwargs.get("action") == "scope_consumers_in_rust"
+                ):
+                    managed_structured_console_delivered = True
+                if structured_enqueued:
+                    self._managed_ema_unavailable_symbols = set(effective_managed_syms)
+                    self._managed_ema_unavailable_published = set(effective_managed_syms)
+                    self._managed_ema_unavailable_pending_entered = False
+                elif structured_pipeline_configured:
+                    managed_required_rejected = True
+                    self._managed_ema_unavailable_symbols = set(effective_managed_syms)
+                    self._managed_ema_unavailable_pending_entered = bool(
+                        managed_needs_entered
+                    )
+                    if getattr(self, "_managed_ema_unavailable_published", None) is None:
+                        self._managed_ema_unavailable_published = set()
+            if emission_item.is_flat_candidate:
+                if structured_pipeline_configured and not structured_enqueued:
+                    flat_state_committed = False
+                elif structured_enqueued or not structured_pipeline_configured:
+                    flat_admitted_symbols.update(
+                        sym
+                        for items in item_candidate_details.values()
+                        for sym, *_rest in items
+                    )
+                    flat_admitted_symbols.update(
+                        sym
+                        for syms in item_unavailable_reasons.values()
+                        for sym in syms
+                    )
+            required_ema_unavailable_structured_console = bool(
+                emission_item.candidate_ema_unavailable_details
+                and console_delivered_ok
+                and structured_console_available
+            )
+            queue_rejected = bool(
+                structured_pipeline_configured and not structured_enqueued
+            )
+            if (
+                emission_item.transition == "cleared"
+                and emission_item.cleared_symbols
+                and not (console_delivered_ok and structured_console_available)
+            ):
+                log_ema_issue(
+                    ("required_ema_unavailable_cleared",),
+                    logging.INFO,
+                    "%s",
+                    Passivbot._format_ema_unavailable_cleared_legacy_console(
+                        emission_item.cleared_symbols,
+                        suppressed_cycles=emission_item.suppressed_cycles,
+                    ),
+                    interval_ms=15 * 60 * 1000 if queue_rejected else 0,
+                )
+            elif (
+                emission_item.candidate_ema_unavailable_details
+                and not required_ema_unavailable_structured_console
+            ):
+                summary_details = (
+                    {
+                        reason: [
+                            item
+                            for item in items
+                            if item[0] not in held_missing_input_symbols
+                        ]
+                        for reason, items in emission_item.candidate_ema_unavailable_details.items()
+                    }
+                    if not emission_item.is_flat_candidate and held_missing_input_symbols
+                    else emission_item.candidate_ema_unavailable_details
+                )
+                summary_details = {
+                    reason: items for reason, items in summary_details.items() if items
+                }
+                if summary_details:
+                    parts = []
+                    all_symbols: set[str] = set()
+                    for reason, items in sorted(summary_details.items()):
+                        unique_symbols = sorted(
+                            {symbol for symbol, _error_type, _ema_types, _spans in items}
+                        )
+                        all_symbols.update(unique_symbols)
+                        error_types = sorted(
+                            {
+                                error_type
+                                for _symbol, error_type, _ema_types, _spans in items
+                            }
+                        )
+                        ema_types = sorted(
+                            {
+                                ema_type
+                                for _symbol, _error_type, item_ema_types, _spans in items
+                                for ema_type in item_ema_types
+                            }
+                        )
+                        parts.append(
+                            "%s:n=%d symbols=%s error_types=%s ema_types=%s"
+                            % (
+                                reason,
+                                len(unique_symbols),
+                                Passivbot._log_symbols(unique_symbols, limit=10),
+                                ",".join(error_types[:4]),
+                                ",".join(ema_types[:4]) or "-",
+                            )
+                        )
+                    log_ema_issue(
+                        (
+                            "required_ema_unavailable_summary",
+                            "flat" if emission_item.is_flat_candidate else "managed",
+                        ),
+                        logging.WARNING,
+                        "[ema] required EMA unavailable summary | unavailable=%d groups=%d action=scope_unavailable_inputs | %s",
+                        len(all_symbols),
+                        len(summary_details),
+                        "; ".join(parts[:4]),
+                        interval_ms=(
+                            0
+                            if (
+                                emission_item.transition is not None
+                                and not queue_rejected
+                            )
+                            else 15 * 60 * 1000
+                        ),
+                    )
+        if held_missing_input_logs and not managed_structured_console_delivered:
+            for sym, err_type, candle_ctx in held_missing_input_logs:
+                log_ema_issue(
+                    ("strategy_inputs_unavailable", sym),
+                    logging.WARNING,
+                    "[ema] strategy inputs unavailable %s action=scope_consumers_in_rust error_type=%s | %s",
+                    Passivbot._log_symbol(sym),
+                    err_type,
+                    candle_ctx,
+                    interval_ms=15 * 60 * 1000,
+                )
+        if (
+            ema_unavailable_plan.next_state is not None
+            and flat_state_committed
+            and not (
+                managed_required_rejected
+                and bool(prev_flat_tracked_syms & managed_unavail_symbols_in_plan)
+            )
+        ):
+            self._flat_candidate_ema_unavailable_state = ema_unavailable_plan.next_state
         if errors:
             fatal = next(
                 (err for _sym, err in errors if not isinstance(err, Exception)), None
@@ -17297,6 +17631,200 @@ class Passivbot:
             symbol: dict(values) for symbol, values in forager_m1_log_range_emas.items()
         }
         self._orchestrator_ema_bundle_completed = True
+        managed_active = set(
+            getattr(self, "_managed_ema_unavailable_symbols", set()) or set()
+        )
+        raw_managed_published = getattr(self, "_managed_ema_unavailable_published", None)
+        managed_published = (
+            set(managed_active)
+            if raw_managed_published is None
+            else set(raw_managed_published)
+        )
+        tracked_managed = managed_active | managed_published
+        if tracked_managed and (
+            not managed_unavail_symbols_in_plan
+            or (carried_pending_flat and flat_state_committed)
+        ):
+            if raw_managed_published is None:
+                self._managed_ema_unavailable_published = set(managed_published)
+            unready_managed = {
+                sym
+                for sym in managed_active
+                if not (
+                    sym in flat_candidate_symbols
+                    and flat_state_committed
+                    and sym in flat_admitted_symbols
+                )
+                and (
+                    sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                    or sym in self._orchestrator_ema_unavailable_symbols
+                    or (sym not in symbols_set and self.has_position(symbol=sym))
+                )
+            }
+            self._managed_ema_unavailable_symbols = set(unready_managed)
+            if not unready_managed:
+                self._managed_ema_unavailable_pending_entered = False
+                if managed_published:
+                    try:
+                        self._last_ema_unavailable_delivery = None
+                    except Exception:
+                        pass
+                    retired_ok = bool(
+                        Passivbot._emit_ema_unavailable_event(
+                            self,
+                            transition="retired",
+                            scope="managed",
+                        )
+                    )
+                    retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                    retired_enqueued = (
+                        bool(retired_delivery[0])
+                        if isinstance(retired_delivery, tuple)
+                        and len(retired_delivery) == 2
+                        else retired_ok
+                    )
+                    if retired_enqueued or not structured_pipeline_configured:
+                        self._managed_ema_unavailable_published = set()
+            elif unready_managed != managed_published or getattr(
+                self, "_managed_ema_unavailable_pending_entered", False
+            ):
+                remaining_sorted = sorted(unready_managed)
+                managed_refresh_entered = bool(
+                    not managed_published
+                    or getattr(self, "_managed_ema_unavailable_pending_entered", False)
+                )
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                refreshed_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        candidate_ema_unavailable_details={
+                            "required_missing": [
+                                (sym, "MissingRequiredEma", (), ())
+                                for sym in remaining_sorted
+                            ]
+                        },
+                        ema_unavailable_reasons={
+                            "required_missing": remaining_sorted
+                        },
+                        action="scope_consumers_in_rust",
+                        scope="managed",
+                        transition="entered" if managed_refresh_entered else "changed",
+                    )
+                )
+                refreshed_delivery = getattr(
+                    self, "_last_ema_unavailable_delivery", None
+                )
+                refreshed_enqueued = (
+                    bool(refreshed_delivery[0])
+                    if isinstance(refreshed_delivery, tuple)
+                    and len(refreshed_delivery) == 2
+                    else refreshed_ok
+                )
+                if refreshed_enqueued or not structured_pipeline_configured:
+                    self._managed_ema_unavailable_published = set(unready_managed)
+                    self._managed_ema_unavailable_pending_entered = False
+        held_active = set(
+            getattr(self, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+        )
+        raw_held_published = getattr(
+            self, "_held_post_prep_ema_unavailable_published", None
+        )
+        held_published = (
+            set(held_active)
+            if raw_held_published is None
+            else set(raw_held_published)
+        )
+        tracked_held = held_active | held_published
+        if tracked_held:
+            if raw_held_published is None:
+                self._held_post_prep_ema_unavailable_published = set(held_published)
+            unready_held = {
+                sym
+                for sym in held_active
+                if not (
+                    sym in flat_candidate_symbols
+                    and flat_state_committed
+                    and sym in flat_admitted_symbols
+                )
+                and (
+                    sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                    or sym in self._orchestrator_ema_unavailable_symbols
+                    or (sym not in symbols_set and self.has_position(symbol=sym))
+                )
+                and sym not in managed_unavail_symbols_admitted
+            }
+            self._held_post_prep_ema_unavailable_symbols = set(unready_held)
+            if not unready_held:
+                self._held_post_prep_ema_unavailable_pending_entered = False
+                if held_published:
+                    try:
+                        self._last_ema_unavailable_delivery = None
+                    except Exception:
+                        pass
+                    retired_ok = bool(
+                        Passivbot._emit_ema_unavailable_event(
+                            self,
+                            transition="retired",
+                            scope="held_post_prep",
+                        )
+                    )
+                    retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                    retired_enqueued = (
+                        bool(retired_delivery[0])
+                        if isinstance(retired_delivery, tuple)
+                        and len(retired_delivery) == 2
+                        else retired_ok
+                    )
+                    if retired_enqueued or not structured_pipeline_configured:
+                        self._held_post_prep_ema_unavailable_published = set()
+            elif unready_held != held_published or getattr(
+                self, "_held_post_prep_ema_unavailable_pending_entered", False
+            ):
+                remaining_sorted = sorted(unready_held)
+                held_refresh_entered = bool(
+                    not held_published
+                    or getattr(
+                        self, "_held_post_prep_ema_unavailable_pending_entered", False
+                    )
+                )
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                refreshed_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        candidate_ema_unavailable_details={
+                            "position_opened_after_preparation": [
+                                (sym, "position_opened_after_preparation", (), ())
+                                for sym in remaining_sorted
+                            ]
+                        },
+                        ema_unavailable_reasons={
+                            "position_opened_after_preparation": remaining_sorted
+                        },
+                        action="scope_consumers_in_rust",
+                        scope="held_post_prep",
+                        transition="entered" if held_refresh_entered else "changed",
+                    )
+                )
+                refreshed_delivery = getattr(
+                    self, "_last_ema_unavailable_delivery", None
+                )
+                refreshed_enqueued = (
+                    bool(refreshed_delivery[0])
+                    if isinstance(refreshed_delivery, tuple)
+                    and len(refreshed_delivery) == 2
+                    else refreshed_ok
+                )
+                if refreshed_enqueued or not structured_pipeline_configured:
+                    self._held_post_prep_ema_unavailable_published = set(
+                        unready_held
+                    )
+                    self._held_post_prep_ema_unavailable_pending_entered = False
         # An age-bounded carry-forward may expire before a retained quote retry.
         # Refresh these features through the normal preparation on the next attempt.
         self._orchestrator_ema_bundle_allows_quote_retry = not (
@@ -17616,19 +18144,78 @@ class Passivbot:
         )
         if newly_held_symbols:
             allow_missing_strategy_inputs_symbols.update(newly_held_symbols)
-            emitted = Passivbot._emit_ema_unavailable_event(
-                self,
-                candidate_ema_unavailable_details={
+            prev_held_active = set(
+                getattr(self, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+            )
+            raw_prev_held_published = getattr(
+                self, "_held_post_prep_ema_unavailable_published", None
+            )
+            prev_held_published = (
+                set(prev_held_active)
+                if raw_prev_held_published is None
+                else set(raw_prev_held_published)
+            )
+            combined_held_symbols = sorted(prev_held_active | set(newly_held_symbols))
+            prev_held_pending_entered = bool(
+                getattr(self, "_held_post_prep_ema_unavailable_pending_entered", False)
+            )
+            held_needs_entered = bool(
+                not prev_held_active
+                or not prev_held_published
+                or prev_held_pending_entered
+            )
+            newly_affected_held = (
+                sorted(set(combined_held_symbols) - prev_held_published)
+                if (prev_held_published and not held_needs_entered)
+                else []
+            )
+            held_emit_kwargs: dict[str, Any] = {
+                "candidate_ema_unavailable_details": {
                     "position_opened_after_preparation": [
                         (symbol, "position_opened_after_preparation", (), ())
-                        for symbol in newly_held_symbols
+                        for symbol in combined_held_symbols
                     ]
                 },
-                ema_unavailable_reasons={
-                    "position_opened_after_preparation": newly_held_symbols
+                "ema_unavailable_reasons": {
+                    "position_opened_after_preparation": combined_held_symbols
                 },
-                action="scope_consumers_in_rust",
+                "action": "scope_consumers_in_rust",
+                "scope": "held_post_prep",
+            }
+            if newly_affected_held:
+                held_emit_kwargs["priority_symbols"] = newly_affected_held
+            if held_needs_entered:
+                held_emit_kwargs["transition"] = "entered"
+            elif set(combined_held_symbols) != prev_held_published:
+                held_emit_kwargs["transition"] = "changed"
+            try:
+                self._last_ema_unavailable_delivery = None
+            except Exception:
+                pass
+            emitted = Passivbot._emit_ema_unavailable_event(self, **held_emit_kwargs)
+            delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+            enqueued = (
+                bool(delivery[0])
+                if isinstance(delivery, tuple) and len(delivery) == 2
+                else bool(emitted)
             )
+            structured_pipeline = getattr(self, "_live_event_pipeline", None)
+            if structured_pipeline is None:
+                structured_pipeline = getattr(self, "live_event_pipeline", None)
+            pipeline_configured = bool(
+                structured_pipeline is not None
+                and callable(getattr(structured_pipeline, "emit", None))
+            )
+            if enqueued or pipeline_configured:
+                self._held_post_prep_ema_unavailable_symbols = set(
+                    combined_held_symbols
+                )
+                self._held_post_prep_ema_unavailable_published = (
+                    set(combined_held_symbols) if enqueued else prev_held_published
+                )
+                self._held_post_prep_ema_unavailable_pending_entered = (
+                    False if enqueued else bool(held_needs_entered)
+                )
             if not emitted:
                 Passivbot._log_throttled_missing_ema_warning(
                     self,
@@ -17965,6 +18552,13 @@ class Passivbot:
                     "prepared_strategy_inputs_unavailable"
                 ) from e
             raise
+        run_diagnostic_step(
+            "observe planned close availability",
+            lambda: pb_monitor.observe_planned_close_availability(
+                self, out, idx_to_symbol,
+                realized_loss_budget_degraded=realized_loss_budget_degraded,
+            ),
+        )
         elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
         output_hash = payload_hash_raw(out_json)
         self._emit_rust_orchestrator_returned_event(
@@ -20399,7 +20993,9 @@ class Passivbot:
             raise
         else:
             if guard is not None:
-                guard.completed(self, order, result=executed)
+                guard.completed(
+                    self, order, **hsl_live.create_guard_outcome(self, order, executed)
+                )
             return executed
         finally:
             if guard is not None:

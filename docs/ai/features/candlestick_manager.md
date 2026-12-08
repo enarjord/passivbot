@@ -86,11 +86,15 @@
    output. Borrowed BTC prices must not inherit the incoming coin-only offline proof;
    omit that proof from both settings and manifest. If preserved clocks, candles or BTC
    prices differ from this replay, return no current-run cache reference, including ordinary
-   cache reuse. CLI, suite and optimizer preparation reports preserve that absence as
+   cache reuse. Compare numeric arrays in bounded blocks, preserving NaN equality and
+   cancellation without payload-sized temporary masks. CLI, download, suite, iterative
+   and reproduction preparation consumers preserve the absent cache reference as
    null, so dataset.json contains no paths or hashes belonging to another replay. Result data remains usable,
    but dataset-dependent candle replay is unavailable for that uncached run.
-   Truncated compressed BTC evidence is invalid optional cache input and may be replaced
-   with the freshly prepared USD-only bundle. Normal cache loads continue to verify
+   Truncated or deflate-corrupt compressed artifacts are manifest integrity errors.
+   Invalid optional BTC evidence may be replaced with the freshly prepared USD-only bundle;
+   independent valid BTC/clock evidence remains usable even if old candles are corrupt.
+   Normal cache loads continue to verify
    the complete bundle.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.

@@ -2711,6 +2711,191 @@ def test_ema_unavailable_console_formatter_keeps_identity_under_pathological_len
     assert event.to_dict() == before
 
 
+def test_ema_unavailable_console_formatter_and_routing_for_transitions_and_held_symbols():
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        monitor_sinks=[],
+        console_sink=console,
+        text_sink=text,
+    )
+    entered = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=1_000,
+        level="warning",
+        status="degraded",
+        data={
+            "transition": "entered",
+            "candidate_unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"]},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {"count": 1, "sample": ["NEW1/USDT:USDT"]},
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 1}],
+                    "spans": [3000.0],
+                }
+            ],
+        },
+    )
+    changed = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=5_000,
+        level="warning",
+        status="degraded",
+        data={
+            "transition": "changed",
+            "candidate_unavailable": {
+                "count": 2,
+                "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+            },
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {
+                        "count": 2,
+                        "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+                    },
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 2}],
+                    "spans": [3000.0],
+                }
+            ],
+        },
+    )
+    held_race = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=6_000,
+        level="warning",
+        status="degraded",
+        data={
+            "action": "scope_consumers_in_rust",
+            "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"]},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "position_opened_after_preparation",
+                    "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"]},
+                    "error_types": ["position_opened_after_preparation"],
+                    "ema_types": [],
+                    "spans": [],
+                }
+            ],
+        },
+    )
+    reminder = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=7_000,
+        level="warning",
+        status="degraded",
+        data={
+            "transition": "reminder",
+            "suppressed_cycles": 42,
+            "candidate_unavailable": {
+                "count": 2,
+                "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+            },
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {
+                        "count": 2,
+                        "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+                    },
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 2}],
+                    "spans": [3000.0],
+                }
+            ],
+        },
+    )
+    cleared = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=8_000,
+        level="info",
+        status="recovered",
+        data={
+            "transition": "cleared",
+            "cleared": {"count": 2, "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"]},
+            "suppressed_cycles": 5,
+            "candidate_unavailable": {"count": 0, "sample": []},
+            "candidate_unavailable_groups": [],
+        },
+    )
+
+    for ev in (entered, changed, held_race, reminder, cleared):
+        pipeline.emit(ev)
+
+    assert console.events == [entered, changed, held_race, reminder, cleared]
+    assert text.events == [entered, changed, held_race, reminder, cleared]
+    assert pipeline.flush(timeout=2.0) is True
+    assert structured.events == [entered, changed, held_race, reminder, cleared]
+    assert pipeline.close(timeout=2.0) is True
+
+    longest_prefix = "2026-07-15T23:45:40Z WARNING  [hyperliquid] "
+    reminder_msg = format_ema_unavailable_console(reminder.data)
+    assert "reminder" in reminder_msg
+    assert "suppressed=42" in reminder_msg
+    assert len(longest_prefix + reminder_msg) <= 240
+
+    cleared_msg = format_ema_unavailable_console(cleared.data)
+    assert cleared_msg == "[ema] unavailable cleared sym=2(NEW1,NEW2) suppressed=5"
+    assert len(longest_prefix + cleared_msg) <= 240
+
+    # Mixed groups prioritize non-flat active/held groups over flat cache-only groups.
+    mixed_msg = format_ema_unavailable_console(
+        {
+            "candidate_unavailable": {"count": 2, "sample": ["ACTIVE/USDT:USDT", "NEW1/USDT:USDT"]},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {"count": 1, "sample": ["NEW1/USDT:USDT"]},
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 1}],
+                },
+                {
+                    "reason": "flat_active_required_ema_unavailable",
+                    "symbols": {"count": 1, "sample": ["ACTIVE/USDT:USDT"]},
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "m1_close", "count": 1}],
+                },
+            ],
+        }
+    )
+    assert "group=flat_active_required_ema_unavailable" in mixed_msg
+    assert "ACTIVE" in mixed_msg
+
+    # Pathological reminder & cleared messages stay within the 188-char record limit.
+    maximum = (1 << 63) - 1
+    pathological_reminder = format_ema_unavailable_console(
+        {
+            "transition": "reminder",
+            "suppressed_cycles": maximum,
+            "candidate_unavailable": {"count": maximum},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "r" * 10_000,
+                    "symbols": {"count": maximum, "sample": ["S" * 10_000] * 3},
+                    "error_types": ["E" * 10_000],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": maximum}],
+                }
+            ],
+        }
+    )
+    assert len(pathological_reminder) <= 188
+    assert "reminder" in pathological_reminder
+    pathological_cleared = format_ema_unavailable_console(
+        {
+            "transition": "cleared",
+            "suppressed_cycles": maximum,
+            "cleared": {"count": maximum, "sample": ["S" * 10_000] * 3},
+        }
+    )
+    assert len(pathological_cleared) <= 188
+    assert pathological_cleared.startswith("[ema] unavailable cleared ")
+
+
 def test_state_refresh_timing_console_formatters_retain_operator_timing_signals():
     detail = {
         "plan": ["balance", "fills", "open_orders", "positions"],

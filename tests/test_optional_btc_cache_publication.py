@@ -32,8 +32,10 @@ def isolated_offline_run(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_truncated_compressed_benchmark_does_not_abort_usd_refresh(tmp_path, monkeypatch, force):
-    """A short gzip read invalidates optional BTC evidence instead of aborting fresh USD data."""
+@pytest.mark.parametrize("damage", ["truncated", "deflate"])
+@pytest.mark.parametrize("artifact", ["btc_usd_prices", "timestamps", "hlcvs"])
+def test_corrupt_compressed_cache_does_not_abort_usd_refresh(tmp_path, monkeypatch, force, damage, artifact):
+    """Broken compression cannot abort USD refresh or erase an independently valid BTC benchmark."""
     monkeypatch.setattr(bt, "is_offline", lambda: True)
     config = _config(str(tmp_path / "results"), True)
     ts = 1735689600000 + np.arange(3, dtype=np.int64) * 60000
@@ -42,17 +44,28 @@ def test_truncated_compressed_benchmark_does_not_abort_usd_refresh(tmp_path, mon
     directory = bt.save_coins_hlcvs_to_cache(
         config, ["BTC"], candles, "binance", mss, np.full(3, 100.0), ts,
     )
-    path = directory / "btc_usd_prices.npy.gz"
-    content = path.read_bytes()
-    path.write_bytes(content[:len(content) // 2])
+    path = directory / f"{artifact}.npy.gz"
+    content = bytearray(path.read_bytes())
+    if damage == "truncated":
+        content = content[:len(content) // 2]
+    else:
+        # Keep the gzip header valid but select the reserved DEFLATE block type.
+        offset = 10
+        if content[3] & 8:
+            offset = content.index(0, offset) + 1
+        content[offset] = (content[offset] & ~6) | 6
+    path.write_bytes(content)
     saved = bt.save_coins_hlcvs_to_cache(
         config, ["BTC"], candles * 2, "binance", mss, np.full(3, np.nan), ts,
         force_overwrite=force,
     )
-    assert saved == directory
+    assert saved == (None if artifact == "hlcvs" else directory)
     result = bt.load_coins_hlcvs_from_cache(config, "binance")
     np.testing.assert_array_equal(result[2], candles * 2)
-    assert np.isnan(result[5]).all()
+    if artifact == "hlcvs":
+        np.testing.assert_array_equal(result[5], np.full(3, 100.0))
+    else:
+        assert np.isnan(result[5]).all()
     assert not list(directory.parent.glob(f".{directory.name}.tmp-*"))
 
 

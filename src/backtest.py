@@ -2173,13 +2173,29 @@ def _cached_btc_for_clock(prices, old_timestamps, timestamps):
     return prices[indices]
 
 
+def _arrays_equal_in_blocks(left, right, *, equal_nan=False):
+    """Compare numeric arrays with bounded scratch space, including strided arrays."""
+    left, right = np.asarray(left), np.asarray(right)
+    if left.shape != right.shape:
+        return False
+    block_size = 65_536
+    for start in range(0, left.size, block_size):
+        raise_if_backtest_cancel_requested("cache identity comparison")
+        if not np.array_equal(
+            left.flat[start:start + block_size], right.flat[start:start + block_size],
+            equal_nan=equal_nan,
+        ):
+            return False
+    return True
+
+
 def _cached_arrays_match_run(existing_arrays, hlcvs, btc_usd_prices, timestamps):
     """Return whether a reused cache holds exactly the arrays this run replays."""
-    if not np.array_equal(existing_arrays["btc_usd_prices"], np.asarray(btc_usd_prices), equal_nan=True):
+    if not _arrays_equal_in_blocks(existing_arrays["btc_usd_prices"], btc_usd_prices, equal_nan=True):
         return False
-    if timestamps is not None and not np.array_equal(existing_arrays["timestamps"], np.asarray(timestamps)):
+    if timestamps is not None and not _arrays_equal_in_blocks(existing_arrays["timestamps"], timestamps):
         return False
-    return np.array_equal(existing_arrays["hlcvs"], np.asarray(hlcvs), equal_nan=True)
+    return _arrays_equal_in_blocks(existing_arrays["hlcvs"], hlcvs, equal_nan=True)
 
 
 def _replace_staged_btc_benchmark(cache_dir, config, exchange, cache_hash, coins, hlcvs,
@@ -2704,6 +2720,12 @@ async def prepare_hlcvs_mss(
     allow_internal_nan_gaps: bool = False,
     inception_fact_coins: frozenset[str] | None = None,
 ):
+    """Return coins, candles, settings, results path, optional cache path, BTC prices and clock.
+
+    The cache path is None when no persisted dataset matches the arrays returned for
+    this run. Consumers must retain that absence rather than reference a retained
+    dataset containing different arrays.
+    """
     if config["backtest"].get("organillo_csv") is not None:
         from organillo import freeze_config
         freeze_config(config)
