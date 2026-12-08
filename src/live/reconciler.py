@@ -3950,6 +3950,11 @@ async def calc_orders_to_cancel_and_create_from_ideal(
         actual_symbols, psides_by_symbol=actual_psides_by_symbol,
         **({"close_unavailable": snapshot_preserve_psides} if snapshot_preserve_psides else {}),
     )
+    for symbol_orders in actual_orders.values():
+        for idx, order in enumerate(symbol_orders):
+            tracked_pb_type = _resolve_tracked_unstuck_pb_order_type(bot, order)
+            if tracked_pb_type is not None:
+                symbol_orders[idx] = {**order, "pb_order_type": tracked_pb_type}
     trace = (
         _initialize_fresh_entry_trace(bot, ideal_orders, actual_orders)
         if collect_fresh_entry_eligibility and isinstance(ideal_orders, dict)
@@ -3990,6 +3995,13 @@ async def calc_orders_to_cancel_and_create_from_ideal(
         for order in orders
         if isinstance(order, dict)
     )
+    if not unstuck_slot_claimed and malformed_actual_symbols:
+        unstuck_slot_claimed = any(
+            _is_bot_owned_unstuck_close(bot, order)
+            for symbol, symbol_orders in actual_orders.items()
+            if unscoped_malformed or symbol in malformed_actual_symbols
+            for order in symbol_orders
+        )
     for symbol, symbol_orders in actual_orders.items():
         ideal_list = (
             ideal_orders.get(symbol, []) if isinstance(ideal_orders, dict) else []
@@ -4338,6 +4350,22 @@ def snapshot_actual_orders(
                     and _pb_attr("custom_id_has_explicit_passivbot_marker")(custom_id)
                     else "unknown"
                 )
+                if pb_order_type == "unknown":
+                    tracked_pb_type = _resolve_tracked_unstuck_pb_order_type(
+                        bot,
+                        {
+                            "symbol": order_symbol,
+                            "side": side,
+                            "position_side": position_side,
+                            "reduce_only": reduce_only,
+                            "pb_order_type": pb_order_type,
+                            "id": exchange_order_id or order.get("id"),
+                            "custom_id": custom_id,
+                            "info": order.get("info"),
+                        },
+                    )
+                    if tracked_pb_type is not None:
+                        pb_order_type = tracked_pb_type
                 if connector_enabled and pb_order_type != "unknown":
                     if pb_order_type.startswith("close_") and not reduce_only:
                         raise ValueError(
@@ -4407,28 +4435,40 @@ def reconcile_symbol_orders(
     degraded_unstuck_psides: Iterable[str] = (),
 ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
     """Return cancel/create lists for a single symbol after mode filtering."""
+    original_by_classified_id: dict[int, dict] = {}
+    classified_actual: list[dict] = []
+    for order in actual_orders:
+        tracked_pb_type = _resolve_tracked_unstuck_pb_order_type(bot, order)
+        if tracked_pb_type is not None:
+            classified = {**order, "pb_order_type": tracked_pb_type}
+            original_by_classified_id[id(classified)] = order
+            classified_actual.append(classified)
+        else:
+            classified_actual.append(order)
     if close_unavailable_psides:
         # A legacy connector normally matches on price, size and direction.
         # Its inferred direction alone cannot satisfy an independent risk close.
         ineligible = [
-            order for order in actual_orders
+            order for order in classified_actual
             if order["position_side"] in close_unavailable_psides
             and order.get("reduce_only") is not True
         ]
         ineligible_ids = {id(order) for order in ineligible}
-        matchable = [order for order in actual_orders if id(order) not in ineligible_ids]
+        matchable = [
+            order for order in classified_actual if id(order) not in ineligible_ids
+        ]
         to_cancel, to_create = filter_orders(matchable, ideal_orders, keys)
         cancel_ids = ineligible_ids | {id(order) for order in to_cancel}
-        to_cancel = [order for order in actual_orders if id(order) in cancel_ids]
+        to_cancel = [order for order in classified_actual if id(order) in cancel_ids]
     else:
-        to_cancel, to_create = filter_orders(actual_orders, ideal_orders, keys)
+        to_cancel, to_create = filter_orders(classified_actual, ideal_orders, keys)
     if (
         close_unavailable_psides
         or degraded_loss_gate_blocked_closes
         or degraded_unstuck_psides
     ):
         remaining_budgets = _init_close_preservation_budgets(
-            bot, symbol, actual_orders, to_cancel, to_create
+            bot, symbol, classified_actual, to_cancel, to_create
         )
         if close_unavailable_psides:
             to_cancel = preserve_close_unavailable_resting_closes(
@@ -4443,7 +4483,7 @@ def reconcile_symbol_orders(
             cancel_ids = {id(order) for order in to_cancel}
             kept_protective_psides = {
                 str(order.get("position_side") or "")
-                for order in actual_orders
+                for order in classified_actual
                 if id(order) not in cancel_ids and _order_is_protective_reducer(order)
             } | {
                 str(order.get("position_side") or "")
@@ -4463,7 +4503,7 @@ def reconcile_symbol_orders(
             cancel_ids = {id(order) for order in to_cancel}
             kept_protective_psides = {
                 str(order.get("position_side") or "")
-                for order in actual_orders
+                for order in classified_actual
                 if id(order) not in cancel_ids and _order_is_protective_reducer(order)
             } | {
                 str(order.get("position_side") or "")
@@ -4486,6 +4526,10 @@ def reconcile_symbol_orders(
     raw_create = list(to_create)
     if apply_mode_filters:
         to_cancel, to_create = bot._apply_mode_filters(symbol, to_cancel, to_create)
+    if original_by_classified_id:
+        to_cancel = [
+            original_by_classified_id.get(id(order), order) for order in to_cancel
+        ]
     if return_unfiltered_create:
         return to_cancel, to_create, raw_create
     return to_cancel, to_create
@@ -4646,6 +4690,7 @@ def preserve_close_unavailable_resting_closes(
             and str(order.get("type") or "").lower() != "market"
             and not _order_is_panic(order)
             and not _order_is_protective_reducer(order)
+            and not _is_bot_owned_unstuck_close(bot, order, pside=pside)
             and not str(order.get("pb_order_type", "")).startswith("entry_")
         ]
         # Nearest-to-touch first: lowest sell above a long, highest buy below a short.
@@ -4775,6 +4820,7 @@ def preserve_degraded_loss_gate_resting_closes(
             and order.get("side") == close_side
             and str(order.get("type") or "").lower() == "limit"
             and not _order_is_panic(order)
+            and not _is_bot_owned_unstuck_close(bot, order, pside=pside)
             and not str(order.get("pb_order_type", "")).startswith(
                 ("entry_", "close_unstuck_")
             )
@@ -4851,6 +4897,28 @@ def preserve_degraded_loss_gate_resting_closes(
     if not preserved:
         return to_cancel
     return [order for order in to_cancel if id(order) not in preserved]
+
+
+def _resolve_tracked_unstuck_pb_order_type(bot, order: dict) -> Optional[str]:
+    """Return canonical ``close_unstuck_{pside}`` when an untagged reduce-only close matches a tracked unstuck attempt."""
+    if not isinstance(order, dict):
+        return None
+    pside = str(order.get("position_side") or "").strip().lower()
+    if pside not in ("long", "short"):
+        return None
+    close_side = "sell" if pside == "long" else "buy"
+    if str(order.get("side") or "").strip().lower() != close_side:
+        return None
+    if order.get("reduce_only") is not True:
+        return None
+    pb_type = _order_pb_type(order)
+    if pb_type and pb_type != "unknown":
+        return None
+    from live import realized_close_admission
+
+    if realized_close_admission.matches_tracked_unstuck(bot, order):
+        return f"close_unstuck_{pside}"
+    return None
 
 
 def _is_bot_owned_unstuck_close(
@@ -5236,7 +5304,9 @@ def apply_order_match_tolerance(
     def exact_close(order, *, resting=False):
         if not _order_is_reduce_only(order):
             return False
-        if _order_pb_type(order).startswith("close_unstuck_"):
+        if _order_pb_type(order).startswith("close_unstuck_") or (
+            resting and _is_bot_owned_unstuck_close(bot, order)
+        ):
             return True
         return gate_enabled and (
             order.get("type") != "limit"

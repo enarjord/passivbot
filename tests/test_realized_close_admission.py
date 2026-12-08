@@ -1449,3 +1449,114 @@ async def test_clean_zero_fill_cancel_releases_tracked_unstuck_attempt_after_con
     await admission.recover(bot)
     assert not admission._attempts(bot)
     assert admission.permits(bot, next_unstuck)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_contradictory_cancel_reply_defers_terminal_qty_to_lookup_and_unblocks_next_unstuck(
+    native, gate_enabled
+):
+    from passivbot import Passivbot
+
+    bot, fills = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    for name in (
+        "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    initial = _close("A", pside="long", identifier="unstuck-a", qty=1.0, order_type="unstuck")
+    next_unstuck = _close("B", pside="short", identifier="unstuck-b", qty=1.0, order_type="unstuck")
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    assert admission.permits(bot, initial)
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-1", "status": "open"})
+
+    stripped = {**initial, "id": "u-1", "custom_id": "", "pb_order_type": "unknown"}
+    bot.open_orders = {"A": [stripped]}
+    (attempt,) = admission._attempts(bot).values()
+
+    # Contradictory cancel replies (raw cumExecQty or unified remaining != 0/amount)
+    # must NOT record terminal_fill_qty = 0 so lookup recovery stays available.
+    contradictory_raw = {
+        "id": "u-1",
+        "symbol": "A",
+        "status": "canceled",
+        "filled": 0,
+        "info": {"cumExecQty": "0.5"},
+    }
+    admission.cancel_result(bot, stripped, response=contradictory_raw)
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+    assert admission._terminal_quantity(bot, attempt, contradictory_raw) is None
+
+    contradictory_remaining = {
+        "id": "u-1",
+        "symbol": "A",
+        "status": "canceled",
+        "filled": 0,
+        "amount": 1.0,
+        "remaining": 0.5,
+    }
+    admission.cancel_result(bot, stripped, response=contradictory_remaining)
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+    assert admission._terminal_quantity(bot, attempt, contradictory_remaining) is None
+
+    # Order leaves open orders; lookup recovery resolves the actual 0.5 partial fill.
+    bot.open_orders = {}
+    lookup_calls = []
+
+    async def fetch_order(order_id, symbol):
+        lookup_calls.append((order_id, symbol))
+        return {
+            "id": order_id,
+            "symbol": symbol,
+            "side": "sell",
+            "reduceOnly": True,
+            "status": "canceled",
+            "filled": 0.5,
+            "info": {"cumExecQty": "0.5"},
+        }
+
+    bot.realized_close_lookup_routes = (
+        lambda symbol, exchange_id, client_id, **_: [(fetch_order, (exchange_id, symbol), False)]
+    )
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    await admission.recover(bot)
+    assert lookup_calls == [("u-1", "A")]
+    assert attempt.terminal_fill_qty == Fraction("0.5")
+    assert len(confirmations) == 1
+    assert confirmations[0][0] == set(ACCOUNT_SURFACES)
+    assert not admission.permits(bot, next_unstuck)
+
+    # Once the authoritative refresh confirms the 0.5 fill, recover() prunes the
+    # attempt cleanly and subsequent unstuck creates are admitted.
+    fills.append(
+        SimpleNamespace(
+            symbol="A",
+            position_side="long",
+            client_order_id="",
+            id="fill-u1",
+            qty=-0.5,
+            timestamp=1_002,
+            raw=[{"data": {"order": "u-1"}}],
+        )
+    )
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)

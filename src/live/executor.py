@@ -2619,6 +2619,7 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
         )
         if ambiguous_terminal_state:
             bot.state_change_detected_by_symbol.add(order["symbol"])
+        raw_cancel_response = dict(ex)
         normalized_fields: dict[str, list[str]] = {}
         for key in order:
             if key not in ex:
@@ -2647,7 +2648,9 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                 result=ex,
             )
         else:
-            realized_close_admission.cancel_result(bot, order, response=ex)
+            realized_close_admission.cancel_result(
+                bot, order, response=raw_cancel_response
+            )
             if wave and wave.get("close_replacement_candidates"):
                 run_diagnostic_step(
                     "observe close replacement cancel acknowledgment",

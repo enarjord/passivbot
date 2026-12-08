@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import json
 import logging
@@ -593,12 +594,12 @@ def matches_tracked_unstuck(bot, order):
     attempts = getattr(
         getattr(bot, "_create_failure_guard", None), "realized_close_attempts", None
     )
-    if not attempts:
+    if not isinstance(attempts, dict) or not attempts:
         return False
-    order_pside = order.get("position_side")
+    order_pside = str(order.get("position_side") or "").strip().lower()
     return any(
         attempt.unstuck
-        and (order_pside in (None, "") or attempt.pside == order_pside)
+        and (not order_pside or attempt.pside == order_pside)
         and _matches_attempt(attempt, order)
         for attempt in attempts.values()
     )
@@ -781,6 +782,39 @@ def _prune_settled_attempts(bot, attempts, ledger):
             del attempts[key]
 
 
+def _row_remaining_contradicts_zero_fill(row: dict) -> bool:
+    remaining, amount = row.get("remaining"), row.get("amount")
+    if remaining in (None, "") or amount in (None, ""):
+        return False
+    if isinstance(remaining, bool) or isinstance(amount, bool):
+        return True
+    try:
+        rem_dec = Decimal(str(remaining))
+        amt_dec = Decimal(str(amount))
+    except InvalidOperation:
+        return True
+    if (
+        not (rem_dec.is_finite() and amt_dec.is_finite())
+        or amt_dec <= 0
+        or rem_dec < 0
+    ):
+        return True
+    # Canceled/expired rows report either remaining == 0 or remaining == amount.
+    return rem_dec != 0 and not math.isclose(
+        float(rem_dec), float(amt_dec), rel_tol=1e-9, abs_tol=1e-12
+    )
+
+
+def _cancel_reply_has_clean_zero_fill(bot, response: dict) -> bool:
+    from live import executor
+
+    return (
+        reconciler._open_row_zero_fill(bot, response) is True
+        and not executor.write_reply_reports_fill_or_conflict(response)
+        and not _row_remaining_contradicts_zero_fill(response)
+    )
+
+
 def _terminal_quantity(bot, attempt, row):
     if not _matches_attempt(attempt, row):
         return None
@@ -800,6 +834,14 @@ def _terminal_quantity(bot, attempt, row):
     if type(filled) not in (int, float) or not math.isfinite(filled):
         return None
     filled = Fraction(str(filled))
+    if filled == 0:
+        from live import executor
+
+        if (
+            executor.write_reply_reports_fill_or_conflict(row)
+            or _row_remaining_contradicts_zero_fill(row)
+        ):
+            return None
     return filled if 0 <= filled <= attempt.qty else None
 
 
@@ -1280,10 +1322,7 @@ def cancel_result(bot, order, *, response=None, request_confirmation=True):
     reply_client_id = reconciler.canonical_passivbot_custom_id(
         reconciler.extract_order_custom_id(response)
     )
-    has_explicit_zero_fill = (
-        reconciler._open_row_zero_fill(bot, response) is True
-        and not executor.write_reply_reports_fill_or_conflict(response)
-    )
+    has_clean_zero_fill = _cancel_reply_has_clean_zero_fill(bot, response)
     for attempt in matches:
         if reply_client_id and reply_client_id != attempt.client_id:
             continue
@@ -1296,13 +1335,12 @@ def cancel_result(bot, order, *, response=None, request_confirmation=True):
             or reconciler.extract_order_exchange_id(order)
             or attempt.exchange_id
         )
-        if attempt.terminal_fill_qty is not None:
+        if attempt.terminal_fill_qty is not None or not has_clean_zero_fill:
             continue
         evidence = {**response, "symbol": attempt.symbol}
         if not str(evidence.get("status") or "").strip():
             evidence["status"] = "canceled"
-        if evidence.get("filled") in (None, "") and has_explicit_zero_fill:
-            evidence["filled"] = 0
+        evidence["filled"] = 0
         if not reply_client_id:
             evidence["clientOrderId"] = attempt.wire_client_id
         terminal_qty = _terminal_quantity(bot, attempt, evidence)
