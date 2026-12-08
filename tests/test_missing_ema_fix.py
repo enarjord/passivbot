@@ -7022,3 +7022,94 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert smoke7_done["latest_unavailable_total"] == 1
     assert perf7_done["latest"]["data"]["scope"] == "flat_candidates"
     assert perf7_done["latest"]["data"]["unavailable"] == [btc]
+
+    # --- Case 8a: Stale-only ETH promotes to managed and is ALREADY HEALTHY on first managed eval ---
+    failing_8a = {btc}
+    bot8a, pipe8a, struct8a, _cons8a = make_bot("bot_r18_8a", failing_8a)
+    stale_8a = {eth}
+    now_ms_8a = int(time.time() * 1000)
+    bot8a.cm.get_last_refresh_ms = lambda s: None if s in stale_8a else now_ms_8a
+    bot8a.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_8a else now_ms_8a
+    bot8a._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_8a else 0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot8a, [btc, eth], bot8a.PB_modes)
+    assert pipe8a.flush(timeout=2.0) is True
+
+    # ETH acquires a resting order and its first managed evaluation is healthy (BTC unchanged).
+    bot8a.open_orders[eth] = [
+        {
+            "id": "ord_eth_r18a",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot8a.active_symbols = [eth]
+    stale_8a.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot8a, [btc, eth], bot8a.PB_modes)
+    assert pipe8a.flush(timeout=2.0) is True
+    assert pipe8a.close(timeout=2.0) is True
+    ema8a = [e for e in struct8a.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert ema8a[-1].data["scope"] == "flat_candidates"
+    assert ema8a[-1].data["transition"] == "changed"
+    smoke8a, perf8a = replay("mon_r18_8a", "bot_r18_8a", ema8a)
+    assert smoke8a["latest_unavailable_total"] == 1
+    assert perf8a["latest"]["data"]["unavailable"] == [btc]
+
+    # --- Case 8b: Stale-only ETH promotes to managed (fails), flat refresh is rejected, then ETH recovers ---
+    failing_8b = {btc, eth}
+    bot8b, pipe8b, struct8b, _cons8b = make_bot("bot_r18_8b", failing_8b)
+    stale_8b = {eth}
+    now_ms_8b = int(time.time() * 1000)
+    bot8b.cm.get_last_refresh_ms = lambda s: None if s in stale_8b else now_ms_8b
+    bot8b.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_8b else now_ms_8b
+    bot8b._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_8b else 0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot8b, [btc, eth], bot8b.PB_modes)
+    assert pipe8b.flush(timeout=2.0) is True
+
+    # Cycle 2: ETH acquires resting order & fails managed; managed admits, flat `changed` is rejected!
+    bot8b.open_orders[eth] = [
+        {
+            "id": "ord_eth_r18b",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot8b.active_symbols = [eth]
+    stale_8b.clear()
+    real_emit_8b = pipe8b.emit
+    reject_flat_8b = {"enabled": True}
+
+    def reject_flat_only_8b(event, **kwargs):
+        if (
+            reject_flat_8b["enabled"]
+            and getattr(event, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+            and (getattr(event, "data", None) or {}).get("scope") == "flat_candidates"
+        ):
+            return None
+        return real_emit_8b(event, **kwargs)
+
+    pipe8b.emit = reject_flat_only_8b
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot8b, [btc, eth], bot8b.PB_modes)
+    assert pipe8b.flush(timeout=2.0) is True
+
+    # Cycle 3: ETH recovers (managed retires) and queue is open -> flat `changed` retries to [BTC] only!
+    reject_flat_8b["enabled"] = False
+    failing_8b.discard(eth)
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot8b, [btc, eth], bot8b.PB_modes)
+    assert pipe8b.flush(timeout=2.0) is True
+    assert pipe8b.close(timeout=2.0) is True
+    ema8b = [e for e in struct8b.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke8b, perf8b = replay("mon_r18_8b", "bot_r18_8b", ema8b)
+    assert smoke8b["latest_unavailable_total"] == 1
+    assert perf8b["latest"]["data"]["scope"] == "flat_candidates"
+    assert perf8b["latest"]["data"]["unavailable"] == [btc]

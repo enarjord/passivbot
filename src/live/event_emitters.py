@@ -4006,19 +4006,33 @@ def plan_ema_unavailable_emission(
     prev_published_unavail_tuple = tuple(
         state.get("published_unavailable_symbols") or prev_outstanding_syms
     )
+    safe_managed_set = {_safe_ema_symbol(sym) for sym in managed_set}
+    prev_non_flat_syms = {
+        _safe_ema_symbol(sym)
+        for sym in (
+            getattr(bot, "_managed_ema_unavailable_symbols", set()) or set()
+        )
+    } | {
+        _safe_ema_symbol(sym)
+        for sym in (
+            getattr(bot, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+        )
+    }
     non_flat_syms: set[str] = set()
     if non_flat_item is not None:
         for items in non_flat_item.candidate_ema_unavailable_details.values():
             for sym, *_rest in items:
-                non_flat_syms.add(sym)
+                non_flat_syms.add(_safe_ema_symbol(sym))
         for syms in non_flat_item.ema_unavailable_reasons.values():
-            non_flat_syms.update(syms)
+            non_flat_syms.update(_safe_ema_symbol(sym) for sym in syms)
     prev_flat_syms = (
         set(prev_candidate_syms)
         | set(prev_outstanding_syms)
         | set(prev_published_unavail_tuple)
     )
-    flat_promotes_to_managed = bool(prev_flat_syms & non_flat_syms)
+    flat_promotes_to_managed = bool(
+        prev_flat_syms & (non_flat_syms | safe_managed_set | prev_non_flat_syms)
+    )
 
     flat_candidate_sym_set = set(flat_candidate_syms)
     retained_unresolved: set[str] = set()
@@ -4036,14 +4050,10 @@ def plan_ema_unavailable_emission(
         else:
             departed_unrecovered.add(sym)
     flat_unavailable_syms = {
-        sym
+        _safe_ema_symbol(sym)
         for syms in flat_unavailable_reasons.values()
         for sym in syms
     }
-    prev_non_flat_syms = (
-        set(getattr(bot, "_managed_ema_unavailable_symbols", set()) or set())
-        | set(getattr(bot, "_held_post_prep_ema_unavailable_symbols", set()) or set())
-    )
     transferred_stale_flat = {
         sym
         for sym in prev_non_flat_syms
