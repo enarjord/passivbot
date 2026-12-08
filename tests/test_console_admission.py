@@ -393,3 +393,53 @@ def test_replaced_samples_do_not_trigger_healthy_reminder():
     sink.write(stale)
     sink.write(current)
     assert [level for level, _ in logger.lines] == [logging.INFO, logging.DEBUG]
+
+
+def test_debug_superseded_pure_expiry_tracks_replaced_samples_without_churn():
+    clock, logger, durable = Clock(), Logger(), ListEventSink()
+    sink = ConsoleSummarySink(logger, admission=ConsoleAdmission(clock=clock))
+    pipeline = LiveEventPipeline(console_sink=sink, structured_sinks=[durable])
+    current = replace(event(level="info"), status="succeeded")
+    stale = replace(
+        event(
+            level="debug",
+            data={
+                "observation_status": "stale",
+                "stale_reasons": ["input_expired"],
+                "console_replaced_observation": True,
+                "age_ms": 9500,
+            },
+        ),
+        status="succeeded",
+    )
+    try:
+        pipeline.emit(current)
+        for n in range(1, 5):
+            clock.now = n * 100
+            pipeline.emit(stale)
+            pipeline.emit(current)
+            assert pipeline.flush()
+        assert [level for level, _ in logger.lines] == [
+            logging.INFO,
+            logging.DEBUG,
+            logging.DEBUG,
+            logging.DEBUG,
+            logging.DEBUG,
+        ]
+        assert all(
+            item.level == "debug" and item.status == "succeeded"
+            for item in durable.events[1::2]
+        )
+        # Next visible transition still reports the bounded replaced_samples count at DEBUG.
+        changed = event(
+            level="warning",
+            data={"console_state": "b" * 64, "observation_status": "stale", "stale_reasons": ["input_expired"]},
+        )
+        pipeline.emit(changed)
+        assert pipeline.flush()
+        assert any(
+            level == logging.DEBUG and "count=4 max_sample_age=9.5s" in line
+            for level, line in logger.lines
+        )
+    finally:
+        pipeline.close()

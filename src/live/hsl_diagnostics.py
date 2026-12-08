@@ -250,8 +250,8 @@ def record(bot, wave):
         bot._hsl_diagnostic_failed = False
         replacement = snapshot(bot, now_ms=int(utc_ms()))
         if prior is not None and "captured_at_ms" in prior:
-            # Only compact pure expiry after an equivalent current observation
-            # exists. Both events retain their original durable severity.
+            # Only downgrade pure expiry to DEBUG after an equivalent current
+            # observation exists; both events remain durable with original freshness.
             if (
                 hsl_observation_can_be_superseded(prior)
                 and replacement["observation_status"] == "current"
@@ -311,6 +311,10 @@ def _emit_status(bot, data, scope_signature):
     bot._hsl_diagnostic_event = (signature, data["captured_at_ms"] + data["age_ms"])
     counts = data["counts"]
     unavailable = bool(counts["unavailable"] or data["observation_status"] != "current")
+    superseded_pure_expiry = (
+        data.get("console_replaced_observation") is True
+        and hsl_observation_can_be_superseded(data)
+    )
     data["scopes"] = data["scopes"][:SAMPLE_LIMIT]
     data["omitted_scopes"] = max(0, data["scope_count"] - SAMPLE_LIMIT)
     console_errors_before = _console_sink_error_count(bot)
@@ -319,10 +323,15 @@ def _emit_status(bot, data, scope_signature):
         EventTypes.HSL_STATUS,
         component="risk.hsl",
         tags=(EventTags.RISK, EventTags.SUMMARY),
-        level="warning" if unavailable else "info",
+        level=(
+            "debug"
+            if superseded_pure_expiry
+            else "warning" if unavailable else "info"
+        ),
         status=(
             "degraded"
-            if unavailable or data["candle_sources"]["failure_count"]
+            if (unavailable and not superseded_pure_expiry)
+            or data["candle_sources"]["failure_count"]
             or (counts["estimated"] and (counts["red"] or data.get("raw_pending_scope_count")))
             else "succeeded"
         ),
@@ -338,10 +347,7 @@ def _emit_status(bot, data, scope_signature):
     if emitted is None or console_failed:
         level = (
             logging.DEBUG
-            if (
-                data.get("console_replaced_observation") is True
-                and hsl_observation_can_be_superseded(data)
-            )
+            if superseded_pure_expiry
             else logging.WARNING if unavailable else logging.INFO
         )
         for line in split_health_console(format_hsl_status_console(data), "[risk]"):

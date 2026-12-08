@@ -4030,8 +4030,10 @@ class ConsoleSummarySink:
         state = _hsl_console_state(event)
         if (
             state is not None
-            and event.level == "warning"
-            and event.status == "degraded"
+            and (
+                (event.level == "debug" and event.status in {"succeeded", "degraded"})
+                or (event.level == "warning" and event.status == "degraded")
+            )
             and event.data.get("console_replaced_observation") is True
             and hsl_observation_can_be_superseded(event.data)
         ):
