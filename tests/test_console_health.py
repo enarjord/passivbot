@@ -294,3 +294,58 @@ def test_startup_default_and_weight_details_stay_at_debug(caplog):
     assert [record.levelno for record in caplog.records] == [
         logging.DEBUG, logging.DEBUG, logging.WARNING,
     ]
+
+
+def test_realized_loss_gate_blocked_position_counts_as_blocked_not_unknown_or_trailing_wait():
+    from live.event_bus import ReasonCodes
+    from passivbot_monitor import observe_planned_close_availability
+
+    bot = SimpleNamespace(
+        positions={
+            "LOSS": {"long": {"size": 2.0}, "short": {"size": 0.0}},
+            "REST": {"long": {"size": 1.0}, "short": {"size": 0.0}},
+            "UNKN": {"long": {"size": 1.0}, "short": {"size": 0.0}},
+        },
+        open_orders={"REST": [dict(symbol="REST", position_side="long", side="sell", reduce_only=True)]},
+    )
+    out = {
+        "orders": [],
+        "diagnostics": {
+            "close_availability": [
+                {"symbol_idx": 0, "pside": "long", "status": "evaluated_with_orders"},
+                {"symbol_idx": 1, "pside": "long", "status": "evaluated_with_orders"},
+            ],
+            "loss_gate_blocks": [
+                {"symbol_idx": 0, "pside": "long"},
+                {"symbol_idx": 1, "pside": "long"},
+            ],
+        },
+    }
+    observe_planned_close_availability(
+        bot, out, {0: "LOSS", 1: "REST"}, realized_loss_budget_degraded=False
+    )
+    assert bot._monitor_close_availability[("LOSS", "long")] == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    payload = readiness_payload(bot, 10_000)
+    # LOSS is policy-blocked -> blocked (not unknown), REST still has a resting close -> resting,
+    # UNKN has no resting/waiting/blocked signal -> unknown.
+    assert payload["close_coverage"] == dict(resting=1, waiting=0, blocked=1, unknown=1)
+    # Policy-blocked closes must not inflate trailing input wait counters.
+    assert payload["trailing_wait_count"] == 0
+    assert payload["trailing_wait_overflow_count"] == 0
+    summary = format_periodic_health_summary(payload)
+    assert "close=resting:1/waiting:0/blocked:1/unknown:1" in summary
+    assert "wait_untracked=" not in summary
+
+    # When the loss gate reopens and admits a close, policy_blocked clears on the next plan.
+    out_reopened = {
+        "orders": [{"symbol_idx": 0, "pside": "long", "order_type": "close_grid_long"}],
+        "diagnostics": {
+            "close_availability": [{"symbol_idx": 0, "pside": "long", "status": "evaluated_with_orders"}],
+            "loss_gate_blocks": [],
+        },
+    }
+    observe_planned_close_availability(
+        bot, out_reopened, {0: "LOSS"}, realized_loss_budget_degraded=False
+    )
+    payload_after = readiness_payload(bot, 11_000)
+    assert payload_after["close_coverage"] == dict(resting=1, waiting=0, blocked=0, unknown=2)
