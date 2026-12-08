@@ -4250,7 +4250,18 @@ def test_flat_candidate_ema_unavailable_unchanged_warning_ignores_never_fetched_
         flat_candidate_symbols=flat,
         now=120.0,
     )
-    assert dbg3.emit is False
+    assert dbg3.emit is True
+    assert dbg3.transition == "retired"
+    assert dbg3.cleared_symbols == ()
+    debug_bot._flat_candidate_ema_unavailable_state = dbg3.next_state
+
+    dbg4 = event_emitters.plan_ema_unavailable_emission(
+        debug_bot,
+        ema_unavailable_reasons={},
+        flat_candidate_symbols=flat,
+        now=130.0,
+    )
+    assert dbg4.emit is False
     assert dbg3.suppressed is False
 
 
@@ -7140,3 +7151,72 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert smoke9["latest_unavailable_total"] == 1
     assert perf9["latest"]["data"]["scope"] == "flat_candidates"
     assert perf9["latest"]["data"]["unavailable"] == [btc]
+
+    # --- Case 10: Debug-only flat candidate (ETH) evaluates healthy while resting-order BTC fails ---
+    failing_10 = {btc}
+    bot10, pipe10, struct10, _cons10 = make_bot("bot_r20_10", failing_10)
+    stale_10 = {eth}
+    now_ms_10 = int(time.time() * 1000)
+    bot10.cm.get_last_refresh_ms = lambda s: None if s in stale_10 else now_ms_10
+    bot10.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_10 else now_ms_10
+    bot10._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_10 else 0
+    # Cycle 1: ETH alone starts unselected and skipped as never_fetched_cache_only (DEBUG event).
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot10, [eth], bot10.PB_modes)
+    assert pipe10.flush(timeout=2.0) is True
+    ema10_1 = [e for e in struct10.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert len(ema10_1) == 1
+    assert ema10_1[0].level == "debug"
+    assert ema10_1[0].data["unavailable"]["sample"] == [eth]
+
+    # Cycle 2: ETH stays unselected and evaluates healthy while resting-order BTC fails 1h EMA.
+    # First reject flat retirement -> checkpoint preserves ETH until admitted!
+    stale_10.clear()
+    bot10.open_orders[btc] = [
+        {
+            "id": "ord_btc_r20",
+            "symbol": btc,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot10.active_symbols = [btc]
+    real_emit_10 = pipe10.emit
+    reject_flat_10 = {"enabled": True}
+
+    def reject_flat_only_10(event, **kwargs):
+        if (
+            reject_flat_10["enabled"]
+            and getattr(event, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+            and (getattr(event, "data", None) or {}).get("scope") == "flat_candidates"
+        ):
+            return None
+        return real_emit_10(event, **kwargs)
+
+    pipe10.emit = reject_flat_only_10
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot10, [btc, eth], bot10.PB_modes)
+    assert pipe10.flush(timeout=2.0) is True
+    assert eth in bot10._flat_candidate_ema_unavailable_state["published_unavailable_symbols"]
+
+    # Cycle 3: Queue opens -> DEBUG flat retirement admits, smoke reports 1 unavailable (BTC only)!
+    reject_flat_10["enabled"] = False
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot10, [btc, eth], bot10.PB_modes)
+    assert pipe10.flush(timeout=2.0) is True
+    assert pipe10.close(timeout=2.0) is True
+    ema10_done = [e for e in struct10.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    retired_10 = [
+        ev
+        for ev in ema10_done
+        if ev.data.get("scope") == "flat_candidates"
+        and ev.data.get("transition") == "retired"
+    ]
+    assert len(retired_10) == 1
+    assert retired_10[0].level == "debug"
+    smoke10, perf10 = replay("mon_r20_10", "bot_r20_10", ema10_done)
+    assert smoke10["latest_unavailable_total"] == 1
+    assert perf10["latest"]["data"]["scope"] == "managed"
+    assert perf10["latest"]["data"]["unavailable"] == [btc]

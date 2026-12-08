@@ -4202,7 +4202,7 @@ def plan_ema_unavailable_emission(
     elif (
         prev_candidate_sig
         or prev_outstanding_syms
-        or (prev_published_unavail_tuple and flat_promotes_to_managed)
+        or prev_published_unavail_tuple
     ):
         retained_sig = tuple(
             sorted(
