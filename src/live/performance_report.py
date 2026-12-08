@@ -3409,10 +3409,19 @@ class _ForagerEmaReadinessAccumulator:
             transition = data.get("transition")
             if isinstance(transition, str) and transition:
                 state["ema_transitions"][transition] += 1
-            is_recovery = (
-                str(status or "").lower() == "recovered" or transition == "cleared"
+            has_current_unavail = bool(
+                _safe_string_list(data.get("candidate_unavailable"), limit=1)
+                or _safe_string_list(data.get("unavailable"), limit=1)
             )
-            is_retired = not is_recovery and transition == "retired"
+            is_recovery = (
+                not has_current_unavail
+                and (str(status or "").lower() == "recovered" or transition == "cleared")
+            )
+            is_retired = (
+                not is_recovery
+                and not has_current_unavail
+                and transition == "retired"
+            )
             if is_recovery:
                 state["ema_recovered_events"] = int(state["ema_recovered_events"]) + 1
                 self._add_counter(state["ema_cleared_symbols"], data.get("cleared"))

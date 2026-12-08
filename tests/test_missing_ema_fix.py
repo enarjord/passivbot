@@ -6882,3 +6882,65 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert smoke5_done["latest_candidate_unavailable_total"] == 0
     assert smoke5_done["latest_unavailable_total"] == 0
     assert perf5_done["recovered"] is True
+
+    # --- Case 6: Tracked stale flat symbol (ETH) recovers on the same cycle another flat symbol (BTC) becomes stale ---
+    failing_6 = {eth}
+    bot6, pipe6, struct6, _cons6 = make_bot("bot_r16_6", failing_6)
+    bot6.open_orders[eth] = [
+        {
+            "id": "ord_eth_r16",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot6.active_symbols = [eth]
+    # Cycle 1: ETH warns in managed (resting order).
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot6, [btc, eth], bot6.PB_modes)
+    assert pipe6.flush(timeout=2.0) is True
+
+    # Cycle 2: ETH order removed, stale candles put ETH in never_fetched_cache_only -> debug flat takes over.
+    bot6.open_orders[eth] = []
+    bot6.active_symbols = []
+    stale_6 = {eth}
+    now_ms_6 = int(time.time() * 1000)
+    bot6.cm.get_last_refresh_ms = lambda s: None if s in stale_6 else now_ms_6
+    bot6.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_6 else now_ms_6
+    bot6._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_6 else 0
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot6, [btc, eth], bot6.PB_modes)
+    assert pipe6.flush(timeout=2.0) is True
+
+    # Cycle 3: ETH reevaluates healthy while BTC becomes stale cache-only -> MUST STAY DEGRADED (not cleared/recovered)!
+    stale_6.clear()
+    stale_6.add(btc)
+    failing_6.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot6, [btc, eth], bot6.PB_modes)
+    assert pipe6.flush(timeout=2.0) is True
+    ema6_mid = [e for e in struct6.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert not any(ev.data.get("transition") == "cleared" for ev in ema6_mid)
+    assert ema6_mid[-1].status == "degraded"
+    assert ema6_mid[-1].data["unavailable"]["sample"] == [btc]
+    smoke6_mid, perf6_mid = replay("mon_r16_6_mid", "bot_r16_6", ema6_mid)
+    assert smoke6_mid["latest_unavailable_total"] == 1
+    assert perf6_mid.get("recovered") is None
+    assert perf6_mid["latest"]["status"] == "degraded"
+    assert perf6_mid["latest"]["data"]["unavailable"] == [btc]
+
+    # Cycle 4: BTC reevaluates healthy -> NOW full scope recovers with cleared=[BTC, ETH]!
+    stale_6.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot6, [btc, eth], bot6.PB_modes)
+    assert pipe6.flush(timeout=2.0) is True
+    assert pipe6.close(timeout=2.0) is True
+    ema6_done = [e for e in struct6.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert ema6_done[-1].data["transition"] == "cleared"
+    assert set(ema6_done[-1].data["cleared"]["sample"]) == {btc, eth}
+    smoke6_done, perf6_done = replay("mon_r16_6_done", "bot_r16_6", ema6_done)
+    assert smoke6_done["latest_unavailable_total"] == 0
+    assert smoke6_done["recovered_total"] == 1
+    assert perf6_done["recovered"] is True

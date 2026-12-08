@@ -4165,11 +4165,19 @@ def plan_ema_unavailable_emission(
             )
         )
         retained_syms = tuple(sorted({entry[1] for entry in retained_sig}))
-        if next_outstanding_syms:
+        flat_unavailable_syms = {
+            sym
+            for syms in flat_unavailable_reasons.values()
+            for sym in syms
+        }
+        remaining_flat_outstanding = tuple(
+            sorted(set(next_outstanding_syms) | flat_unavailable_syms)
+        )
+        if remaining_flat_outstanding:
             flat_item, flat_suppressed, next_state = _plan_flat_debug(
                 kept_candidate_sig=retained_sig,
                 kept_candidate_syms=retained_syms,
-                kept_outstanding_syms=next_outstanding_syms,
+                kept_outstanding_syms=remaining_flat_outstanding,
                 kept_recovered_syms=all_recovered,
                 kept_emitted_at=prev_emitted_at,
                 kept_suppressed=prev_suppressed,
@@ -4312,11 +4320,14 @@ def _emit_ema_unavailable_event_delivery_unchecked(
     is_cleared_recovery = bool(
         safe_transition == "cleared"
         and not candidate_symbols
+        and not unavailable_symbols
         and cleared_sample is not None
         and int(cleared_sample.get("count") or 0) > 0
     )
     is_retired_scope = bool(
-        safe_transition == "retired" and not candidate_symbols
+        safe_transition == "retired"
+        and not candidate_symbols
+        and not unavailable_symbols
     )
     if not (
         optional_count

@@ -2317,9 +2317,17 @@ def _ema_readiness_group(
     data = live_event.get("data")
     payload = data if isinstance(data, dict) else {}
     ids = _event_ids(live_event)
-    is_recovered = _is_ema_readiness_recovery_event(live_event, payload)
+    has_current_unavail = bool(
+        _count_from_summary(payload.get("candidate_unavailable")) > 0
+        or _count_from_summary(payload.get("unavailable")) > 0
+    )
+    is_recovered = (
+        not has_current_unavail
+        and _is_ema_readiness_recovery_event(live_event, payload)
+    )
     is_retired = (
         not is_recovered
+        and not has_current_unavail
         and str(payload.get("transition") or "").lower() == "retired"
     )
     cleared_symbols = (
