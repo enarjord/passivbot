@@ -17045,6 +17045,11 @@ class Passivbot:
                     emission_item.candidate_ema_unavailable_details
                 ),
                 "ema_unavailable_reasons": emission_item.ema_unavailable_reasons,
+                "scope": (
+                    "flat_candidates"
+                    if emission_item.is_flat_candidate
+                    else "managed"
+                ),
             }
             if emission_item.transition is not None:
                 emit_kwargs["transition"] = emission_item.transition

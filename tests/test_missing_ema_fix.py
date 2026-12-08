@@ -4775,3 +4775,78 @@ def test_legacy_ema_unavailable_cleared_console_fallback_respects_budget():
     assert line.startswith("[ema] unavailable cleared ")
     assert len(line) <= 188
     assert len(longest_prefix + line) <= 240
+
+
+def test_flat_candidate_stale_skip_retained_when_sibling_fails_and_recovers():
+    from live import event_emitters
+
+    class StubBot:
+        pass
+
+    bot = StubBot()
+    sym_a = "NEW1/USDT:USDT"
+    sym_b = "NEW2/USDT:USDT"
+    flat = {sym_a, sym_b}
+
+    # T1: Both A and B fail required 1h EMA -> entered.
+    p1 = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={
+            "cache_only_fetch_failed": [
+                (sym_a, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+                (sym_b, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={"cache_only_fetch_failed": [sym_a, sym_b]},
+        flat_candidate_symbols=flat,
+        evaluated_symbols=set(),
+        now=100.0,
+    )
+    assert p1.transition == "entered"
+    bot._flat_candidate_ema_unavailable_state = p1.next_state
+
+    # T2: A ages into never_fetched_cache_only while B still fails -> changed (B warning),
+    # but A must stay in outstanding_symbols.
+    p2 = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={
+            "cache_only_fetch_failed": [
+                (sym_b, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={
+            "cache_only_fetch_failed": [sym_b],
+            "never_fetched_cache_only": [sym_a],
+        },
+        flat_candidate_symbols=flat,
+        evaluated_symbols=set(),
+        now=130.0,
+    )
+    assert p2.transition == "changed"
+    bot._flat_candidate_ema_unavailable_state = p2.next_state
+
+    # T3: B recovers (evaluated healthy), while A is STILL stale-skipped -> must NOT emit cleared!
+    p3 = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={},
+        ema_unavailable_reasons={"never_fetched_cache_only": [sym_a]},
+        flat_candidate_symbols=flat,
+        evaluated_symbols={sym_b},
+        now=160.0,
+    )
+    assert p3.transition != "cleared"
+    assert all(item.transition != "cleared" for item in p3.emissions)
+    bot._flat_candidate_ema_unavailable_state = p3.next_state
+
+    # T4: A is finally reevaluated healthy -> NOW episode clears with both A and B.
+    p4 = event_emitters.plan_ema_unavailable_emission(
+        bot,
+        candidate_ema_unavailable_details={},
+        ema_unavailable_reasons={},
+        flat_candidate_symbols=flat,
+        evaluated_symbols={sym_a, sym_b},
+        now=190.0,
+    )
+    assert p4.emit is True
+    assert p4.transition == "cleared"
+    assert p4.cleared_symbols == (sym_a, sym_b)

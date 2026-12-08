@@ -2326,9 +2326,22 @@ def _ema_readiness_group(
         if is_recovered
         else None
     )
+    raw_scope = payload.get("scope")
+    if isinstance(raw_scope, str) and raw_scope in {"flat_candidates", "managed"}:
+        scope = raw_scope
+    elif isinstance(payload.get("transition"), str) and payload.get("transition") in {
+        "entered",
+        "changed",
+        "reminder",
+        "cleared",
+    }:
+        scope = "flat_candidates"
+    else:
+        scope = None
     return {
         "bot": bot_key,
         "reason_code": live_event.get("reason_code"),
+        "scope": scope,
         "status": live_event.get("status"),
         "level": live_event.get("level"),
         "component": live_event.get("component"),
@@ -2378,6 +2391,7 @@ def _merge_ema_readiness_group(
     key = (
         group.get("bot"),
         group.get("reason_code"),
+        group.get("scope"),
     )
     existing = groups.get(key)
     if existing is None:

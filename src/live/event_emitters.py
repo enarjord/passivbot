@@ -4000,11 +4000,35 @@ def plan_ema_unavailable_emission(
     state = raw_state if isinstance(raw_state, dict) else {}
     prev_candidate_sig = tuple(state.get("candidate_sig") or ())
     prev_candidate_syms = tuple(state.get("candidate_symbols") or ())
+    prev_outstanding_syms = tuple(
+        state.get("outstanding_symbols") or prev_candidate_syms
+    )
     prev_recovered_syms = tuple(state.get("recovered_symbols") or ())
     prev_emitted_at = state.get("last_emitted_at")
     prev_suppressed = int(state.get("suppressed_cycles") or 0)
     prev_debug_sig = state.get("debug_sig") or ()
     prev_debug_emitted_at = state.get("debug_emitted_at")
+
+    flat_candidate_sym_set = set(flat_candidate_syms)
+    retained_unresolved: set[str] = set()
+    newly_recovered: set[str] = set()
+    for sym in prev_outstanding_syms:
+        if sym in flat_candidate_sym_set:
+            continue
+        if sym in safe_flat_set and (
+            sym in all_unavailable_syms or sym not in safe_evaluated_flat_set
+        ):
+            retained_unresolved.add(sym)
+        elif sym in safe_evaluated_flat_set and sym not in all_unavailable_syms:
+            newly_recovered.add(sym)
+    next_outstanding_syms = tuple(sorted(retained_unresolved | flat_candidate_sym_set))
+    all_recovered = tuple(
+        sorted(
+            (set(prev_recovered_syms) | newly_recovered)
+            - all_unavailable_syms
+            - set(next_outstanding_syms)
+        )
+    )
 
     flat_item: EmaUnavailableEmissionItem | None = None
     flat_suppressed = False
@@ -4014,6 +4038,7 @@ def plan_ema_unavailable_emission(
         *,
         kept_candidate_sig: tuple,
         kept_candidate_syms: tuple[str, ...],
+        kept_outstanding_syms: tuple[str, ...],
         kept_recovered_syms: tuple[str, ...],
         kept_emitted_at: Any,
         kept_suppressed: int,
@@ -4037,6 +4062,7 @@ def plan_ema_unavailable_emission(
                     {
                         "candidate_sig": kept_candidate_sig,
                         "candidate_symbols": kept_candidate_syms,
+                        "outstanding_symbols": kept_outstanding_syms,
                         "recovered_symbols": kept_recovered_syms,
                         "last_emitted_at": kept_emitted_at,
                         "suppressed_cycles": kept_suppressed,
@@ -4050,6 +4076,7 @@ def plan_ema_unavailable_emission(
                 {
                     "candidate_sig": kept_candidate_sig,
                     "candidate_symbols": kept_candidate_syms,
+                    "outstanding_symbols": kept_outstanding_syms,
                     "recovered_symbols": kept_recovered_syms,
                     "last_emitted_at": kept_emitted_at,
                     "suppressed_cycles": kept_suppressed,
@@ -4063,6 +4090,7 @@ def plan_ema_unavailable_emission(
             {
                 "candidate_sig": kept_candidate_sig,
                 "candidate_symbols": kept_candidate_syms,
+                "outstanding_symbols": kept_outstanding_syms,
                 "recovered_symbols": kept_recovered_syms,
                 "last_emitted_at": kept_emitted_at,
                 "suppressed_cycles": kept_suppressed,
@@ -4072,7 +4100,7 @@ def plan_ema_unavailable_emission(
         )
 
     if flat_candidate_sig:
-        if not prev_candidate_sig:
+        if not prev_candidate_sig and not prev_outstanding_syms:
             transition = "entered"
         elif flat_candidate_sig != prev_candidate_sig:
             transition = "changed"
@@ -4088,7 +4116,8 @@ def plan_ema_unavailable_emission(
             next_state = {
                 "candidate_sig": prev_candidate_sig,
                 "candidate_symbols": prev_candidate_syms,
-                "recovered_symbols": prev_recovered_syms,
+                "outstanding_symbols": next_outstanding_syms,
+                "recovered_symbols": all_recovered,
                 "last_emitted_at": prev_emitted_at,
                 "suppressed_cycles": min(prev_suppressed + 1, 999_999_999),
                 "debug_sig": prev_debug_sig,
@@ -4106,34 +4135,25 @@ def plan_ema_unavailable_emission(
             next_state = {
                 "candidate_sig": flat_candidate_sig,
                 "candidate_symbols": flat_candidate_syms,
+                "outstanding_symbols": next_outstanding_syms,
                 "recovered_symbols": (),
                 "last_emitted_at": current_now,
                 "suppressed_cycles": 0,
                 "debug_sig": flat_debug_sig,
                 "debug_emitted_at": current_now if flat_debug_sig else None,
             }
-    elif prev_candidate_sig:
-        retained_entries: list[tuple] = []
-        newly_recovered: set[str] = set()
-        for entry in prev_candidate_sig:
-            sym = entry[1]
-            if sym in safe_flat_set and (
-                sym in all_unavailable_syms or sym not in safe_evaluated_flat_set
-            ):
-                retained_entries.append(entry)
-            elif sym in safe_evaluated_flat_set and sym not in all_unavailable_syms:
-                newly_recovered.add(sym)
-        retained_sig = tuple(sorted(retained_entries))
-        retained_syms = tuple(sorted({entry[1] for entry in retained_sig}))
-        all_recovered = tuple(
+    elif prev_candidate_sig or prev_outstanding_syms:
+        retained_sig = tuple(
             sorted(
-                (set(prev_recovered_syms) | newly_recovered) - all_unavailable_syms
+                entry for entry in prev_candidate_sig if entry[1] in retained_unresolved
             )
         )
-        if retained_sig:
+        retained_syms = tuple(sorted({entry[1] for entry in retained_sig}))
+        if next_outstanding_syms:
             flat_item, flat_suppressed, next_state = _plan_flat_debug(
                 kept_candidate_sig=retained_sig,
                 kept_candidate_syms=retained_syms,
+                kept_outstanding_syms=next_outstanding_syms,
                 kept_recovered_syms=all_recovered,
                 kept_emitted_at=prev_emitted_at,
                 kept_suppressed=prev_suppressed,
@@ -4151,6 +4171,7 @@ def plan_ema_unavailable_emission(
             next_state = {
                 "candidate_sig": (),
                 "candidate_symbols": (),
+                "outstanding_symbols": (),
                 "recovered_symbols": (),
                 "last_emitted_at": None,
                 "suppressed_cycles": 0,
@@ -4161,6 +4182,7 @@ def plan_ema_unavailable_emission(
             flat_item, flat_suppressed, next_state = _plan_flat_debug(
                 kept_candidate_sig=(),
                 kept_candidate_syms=(),
+                kept_outstanding_syms=(),
                 kept_recovered_syms=(),
                 kept_emitted_at=None,
                 kept_suppressed=0,
@@ -4169,6 +4191,7 @@ def plan_ema_unavailable_emission(
         flat_item, flat_suppressed, next_state = _plan_flat_debug(
             kept_candidate_sig=(),
             kept_candidate_syms=(),
+            kept_outstanding_syms=(),
             kept_recovered_syms=(),
             kept_emitted_at=None,
             kept_suppressed=0,
@@ -4216,6 +4239,7 @@ def _emit_ema_unavailable_event_delivery_unchecked(
     transition: str | None = None,
     cleared_symbols: Iterable[str] | None = None,
     suppressed_cycles: int | None = None,
+    scope: str | None = None,
 ) -> tuple[bool, bool]:
     optional_count = sum(len(items) for items in (optional_ema_drops or {}).values())
     candidate_symbols = {
@@ -4306,6 +4330,8 @@ def _emit_ema_unavailable_event_delivery_unchecked(
     }
     if isinstance(action, str) and action:
         data["action"] = action[:48]
+    if isinstance(scope, str) and scope in {"flat_candidates", "managed"}:
+        data["scope"] = scope
     if safe_transition is not None:
         data["transition"] = safe_transition
     if is_cleared_recovery and cleared_sample is not None:

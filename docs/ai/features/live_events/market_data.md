@@ -87,11 +87,13 @@ payload boundary.
 
 Unselected flat forager candidate unavailability (`cache_only_fetch_failed` and
 `candidate_required_ema_unavailable`, excluding held positions and resting open orders) is
-partitioned and transition-driven on `ema.unavailable` independently of managed/active diagnostics:
-the first observation (`transition=entered`), any set or reason change (`transition=changed`), and
-full recovery after successful reevaluation with no remaining unavailability (`level=info`,
+partitioned (`scope=flat_candidates` vs `scope=managed`) and transition-driven on `ema.unavailable`
+independently of managed/active diagnostics: the first observation (`transition=entered`), any set
+or reason change (`transition=changed`), and full recovery once every outstanding previously warned
+in-scope candidate has been reevaluated with no remaining unavailability (`level=info`,
 `status=recovered`, `transition=cleared` with a bounded `cleared` symbol sample; stale-skipped
-`never_fetched_cache_only` and out-of-scope symbols do not trigger recovery) emit immediately
+`never_fetched_cache_only` symbols stay in the outstanding episode across cycles even when other
+candidates fail or recover, and out-of-scope removals do not trigger recovery) emit immediately
 across structured, console, and text sinks, while an unchanged set is suppressed for 30 minutes
 before emitting one periodic reminder (`transition=reminder` with bounded `suppressed_cycles`).
 Flat-candidate transition and cooldown checkpoints advance only after structured queue admission
