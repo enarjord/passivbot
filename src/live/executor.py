@@ -208,6 +208,51 @@ def _write_result_contradicts_action(result, action: str) -> bool:
     return bool(statuses & _LIVE_ORDER_STATUSES)
 
 
+def _write_reply_reports_positive_fill(result) -> bool:
+    """Return True only when a write reply carries valid finite positive fill evidence."""
+    if not isinstance(result, dict):
+        return False
+    saw_fill_field = False
+    saw_positive = False
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        for key in _WRITE_REPLY_FILL_FIELDS:
+            value = source.get(key)
+            if value in (None, ""):
+                continue
+            saw_fill_field = True
+            try:
+                quantity = Decimal(str(value))
+            except InvalidOperation:
+                return False
+            if not quantity.is_finite() or quantity < 0:
+                return False
+            if quantity > 0:
+                saw_positive = True
+    if saw_fill_field:
+        return saw_positive
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        raw_amount = source.get("amount")
+        raw_remaining = source.get("remaining")
+        if raw_amount in (None, "") or raw_remaining in (None, ""):
+            continue
+        try:
+            amount = Decimal(str(raw_amount))
+            remaining = Decimal(str(raw_remaining))
+        except InvalidOperation:
+            return False
+        if not (amount.is_finite() and remaining.is_finite()):
+            return False
+        if amount <= 0 or remaining < 0 or remaining > amount:
+            return False
+        if remaining < amount:
+            return True
+    return False
+
+
 def create_reply_reports_failure(result) -> bool:
     """Return whether a create reply reports failure or ended without a fill.
 
@@ -216,7 +261,7 @@ def create_reply_reports_failure(result) -> bool:
     statuses = _write_result_statuses(result)
     return bool(statuses & _FAILED_WRITE_STATUSES) or bool(
         statuses & _NOT_RESTING_CREATE_STATUSES
-        and not write_reply_reports_fill_or_conflict(result)
+        and not _write_reply_reports_positive_fill(result)
     )
 
 

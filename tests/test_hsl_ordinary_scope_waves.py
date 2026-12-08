@@ -98,13 +98,16 @@ def scope_bot(monkeypatch, execution_shell):
         "new_hsl_unrelated", "risk", "panic", "loss", "one_way", "gtc_sparse",
         "slow_wire", "bitunix", "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id",
         "malformed_bucket", "raw_error", "gateio_canceled", "gateio_canceled_fill",
-        "client_mismatch", "echo_conflict",
+        "gateio_canceled_nan_fill", "gateio_canceled_remaining_fill",
+        "singleton_list_fill", "client_mismatch", "echo_conflict", "echo_client_conflict",
     ],
 )
 async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenario):
     create_reply_scenarios = {
         "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id", "raw_error",
-        "gateio_canceled", "gateio_canceled_fill", "client_mismatch", "echo_conflict",
+        "gateio_canceled", "gateio_canceled_fill", "gateio_canceled_nan_fill",
+        "gateio_canceled_remaining_fill", "singleton_list_fill",
+        "client_mismatch", "echo_conflict", "echo_client_conflict",
     }
     if action == "cancel" and scenario in create_reply_scenarios:
         pytest.skip("create reply identity scenario")
@@ -138,7 +141,12 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         bot.tif = "gtc"
     elif scenario == "bitunix":
         bot.exchange = "bitunix"
-    elif scenario in {"gateio_canceled", "gateio_canceled_fill"}:
+    elif scenario in {
+        "gateio_canceled",
+        "gateio_canceled_fill",
+        "gateio_canceled_nan_fill",
+        "gateio_canceled_remaining_fill",
+    }:
         # Gate.io accepts any reply with a non-rejected status.
         bot.did_create_order = GateIOBot.did_create_order.__get__(bot)
 
@@ -197,6 +205,12 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
                 bot.open_orders.setdefault(symbol, []).append(
                     dict(result, clientOrderId="foreign")
                 )
+            if scenario == "echo_client_conflict":
+                # A concurrent open-order read shows our client ID resting
+                # under a different venue ID.
+                bot.open_orders.setdefault(symbol, []).append(
+                    dict(result, id="other-venue-id", clientOrderId=name)
+                )
             if scenario == "rejected":
                 result["status"] = "rejected"
             elif scenario == "raw_error":
@@ -205,6 +219,14 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
                 result["status"] = "canceled"
             elif scenario == "gateio_canceled_fill":
                 result.update(status="canceled", filled=0.125)
+            elif scenario == "gateio_canceled_nan_fill":
+                result.update(status="canceled", filled=0, info={"cumExecQty": "NaN"})
+            elif scenario == "gateio_canceled_remaining_fill":
+                del result["filled"]
+                result.update(status="canceled", amount=1.0, remaining=0.875)
+            elif scenario == "singleton_list_fill":
+                result["filled"] = 0.125
+                return [result]
             elif scenario == "client_mismatch":
                 result["clientOrderId"] = "foreign"
             elif scenario == "fill":
@@ -266,9 +288,13 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
     # without a fill cannot acknowledge the submitted create.
     unidentified = {
         "ambiguous", "wrong_symbol", "duplicate_reply", "resting_id", "raw_error",
-        "gateio_canceled", "client_mismatch", "echo_conflict",
+        "gateio_canceled", "gateio_canceled_nan_fill",
+        "client_mismatch", "echo_conflict", "echo_client_conflict",
     }
-    ambiguous = unidentified | {"rejected", "fill", "raw_fill", "gateio_canceled_fill"}
+    ambiguous = unidentified | {
+        "rejected", "fill", "raw_fill", "gateio_canceled_fill",
+        "gateio_canceled_remaining_fill", "singleton_list_fill",
+    }
     continued = {"clean", "one_way", "id_only_post_only", "ws_echo", "malformed_bucket"}
     expected = ["first"]
     stopped = {"gtc_sparse", "slow_wire", "echo_row"}
@@ -297,9 +323,10 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         else:
             assert bot.created == sent
         # The failure streak follows the validated reply. An unidentified reply
-        # waits for exact client-ID confirmation instead of clearing the streak.
-        # The guard separately counts a terminal create reply as unconfirmed.
-        unconfirmed = unidentified | {"gateio_canceled_fill"}
+        # waits for exact client-ID confirmation instead of clearing the streak,
+        # while an accepted wave reply (including fill-bearing canceled or
+        # singleton-list replies) clears the streak.
+        unconfirmed = unidentified
         assert guard.failures == (scenario in unconfirmed | {"rejected"})
         assert list(guard.unconfirmed_ids) == (
             [(SYMBOL, "other-side")] if scenario in unconfirmed else []

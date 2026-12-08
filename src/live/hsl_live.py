@@ -568,21 +568,36 @@ class OrdinaryScopeWave:
         from live.executor import create_reply_reports_failure
 
         identity = order["symbol"], reconciler.extract_order_exchange_id(result)
+        order_client_id = reconciler.canonical_passivbot_custom_id(
+            reconciler.extract_order_custom_id(order)
+        )
+
+        def _row_conflicts_with_create(row):
+            row_id = reconciler.extract_order_exchange_id(row)
+            if row_id == identity[1]:
+                return reconciler.write_reply_conflicts_with_target(
+                    order, row, check_exchange_id=False
+                )
+            if order_client_id and row_id:
+                row_client_id = reconciler.canonical_passivbot_custom_id(
+                    reconciler.extract_order_custom_id(row)
+                )
+                if row_client_id == order_client_id:
+                    return True
+            return False
+
         return (
             bool(identity[1])
             and result.get("symbol") in (None, order["symbol"])
             # Orders resting before the wave cannot be this submission. Rows
             # observed since then may be this order's own echo, but not one
-            # naming a different client order.
+            # naming a different client order or a different venue ID for our client ID.
             and identity not in self.existing_orders
             and identity not in self.acknowledged_creates
             and not reconciler.write_reply_conflicts_with_target(order, result)
             and not create_reply_reports_failure(result)
             and not any(
-                reconciler.extract_order_exchange_id(row) == identity[1]
-                and reconciler.write_reply_conflicts_with_target(
-                    order, row, check_exchange_id=False
-                )
+                _row_conflicts_with_create(row)
                 for row in _open_order_rows(bot, order["symbol"])
             )
         )
@@ -596,12 +611,11 @@ class OrdinaryScopeWave:
         """
         from live.executor import UNIDENTIFIED_CREATE_REPLY, definitive_create_rejection
 
-        if (
-            self.action != "create"
-            or not self.submitted_order(order)
-            or self.accepted_create(bot, order, result)
-            or definitive_create_rejection(bot, result, order=order)
-        ):
+        if self.action != "create" or not self.submitted_order(order):
+            return {"result": result}
+        if self.accepted_create(bot, order, result):
+            return {"result": result, "acknowledged": True}
+        if definitive_create_rejection(bot, result, order=order):
             return {"result": result}
         return {"error": RuntimeError(UNIDENTIFIED_CREATE_REPLY)}
 
