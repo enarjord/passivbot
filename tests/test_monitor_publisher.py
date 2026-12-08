@@ -2382,3 +2382,398 @@ def test_monitor_readers_handle_inflight_and_completed_async_compression(
     perf_after = build_live_performance_report(tmp_path, include_rotated=True)
     assert perf_after["live_events"] == 2
     assert perf_after["error_count"] == 0
+
+
+def test_monitor_async_compression_isolates_exists_eio_and_drains_queued_segment(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    seg1 = publisher.events_dir / "2026-01-01T00-00-01.ndjson"
+    seg2 = publisher.events_dir / "2026-01-01T00-00-02.ndjson"
+    seg1.write_text('{"kind":"first"}\n', encoding="utf-8")
+    seg2.write_text('{"kind":"second"}\n', encoding="utf-8")
+
+    main_thread_id = threading.get_ident()
+    seg1_exists_entered = threading.Event()
+    release_seg1_exists = threading.Event()
+    original_exists = Path.exists
+
+    def flaky_exists(path_self: Path) -> bool:
+        if path_self == seg1 and threading.get_ident() != main_thread_id:
+            seg1_exists_entered.set()
+            assert release_seg1_exists.wait(5.0)
+            raise OSError(errno.EIO, "Input/output error")
+        return original_exists(path_self)
+
+    monkeypatch.setattr(Path, "exists", flaky_exists)
+
+    try:
+        publisher._compress_rotated(seg1)
+        assert seg1_exists_entered.wait(2.0)
+        publisher._compress_rotated(seg2)
+    finally:
+        release_seg1_exists.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    assert seg1.exists()
+    assert not seg1.with_suffix(".ndjson.gz").exists()
+    assert seg2.with_suffix(".ndjson.gz").exists()
+    assert not seg2.exists()
+    assert json.loads(gzip.decompress(seg2.with_suffix(".ndjson.gz").read_bytes()))["kind"] == "second"
+    assert publisher._compressing_paths == set()
+    assert len(publisher._compression_queue) == 0
+    assert publisher._compression_queued_paths == set()
+    assert publisher._compression_active_path is None
+    assert publisher._compression_worker is None
+
+
+def test_monitor_close_clears_stranded_queue_if_worker_already_exited(tmp_path):
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    stranded = publisher.events_dir / "2026-01-01T00-00-09.ndjson"
+    stranded.write_text('{"kind":"stranded"}\n', encoding="utf-8")
+    with publisher._compression_lock:
+        publisher._compression_queue.append(stranded)
+        publisher._compression_queued_paths.add(stranded)
+        publisher._compressing_paths.add(stranded)
+        publisher._compression_active_path = stranded
+
+    publisher.close(timeout=0.1)
+
+    assert publisher._compressing_paths == set()
+    assert len(publisher._compression_queue) == 0
+    assert publisher._compression_queued_paths == set()
+    assert publisher._compression_active_path is None
+
+
+def test_monitor_close_returns_promptly_when_os_replace_stalls(
+    tmp_path, monkeypatch, caplog
+):
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    seg1 = publisher.events_dir / "2026-01-01T00-00-01.ndjson"
+    seg2 = publisher.events_dir / "2026-01-01T00-00-02.ndjson"
+    seg1.write_text('{"kind":"one"}\n', encoding="utf-8")
+    seg2.write_text('{"kind":"two"}\n', encoding="utf-8")
+
+    replace_entered = threading.Event()
+    release_replace = threading.Event()
+    lock_states: list[tuple[bool, bool]] = []
+    original_replace = monitor_publisher_module.os.replace
+
+    def stalled_replace(src, dst):
+        if Path(dst) == seg1.with_suffix(".ndjson.gz"):
+            lock_states.append(
+                (publisher._lock._is_owned(), publisher._compression_lock.locked())
+            )
+            replace_entered.set()
+            assert release_replace.wait(5.0)
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", stalled_replace)
+
+    worker_ref = None
+    try:
+        publisher._compress_rotated(seg1)
+        assert replace_entered.wait(2.0)
+        publisher._compress_rotated(seg2)
+        with publisher._compression_lock:
+            worker_ref = publisher._compression_worker
+        assert worker_ref is not None
+
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            publisher.close(timeout=0.02)
+        elapsed_s = time.monotonic() - t0
+
+        assert elapsed_s < 0.25
+        assert lock_states == [(False, False)]
+        assert publisher._compression_abort.is_set()
+        assert "did not finish within" in caplog.text
+        with publisher._compression_lock:
+            assert seg2 not in publisher._compressing_paths
+            assert len(publisher._compression_queue) == 0
+    finally:
+        release_replace.set()
+
+    if worker_ref is not None:
+        worker_ref.join(timeout=2.0)
+        assert not worker_ref.is_alive()
+
+    assert seg1.with_suffix(".ndjson.gz").exists()
+    assert not seg1.exists()
+    assert seg2.exists()
+    assert not seg2.with_suffix(".ndjson.gz").exists()
+    assert not list(publisher.root.glob(".compression-*.tmp"))
+    assert publisher._compressing_paths == set()
+    assert publisher._compression_temp_paths == set()
+
+
+def test_monitor_retention_defers_byte_cap_eviction_until_pending_compression_settles(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=8_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    # First wave: create and finish compressing an older segment well within the 8,000-byte cap.
+    for idx in range(5):
+        assert (
+            publisher.record_event(
+                "wave.one",
+                ("test",),
+                {"idx": idx, "blob": "A" * 1_100},
+                ts=now_ms + idx,
+            )
+            is not None
+        )
+    assert publisher.flush(timeout=5.0) is True
+    older_archives = list(publisher.events_dir.glob("*.ndjson.gz"))
+    assert len(older_archives) == 1
+    older_archive = older_archives[0]
+    assert older_archive.stat().st_size < 1_000
+
+    # Pause gzip on the next rotated segment (while a real .compression-*.tmp file exists).
+    compression_paused = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_open = monitor_publisher_module.gzip.GzipFile
+    paused_once = {"done": False}
+
+    class PausingOnceGzipFile:
+        def __init__(self, *args, **kwargs):
+            self._inner = original_gzip_open(*args, **kwargs)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def write(self, data):
+            res = self._inner.write(data)
+            if not paused_once["done"]:
+                paused_once["done"] = True
+                compression_paused.set()
+                assert release_compression.wait(5.0)
+            return res
+
+    monkeypatch.setattr(monitor_publisher_module.gzip, "GzipFile", PausingOnceGzipFile)
+
+    # Second wave: write > 7,500 bytes uncompressed into current.ndjson, then rotate at +120s
+    # so retention runs immediately while the new uncompressed segment exceeds the 8,000-byte cap.
+    publisher.event_rotation_bytes = 7_500
+    for idx in range(8):
+        assert (
+            publisher.record_event(
+                "wave.two",
+                ("test",),
+                {"idx": idx, "blob": "B" * 950},
+                ts=now_ms + 1_000 + idx,
+            )
+            is not None
+        )
+
+    try:
+        assert (
+            publisher.record_event(
+                "wave.two.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_paused.wait(2.0)
+
+        # Confirm raw uncompressed bytes currently exceed the 8,000-byte cap while paused.
+        total_bytes_while_paused, _candidates = publisher._retention_inventory()
+        assert total_bytes_while_paused > 8_000
+        # Older compressed segment must NOT have been prematurely evicted.
+        assert older_archive.exists()
+        assert publisher._retention_cap_recheck_pending is True
+    finally:
+        release_compression.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    # Once compression settles, both older and newer compressed archives fit under 8,000 bytes.
+    assert older_archive.exists()
+    gz_files = sorted(publisher.events_dir.glob("*.ndjson.gz"))
+    assert len(gz_files) == 2
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= 8_000
+
+
+def test_monitor_retention_enforces_cap_after_compression_and_prunes_age_immediately(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=1.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "entropy",
+            ("test",),
+            {"hex": os.urandom(1_200).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    expired_seg = publisher.events_dir / "2020-01-01T00-00-00.ndjson.gz"
+    _write_retention_file(expired_seg, size=200, mtime_ms=now_ms - 5 * 24 * 60 * 60 * 1000)
+    recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    recent_older.write_bytes(os.urandom(1_800))
+    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+
+    # Choose cap above (manifest + recent_older + post-rotation current.ndjson) so recent_older
+    # is preserved while pending compression is in flight, yet below settled size once the
+    # high-entropy rotated segment (~1,300+ bytes compressed) finishes compressing.
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
+
+    try:
+        assert (
+            publisher.record_event(
+                "entropy.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+
+        # Age-expired segment must be pruned immediately despite pending compression.
+        assert not expired_seg.exists()
+        # Recent older segment is preserved while compression is pending.
+        assert recent_older.exists()
+        assert publisher._retention_cap_recheck_pending is True
+    finally:
+        release_compression.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    # Once compression settles, deferred cap pruning enforces max_total_bytes.
+    assert not recent_older.exists()
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_async_compression_backpressure_records_durable_structured_telemetry(
+    tmp_path, monkeypatch
+):
+    from live.event_bus import EventTypes, LIVE_EVENT_MONITOR_PAYLOAD_KEY, ReasonCodes
+
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    publisher._compression_queue_max_size = 2
+    segs = [
+        publisher.events_dir / f"2026-01-01T00-00-0{i}.ndjson" for i in range(4)
+    ]
+    history_seg = publisher.history_dir / "fills.2026-01-01T00-00-04.ndjson"
+    for seg in (*segs, history_seg):
+        seg.write_text('{"kind":"test"}\n', encoding="utf-8")
+
+    started = threading.Event()
+    release = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def blocked_gzip(path: Path):
+        if path == segs[0]:
+            started.set()
+            assert release.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_gzip)
+
+    try:
+        publisher._compress_rotated(segs[0])
+        assert started.wait(2.0)
+        publisher._compress_rotated(segs[1])
+        publisher._compress_rotated(segs[2])
+        # First overflow (events) emits immediately; second overflow (history) is throttled
+        # until close() flushes pending counts.
+        publisher._compress_rotated(segs[3])
+        publisher._compress_rotated(history_seg)
+
+        stats = publisher.health_stats()
+        assert stats == {
+            "compression_queue_depth": 2,
+            "compression_queue_maxsize": 2,
+            "compression_active": True,
+            "compression_skipped_total": 2,
+            "compression_skipped_by_category": {"events": 1, "history": 1},
+        }
+    finally:
+        release.set()
+
+    publisher.close(timeout=5.0)
+
+    # Inspect durable event stream directly, independent of caplog/console logs.
+    rows = [
+        json.loads(line)
+        for line in publisher.current_events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    degraded_rows = [
+        row
+        for row in rows
+        if row.get("kind") == EventTypes.SINK_DEGRADED
+        and row.get("payload", {}).get(LIVE_EVENT_MONITOR_PAYLOAD_KEY, {}).get("reason_code")
+        == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+    ]
+    assert len(degraded_rows) == 2
+
+    first_live = degraded_rows[0]["payload"][LIVE_EVENT_MONITOR_PAYLOAD_KEY]
+    assert first_live["level"] == "warning"
+    assert first_live["status"] == "degraded"
+    assert first_live["data"] == {
+        "sink": "monitor",
+        "skipped_count": 1,
+        "skipped_total": 1,
+        "queue_depth": 2,
+        "queue_maxsize": 2,
+        "skipped_segment_category": "events",
+        "skipped_segment_categories": [{"category": "events", "count": 1}],
+    }
+
+    second_live = degraded_rows[1]["payload"][LIVE_EVENT_MONITOR_PAYLOAD_KEY]
+    assert second_live["data"]["sink"] == "monitor"
+    assert second_live["data"]["skipped_count"] == 1
+    assert second_live["data"]["skipped_total"] == 2
+    assert second_live["data"]["skipped_segment_category"] == "history"
+    assert second_live["data"]["skipped_segment_categories"] == [
+        {"category": "history", "count": 1}
+    ]
+
+    # Structured payloads must never leak raw filenames or local paths.
+    serialized = json.dumps(degraded_rows)
+    for secret_path_fragment in (segs[3].name, history_seg.name, str(tmp_path)):
+        assert secret_path_fragment not in serialized

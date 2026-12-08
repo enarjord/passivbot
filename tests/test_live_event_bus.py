@@ -4879,3 +4879,134 @@ def test_rust_returned_event_samples_close_availability_without_debug_profile():
     assert event.data["close_availability"] == [
         dict(row, symbol=symbols[row["symbol_idx"]]) for row in rows[:12]
     ]
+
+
+def test_pipeline_reports_monitor_compression_backpressure_via_event_stream_and_health_snapshot(
+    tmp_path, monkeypatch
+):
+    from live.event_bus import LIVE_EVENT_MONITOR_PAYLOAD_KEY
+    from monitor_publisher import MonitorPublisher
+
+    publisher = MonitorPublisher(
+        exchange="bybit",
+        user="user01",
+        root_dir=str(tmp_path),
+        snapshot_interval_seconds=1.0,
+        checkpoint_interval_minutes=0.0,
+        event_rotation_mib=0.00001,
+        event_rotation_minutes=60.0,
+        retain_days=7.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+        retain_price_ticks=False,
+        retain_candles=False,
+        retain_fills=False,
+        price_tick_min_interval_ms=1000,
+        emit_completed_candles=False,
+        include_raw_fill_payloads=False,
+    )
+    publisher._compression_queue_max_size = 1
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    paused_once = {"done": False}
+
+    def blocked_first_gzip(path):
+        if not paused_once["done"]:
+            paused_once["done"] = True
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_first_gzip)
+
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(
+        monitor_sinks=[MonitorEventSink(publisher, publisher_phase_timing=True)],
+        console_sink=console,
+    )
+
+    try:
+        # Emit enough events through the centralized pipeline to rotate 3 times while
+        # compression is blocked on the first rotated segment:
+        # 1st rotated -> active, 2nd rotated -> queued (1/1 full), 3rd rotated -> skipped!
+        for idx in range(4):
+            pipeline.emit(
+                LiveEvent(
+                    EventTypes.DATA_PACKET_UPDATED,
+                    ts_ms=1_700_000_000_000 + idx * 1_000,
+                    data={"seq_idx": idx, "blob": "x" * 128},
+                )
+            )
+            if idx == 1:
+                assert compression_started.wait(2.0)
+
+        assert pipeline.flush(timeout=5.0) is True
+
+        degraded = [
+            ev
+            for ev in pipeline.degraded_events
+            if ev.event_type == EventTypes.SINK_DEGRADED
+            and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+        ]
+        assert len(degraded) == 1
+        assert degraded[0].level == "warning"
+        assert degraded[0].status == "degraded"
+        assert degraded[0].data["sink"] == "monitor"
+        assert degraded[0].data["skipped_count"] >= 1
+        assert degraded[0].data["skipped_total"] >= 1
+        assert degraded[0].data["queue_depth"] == 1
+        assert degraded[0].data["queue_maxsize"] == 1
+        assert degraded[0].data["skipped_segment_category"] == "events"
+        assert degraded[0].data["skipped_segment_categories"] == [
+            {"category": "events", "count": degraded[0].data["skipped_count"]}
+        ]
+
+        console_degraded = [
+            ev
+            for ev in console.events
+            if ev.event_type == EventTypes.SINK_DEGRADED
+            and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+        ]
+        assert len(console_degraded) == 1
+        rendered = format_console_event(console_degraded[0])
+        assert "reason=monitor_compression_queue_full" in rendered
+        assert len(rendered) <= 240
+
+        snapshot = pipeline.health_snapshot()
+        assert snapshot["event_monitor_compression_queue_depth"] == 1
+        assert snapshot["event_monitor_compression_queue_maxsize"] == 1
+        assert snapshot["event_monitor_compression_active"] is True
+        assert snapshot["event_monitor_compression_skipped_total"] >= 1
+        assert snapshot["event_monitor_compression_skipped_by_category"]["events"] >= 1
+    finally:
+        release_compression.set()
+
+    assert pipeline.close(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    # Confirm the degraded event was persisted durably in monitor event segments on disk.
+    persisted_degraded = []
+    for seg_path in sorted(publisher.events_dir.iterdir()):
+        if seg_path.suffix == ".gz":
+            import gzip
+
+            raw_text = gzip.decompress(seg_path.read_bytes()).decode("utf-8")
+        elif seg_path.suffix == ".ndjson":
+            raw_text = seg_path.read_text(encoding="utf-8")
+        else:
+            continue
+        for line in raw_text.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            live = row.get("payload", {}).get(LIVE_EVENT_MONITOR_PAYLOAD_KEY, {})
+            if (
+                row.get("kind") == EventTypes.SINK_DEGRADED
+                and live.get("reason_code") == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+            ):
+                persisted_degraded.append(live)
+    assert len(persisted_degraded) >= 1
+    assert persisted_degraded[0]["data"]["sink"] == "monitor"
+    assert str(tmp_path) not in json.dumps(persisted_degraded)

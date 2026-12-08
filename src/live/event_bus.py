@@ -378,6 +378,7 @@ class ReasonCodes:
     PERIODIC_HEALTH_SUMMARY = "periodic_health_summary"
     PRE_CREATE_MARKET_SNAPSHOT_UNAVAILABLE = "pre_create_market_snapshot_unavailable"
     PRE_CREATE_PLANNING_SNAPSHOT_INVALID = "pre_create_planning_snapshot_invalid"
+    MONITOR_COMPRESSION_QUEUE_FULL = "monitor_compression_queue_full"
     QUEUE_FULL = "queue_full"
     RANKING_FEATURES_UNAVAILABLE = "ranking_features_unavailable"
     STARTUP_REFRESH_PENDING = "startup_refresh_pending"
@@ -4387,8 +4388,30 @@ class LiveEventPipeline:
         self._pending_timing_windows: dict[int, _EventPipelineTimingWindow] = {}
         self._next_timing_snapshot_token = 1
         self._worker: threading.Thread | None = None
+        self._managed_compression_publishers: list[Any] = []
+        for sink in self.monitor_sinks:
+            if not isinstance(sink, MonitorEventSink):
+                continue
+            setter = getattr(
+                sink.publisher, "_set_compression_backpressure_managed", None
+            )
+            if callable(setter):
+                setter(True)
+                self._managed_compression_publishers.append(sink.publisher)
         if start:
             self.start()
+
+    def _detach_managed_compression_publishers(self) -> None:
+        with self._state_lock:
+            publishers = list(self._managed_compression_publishers)
+            self._managed_compression_publishers.clear()
+        for publisher in publishers:
+            setter = getattr(publisher, "_set_compression_backpressure_managed", None)
+            if callable(setter):
+                try:
+                    setter(False)
+                except Exception:
+                    pass
 
     def start(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -4759,6 +4782,57 @@ class LiveEventPipeline:
                 timing_window.monitor_publisher_retention_cap_deleted
             ),
         }
+        compression_queue_depth = 0
+        compression_queue_maxsize = 0
+        compression_active = False
+        compression_skipped_total = 0
+        compression_skipped_by_category: dict[str, int] = {}
+        has_compression_stats = False
+        for sink in self.monitor_sinks:
+            if not isinstance(sink, MonitorEventSink):
+                continue
+            stats_fn = getattr(sink.publisher, "health_stats", None)
+            if not callable(stats_fn):
+                continue
+            try:
+                stats = stats_fn()
+            except Exception:
+                continue
+            if not isinstance(stats, Mapping):
+                continue
+            has_compression_stats = True
+            compression_queue_depth += max(
+                0, int(stats.get("compression_queue_depth", 0) or 0)
+            )
+            compression_queue_maxsize += max(
+                0, int(stats.get("compression_queue_maxsize", 0) or 0)
+            )
+            compression_active = compression_active or bool(
+                stats.get("compression_active", False)
+            )
+            compression_skipped_total += max(
+                0, int(stats.get("compression_skipped_total", 0) or 0)
+            )
+            raw_cats = stats.get("compression_skipped_by_category")
+            if isinstance(raw_cats, Mapping):
+                for cat, cnt in raw_cats.items():
+                    key = str(cat)
+                    compression_skipped_by_category[key] = (
+                        compression_skipped_by_category.get(key, 0)
+                        + max(0, int(cnt or 0))
+                    )
+        if has_compression_stats:
+            snapshot["event_monitor_compression_queue_depth"] = compression_queue_depth
+            snapshot["event_monitor_compression_queue_maxsize"] = (
+                compression_queue_maxsize
+            )
+            snapshot["event_monitor_compression_active"] = compression_active
+            snapshot["event_monitor_compression_skipped_total"] = (
+                compression_skipped_total
+            )
+            snapshot["event_monitor_compression_skipped_by_category"] = dict(
+                sorted(compression_skipped_by_category.items())
+            )
         return (
             {key: value for key, value in snapshot.items() if value is not None},
             timing_snapshot_token,
@@ -5070,47 +5144,66 @@ class LiveEventPipeline:
         deadline = time.monotonic() + max(0.0, timeout)
         with self._enqueue_lock:
             self._stop.set()
-        if self._worker is None:
-            return self.flush(timeout=max(0.0, deadline - time.monotonic()))
-        sentinel_queued = False
-        while time.monotonic() < deadline:
-            try:
-                with self._enqueue_lock:
-                    self._queue.put(
-                        None,
-                        timeout=min(0.05, max(0.0, deadline - time.monotonic())),
-                    )
-                    sentinel_queued = True
-                    break
-            except queue.Full:
-                continue
-        if not sentinel_queued:
-            logging.warning(
-                "[event] live event pipeline close timed out before sentinel"
-            )
-            return False
-        if self._worker is not None:
-            self._worker.join(timeout=max(0.0, deadline - time.monotonic()))
-            closed = not self._worker.is_alive()
-            if not closed:
+        try:
+            if self._worker is None:
+                self._report_monitor_compression_backpressure(0.0)
+                return self.flush(timeout=max(0.0, deadline - time.monotonic()))
+            sentinel_queued = False
+            while time.monotonic() < deadline:
+                try:
+                    with self._enqueue_lock:
+                        self._queue.put(
+                            None,
+                            timeout=min(0.05, max(0.0, deadline - time.monotonic())),
+                        )
+                        sentinel_queued = True
+                        break
+                except queue.Full:
+                    continue
+            if not sentinel_queued:
                 logging.warning(
-                    "[event] live event pipeline close timed out while draining"
+                    "[event] live event pipeline close timed out before sentinel"
                 )
-            return closed
-        return True
+                return False
+            if self._worker is not None:
+                self._worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                closed = not self._worker.is_alive()
+                if not closed:
+                    logging.warning(
+                        "[event] live event pipeline close timed out while draining"
+                    )
+                return closed
+            return True
+        finally:
+            self._detach_managed_compression_publishers()
+
+    @staticmethod
+    def _min_optional_timeout(*values: float | None) -> float | None:
+        present = [value for value in values if value is not None]
+        return min(present) if present else None
 
     def _drain(self) -> None:
         next_drop_report = 0.0
+        next_compression_report = 0.0
         timeout = None
         while True:
             try:
                 item = self._queue.get(timeout=timeout)
             except queue.Empty:
-                next_drop_report, timeout = self._report_queue_drops(next_drop_report)
+                next_drop_report, drop_timeout = self._report_queue_drops(
+                    next_drop_report
+                )
+                next_compression_report, compression_timeout = (
+                    self._report_monitor_compression_backpressure(
+                        next_compression_report
+                    )
+                )
+                timeout = self._min_optional_timeout(drop_timeout, compression_timeout)
                 continue
             try:
                 if item is None:
                     self._report_queue_drops(0.0)
+                    self._report_monitor_compression_backpressure(0.0)
                     return
                 service_started_ns = time.monotonic_ns()
                 sink_write_timing = _EventPipelineSinkWriteTiming()
@@ -5126,9 +5219,15 @@ class LiveEventPipeline:
                         self._write_monitor_sink_in_worker(
                             sink, live_event, sink_write_timing
                         )
-                next_drop_report, timeout = self._report_queue_drops(
+                next_drop_report, drop_timeout = self._report_queue_drops(
                     next_drop_report, sink_write_timing
                 )
+                next_compression_report, compression_timeout = (
+                    self._report_monitor_compression_backpressure(
+                        next_compression_report, sink_write_timing
+                    )
+                )
+                timeout = self._min_optional_timeout(drop_timeout, compression_timeout)
             finally:
                 if item is not None:
                     service_finished_ns = time.monotonic_ns()
@@ -5288,6 +5387,55 @@ class LiveEventPipeline:
             },
             sink_write_timing=sink_write_timing,
         )
+        return time.monotonic() + _QUEUE_DROP_REPORT_INTERVAL_SECONDS, None
+
+    def _report_monitor_compression_backpressure(
+        self,
+        next_report: float,
+        sink_write_timing: _EventPipelineSinkWriteTiming | None = None,
+    ) -> tuple[float, float | None]:
+        has_pending = False
+        for sink in self.monitor_sinks:
+            if not isinstance(sink, MonitorEventSink):
+                continue
+            checker = getattr(
+                sink.publisher, "has_unreported_compression_backpressure", None
+            )
+            if callable(checker) and checker():
+                has_pending = True
+                break
+        if not has_pending:
+            return next_report, None
+        now = time.monotonic()
+        if now < next_report:
+            return next_report, next_report - now
+        reported = False
+        for sink in self.monitor_sinks:
+            if not isinstance(sink, MonitorEventSink):
+                continue
+            consumer = getattr(
+                sink.publisher, "consume_compression_backpressure", None
+            )
+            if not callable(consumer):
+                continue
+            summary = consumer()
+            if not isinstance(summary, Mapping):
+                continue
+            reported = True
+            skipped_count = int(summary.get("skipped_count", 0) or 0)
+            queue_depth = int(summary.get("queue_depth", 0) or 0)
+            queue_maxsize = int(summary.get("queue_maxsize", 0) or 0)
+            self._record_degraded(
+                reason_code=ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL,
+                message=(
+                    f"monitor compression queue full ({queue_depth}/{queue_maxsize}); "
+                    f"left {skipped_count} segments uncompressed"
+                ),
+                data=dict(summary),
+                sink_write_timing=sink_write_timing,
+            )
+        if not reported:
+            return next_report, None
         return time.monotonic() + _QUEUE_DROP_REPORT_INTERVAL_SECONDS, None
 
     def _write_console_sink(self, event: LiveEvent) -> bool:

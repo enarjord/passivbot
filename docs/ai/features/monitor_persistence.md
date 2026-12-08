@@ -156,12 +156,19 @@ publication and retention. Checkpoints retain the same captured sequence as the 
 Rotation creates and timestamps the new current event or history segment before compressing the
 previous segment. The previous inode remains linked until the new file exists. Compression runs
 asynchronously on a bounded single-worker background thread outside the publisher lock, deduplicates
-in-flight paths, leaves segments uncompressed if the bounded queue is full or the publisher is
-closed, and atomically publishes the finished archive before removing the uncompressed segment.
-`close()` checkpoints the manifest and drains/joins pending background compression within a bounded
-timeout, aborting remaining compression work and cleaning up temporary files if the timeout expires.
-Retention skips archives queued or actively being compressed and inventories files outside the
-publisher lock. Retention removes abandoned compression temporary files after a one-hour grace period.
+in-flight paths, isolates per-task filesystem errors, and atomically publishes the finished archive
+before removing the uncompressed segment without holding publisher or compression locks across
+blocking filesystem I/O. If the bounded queue is full, segments stay uncompressed and backpressure
+is recorded in publisher `health_stats()` and emitted as a rate-limited `sink.degraded` event with
+`reason_code=monitor_compression_queue_full` and bounded category counts (through
+`LiveEventPipeline` when attached, or directly to the durable event stream with a fallback warning
+when standalone). `close()` checkpoints the manifest, signals shutdown without blocking on stalled
+compression I/O, drains/joins pending compression within a bounded timeout, aborts remaining work,
+and cleans up stranded compression state and temporary files. Retention excludes active compression
+temp files from retained bytes, protects queued/in-flight archives, prunes age-expired segments
+immediately, defers byte-cap eviction when pending uncompressed segments are the only reason total
+bytes exceed the cap (rechecking once pending compression settles), inventories files outside the
+publisher lock, and removes abandoned compression temporary files after a one-hour grace period.
 
 Retention protects current files, counts regular files in managed roots, and deletes only direct
 non-current candidates using strict age and oldest-first cap pruning. Races must preserve that
