@@ -27,7 +27,7 @@ for the distinction between schema, package version and tags.
 
 - **base_dir**: Location to save backtest results.
 - **compress_cache**: Set to `true` to save disk space. Set to `false` for faster loading.
-- **ew_half_life_days**: Positive finite half-life in days for `cagr_fraction_strategy_equity_ew`. Omission defaults to `360`. Explicit `null` selects the native fallback of `180`. Fractional values below one day are allowed. One resolved value applies across exchanges and scenarios; scenario overrides are rejected. CLI: `--backtest.ew_half_life_days 180.5`. See the [metric definitions](metrics.md).
+- **ew_half_life_days**: Positive finite half-life in days for `cagr_fraction_strategy_equity_ew`. Omission defaults to `900`. Explicit `null` selects the native fallback of `180`. Fractional values below one day are allowed. One resolved value applies across exchanges and scenarios; scenario overrides are rejected. CLI: `--backtest.ew_half_life_days 180.5`. See the [metric definitions](metrics.md).
 - **end_date**: End date of backtest, e.g., `2024-06-23`. The default `"now"` uses a
   rolling cutoff two UTC calendar days before the run date.
 - **exchanges**: Exchanges from which to fetch 1m OHLCV data for backtesting and optimizing. The most exercised choices are `binance` and `bybit`, which are also the current default profile. `bitget` and `gateio` are supported, with the GateIO history caveat below. `kucoin` has archive-fetch support but should be treated as experimental for backtesting until broader real-data smoke coverage is collected. Use short exchange names in configs; Passivbot converts to CCXT-specific IDs such as `binanceusdm` and `kucoinfutures` only when it talks to CCXT.
@@ -924,9 +924,9 @@ depend on the risk model. Recompute fitness after migration.
     `optimize.objective_scenario`; a name selects that scenario; explicit `null`
     selects suite aggregation. `reducer` supports `mean`, `min`, `max`, `std` and
     `median`, and is invalid with a named scenario.
-  - The default profile maximizes mean `cagr_fraction_strategy_equity_ew` and minimizes
-    worst-case `ulcer_index_fraction_strategy_equity` and
-    `peak_recovery_max_days_strategy_equity`. With suite mode off, these apply to the single run.
+  - The default profile maximizes mean and worst-case (`min`) `cagr_fraction_strategy_equity_ew`
+    and minimizes worst-case `ulcer_index_fraction_strategy_equity` and
+    `position_held_time_weighted_mean_hours`. With suite mode off, these apply to the single run.
     String shorthand uses the catalog's recommended scoring direction. Primarily useful limit
     metrics, such as maximum drawdown, require an explicit goal if used as objectives.
   - The optimizer reduces raw values before applying its common bounded objective

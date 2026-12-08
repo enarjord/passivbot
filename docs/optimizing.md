@@ -56,7 +56,7 @@ pip install -e ".[full]"
 ## Session identity and output names
 
 For exponential recency weighting, select `cagr_fraction_strategy_equity_ew`.
-`backtest.ew_half_life_days` defaults to 360 days when omitted. Explicit `null` selects the
+`backtest.ew_half_life_days` defaults to 900 days when omitted. Explicit `null` selects the
 native fallback of 180 days. An explicit numeric value must be positive and finite. CPU and
 native GPU use the same calendar-weighted minute log-growth [definition](metrics.md). One half-life applies across the campaign. Half-life and metric definition
 version participate in evaluation identity; changing either requires fresh evaluation. Old
@@ -305,7 +305,7 @@ retired GPU-specific population field. See [v8 migration](v8_to_v9_migration.md)
   "search_cohort_size": null,
   "screening": {
     "scenarios": [],
-    "survival_fraction": 0.1,
+    "survival_fraction": 0.2,
     "min_survivors": 64
   },
   "tuning_mode": "conservative"
@@ -612,8 +612,8 @@ Algorithm selection under the default `auto` mode:
 - `1` to `3` objectives -> `nsga2`
 - `4+` objectives -> `nsga3`
 
-The default template has three objectives, so `auto` selects `nsga2`. With four or more
-objectives, `auto` selects `nsga3`.
+The default template has four objectives, so `auto` selects `nsga3`. With one to three
+objectives, `auto` selects `nsga2`.
 
 ### Candle Interval
 
