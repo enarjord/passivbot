@@ -4330,7 +4330,8 @@ class LiveEventPipeline:
         self.sink_error_counters: Counter[str] = Counter()
         self.degraded_events: deque[LiveEvent] = deque(maxlen=1_000)
         self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
-        self._throttle_last_emit_ms: dict[tuple[str, str], int] = {}
+        self._throttle_last_emit_ms: dict[tuple[Any, ...], int] = {}
+        self._throttle_last_signature: dict[tuple[Any, ...], Any] = {}
         self._queue: queue.Queue[_QueuedLiveEvent | None] = queue.Queue(
             maxsize=queue_maxsize
         )
@@ -4988,6 +4989,7 @@ class LiveEventPipeline:
             # These observers already limit warnings by episode or condition,
             # and error-level Rust orchestrator failures must never be hidden.
             return True
+        ema_change_sig: Any = None
         if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
             key = (
                 str(sink_name),
@@ -5003,14 +5005,30 @@ class LiveEventPipeline:
                 str(event.data.get("action") or ""),
                 str(primary_group.get("reason") or ""),
             )
+            if (
+                event.data.get("action") == "scope_consumers_in_rust"
+                or event.data.get("scope") in {"managed", "held_post_prep"}
+            ):
+                cand = event.data.get("candidate_unavailable")
+                if isinstance(cand, Mapping):
+                    ema_change_sig = (
+                        int(cand.get("count") or 0),
+                        tuple(str(s) for s in (cand.get("sample") or ())[:12]),
+                    )
         else:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
         with self._state_lock:
             last_ms = self._throttle_last_emit_ms.get(key)
             if last_ms is not None and now_ms - int(last_ms) < interval_ms:
-                return False
+                if (
+                    ema_change_sig is None
+                    or self._throttle_last_signature.get(key) == ema_change_sig
+                ):
+                    return False
             self._throttle_last_emit_ms[key] = now_ms
+            if ema_change_sig is not None:
+                self._throttle_last_signature[key] = ema_change_sig
         return True
 
     def flush(self, timeout: float = 2.0) -> bool:

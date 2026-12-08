@@ -17168,6 +17168,13 @@ class Passivbot:
                     else "managed"
                 ),
             }
+            if (
+                is_managed_required_unavail
+                and effective_managed_syms
+                and effective_managed_syms
+                <= self._orchestrator_allow_missing_strategy_inputs_symbols
+            ):
+                emit_kwargs["action"] = "scope_consumers_in_rust"
             if emission_item.transition is not None:
                 emit_kwargs["transition"] = emission_item.transition
             if emission_item.cleared_symbols:
@@ -17311,7 +17318,14 @@ class Passivbot:
                     candle_ctx,
                     interval_ms=15 * 60 * 1000,
                 )
-        if ema_unavailable_plan.next_state is not None and flat_state_committed:
+        if (
+            ema_unavailable_plan.next_state is not None
+            and flat_state_committed
+            and not (
+                managed_required_rejected
+                and bool(prev_flat_tracked_syms & managed_unavail_symbols_in_plan)
+            )
+        ):
             self._flat_candidate_ema_unavailable_state = ema_unavailable_plan.next_state
         if errors:
             fatal = next(
