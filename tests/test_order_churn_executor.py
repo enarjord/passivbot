@@ -134,7 +134,7 @@ def _stamp_account(bot: _Bot) -> PlanningSnapshot:
         ("cohort_changed", False),
         ("account_invalidated", False),
         ("multiple_close_candidates", False),
-        ("missing_market_distance", False),
+        ("missing_market_distance", True),
         ("one_way_empty", True),
         ("one_way_opposite_side_resting", False),
         ("one_way_opposing_close_candidate", False),
@@ -201,7 +201,7 @@ def test_bitunix_churn_allowance_for_sole_uncovered_close(state, exempt):
         "opposite_side_resting": "uncovered_close_exempt",
         "one_way_empty": "uncovered_close_exempt",
         "other_connector": "uncovered_close_exempt",
-        "missing_market_distance": "market_distance_unavailable",
+        "missing_market_distance": "uncovered_close_exempt",
     }.get(state, "allowance_exhausted")
     assert close["_churn_gate_reason"] == expected_reason
 
@@ -240,6 +240,106 @@ def test_missing_market_distance_defers_only_churn_evidenced_candidate():
 
     assert admitted == [stable]
     assert churn["_churn_gate_reason"] == "market_distance_unavailable"
+
+
+def test_missing_market_distance_exempts_uncovered_close_but_defers_covered_close():
+    bot = _Bot()
+    bot.exchange = "binance"
+    bot.hedge_mode = bot._config_hedge_mode = True
+    bot._account_invalidation_generation = 1
+    bot._authoritative_pending_confirmations = {}
+    uncovered_sym = "BTC/USDT:USDT"
+    covered_sym = "ETH/USDT:USDT"
+    bot.positions = {
+        uncovered_sym: {"long": {"size": 2.0}},
+        covered_sym: {"long": {"size": 2.0}},
+    }
+    bot.fetched_open_orders = [
+        {"symbol": covered_sym, "position_side": "long", "side": "sell", "qty": 0.5}
+    ]
+    snapshot = _stamp_account(bot)
+    uncovered = dict(
+        _order("uncovered", distance=None),
+        symbol=uncovered_sym,
+        side="sell",
+        reduce_only=True,
+        pb_order_type="close_grid_long",
+    )
+    covered = dict(
+        _order("covered", distance=None),
+        symbol=covered_sym,
+        side="sell",
+        reduce_only=True,
+        pb_order_type="close_grid_long",
+    )
+
+    admitted = _apply_order_churn_admission(
+        bot, [covered, uncovered], planning_snapshot=snapshot
+    )
+
+    assert admitted == [uncovered]
+    assert uncovered["_churn_gate_reason"] == "uncovered_close_exempt"
+    assert covered["_churn_gate_reason"] == "market_distance_unavailable"
+
+
+def test_profitable_uncovered_close_retains_batch_priority_when_loss_gate_enabled():
+    from fractions import Fraction
+    from live import realized_close_admission
+
+    bot = _Bot()
+    bot.exchange = "binance"
+    bot.hedge_mode = bot._config_hedge_mode = True
+    bot._account_invalidation_generation = 1
+    bot._loss_gate_enabled = lambda: True
+    bot.values["max_n_creations_per_batch"] = 1
+    sym_profit = "ETH/USDT:USDT"
+    sym_lossy = "SOL/USDT:USDT"
+    bot.positions = {
+        sym_profit: {"long": {"size": 2.0}},
+        sym_lossy: {"long": {"size": 2.0}},
+    }
+    bot.fetched_open_orders = []
+    snapshot = _stamp_account(bot)
+    bot._current_planning_snapshot = snapshot
+
+    entry = _order("entry")
+    profitable_close = dict(
+        _order("profitable_close"),
+        symbol=sym_profit,
+        side="sell",
+        reduce_only=True,
+        pb_order_type="close_grid_long",
+        price=105.0,
+    )
+    lossy_close = dict(
+        _order("lossy_close"),
+        symbol=sym_lossy,
+        side="sell",
+        reduce_only=True,
+        pb_order_type="close_grid_long",
+        price=95.0,
+    )
+    bot._realized_close_allocation = SimpleNamespace(
+        snapshot=snapshot,
+        headroom=Fraction(10),
+        losses={
+            realized_close_admission._order_key(profitable_close): Fraction(0),
+            realized_close_admission._order_key(lossy_close): Fraction(5),
+        },
+        priority={
+            realized_close_admission._order_key(lossy_close): 0,
+            realized_close_admission._order_key(profitable_close): 1,
+        },
+    )
+
+    # Profitable uncovered close takes priority over entries when loss_gate is enabled.
+    assert _apply_creation_batch_capacity(
+        bot, [entry, profitable_close], planning_snapshot=snapshot
+    ) == [profitable_close]
+    # Loss-spending uncovered close does NOT jump ahead of an earlier order in native order.
+    assert _apply_creation_batch_capacity(
+        bot, [entry, lossy_close], planning_snapshot=snapshot
+    ) == [entry]
 
 
 def test_create_capacity_preserves_risk_priority():

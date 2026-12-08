@@ -17693,9 +17693,19 @@ class Passivbot:
         last_increase_fill_timestamps = self._merge_entry_cooldown_anchors(
             fill_increase_timestamps, delta_increase_timestamps
         )
-        _, loss_gate_enabled, loss_gate_cap = require_loss_realization_policy(self.config)
-        if loss_gate_enabled and realized_memory is None:
-            loss_gate_cap = 0.0
+        _, loss_gate_enabled, configured_loss_gate_cap = require_loss_realization_policy(
+            self.config
+        )
+        realized_loss_budget_degraded = bool(
+            loss_gate_enabled
+            and realized_memory is None
+            and configured_loss_gate_cap > 0.0
+        )
+        loss_gate_cap = (
+            0.0
+            if (loss_gate_enabled and realized_memory is None)
+            else configured_loss_gate_cap
+        )
 
         global_bp = {
             "long": self._bot_params_to_rust_dict("long", None),
@@ -17898,6 +17908,12 @@ class Passivbot:
                 )
             )
             reconciler.observe_close_availability(self, out, idx_to_symbol)
+            reconciler.observe_degraded_loss_gate_blocked_closes(
+                self,
+                out,
+                idx_to_symbol,
+                realized_loss_budget_degraded=realized_loss_budget_degraded,
+            )
             self._consecutive_missing_ema_defers = 0
         except Exception as e:
             elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
@@ -18377,6 +18393,7 @@ class Passivbot:
         apply_mode_filters: bool = True,
         return_unfiltered_create: bool = False,
         close_unavailable_psides: Iterable[str] = (),
+        degraded_loss_gate_blocked_closes: Iterable[dict] = (),
     ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
         """Return cancel/create lists for a single symbol after mode filtering."""
         return reconciler.reconcile_symbol_orders(
@@ -18388,6 +18405,7 @@ class Passivbot:
             apply_mode_filters=apply_mode_filters,
             return_unfiltered_create=return_unfiltered_create,
             close_unavailable_psides=close_unavailable_psides,
+            degraded_loss_gate_blocked_closes=degraded_loss_gate_blocked_closes,
         )
 
     def _annotate_order_deltas(
@@ -18401,13 +18419,22 @@ class Passivbot:
         return reconciler.annotate_order_deltas(self, to_cancel, to_create)
 
     def _apply_order_match_tolerance(
-        self, to_cancel: list[dict], to_create: list[dict]
+        self,
+        to_cancel: list[dict],
+        to_create: list[dict],
+        *,
+        remaining_close_budgets=None,
     ) -> tuple[list[dict], list[dict], int]:
         """Drop cancel/create pairs that are within tolerance to avoid churn.
 
         Returns (remaining_cancel, remaining_create, skipped_pairs)
         """
-        return reconciler.apply_order_match_tolerance(self, to_cancel, to_create)
+        return reconciler.apply_order_match_tolerance(
+            self,
+            to_cancel,
+            to_create,
+            remaining_close_budgets=remaining_close_budgets,
+        )
 
     def _apply_mode_filters(
         self,

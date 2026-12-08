@@ -4127,11 +4127,12 @@ def emit_held_entry_availability(
     )
 
 
-def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty):
+def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
     _safe_emit(
         bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
         component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
         cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        reason_code=reason_code,
         data={
             "order_count": len(orders), "position_qty": position_qty,
             "remaining_qty": sum(order["qty"] for order in orders),

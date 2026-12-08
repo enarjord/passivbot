@@ -309,7 +309,9 @@ A held side's close branch has a three-way live outcome, reported per side in th
   deferral. Normal reconciliation applies.
 
 Reconciliation treats `close_unavailable` as "not evaluated", not "no close desired": it preserves
-valid resting reduce-only closes for that side instead of cancelling them. Preservation requires
+valid resting strategy reduce-only closes for that side instead of cancelling them. Independent
+protective reducers (WEL, TWEL, unstuck, and panic) remain evaluated by Rust and are not preserved
+by the `close_unavailable` fallback. Preservation requires
 that the side is not in panic or manual mode and that Rust planned no panic close for it. The
 matching position must be held with the expected sign, and each order must be reduce-only on the
 closing side. The cumulative preserved quantity must also fit within the held size after resting
