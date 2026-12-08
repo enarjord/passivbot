@@ -122,6 +122,12 @@ requirements are unchanged. Positive integer and fractional caps are ceilings ra
 requests; only uncapped background candidate refresh retains its default minimum window. Direct
 live ranking readers pass floating EMA spans through to the candle manager without rounding them.
 
+The resolution ladder normally supplements only the leading prefix before the first exact 1m
+minute. With `fill_internal_gaps` it fills every missing minute from complete coarser buckets,
+requests a coarser tier only while minutes remain missing, and returns each row's source
+timeframe. Coarse-to-1m expansion is vectorized for buckets of four or more minutes and
+matches the scalar path row for row.
+
 Ordinary native higher-timeframe reads reuse verified persisted rows and fetch only missing spans,
 with one source bucket of overlap on each side. Overlapping requests are coalesced; the overlap
 retains within-response evidence for KuCoin's no-tick gaps. Pages persisted before a deadline or
@@ -245,17 +251,35 @@ full requested range. Missing buckets remain unavailable and required EMA covera
    contiguous seed close and for internal gaps that meet the shared
    [live EMA gap limits](../error_contract.md). Backtest preparation has a separate, configured internal
    gap tolerance (`backtest.gap_tolerance_ohlcvs_minutes`).
-   Forager ranking uses the newest complete window that meets the gap limits and the
-   candidate staleness allowance. A cache-only ranking read can carry it to a later
-   cutoff without loading the window again when the shared index, runtime
+   Only when no complete window qualifies, and the newest exact minute is within the scope's
+   age, live RMS calls the resolution ladder with `fill_internal_gaps`: exact and verified
+   no-trade 1m rows are authoritative, every selected window must end on an authoritative 1m
+   minute within its scope's age, and missing minutes before the newest exact minute come
+   from complete 15m, then 1h, buckets expanded in memory. Remote coarse reads are spaced at
+   most once per 15 minutes per symbol and timeframe (retained across symbol removals until TTL
+   expiry under an LRU bound); between them the persisted native rows are reused, and coarse
+   failures leave the exact series unchanged. A still-short series replays its newest
+   authoritative-ending contiguous run best-effort with closed-form bias correction (see the
+   [error contract](../error_contract.md)). Memos record the window's exact, 15m, 1h and bridged
+   minutes and its lookback, so a degraded memo keeps history repair eligible, allows a
+   remote-enabled caller to upgrade a cache-only observation at the same cutoff, is invalidated by
+   canonical 1m updates (and by 15m/1h updates when short or coarse-supplemented), validates
+   physical shard discovery before reusing degraded memos, and rebuilds rather than caching a
+   stale pre-await snapshot if a concurrent 1m repair lands during coarse I/O.
+   Forager ranking uses the newest complete authoritative-ending window that meets the gap limits
+   and the candidate staleness allowance checked at the final cutoff. A cache-only ranking read can
+   carry it to a later cutoff without loading the window again when the shared index, runtime
    tail and gap proofs show that no new minute is available.
    Current-scope cooldown requires a window through the
    latest completed minute and has its own cache namespace, even at the same
    cutoff. Canonical candle and gap corrections invalidate both namespaces.
-   RMS ranking history and the ordinary 1m tail have independent scheduling
-   under the candidate fetch budget. Each history attempt uses a single page
+   RMS ranking history, coarse 15m/1h supplementation, and the ordinary 1m tail have independent
+   scheduling under the candidate fetch budget. Each 1m history attempt uses a single page
    sized to the venue and persists through the canonical store without advancing
-   the tail refresh clock. Repair can fetch the missing price seed immediately
+   the tail refresh clock; when 1m history remains incomplete or venue-bounded, optional background
+   coarse supplementation uses at most one native 15m/1h REST page per token only from spare
+   capacity after required-surface scans and startup readiness complete, so cache-only planning
+   reads warmed coarse shards locally without delaying required 1m refreshes. Repair can fetch the missing price seed immediately
    preceding a verified no-trade run that overlaps the start of the window,
    even when the seed lies outside the window. With the background candidate maintainer enabled,
    approved forager candidates read RMS from that store without deep repair

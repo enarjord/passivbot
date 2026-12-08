@@ -4109,6 +4109,24 @@ def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):
     )
 
 
+def emit_held_entry_availability(
+    bot, symbol, pside, *, status, transition, rms_spans, suppressed_seconds
+):
+    _safe_emit(
+        bot, EventTypes.HELD_ENTRY_AVAILABILITY,
+        level="warning" if status == "suppressed" else "info",
+        component="order.planning", tags=(EventTags.ENTRY, EventTags.UNAVAILABLE),
+        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        reason_code=ReasonCodes.STRATEGY_INPUT_UNAVAILABLE,
+        data={
+            "status": status,
+            "transition": transition,
+            "rms_current_unavailable_spans": [float(span) for span in rms_spans[:4]],
+            "suppressed_seconds": float(suppressed_seconds),
+        },
+    )
+
+
 def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty):
     _safe_emit(
         bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",

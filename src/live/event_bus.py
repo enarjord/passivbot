@@ -189,6 +189,7 @@ class EventTypes:
     EMA_UNAVAILABLE = "ema.unavailable"
     EMA_RMS_READ_FAILED = "ema.rms_read_failed"
     EMA_RMS_PROVISIONAL_GAPS_USED = "ema.rms_provisional_gaps_used"
+    EMA_RMS_DEGRADED_INPUTS = "ema.rms_degraded_inputs"
     CANDLE_COVERAGE_CHECKED = "candle.coverage_checked"
     CANDLE_OHLC_ENVELOPE_REPAIRED = "candle.ohlc_envelope_repaired"
     CANDLE_TAIL_PROJECTED = "candle.tail_projected"
@@ -260,6 +261,7 @@ class EventTypes:
     HSL_COOLDOWN_STARTED = "hsl.cooldown_started"
     HSL_COOLDOWN_ENDED = "hsl.cooldown_ended"
     CLOSE_AVAILABILITY = "strategy.close_availability"
+    HELD_ENTRY_AVAILABILITY = "strategy.held_entry_availability"
     RESTING_CLOSE_PRESERVED = "order.resting_close_preserved"
     MALFORMED_OPEN_ORDERS = "order.malformed_open_orders"
     TRAILING_STATUS = "trailing.status"
@@ -391,6 +393,7 @@ class ReasonCodes:
     RECENT_EXECUTION = "recent_execution"
     REMOTE_FETCH = "remote_fetch"
     RISK_ENTRY_COOLDOWN_POSITION_DELTA = "entry_cooldown_position_delta"
+    STRATEGY_INPUT_UNAVAILABLE = "strategy_input_unavailable"
     REQUIRED_CANDLE_DISK_COVERAGE = "required_candle_disk_coverage"
     REQUIRED_EMA_UNAVAILABLE = "required_ema_unavailable"
     HSL_BALANCE_OVERRIDE_ACCOUNT_LEVEL_REPLAY_UNSAFE = (
@@ -563,6 +566,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EMA_UNAVAILABLE,
     EventTypes.EMA_RMS_READ_FAILED,
     EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED,
+    EventTypes.EMA_RMS_DEGRADED_INPUTS,
     EventTypes.CANDLE_COVERAGE_CHECKED,
     EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
     EventTypes.CANDLE_TAIL_PROJECTED,
@@ -627,6 +631,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.HSL_COOLDOWN_STARTED,
     EventTypes.HSL_COOLDOWN_ENDED,
     EventTypes.CLOSE_AVAILABILITY,
+    EventTypes.HELD_ENTRY_AVAILABILITY,
     EventTypes.RESTING_CLOSE_PRESERVED,
     EventTypes.MALFORMED_OPEN_ORDERS,
     EventTypes.TRAILING_STATUS,
@@ -1421,6 +1426,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     ),
     EventTypes.EMA_RMS_READ_FAILED: EventRoute(console=True, text=True),
     EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED: EventRoute(console=False, text=False),
+    EventTypes.EMA_RMS_DEGRADED_INPUTS: EventRoute(console=True, text=True),
     EventTypes.CANDLE_COVERAGE_CHECKED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED: EventRoute(console=False, text=False),
     EventTypes.CANDLE_TAIL_PROJECTED: EventRoute(console=False, text=False),
@@ -1501,6 +1507,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HSL_COOLDOWN_STARTED: EventRoute(console=False, text=False),
     EventTypes.HSL_COOLDOWN_ENDED: EventRoute(console=False, text=False),
     EventTypes.CLOSE_AVAILABILITY: EventRoute(console=True, text=True),
+    EventTypes.HELD_ENTRY_AVAILABILITY: EventRoute(console=True, text=True),
     EventTypes.RESTING_CLOSE_PRESERVED: EventRoute(console=True, text=True),
     EventTypes.MALFORMED_OPEN_ORDERS: EventRoute(console=True, text=True),
     EventTypes.TRAILING_STATUS: EventRoute(console=True, text=True),
@@ -1627,6 +1634,7 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.EMA_FALLBACK_USED: "ema",
     EventTypes.EMA_UNAVAILABLE: "ema",
     EventTypes.EMA_RMS_READ_FAILED: "ema",
+    EventTypes.EMA_RMS_DEGRADED_INPUTS: "ema",
     EventTypes.RISK_MODE_CHANGED: "risk",
     EventTypes.REALIZED_CLOSE_RECOVERY: "risk",
     EventTypes.HSL_TRANSITION: "risk",
@@ -3395,6 +3403,96 @@ def format_rms_read_failed_console(data: Mapping[str, Any]) -> str:
     )
 
 
+def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
+    """Project one best-effort RMS window sample with its source breakdown."""
+    windows = _data_int(data, "degraded_windows") or 0
+    cleared = _data_int(data, "cleared_windows") or 0
+    samples = data.get("samples")
+    sample = samples[0] if isinstance(samples, list) and samples else None
+    if not windows or not isinstance(sample, Mapping):
+        cleared_samples = data.get("cleared_samples")
+        first = (
+            cleared_samples[0]
+            if isinstance(cleared_samples, list) and cleared_samples
+            and isinstance(cleared_samples[0], Mapping)
+            else {}
+        )
+        symbol = _bounded_ema_console_text(str(first.get("symbol") or "unknown"), limit=32)
+        transition = data.get("transition")
+        unavailable_windows = _data_int(data, "unavailable_windows") or 0
+        recovered_windows = _data_int(data, "recovered_windows") or 0
+        dropped_windows = _data_int(data, "dropped_windows") or 0
+        if transition == "unavailable" or (unavailable_windows > 0 and recovered_windows == 0):
+            return (
+                f"[ema] RMS directionality best-effort windows now unavailable | "
+                f"unavailable={unavailable_windows or cleared} sample={symbol}"
+            )
+        if transition == "dropped":
+            return (
+                f"[ema] RMS directionality best-effort tracking cleared | "
+                f"dropped={dropped_windows or cleared} sample={symbol}"
+            )
+        return (
+            f"[ema] RMS directionality inputs complete again | "
+            f"cleared={recovered_windows or cleared} sample={symbol}"
+        )
+
+    def count(name: str) -> int:
+        value = sample.get(name)
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    symbol = _bounded_ema_console_text(str(sample.get("symbol") or "unknown"), limit=32)
+    scope = _bounded_ema_console_text(str(sample.get("scope") or "unknown"), limit=8)
+    span = sample.get("span_minutes")
+    span_text = f"{float(span):g}" if isinstance(span, (int, float)) else "?"
+    kinds = data.get("kinds")
+    kind_text = _bounded_ema_console_text(
+        ",".join(str(kind) for kind in kinds[:4]) if isinstance(kinds, list) else "",
+        limit=64,
+    )
+    more = _data_int(data, "more_windows") or 0
+    line = (
+        f"[ema] RMS directionality best-effort | windows={windows} kinds={kind_text} | "
+        f"{symbol} {scope} span={span_text} 1m={count('exact_1m_minutes')} "
+        f"15m={count('synthetic_15m_minutes')} 1h={count('synthetic_1h_minutes')} "
+        f"bridged={count('bridged_minutes')} "
+        f"lookback={count('lookback_minutes')}/{count('ideal_lookback_minutes')}m"
+    )
+    if more:
+        line += f" +{more} more"
+    return line
+
+
+def format_held_entry_availability_console(
+    symbol: Any, pside: Any, data: Mapping[str, Any]
+) -> str:
+    prefix = (
+        f"[entry] {_bounded_ema_console_text(str(symbol or 'unknown'), limit=32)} "
+        f"{_bounded_ema_console_text(str(pside or 'unknown'), limit=8)}"
+    )
+    minutes = _data_number(data, "suppressed_seconds")
+    duration = f" for {minutes / 60.0:.0f}m" if minutes else ""
+    if data.get("status") == "resumed":
+        return f"{prefix} held entries resumed after suppression{duration}"
+    if data.get("status") != "suppressed":
+        transition = data.get("transition")
+        if transition == "entries_disabled":
+            return f"{prefix} held entry suppression cleared (entries disabled){duration}"
+        if transition == "close_suppressed":
+            return (
+                f"{prefix} held entry suppression cleared "
+                f"(close availability still suppresses entries){duration}"
+            )
+        return f"{prefix} held entry suppression cleared (position closed){duration}"
+    spans = data.get("rms_current_unavailable_spans")
+    cause = (
+        " (RMS directionality unavailable)"
+        if isinstance(spans, list) and spans
+        else ""
+    )
+    return f"{prefix} held entries suppressed: strategy inputs unavailable{cause}{duration}"
+
+
 def format_ema_unavailable_console(data: Mapping[str, Any]) -> str:
     """Project required EMA unavailability without reducing structured diagnostics."""
     candidate_unavailable = data.get("candidate_unavailable")
@@ -3704,6 +3802,10 @@ def format_console_event(event: LiveEvent) -> str:
             suffix = "; suppressing entries" if event.data.get("entries_suppressed") else ""
             return f"{prefix} close inputs unavailable{suffix}"
         return f"{prefix} degraded close handling ended"
+    if event.event_type == EventTypes.HELD_ENTRY_AVAILABILITY:
+        return format_held_entry_availability_console(
+            event.symbol, event.pside, event.data
+        )
     if event.event_type == EventTypes.RESTING_CLOSE_PRESERVED:
         return (
             f"[order] {event.symbol} {event.pside} close unavailable; preserving "
@@ -3767,6 +3869,8 @@ def format_console_event(event: LiveEvent) -> str:
         return format_ema_fallback_console(event.data)
     if event.event_type == EventTypes.EMA_RMS_READ_FAILED:
         return format_rms_read_failed_console(event.data)
+    if event.event_type == EventTypes.EMA_RMS_DEGRADED_INPUTS:
+        return format_rms_degraded_inputs_console(event.data)
     if event.event_type == EventTypes.EMA_UNAVAILABLE:
         return format_ema_unavailable_console(event.data)
     if event.event_type == EventTypes.FORAGER_ELIGIBILITY_CHANGED:
