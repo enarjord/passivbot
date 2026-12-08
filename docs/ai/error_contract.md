@@ -28,9 +28,13 @@ an order whose price, quantity, or timing is slightly off.
   completeness.
 - Do not add a new blocking gate or broaden a deferral unless concrete evidence shows that acting
   without it causes a worse trading or accounting failure than withholding orders.
-- Every live deferral that can stall order emission must be tightly scoped to the affected symbol
-  and order class, carry a finite bound and a defined degraded or recovery path (or be explicitly
-  fatal), and never leave the bot indefinitely stuck waiting for an unreachable condition.
+- Scope every live deferral that can stall order emission to the affected symbol and order class
+  unless a documented account-critical surface is missing (`Required Behavior` item 3). Waits for
+  recoverable readiness or confirmation must carry both a finite bound and a defined outcome on
+  expiry (degraded tier, recovery transition, or explicit fatal stop) rather than renewing
+  indefinitely. Documented fail-closed holds on persistent invalid exchange state (such as a
+  malformed resting open order on a known symbol or missing account-critical facts) remain blocked
+  until trustworthy facts return, with observable escalation while blocked.
 - Prefer bounded, observable best-effort continuity (such as canonical candle projections, bounded
   internal gap tolerance, or finite confirmation deadlines) over silent stalls, while still never
   fabricating neutral values (`0.0`, `None`, empty collections) or relaxing atomic validation of

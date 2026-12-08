@@ -53,14 +53,31 @@ def test_trading_contract_boundaries_remain_explicit():
     assert "A Rust ideal-order result is atomic current intent" in principles
     assert "not identical raw-data availability" in principles
     assert "Preserve trading liveness over input perfection" in principles
-    assert "prefer deleting code, then simplifying architecture" in principles
+    assert (
+        "prefer deleting code, then simplifying architecture to eliminate bug classes, "
+        "then general cross-venue fixes, over narrow venue patches" in principles
+    )
     assert "An absent ideal authorizes cancellation only within such a batch" in architecture
     assert "A malformed Rust ideal-order batch is fatal before reconciliation" in error_contract
     assert "## Liveness Versus Input Perfection" in error_contract
     assert "blocking the live bot from emitting orders because of overly strict completeness gates is worse" in error_contract
+    assert "unless a documented account-critical surface is missing" in error_contract
+    assert (
+        "Waits for recoverable readiness or confirmation must carry both a finite bound "
+        "and a defined outcome on expiry" in error_contract
+    )
+    assert "Documented fail-closed holds on persistent invalid exchange state" in error_contract
     pr_review = " ".join((AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8").split())
-    assert "Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk" in pr_review
-    assert "Evaluate the fix direction in preference order: deleting unnecessary code" in pr_review
+    assert (
+        "Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk "
+        "against `docs/ai/error_contract.md`" in pr_review
+    )
+    assert "carry both a finite bound and a defined outcome on expiry" in pr_review
+    assert (
+        "Evaluate the fix direction in preference order: deleting unnecessary code, "
+        "simplifying architecture to remove a class of bugs, adding a general cross-venue "
+        "fix or hardening, and only then a narrow venue-specific patch" in pr_review
+    )
 
 
 def test_release_hygiene_trigger_is_always_routed():
