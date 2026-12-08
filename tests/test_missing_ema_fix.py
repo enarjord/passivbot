@@ -7335,6 +7335,7 @@ async def test_held_position_swap_beyond_sample_limit_surfaces_console_and_text_
     position recovers, count and alphabetical top-12 stay equal; the scoped warning must still
     emit to console and text naming the newly affected held symbol, while subsequent unchanged
     cycles stay throttled until the throttle interval expires."""
+    import queue
     import passivbot as pb_mod
     from live import event_bus, event_emitters
     from live.event_bus import (
@@ -7519,5 +7520,79 @@ async def test_held_position_swap_beyond_sample_limit_surfaces_console_and_text_
         assert "transition" not in ema_events(structured)[-1].data
         assert len(ema_events(console)) == 4
         assert len(ema_events(text)) == 4
+
+        # Cycle 8 (10s later): all recover, but queue.Full rejects the managed retirement record!
+        # Active scope clears while published remains populated for retirement retry.
+        orig_put_nowait = bot._live_event_pipeline._queue.put_nowait
+        reject_mode = {"kind": "retired"}
+
+        def flaky_put_nowait(item):
+            ev = getattr(item, "event", item)
+            if getattr(ev, "event_type", None) == EventTypes.EMA_UNAVAILABLE:
+                data = getattr(ev, "data", None) or {}
+                if (
+                    reject_mode["kind"] == "retired"
+                    and data.get("scope") == "managed"
+                    and data.get("transition") == "retired"
+                ):
+                    raise queue.Full()
+                if (
+                    reject_mode["kind"] == "entered"
+                    and data.get("scope") == "managed"
+                    and data.get("transition") == "entered"
+                ):
+                    raise queue.Full()
+            return orig_put_nowait(item)
+
+        bot._live_event_pipeline._queue.put_nowait = flaky_put_nowait
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        failing_h1.clear()
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert bot._managed_ema_unavailable_symbols == set()
+        assert bot._managed_ema_unavailable_published == set(held_syms[:12] + [sym_14])
+        assert len(ema_events(structured)) == 7
+        assert len(ema_events(console)) == 4
+        assert len(ema_events(text)) == 4
+
+        # Cycle 9 (10s later): SAME 13 symbols fail again, and first queue rejects `entered` too.
+        # Pending `entered` must be retained until admission succeeds.
+        reject_mode["kind"] = "entered"
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        failing_h1.update(held_syms[:12] + [sym_14])
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert bot._managed_ema_unavailable_pending_entered is True
+        assert len(ema_events(structured)) == 7
+        assert len(ema_events(console)) == 4
+        assert len(ema_events(text)) == 4
+
+        # Cycle 10 (10s later): queue opens -> SAME 13 symbols must emit `entered` to both sinks!
+        reject_mode["kind"] = None
+        bot._live_event_pipeline._queue.put_nowait = orig_put_nowait
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert bot._managed_ema_unavailable_pending_entered is False
+        assert len(ema_events(structured)) == 8
+        assert len(ema_events(console)) == 5
+        assert len(ema_events(text)) == 5
+        c10_data = ema_events(console)[-1].data
+        assert c10_data["action"] == "scope_consumers_in_rust"
+        assert c10_data["transition"] == "entered"
+        assert c10_data["candidate_unavailable"]["count"] == 13
+
+        # Cycle 11 (10s later, unchanged same 13 symbols): structured emitted, console & text throttled.
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 9
+        assert "transition" not in ema_events(structured)[-1].data
+        assert len(ema_events(console)) == 5
+        assert len(ema_events(text)) == 5
     finally:
         assert bot._live_event_pipeline.close(timeout=2.0) is True

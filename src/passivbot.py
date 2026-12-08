@@ -17183,8 +17183,17 @@ class Passivbot:
                 <= self._orchestrator_allow_missing_strategy_inputs_symbols
             ):
                 emit_kwargs["action"] = "scope_consumers_in_rust"
+            managed_needs_entered = False
             if is_managed_required_unavail:
-                if not prev_managed_pub:
+                prev_managed_pending_entered = bool(
+                    getattr(self, "_managed_ema_unavailable_pending_entered", False)
+                )
+                managed_needs_entered = bool(
+                    not prev_managed_active
+                    or not prev_managed_pub
+                    or prev_managed_pending_entered
+                )
+                if managed_needs_entered:
                     if emission_item.transition is None:
                         emit_kwargs["transition"] = "entered"
                 else:
@@ -17231,9 +17240,13 @@ class Passivbot:
                 if structured_enqueued:
                     self._managed_ema_unavailable_symbols = set(effective_managed_syms)
                     self._managed_ema_unavailable_published = set(effective_managed_syms)
+                    self._managed_ema_unavailable_pending_entered = False
                 elif structured_pipeline_configured:
                     managed_required_rejected = True
                     self._managed_ema_unavailable_symbols = set(effective_managed_syms)
+                    self._managed_ema_unavailable_pending_entered = bool(
+                        managed_needs_entered
+                    )
                     if getattr(self, "_managed_ema_unavailable_published", None) is None:
                         self._managed_ema_unavailable_published = set()
             if emission_item.is_flat_candidate:
@@ -17650,6 +17663,7 @@ class Passivbot:
             }
             self._managed_ema_unavailable_symbols = set(unready_managed)
             if not unready_managed:
+                self._managed_ema_unavailable_pending_entered = False
                 if managed_published:
                     try:
                         self._last_ema_unavailable_delivery = None
@@ -17671,8 +17685,14 @@ class Passivbot:
                     )
                     if retired_enqueued or not structured_pipeline_configured:
                         self._managed_ema_unavailable_published = set()
-            elif unready_managed != managed_published:
+            elif unready_managed != managed_published or getattr(
+                self, "_managed_ema_unavailable_pending_entered", False
+            ):
                 remaining_sorted = sorted(unready_managed)
+                managed_refresh_entered = bool(
+                    not managed_published
+                    or getattr(self, "_managed_ema_unavailable_pending_entered", False)
+                )
                 try:
                     self._last_ema_unavailable_delivery = None
                 except Exception:
@@ -17691,6 +17711,7 @@ class Passivbot:
                         },
                         action="scope_consumers_in_rust",
                         scope="managed",
+                        transition="entered" if managed_refresh_entered else "changed",
                     )
                 )
                 refreshed_delivery = getattr(
@@ -17704,6 +17725,7 @@ class Passivbot:
                 )
                 if refreshed_enqueued or not structured_pipeline_configured:
                     self._managed_ema_unavailable_published = set(unready_managed)
+                    self._managed_ema_unavailable_pending_entered = False
         held_active = set(
             getattr(self, "_held_post_prep_ema_unavailable_symbols", set()) or set()
         )
@@ -17736,6 +17758,7 @@ class Passivbot:
             }
             self._held_post_prep_ema_unavailable_symbols = set(unready_held)
             if not unready_held:
+                self._held_post_prep_ema_unavailable_pending_entered = False
                 if held_published:
                     try:
                         self._last_ema_unavailable_delivery = None
@@ -17757,8 +17780,16 @@ class Passivbot:
                     )
                     if retired_enqueued or not structured_pipeline_configured:
                         self._held_post_prep_ema_unavailable_published = set()
-            elif unready_held != held_published:
+            elif unready_held != held_published or getattr(
+                self, "_held_post_prep_ema_unavailable_pending_entered", False
+            ):
                 remaining_sorted = sorted(unready_held)
+                held_refresh_entered = bool(
+                    not held_published
+                    or getattr(
+                        self, "_held_post_prep_ema_unavailable_pending_entered", False
+                    )
+                )
                 try:
                     self._last_ema_unavailable_delivery = None
                 except Exception:
@@ -17777,6 +17808,7 @@ class Passivbot:
                         },
                         action="scope_consumers_in_rust",
                         scope="held_post_prep",
+                        transition="entered" if held_refresh_entered else "changed",
                     )
                 )
                 refreshed_delivery = getattr(
@@ -17792,6 +17824,7 @@ class Passivbot:
                     self._held_post_prep_ema_unavailable_published = set(
                         unready_held
                     )
+                    self._held_post_prep_ema_unavailable_pending_entered = False
         # An age-bounded carry-forward may expire before a retained quote retry.
         # Refresh these features through the normal preparation on the next attempt.
         self._orchestrator_ema_bundle_allows_quote_retry = not (
@@ -18123,9 +18156,17 @@ class Passivbot:
                 else set(raw_prev_held_published)
             )
             combined_held_symbols = sorted(prev_held_active | set(newly_held_symbols))
+            prev_held_pending_entered = bool(
+                getattr(self, "_held_post_prep_ema_unavailable_pending_entered", False)
+            )
+            held_needs_entered = bool(
+                not prev_held_active
+                or not prev_held_published
+                or prev_held_pending_entered
+            )
             newly_affected_held = (
                 sorted(set(combined_held_symbols) - prev_held_published)
-                if prev_held_published
+                if (prev_held_published and not held_needs_entered)
                 else []
             )
             held_emit_kwargs: dict[str, Any] = {
@@ -18143,7 +18184,7 @@ class Passivbot:
             }
             if newly_affected_held:
                 held_emit_kwargs["priority_symbols"] = newly_affected_held
-            if not prev_held_published:
+            if held_needs_entered:
                 held_emit_kwargs["transition"] = "entered"
             elif set(combined_held_symbols) != prev_held_published:
                 held_emit_kwargs["transition"] = "changed"
@@ -18171,6 +18212,9 @@ class Passivbot:
                 )
                 self._held_post_prep_ema_unavailable_published = (
                     set(combined_held_symbols) if enqueued else prev_held_published
+                )
+                self._held_post_prep_ema_unavailable_pending_entered = (
+                    False if enqueued else bool(held_needs_entered)
                 )
             if not emitted:
                 Passivbot._log_throttled_missing_ema_warning(
