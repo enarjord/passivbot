@@ -59,8 +59,9 @@ async def warm_ohlcv_caches(config: dict, *, force_refetch_gaps: bool = False,
             force_refetch_gaps=force_refetch_gaps,
         )
         config["backtest"]["coins"][exchange] = coins
-        config["backtest"]["cache_dir"][exchange] = str(cache_dir)
-        logging.info("download materialized %s HLCV dataset at %s", exchange, cache_dir)
+        config["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
+        logging.info("download prepared %s HLCV dataset; cache=%s",
+                     exchange, cache_dir if cache_dir is not None else "no matching persisted cache")
         return {"kind": "prepared-inputs", "consumer": "backtest-base",
                 "cache_dirs": dict(config["backtest"]["cache_dir"])}
     for exchange in exchanges:
@@ -70,8 +71,9 @@ async def warm_ohlcv_caches(config: dict, *, force_refetch_gaps: bool = False,
             force_refetch_gaps=force_refetch_gaps,
         )
         config["backtest"]["coins"][exchange] = coins
-        config["backtest"]["cache_dir"][exchange] = str(cache_dir)
-        logging.info("download materialized %s HLCV dataset at %s", exchange, cache_dir)
+        config["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
+        logging.info("download prepared %s HLCV dataset; cache=%s",
+                     exchange, cache_dir if cache_dir is not None else "no matching persisted cache")
     return {"kind": "prepared-inputs", "consumer": "backtest-base",
             "cache_dirs": dict(config["backtest"]["cache_dir"])}
 

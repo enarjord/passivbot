@@ -966,7 +966,7 @@ class ExchangeDataset:
     mss: Dict[str, Any]
     btc_usd_prices: np.ndarray
     timestamps: Optional[np.ndarray]
-    cache_dir: str
+    cache_dir: Optional[str]
     hlcvs_spec: Optional[SharedArraySpec] = None
     btc_spec: Optional[SharedArraySpec] = None
 
@@ -1084,7 +1084,7 @@ async def prepare_master_datasets(
         coins: List[str],
         hlcvs: np.ndarray,
         mss: Dict[str, Any],
-        cache_dir: str,
+        cache_dir: Optional[str],
         btc_usd_prices: np.ndarray,
         timestamps: Optional[np.ndarray],
         source_exchanges: Optional[Iterable[str]] = None,
@@ -1130,7 +1130,7 @@ async def prepare_master_datasets(
             mss=mss,
             btc_usd_prices=btc_array,
             timestamps=timestamps_array,
-            cache_dir=str(cache_dir),
+            cache_dir=str(cache_dir) if cache_dir is not None else None,
             hlcvs_spec=hlcvs_spec,
             btc_spec=btc_spec,
         )
