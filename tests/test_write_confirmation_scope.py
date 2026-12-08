@@ -770,3 +770,33 @@ async def test_ordinary_cancel_wave_keeps_account_barrier_for_loss_spending_clos
     if loss_gate:
         assert bot.created == [] and observed == []
     assert bot.confirmations == [expected_surfaces]
+
+
+@pytest.mark.asyncio
+async def test_stripped_client_id_tracked_unstuck_cancel_requests_full_confirmation(connector):
+    from fractions import Fraction
+    from live import realized_close_admission as admission
+
+    bot = _WriteBot(loss_gate=False)
+    bot._create_failure_guard = SimpleNamespace(
+        realized_close_attempts={
+            ("BTC/USDT:USDT", "pb-unstuck"): admission.SubmittedClose(
+                "BTC/USDT:USDT", "long", "pb-unstuck", Fraction(1), Fraction(1), 99.0,
+                "limit", True, True, 1_000, "pb-unstuck", exchange_id="u-1",
+                submission_complete=True,
+            )
+        }
+    )
+    stripped = {
+        **_close("u-1", pb_order_type="unknown"),
+        "id": "u-1",
+        "custom_id": "",
+    }
+    reply = {"id": "u-1", "symbol": "BTC/USDT:USDT", "status": "canceled", "filled": 0}
+    assert executor.write_confirmation_surfaces(bot, stripped, "cancel", result=reply) == FULL
+
+    await _write(bot, "cancel", stripped, reply)
+    assert set(bot._authoritative_pending_confirmations) == FULL
+    (attempt,) = bot._create_failure_guard.realized_close_attempts.values()
+    assert attempt.terminal_fill_qty == Fraction(0)
+    assert attempt.confirmation is not None

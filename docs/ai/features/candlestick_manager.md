@@ -300,9 +300,17 @@ full requested range. Missing buckets remain unavailable and required EMA covera
    and the candidate staleness allowance checked at the final cutoff. A cache-only ranking read can
    carry it to a later cutoff without loading the window again when the shared index, runtime
    tail and gap proofs show that no new minute is available.
-   Current-scope cooldown requires a window through the
-   latest completed minute and has its own cache namespace, even at the same
-   cutoff. Canonical candle and gap corrections invalidate both namespaces.
+   Current-scope cooldown requires a window through the latest completed minute—with a bounded
+   20-second minute-rollover grace window after `:00` (and single-boundary read straddles) where
+   the immediately preceding closed minute `end - 60s` remains acceptable while the newly closed 1m
+   candle is in flight, extending the 1m lookback by one minute when active and failing closed once
+   grace expires—and has its own cache namespace, even at the same cutoff. During rollover grace,
+   `current` scope always tries the full resolution ladder at the newest endpoint `end` before
+   falling back to `end - 60s`. Canonical candle appends and corrections invalidate both namespaces
+   against memo cutoff so a late-arriving candle immediately replaces any rollover-grace memo, and
+   when a grace observation is invalidated in-flight during a multi-symbol read at the same minute
+   cutoff, live RMS collection performs one bounded cache-only re-read for the affected `current`
+   scope under the final age allowance before final validation.
    RMS ranking history, coarse 15m/1h supplementation, and the ordinary 1m tail have independent
    scheduling under the candidate fetch budget. Each 1m history attempt uses a single page
    sized to the venue and persists through the canonical store without advancing
