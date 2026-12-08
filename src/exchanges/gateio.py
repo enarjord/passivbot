@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 import math
 
 from exchanges.ccxt_bot import CCXTBot
@@ -158,24 +159,33 @@ class GateIOBot(CCXTBot):
         )
 
     @staticmethod
-    def _require_finite_account_field(primary: dict, key: str, *, exchange: str) -> float:
+    def _require_finite_account_field(primary: dict, key: str, *, exchange: str) -> Decimal:
         if key not in primary:
             raise KeyError(
                 f"{exchange}: fetch_balance response missing multi-currency field {key}"
             )
+        raw = primary[key]
+        if isinstance(raw, bool):
+            raise ValueError(
+                f"{exchange}: fetch_balance response has non-numeric multi-currency "
+                f"field {key}"
+            )
         try:
-            value = float(primary[key])
-        except (TypeError, ValueError, OverflowError) as exc:
+            float_value = float(raw)
+            decimal_value = (
+                Decimal(raw.strip()) if isinstance(raw, str) else Decimal(str(raw))
+            )
+        except (TypeError, ValueError, OverflowError, InvalidOperation) as exc:
             raise ValueError(
                 f"{exchange}: fetch_balance response has non-numeric multi-currency "
                 f"field {key}"
             ) from exc
-        if not math.isfinite(value):
+        if not math.isfinite(float_value) or not decimal_value.is_finite():
             raise ValueError(
                 f"{exchange}: fetch_balance response has non-finite multi-currency "
                 f"field {key}"
             )
-        return value
+        return decimal_value
 
     def _multi_currency_wallet_balance(self, primary: dict) -> float:
         """Stable wallet balance for multi-currency cross-margin accounts.
@@ -188,7 +198,8 @@ class GateIOBot(CCXTBot):
             - cross_unrealised_pnl
 
         Unrealized PnL is removed because Passivbot adds position PnL separately when
-        deriving equity.
+        deriving equity. Exact decimal arithmetic avoids binary floating-point
+        subtraction residue when components move together.
         """
         exchange = self.exchange
         available = self._require_finite_account_field(
@@ -203,7 +214,7 @@ class GateIOBot(CCXTBot):
         unrealised_pnl = self._require_finite_account_field(
             primary, "cross_unrealised_pnl", exchange=exchange
         )
-        balance = available + initial_margin + order_margin - unrealised_pnl
+        balance = float(available + initial_margin + order_margin - unrealised_pnl)
         if not math.isfinite(balance):
             raise ValueError(
                 f"{exchange}: fetch_balance response has non-finite "

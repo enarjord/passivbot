@@ -486,3 +486,196 @@ async def test_scope_cancel_wave_prefers_reduce_only_and_stamps_last_write_wave(
     ) is None
     assert sent == ["close-cancel", "other-cancel"]
     assert owner._last_write_wave == token
+
+
+@pytest.mark.asyncio
+async def test_scope_wave_permits_sub_tolerance_raw_balance_jitter_for_independent_writes(
+    scope_bot, monkeypatch
+):
+    """Serial scope waves tolerate sub-tolerance raw-only ticks for independent writes only."""
+    bot, owner, _ = scope_bot
+    bot.balance_hysteresis_snap_fraction = 0.01
+    bot.balance_threshold = 0.0
+    bot.open_orders = {}
+    first_entry = dict(
+        _order("first-entry"),
+        symbol=SYMBOL,
+        position_side="long",
+        id="first-entry",
+        custom_id="first-entry",
+        reduce_only=False,
+        pb_order_type="entry_initial_normal_long",
+    )
+    second_entry = dict(
+        _order("second-entry"),
+        symbol=OTHER,
+        position_side="long",
+        id="second-entry",
+        custom_id="second-entry",
+        reduce_only=False,
+        pb_order_type="entry_initial_normal_long",
+    )
+    creates = [first_entry, second_entry]
+    observation = hsl_live.Wave(
+        NOW,
+        NOW,
+        (),
+        (),
+        (),
+        hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot),
+        bot.get_raw_balance(),
+        0,
+        snapped_balance=bot.get_hysteresis_snapped_balance(),
+    )
+    owner.capture = lambda **_: observation
+    owner.bind(observation, [], creates, ordinary=True)
+
+    sent = []
+    recheck_permitted = []
+
+    async def fetch(url, method):
+        name, symbol = url.split("|", 1)
+        sent.append(name)
+        return {"id": name, "symbol": symbol, "filled": 0, "status": "open"}
+
+    async def queued(name, symbol):
+        if name == "second-entry":
+            # Raw-only sub-tolerance tick (1000 -> 999.1, -0.09%) before transport recheck.
+            bot.get_raw_balance = lambda: 999.1
+            active = hsl_live.active_ordinary_scope_wave(bot)
+            assert active is not None
+            recheck_permitted.append(active.permits(bot, second_entry, "create"))
+        return await bot.cca.fetch(f"{name}|{symbol}", method="POST")
+
+    async def create_order(*, symbol, params, **_):
+        return await queued(params["clientOrderId"], symbol)
+
+    bot.cca = SimpleNamespace(fetch=fetch, create_order=create_order)
+    snapshot = SimpleNamespace(account_invalidation_generation=0)
+    assert (
+        await owner._service_ordinary(
+            ([], creates, snapshot, observation), {"ordinary_execute": 0}, now=NOW
+        )
+        is None
+    )
+    assert recheck_permitted == [True]
+    assert sent == ["first-entry", "second-entry"]
+    assert bot.created == ["first-entry", "second-entry"]
+
+    # Direct OrdinaryScopeWave.permits() verification under the same 1000 -> 999.1 tick.
+    bot.get_raw_balance = lambda: 1000.0
+    bot.get_hysteresis_snapped_balance = lambda: 1000.0
+    bot._current_planning_snapshot = snapshot
+    independent_entry = dict(second_entry, id="indep-entry", custom_id="indep-entry")
+    independent_cancel = dict(second_entry, id="indep-cancel", custom_id="indep-cancel")
+    unstuck_create = dict(
+        _order("unstuck-create"),
+        symbol=OTHER,
+        position_side="short",
+        id="unstuck-create",
+        custom_id="unstuck-create",
+        reduce_only=True,
+        pb_order_type="close_unstuck_short",
+    )
+    loss_close = dict(
+        _order("loss-close"),
+        symbol=SYMBOL,
+        position_side="short",
+        id="loss-close",
+        custom_id="loss-close",
+        reduce_only=True,
+        pb_order_type="close_grid_short",
+    )
+    twel_long_close = dict(
+        _order("twel-long-close"),
+        symbol=SYMBOL,
+        position_side="long",
+        id="twel-long-close",
+        custom_id="twel-long-close",
+        reduce_only=True,
+        pb_order_type="close_auto_reduce_twel_long",
+    )
+    twel_short_close = dict(
+        _order("twel-short-close"),
+        symbol=OTHER,
+        position_side="short",
+        id="twel-short-close",
+        custom_id="twel-short-close",
+        reduce_only=True,
+        pb_order_type="close_auto_reduce_twel_short",
+    )
+    owner.bind(
+        observation,
+        [independent_cancel],
+        [independent_entry, unstuck_create, loss_close, twel_long_close, twel_short_close],
+        ordinary=True,
+    )
+    token = independent_entry["_hsl_wave"]
+    deadline = asyncio.get_running_loop().time() + 10.0
+    create_wave = hsl_live.OrdinaryScopeWave(
+        "create",
+        token,
+        snapshot,
+        owner._ordinary_account_cohort(),
+        deadline,
+        {
+            id(independent_entry): (OTHER, "long"),
+            id(unstuck_create): (OTHER, "short"),
+            id(loss_close): (SYMBOL, "short"),
+            id(twel_long_close): (SYMBOL, "long"),
+            id(twel_short_close): (OTHER, "short"),
+        },
+    )
+    cancel_wave = hsl_live.OrdinaryScopeWave(
+        "cancel",
+        token,
+        snapshot,
+        owner._ordinary_account_cohort(),
+        deadline,
+        {id(independent_cancel): (OTHER, "long")},
+    )
+
+    bot.get_raw_balance = lambda: 999.1
+    assert create_wave.permits(bot, independent_entry, "create") is True
+    assert cancel_wave.permits(bot, independent_cancel, "cancel") is True
+
+    # Exact-balance creates are rejected by both the cohort matcher and wave permits().
+    assert (
+        owner._ordinary_account_cohort_matches(
+            create_wave.account_cohort, require_exact_raw_balance=True
+        )
+        is False
+    )
+    assert create_wave.permits(bot, unstuck_create, "create") is False
+    assert realized_close_admission.requires_exact_raw_balance(bot, twel_long_close) is True
+    assert realized_close_admission.requires_exact_raw_balance(bot, twel_short_close) is True
+    assert create_wave.permits(bot, twel_long_close, "create") is False
+    assert create_wave.permits(bot, twel_short_close, "create") is False
+
+    bot._loss_gate_enabled = lambda: True
+    monkeypatch.setattr(realized_close_admission, "proven_profitable_passive_close", lambda *_: False)
+    monkeypatch.setattr(realized_close_admission, "spends_headroom", lambda *_, **__: True)
+    assert realized_close_admission.requires_exact_raw_balance(bot, loss_close) is True
+    assert create_wave.permits(bot, loss_close, "create") is False
+    bot._loss_gate_enabled = lambda: False
+
+    # Above-tolerance raw tick, snapped-balance shift, threshold crossing, and cohort changes reject.
+    bot.get_raw_balance = lambda: 999.0
+    assert create_wave.permits(bot, independent_entry, "create") is False
+
+    bot.get_raw_balance = lambda: 999.1
+    bot.get_hysteresis_snapped_balance = lambda: 990.0
+    assert create_wave.permits(bot, independent_entry, "create") is False
+    bot.get_hysteresis_snapped_balance = lambda: 1000.0
+
+    bot.balance_threshold = 999.5
+    assert create_wave.permits(bot, independent_entry, "create") is False
+    bot.balance_threshold = 0.0
+
+    bot._account_invalidation_generation = 1
+    assert create_wave.permits(bot, independent_entry, "create") is False
+    bot._account_invalidation_generation = 0
+
+    bot._ensure_freshness_ledger().stamp("balance", now_ms=NOW)
+    assert create_wave.permits(bot, independent_entry, "create") is False

@@ -1296,6 +1296,53 @@ def test_gateio_multi_currency_balance_is_stable_across_order_margin_reservation
     assert bot._get_balance(payload(672.5, 10.0, 2.5)) == pytest.approx(690.0)
 
 
+def test_gateio_multi_currency_balance_avoids_float_subtraction_ulp_residue():
+    bot = GateIOBot.__new__(GateIOBot)
+    bot.exchange = "gateio"
+    bot.quote = "USDT"
+    bot.uid = "existing"
+    bot.cca = SimpleNamespace(uid="existing")
+    bot.ccp = None
+    bot.log_once = lambda msg: None
+
+    # Binary float subtraction of the second payload leaves 1-ULP residue.
+    assert 726.62773 + 12.5 + 3.25 - 3.17158 != 739.20615
+    first = bot._get_balance(
+        {
+            "USDT": {"total": 0.0},
+            "info": [
+                {
+                    "user": 16770081,
+                    "currency": "USDT",
+                    "margin_mode_name": "multi_currency",
+                    "cross_available": "724.95615",
+                    "cross_initial_margin": "12.5",
+                    "cross_order_margin": "3.25",
+                    "cross_unrealised_pnl": "1.5",
+                }
+            ],
+        }
+    )
+    second = bot._get_balance(
+        {
+            "USDT": {"total": 0.0},
+            "info": [
+                {
+                    "user": 16770081,
+                    "currency": "USDT",
+                    "margin_mode_name": "multi_currency",
+                    "cross_available": "726.62773",
+                    "cross_initial_margin": "12.5",
+                    "cross_order_margin": "3.25",
+                    "cross_unrealised_pnl": "3.17158",
+                }
+            ],
+        }
+    )
+    assert first == 739.20615
+    assert second == first
+
+
 def test_gateio_selects_quote_matched_account_row_not_first_info_entry():
     bot = GateIOBot.__new__(GateIOBot)
     bot.exchange = "gateio"

@@ -67,6 +67,7 @@ class Allocation:
     losses: dict
     priority: dict
     fill_cutoff_ms: int
+    balance_raw: float
 
 
 def _executable_close_qty(row, qty_abs):
@@ -257,6 +258,17 @@ def bind(bot, inputs, allocations, snapshot):
     gate_enabled = policy["loss_gate_enabled"]
     if not gate_enabled and not policy["auto_unstuck_allowed"]:
         return
+    balance_raw = inputs["balance_raw"]
+    if (
+        isinstance(balance_raw, bool)
+        or not isinstance(balance_raw, (int, float))
+        or not math.isfinite(balance_raw)
+        or balance_raw <= 0
+    ):
+        raise FatalBotException(
+            "Realized close allocation requires a positive finite raw balance"
+        )
+    balance_raw = float(balance_raw)
     cap = policy["loss_gate_max_drawdown_fraction"]
     memory = bot._realized_loss_memory_diagnostics
     headroom = None
@@ -268,7 +280,7 @@ def bind(bot, inputs, allocations, snapshot):
             if cap == 0 or ("drawdown" in memory and memory["drawdown"] is None)
             else Fraction(
                 native.calc_loss_gate_headroom_v9(
-                    inputs["balance_raw"], True, cap, policy["realized_pnl_drawdown"]
+                    balance_raw, True, cap, policy["realized_pnl_drawdown"]
                 )
             )
         )
@@ -305,6 +317,7 @@ def bind(bot, inputs, allocations, snapshot):
         losses,
         priorities,
         memory["now"],
+        balance_raw,
     )
 
 
@@ -1235,6 +1248,38 @@ def proven_profitable_passive_close(bot, order):
         return False
 
 
+def _current_raw_balance(bot):
+    getter = getattr(bot, "get_raw_balance", None)
+    if not callable(getter):
+        return None
+    balance = getter()
+    if (
+        isinstance(balance, bool)
+        or not isinstance(balance, (int, float))
+        or not math.isfinite(balance)
+    ):
+        return None
+    return float(balance)
+
+
+def requires_exact_raw_balance(bot, order) -> bool:
+    """Return whether creating this order depends on the plan's exact raw balance."""
+    if not order.get("reduce_only"):
+        return False
+    order_type = _native_order_type(order)
+    if order_type.startswith("close_panic_"):
+        return False
+    if order_type.startswith("close_unstuck_") or order_type.startswith(
+        "close_auto_reduce_twel_"
+    ):
+        return True
+    if not bot._loss_gate_enabled():
+        return False
+    if proven_profitable_passive_close(bot, order):
+        return False
+    return spends_headroom(bot, order, resting=False)
+
+
 def permits(bot, order):
     """Check the next write under the ordinary connector's account lock."""
     if not order.get("reduce_only") or _native_order_type(order).startswith("close_panic_"):
@@ -1277,6 +1322,16 @@ def permits(bot, order):
     loss = allocation.losses[_order_key(order)]
     if not loss and not unstuck:
         return True
+    current_balance = _current_raw_balance(bot)
+    bound_balance = getattr(allocation, "balance_raw", None)
+    if (
+        current_balance is None
+        or isinstance(bound_balance, bool)
+        or not isinstance(bound_balance, (int, float))
+        or not math.isfinite(bound_balance)
+        or current_balance != float(bound_balance)
+    ):
+        return False
     try:
         reserved, resting_unstuck = _reservations(bot, allocation)
     except _ReservationEvidenceError as exc:

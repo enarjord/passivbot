@@ -1799,6 +1799,15 @@ async def execute_order_plan(
                 0,
                 len(before_churn_admission) - len(to_create_mod),
             )
+        to_create_mod, exact_balance_deferred = (
+            hsl_live.filter_stale_exact_raw_balance_creates(bot, to_create_mod)
+        )
+        if exact_balance_deferred:
+            _observe_close_create_defer(
+                bot, exact_balance_deferred, "raw_balance_changed"
+            )
+            if order_wave is not None:
+                order_wave["deferred_create"] += len(exact_balance_deferred)
         before_capacity = to_create_mod
         if market_panics:
             to_create_mod.sort(key=lambda order: not bot._is_market_execution_order(order))

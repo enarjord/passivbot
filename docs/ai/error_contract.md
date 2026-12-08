@@ -154,14 +154,23 @@ successful pass. Idle passes and repeated preparation deferrals preserve the
 execution-delay cadence, and exchange retry backoff takes precedence.
 
 An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
-candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
-can survive a raw balance tick when snapped balance, its position and orders, and applicable loss
-budget remain valid. After three churn deferrals or 30 seconds, retain only eligible independent
-closes from the deferred Rust plan. Drop entries and cancels. Recheck account freshness, scoped
-position and order facts, HSL permission, and the quote at the connector boundary. An unavailable
-HSL scope can admit native take-profit intent and cancellation of entries with current inputs when
-manual mode is absent. Fill-dependent entries and loss-spending closes require current fill facts
-at submission.
+candle receipt alone does not invalidate an unchanged decision. Sub-tolerance raw-balance jitter
+(below 0.1%, capped by `live.account.balance_hysteresis_snap_fraction`) does not invalidate
+independent ordinary writes (entries, cancels, and non-loss-spending or zero-loss closes) when
+snapped balance, positions, open orders, low-balance threshold state, and applicable permissions
+remain unchanged; any snapped-balance change invalidates as `account_facts_changed`, and a
+material raw-balance change invalidates as `raw_balance_changed`. Loss-spending creates (positive
+projected loss under an enabled realized-loss gate), unstuck creates (`close_unstuck_*`), and
+TWEL auto-reduce creates (`close_auto_reduce_twel_*`) still
+require exact raw-balance equality with the bound plan and allocation until a fresh Rust plan
+confirms eligibility.
+An ordinary reduce-only limit close can survive a material raw balance tick when snapped balance,
+its position and orders, and applicable loss budget remain valid. After three churn deferrals or
+30 seconds, retain only eligible independent closes from the deferred Rust plan. Drop entries and
+cancels. Recheck account freshness, scoped position and order facts, HSL permission, and the quote
+at the connector boundary. An unavailable HSL scope can admit native take-profit intent and
+cancellation of entries with current inputs when manual mode is absent. Fill-dependent entries and
+loss-spending closes require current fill facts at submission.
 
 An enabled realized-loss gate reserves projected loss across symbols and sides. Native close
 projection supplies the loss of each remaining resting order and unresolved create. Live binding
@@ -171,8 +180,8 @@ recorded. The planned order keeps its price until that exchange finalization, wh
 rounding once. A later order that differs in symbol, position side, order type, quantity, price, or
 execution type fails closed. A standalone post-only strategy close can bypass the allocation when
 the current exchange position basis and a
-conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
-its allocation under the connector write lock. A conflicting replacement waits for cancellation,
+conservative fee and tick calculation prove the limit profitable. A loss-spending, unstuck, or TWEL auto-reduce create rechecks
+its allocation (when applicable) and exact bound raw balance under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
 order use one reservation. Zero-loss non-unstuck closes that require no headroom do not record
 transport reservation attempts. Exact working, terminal or fill evidence can reconcile a
