@@ -17077,6 +17077,9 @@ class Passivbot:
             prev_flat_tracked_syms.update(
                 prev_flat_state_raw.get("outstanding_symbols") or ()
             )
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("published_unavailable_symbols") or ()
+            )
         symbols_set = set(symbols)
         for emission_item in ema_unavailable_plan.emissions:
             if (

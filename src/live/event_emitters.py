@@ -4003,6 +4003,22 @@ def plan_ema_unavailable_emission(
     prev_suppressed = int(state.get("suppressed_cycles") or 0)
     prev_debug_sig = state.get("debug_sig") or ()
     prev_debug_emitted_at = state.get("debug_emitted_at")
+    prev_published_unavail_tuple = tuple(
+        state.get("published_unavailable_symbols") or prev_outstanding_syms
+    )
+    non_flat_syms: set[str] = set()
+    if non_flat_item is not None:
+        for items in non_flat_item.candidate_ema_unavailable_details.values():
+            for sym, *_rest in items:
+                non_flat_syms.add(sym)
+        for syms in non_flat_item.ema_unavailable_reasons.values():
+            non_flat_syms.update(syms)
+    prev_flat_syms = (
+        set(prev_candidate_syms)
+        | set(prev_outstanding_syms)
+        | set(prev_published_unavail_tuple)
+    )
+    flat_promotes_to_managed = bool(prev_flat_syms & non_flat_syms)
 
     flat_candidate_sym_set = set(flat_candidate_syms)
     retained_unresolved: set[str] = set()
@@ -4019,6 +4035,11 @@ def plan_ema_unavailable_emission(
             newly_recovered.add(sym)
         else:
             departed_unrecovered.add(sym)
+    flat_unavailable_syms = {
+        sym
+        for syms in flat_unavailable_reasons.values()
+        for sym in syms
+    }
     prev_non_flat_syms = (
         set(getattr(bot, "_managed_ema_unavailable_symbols", set()) or set())
         | set(getattr(bot, "_held_post_prep_ema_unavailable_symbols", set()) or set())
@@ -4032,6 +4053,9 @@ def plan_ema_unavailable_emission(
     }
     next_outstanding_syms = tuple(
         sorted(retained_unresolved | flat_candidate_sym_set | transferred_stale_flat)
+    )
+    published_flat_unavail_tuple = tuple(
+        sorted(flat_unavailable_syms | flat_candidate_sym_set)
     )
     all_recovered = tuple(
         sorted(
@@ -4080,6 +4104,7 @@ def plan_ema_unavailable_emission(
                         "suppressed_cycles": kept_suppressed,
                         "debug_sig": flat_debug_sig,
                         "debug_emitted_at": current_now,
+                        "published_unavailable_symbols": published_flat_unavail_tuple,
                     },
                 )
             return (
@@ -4094,6 +4119,7 @@ def plan_ema_unavailable_emission(
                     "suppressed_cycles": kept_suppressed,
                     "debug_sig": prev_debug_sig,
                     "debug_emitted_at": prev_debug_emitted_at,
+                    "published_unavailable_symbols": prev_published_unavail_tuple,
                 },
             )
         return (
@@ -4108,6 +4134,7 @@ def plan_ema_unavailable_emission(
                 "suppressed_cycles": kept_suppressed,
                 "debug_sig": (),
                 "debug_emitted_at": None,
+                "published_unavailable_symbols": (),
             },
         )
 
@@ -4118,6 +4145,7 @@ def plan_ema_unavailable_emission(
             flat_candidate_sig != prev_candidate_sig
             or next_outstanding_syms != prev_outstanding_syms
             or bool(transferred_stale_flat)
+            or flat_promotes_to_managed
         ):
             transition = "changed"
         elif (
@@ -4138,6 +4166,7 @@ def plan_ema_unavailable_emission(
                 "suppressed_cycles": min(prev_suppressed + 1, 999_999_999),
                 "debug_sig": prev_debug_sig,
                 "debug_emitted_at": prev_debug_emitted_at,
+                "published_unavailable_symbols": prev_published_unavail_tuple,
             }
         else:
             flat_item = EmaUnavailableEmissionItem(
@@ -4157,19 +4186,19 @@ def plan_ema_unavailable_emission(
                 "suppressed_cycles": 0,
                 "debug_sig": flat_debug_sig,
                 "debug_emitted_at": current_now if flat_debug_sig else None,
+                "published_unavailable_symbols": published_flat_unavail_tuple,
             }
-    elif prev_candidate_sig or prev_outstanding_syms:
+    elif (
+        prev_candidate_sig
+        or prev_outstanding_syms
+        or (prev_published_unavail_tuple and flat_promotes_to_managed)
+    ):
         retained_sig = tuple(
             sorted(
                 entry for entry in prev_candidate_sig if entry[1] in retained_unresolved
             )
         )
         retained_syms = tuple(sorted({entry[1] for entry in retained_sig}))
-        flat_unavailable_syms = {
-            sym
-            for syms in flat_unavailable_reasons.values()
-            for sym in syms
-        }
         remaining_flat_outstanding = tuple(
             sorted(set(next_outstanding_syms) | flat_unavailable_syms)
         )
@@ -4201,6 +4230,7 @@ def plan_ema_unavailable_emission(
                 "suppressed_cycles": 0,
                 "debug_sig": flat_debug_sig,
                 "debug_emitted_at": current_now if flat_debug_sig else None,
+                "published_unavailable_symbols": (),
             }
         else:
             flat_item = EmaUnavailableEmissionItem(
@@ -4220,6 +4250,7 @@ def plan_ema_unavailable_emission(
                 "suppressed_cycles": 0,
                 "debug_sig": flat_debug_sig,
                 "debug_emitted_at": current_now if flat_debug_sig else None,
+                "published_unavailable_symbols": (),
             }
     else:
         flat_item, flat_suppressed, next_state = _plan_flat_debug(
@@ -4232,16 +4263,7 @@ def plan_ema_unavailable_emission(
         )
 
     emissions_list: list[EmaUnavailableEmissionItem] = []
-    non_flat_syms: set[str] = set()
-    if non_flat_item is not None:
-        for items in non_flat_item.candidate_ema_unavailable_details.values():
-            for sym, *_rest in items:
-                non_flat_syms.add(sym)
-        for syms in non_flat_item.ema_unavailable_reasons.values():
-            non_flat_syms.update(syms)
     non_flat_has_unavailability = bool(non_flat_syms)
-    prev_flat_syms = set(prev_candidate_syms) | set(prev_outstanding_syms)
-    flat_promotes_to_managed = bool(prev_flat_syms & non_flat_syms)
     if non_flat_has_unavailability:
         if flat_item is not None and (
             flat_item.transition == "retired" or flat_promotes_to_managed

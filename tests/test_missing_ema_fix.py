@@ -6944,3 +6944,81 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert smoke6_done["latest_unavailable_total"] == 0
     assert smoke6_done["recovered_total"] == 1
     assert perf6_done["recovered"] is True
+
+    # --- Case 7: Stale-only flat member (ETH) starts alongside failing flat BTC, then moves to managed ---
+    failing_7 = {btc, eth}
+    bot7, pipe7, struct7, _cons7 = make_bot("bot_r17_7", failing_7)
+    stale_7 = {eth}
+    now_ms_7 = int(time.time() * 1000)
+    bot7.cm.get_last_refresh_ms = lambda s: None if s in stale_7 else now_ms_7
+    bot7.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_7 else now_ms_7
+    bot7._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_7 else 0
+
+    # Cycle 1: BTC fails required EMA and ETH is skipped as never_fetched_cache_only.
+    # Flat `entered` publishes candidate_unavailable=[BTC] and unavailable=[BTC, ETH].
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot7, [btc, eth], bot7.PB_modes)
+    assert pipe7.flush(timeout=2.0) is True
+    ema7_1 = [e for e in struct7.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert len(ema7_1) == 1
+    assert ema7_1[0].data["candidate_unavailable"]["sample"] == [btc]
+    assert set(ema7_1[0].data["unavailable"]["sample"]) == {btc, eth}
+
+    # Cycle 2: ETH acquires a resting order and fails managed EMA while BTC stays unchanged.
+    # First reject managed -> prior flat evidence [BTC, ETH] stays intact!
+    bot7.open_orders[eth] = [
+        {
+            "id": "ord_eth_r17",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot7.active_symbols = [eth]
+    stale_7.clear()
+    real_emit_7 = pipe7.emit
+    reject_managed_7 = {"enabled": True}
+
+    def reject_managed_only_7(event, **kwargs):
+        if (
+            reject_managed_7["enabled"]
+            and getattr(event, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+            and (getattr(event, "data", None) or {}).get("scope") == "managed"
+        ):
+            return None
+        return real_emit_7(event, **kwargs)
+
+    pipe7.emit = reject_managed_only_7
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot7, [btc, eth], bot7.PB_modes)
+    assert pipe7.flush(timeout=2.0) is True
+    ema7_rej = [e for e in struct7.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert len(ema7_rej) == 1
+    smoke7_rej, _ = replay("mon_r17_7_rej", "bot_r17_7", ema7_rej)
+    assert smoke7_rej["latest_unavailable_total"] == 2
+
+    # Cycle 3: Queue opens -> managed [ETH] admits first, flat `changed` refreshes to [BTC] only -> smoke counts 2!
+    reject_managed_7["enabled"] = False
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot7, [btc, eth], bot7.PB_modes)
+    assert pipe7.flush(timeout=2.0) is True
+    ema7_mid = [e for e in struct7.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert [
+        (ev.data.get("scope"), ev.data.get("transition")) for ev in ema7_mid[-2:]
+    ] == [("managed", None), ("flat_candidates", "changed")]
+    smoke7_mid, _ = replay("mon_r17_7_mid", "bot_r17_7", ema7_mid)
+    assert smoke7_mid["latest_unavailable_total"] == 2
+
+    # Cycle 4: ETH recovers -> managed retires, smoke counts 1 (BTC), perf latest flat has BTC only!
+    failing_7.discard(eth)
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot7, [btc, eth], bot7.PB_modes)
+    assert pipe7.flush(timeout=2.0) is True
+    assert pipe7.close(timeout=2.0) is True
+    ema7_done = [e for e in struct7.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke7_done, perf7_done = replay("mon_r17_7_done", "bot_r17_7", ema7_done)
+    assert smoke7_done["latest_unavailable_total"] == 1
+    assert perf7_done["latest"]["data"]["scope"] == "flat_candidates"
+    assert perf7_done["latest"]["data"]["unavailable"] == [btc]
