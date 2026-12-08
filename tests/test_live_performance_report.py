@@ -3412,6 +3412,33 @@ def test_live_performance_report_tracks_ema_recovery_per_scope(tmp_path):
     assert ema["recovered_events"] == 1
     assert ema.get("recovered") is None
 
+    # Once a healthy next preparation retires held_post_prep, aggregate recovery becomes True.
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=4,
+                    ts=2500,
+                    component="ema.bundle",
+                    status="skipped",
+                    reason_code="required_ema_unavailable",
+                    data={
+                        "scope": "held_post_prep",
+                        "transition": "retired",
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_after_retire = build_live_performance_report(tmp_path / "monitor")
+    ema_after = report_after_retire["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_after["events"] == 2
+    assert ema_after["recovered_events"] == 1
+    assert ema_after["recovered"] is True
+
 
 def test_live_performance_report_forager_ema_readiness_whitelists_values(tmp_path):
     events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"

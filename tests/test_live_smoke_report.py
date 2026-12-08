@@ -3240,6 +3240,49 @@ def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_h
     assert health_superseded["latest_candidate_unavailable_total"] == 1
     assert health_superseded["latest_unavailable_total"] == 1
 
+    # A healthy next preparation retires an active held_post_prep snapshot without claiming recovery.
+    healthy_dir = tmp_path / "monitor_healthy" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        healthy_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_1"},
+                data={
+                    "scope": "held_post_prep",
+                    "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                status="skipped",
+                level="debug",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "held_post_prep",
+                    "transition": "retired",
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                },
+            ),
+        ],
+    )
+    report_retired_held = build_live_smoke_report(tmp_path / "monitor_healthy", logs_root=None)
+    h_ret = report_retired_held["ema_readiness_health"]
+    assert h_ret["total"] == 1
+    assert h_ret["latest_candidate_unavailable_total"] == 0
+    assert h_ret["latest_unavailable_total"] == 0
+    assert "recovered_total" not in h_ret
+
 
 def test_live_smoke_report_summarizes_forager_feature_health(tmp_path):
     binance_events = tmp_path / "monitor" / "binance" / "binance_01" / "events"

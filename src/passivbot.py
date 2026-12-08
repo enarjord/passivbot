@@ -17038,6 +17038,8 @@ class Passivbot:
             Passivbot._ema_unavailable_structured_console_available(self)
         )
         flat_state_committed = True
+        managed_unavail_in_plan = False
+        managed_unavail_enqueued = False
         for emission_item in ema_unavailable_plan.emissions:
             emit_kwargs: dict[str, Any] = {
                 "optional_ema_drops": emission_item.optional_ema_drops,
@@ -17071,6 +17073,16 @@ class Passivbot:
             else:
                 structured_enqueued = item_event_emitted
                 console_delivered_ok = item_event_emitted
+            if (
+                not emission_item.is_flat_candidate
+                and (
+                    any(emission_item.candidate_ema_unavailable_details.values())
+                    or any(emission_item.ema_unavailable_reasons.values())
+                )
+            ):
+                managed_unavail_in_plan = True
+                if structured_enqueued or not structured_pipeline_configured:
+                    managed_unavail_enqueued = True
             if (
                 emission_item.is_flat_candidate
                 and structured_pipeline_configured
@@ -17157,6 +17169,30 @@ class Passivbot:
                 )
         if ema_unavailable_plan.next_state is not None and flat_state_committed:
             self._flat_candidate_ema_unavailable_state = ema_unavailable_plan.next_state
+        if getattr(self, "_held_post_prep_ema_unavailable_active", False):
+            if managed_unavail_enqueued:
+                self._held_post_prep_ema_unavailable_active = False
+            elif not managed_unavail_in_plan and not errors:
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                retired_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        transition="retired",
+                        scope="held_post_prep",
+                    )
+                )
+                retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                retired_enqueued = (
+                    bool(retired_delivery[0])
+                    if isinstance(retired_delivery, tuple)
+                    and len(retired_delivery) == 2
+                    else retired_ok
+                )
+                if retired_enqueued or not structured_pipeline_configured:
+                    self._held_post_prep_ema_unavailable_active = False
         if errors:
             fatal = next(
                 (err for _sym, err in errors if not isinstance(err, Exception)), None
@@ -17746,6 +17782,9 @@ class Passivbot:
                 action="scope_consumers_in_rust",
                 scope="held_post_prep",
             )
+            delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+            if emitted or (isinstance(delivery, tuple) and delivery and delivery[0]):
+                self._held_post_prep_ema_unavailable_active = True
             if not emitted:
                 Passivbot._log_throttled_missing_ema_warning(
                     self,
