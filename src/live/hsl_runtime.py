@@ -109,34 +109,59 @@ def _encode_open_order_fact(value):
             return f"opaque:{id(value)}"
 
 
+def _order_fact(value):
+    """Keep JSON's distinctions between scalar types and signed zero."""
+    kind = type(value)
+    if kind is str:
+        return 0, value
+    if kind is int:
+        return 1, value
+    if kind is float and math.isfinite(value):
+        return 2, repr(value)
+    if kind is bool:
+        return 3, value
+    if value is None:
+        return 4, None
+    # Non-finite floats and unusual/malformed nested aliases stay comparable
+    # and still reach the reconciler for validation.
+    return 5, _encode_open_order_fact(value)
+
+
+def _order_fact_items(row):
+    return tuple(
+        (key, _order_fact(row[key])) for key in sorted(_ORDER_FACT_FIELDS.intersection(row))
+    )
+
+
 def observe_open_orders(bot):
     """Compare normalized order facts and the raw aliases used by reconciliation."""
 
     def projection(order):
         if not isinstance(order, dict):
-            return order
+            return (1, _encode_open_order_fact(order))
         info = order.get("info")
-        raw = (
-            {key: info[key] for key in _ORDER_FACT_FIELDS.intersection(info)}
-            if isinstance(info, dict) else {}
+        return (
+            0,
+            _order_fact(order.get("timestamp")),
+            _order_fact_items(order),
+            isinstance(info, dict) and bool(info),
+            _order_fact_items(info) if isinstance(info, dict) else (),
         )
-        normalized = {key: order[key] for key in _ORDER_FACT_FIELDS.intersection(order)}
-        return order.get("timestamp"), normalized, isinstance(info, dict) and bool(info), raw
 
     open_orders = getattr(bot, "open_orders", {})
     if not isinstance(open_orders, dict):
-        return ((None, _encode_open_order_fact({"invalid_container": open_orders})),)
+        return ((None, (2, _encode_open_order_fact({"invalid_container": open_orders}))),)
 
     facts = []
     for symbol, orders in open_orders.items():
         if not isinstance(symbol, str):
-            facts.append((None, _encode_open_order_fact({"invalid_key": (symbol, orders)})))
+            facts.append((None, (3, _encode_open_order_fact({"invalid_key": (symbol, orders)}))))
         elif not isinstance(orders, list):
-            facts.append((symbol, _encode_open_order_fact({"invalid_bucket": orders})))
+            facts.append((symbol, (4, _encode_open_order_fact({"invalid_bucket": orders}))))
         else:
             # Non-finite values still reach the reconciler for validation.
-            facts.extend((symbol, _encode_open_order_fact(projection(order))) for order in orders)
-    return tuple(sorted(facts, key=lambda fact: (fact[0] is not None, fact[0], fact[1])))
+            facts.extend((symbol, projection(order)) for order in orders)
+    return tuple(sorted(facts, key=lambda fact: (fact[0] is not None, fact[0] or "", fact[1])))
 
 
 @dataclass(frozen=True)

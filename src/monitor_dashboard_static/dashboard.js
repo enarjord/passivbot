@@ -905,6 +905,8 @@
         pushEvent(message);
       } else if (message.type === "history" && message.stream === "price_ticks") {
         pushTick(message);
+      } else if (message.type === "resync_required") {
+        setChip(els.wsStatus, "WS: stream gap", "is-warn");
       }
       render();
     };

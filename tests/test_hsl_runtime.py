@@ -34,6 +34,36 @@ NOW = 1_800_000_000_000
 SYMBOL = "TEST/USDT:USDT"
 
 
+def test_open_order_fingerprint_preserves_facts_and_ignores_row_order():
+    first = {
+        "id": 1, "qty": 1.0, "filled": -0.0, "timestamp": NOW,
+        "info": {"orderId": ["first", 1], "tradeQty": "0", "ignored": "old"},
+    }
+    second = {"id": "second", "reduce_only": True, "info": {}}
+    account = SimpleNamespace(open_orders={SYMBOL: [first, second, first.copy()]})
+    baseline = observe_open_orders(account)
+    reordered = {**first, "info": {"tradeQty": "0", "orderId": ["first", 1], "ignored": "new"}}
+    account.open_orders[SYMBOL] = [second, reordered, first.copy()]
+    assert observe_open_orders(account) == baseline
+    for changed in (
+        {**reordered, "qty": 1},
+        {**reordered, "filled": 0.0},
+        {**reordered, "info": {**reordered["info"], "tradeQty": "1"}},
+    ):
+        account.open_orders[SYMBOL][1] = changed
+        assert observe_open_orders(account) != baseline
+    account.open_orders[SYMBOL] = [second, reordered]
+    assert observe_open_orders(account) != baseline
+    # Non-finite values stay deterministically fingerprinted (never raising
+    # account-wide) so per-symbol reconciler validation can isolate them.
+    account.open_orders[SYMBOL] = [{**first, "filled": float("nan")}]
+    nan_receipt = observe_open_orders(account)
+    assert nan_receipt == observe_open_orders(account)
+    assert nan_receipt != baseline
+    account.open_orders[SYMBOL] = [{**first, "filled": float("inf")}]
+    assert observe_open_orders(account) != nan_receipt
+
+
 def bot(mode="coin", *, side="long", events=()):
     config = generated_template(get_expanded_config_prototype(), mode)
     set_risk_memory_spans(config, 288.0)

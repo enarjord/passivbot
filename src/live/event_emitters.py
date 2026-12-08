@@ -21,7 +21,12 @@ from live.event_bus import (
     utc_ms,
     format_console_event,
 )
-from live.balance_composition import balance_composition_signature, public_balance_composition
+from live.balance_composition import (
+    balance_composition_signature,
+    balance_delta_is_material,
+    balance_observation_changed,
+    public_balance_composition,
+)
 from live.diagnostic_safety import (
     bounded_exception_type as _bounded_exception_type,
     bounded_exchange_error_context as _bounded_exchange_error_context,
@@ -1039,15 +1044,16 @@ def emit_live_cycle_completed(
     ordinary_prepare_elapsed_ms: int | None = None,
     ordinary_pending_age_ms: int | None = None,
     ordinary_admission: dict[str, Any] | None = None,
+    ordinary_stall: dict[str, Any] | None = None,
 ) -> None:
-    if not cycle_id:
+    if not cycle_id and ordinary_stall is None:
         return
     now_ms = int(utc_ms())
     bot._console_last_cycle_completed_ms = now_ms
     elapsed_ms = max(0, now_ms - int(loop_start_ms))
-    bot._emit_live_event(
+    event = bot._emit_live_event(
         EventTypes.CYCLE_COMPLETED,
-        level="debug",
+        level="warning" if ordinary_stall is not None else "debug",
         component="execution_loop",
         tags=(EventTags.CYCLE, EventTags.EXECUTION),
         cycle_id=cycle_id,
@@ -1073,6 +1079,11 @@ def emit_live_cycle_completed(
                 else {}
             ),
             **(
+                {"ordinary_stalled": bool(getattr(bot, "_console_ordinary_stalled", False))}
+                if ordinary_executed is not None or ordinary_stall is not None else {}
+            ),
+            **({"ordinary_stall": ordinary_stall} if ordinary_stall is not None else {}),
+            **(
                 {"ordinary_admission": ordinary_admission}
                 if ordinary_admission is not None
                 else {}
@@ -1081,6 +1092,12 @@ def emit_live_cycle_completed(
             "orders_changed": bool(getattr(bot, "execution_scheduled", False)),
         },
     )
+    if ordinary_stall is not None:
+        pipeline = getattr(bot, "_live_event_pipeline", None)
+        delivered = getattr(pipeline, "was_delivered_to_console", None)
+        if not (callable(delivered) and delivered(event)):
+            diagnostic = LiveEvent(EventTypes.CYCLE_COMPLETED, data={"ordinary_stall": ordinary_stall})
+            logging.warning("%s", format_console_event(diagnostic))
     if (
         execution_owner == "ordinary"
         and getattr(bot, "_live_event_current_cycle_id", None) == cycle_id
@@ -5337,7 +5354,7 @@ def publish_committed_balance_observation(bot: Any) -> None:
         composition = getattr(bot, "_balance_composition", None)
         signature = (raw, snapped, balance_composition_signature(composition))
         previous = getattr(bot, "_balance_observation_signature", None)
-        if signature == previous:
+        if previous is not None and not balance_observation_changed(previous, signature):
             return
         initial = previous is None
         valuation = balance_equity_observation(bot, balance_raw=raw, now_ms=int(utc_ms()))
@@ -5406,7 +5423,9 @@ def emit_balance_changed_event(
         composition = public_balance_composition(balance_composition)
         if composition is not None:
             data["balance_composition"] = composition
-        if console_fallback and (initial_snapshot or snapped_delta != 0.0):
+        if console_fallback and (
+            initial_snapshot or balance_delta_is_material(previous_balance_snapped, balance_snapped)
+        ):
             try:
                 logging.info(format_console_event(LiveEvent(EventTypes.BALANCE_CHANGED, data=data)))
                 published = True

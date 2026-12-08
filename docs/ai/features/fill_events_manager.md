@@ -343,7 +343,8 @@ cap exhaustion when another page would be required. A failed bounded traversal l
 interval retryable and does not advance coverage or the refresh checkpoint.
 
 Binance income and user-trade pages certify a window only when the page is short of its
-limit. A full page resumes at that page's maximum timestamp, including an unsorted page,
+limit. That completes the requested window even when its last row precedes the end. A full
+page resumes at that page's maximum timestamp, including an unsorted page,
 and deduplicates rows already seen. A repeated parameter set, a cursor that does not
 advance, or a full page saturated on one millisecond is unavailable. An omitted time
 range that returns a short page is the endpoint's complete default recent window. A full

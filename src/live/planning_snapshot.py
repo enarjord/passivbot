@@ -189,11 +189,14 @@ class PlanningSnapshot:
             )
         for symbol, row in market_by_symbol.items():
             age_ms = int(now_ms) - int(row.fetched_ms)
-            if age_ms > self.market_snapshot_max_age_ms:
+            invalid_timestamp = row.fetched_ms <= 0 or age_ms < 0
+            if invalid_timestamp or age_ms > self.market_snapshot_max_age_ms:
                 invalid.append(
                     {
                         "surface": "market_snapshot",
-                        "reason": "snapshot_too_old",
+                        "reason": (
+                            "snapshot_invalid_timestamp" if invalid_timestamp else "snapshot_too_old"
+                        ),
                         "symbol": symbol,
                         "age_ms": age_ms,
                         "max_age_ms": self.market_snapshot_max_age_ms,

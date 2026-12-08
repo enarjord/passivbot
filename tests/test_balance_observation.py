@@ -93,6 +93,32 @@ def test_raw_and_composition_only_changes_stay_durable_but_quiet(observation):
     assert bot.execution_scheduled is False
 
 
+def test_balance_jitter_and_asset_revaluation_wait_for_material_change(observation):
+    bot, _, _, _ = observation
+
+    def composition(mark):
+        return normalize_okx_balance_composition({
+            "info": {"data": [{"details": [{
+                "ccy": "USDT", "cashBal": "100", "eqUsd": str(mark), "upl": str(mark - 100),
+            }]}]},
+        })
+
+    bot._balance_composition = composition(100)
+    event_emitters.publish_committed_balance_observation(bot)
+    for value in (100.006, 99.995, 100.009):
+        bot.balance_raw = bot.balance = value
+        bot._balance_composition = composition(120)
+        event_emitters.publish_committed_balance_observation(bot)
+    assert len(flush(observation)[0]) == 1
+
+    bot.balance_raw = 100.015
+    event_emitters.publish_committed_balance_observation(bot)
+    events, console = flush(observation)
+    assert len(events) == 2 and len(console) == 1
+    assert events[-1].data["balance_raw_delta"] == pytest.approx(0.015)
+    assert events[-1].data["balance_composition"]["asset_balances"][0]["unrealized_pnl"] == 20
+
+
 @pytest.mark.parametrize("fresh", [True, False])
 def test_equity_uses_cached_quotes_or_is_explicitly_unknown(observation, fresh):
     bot, _, _, _ = observation

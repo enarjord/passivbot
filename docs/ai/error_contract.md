@@ -116,19 +116,32 @@ order or account update requires full confirmation. An exact echo of a create st
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
-A connector may explicitly support a bounded ordinary cancellation wave while HSL
-is disabled and no panic or risk-critical create is planned. Submit the selected
-cancels serially from one confirmed ordinary plan,
-with current write admission checked after transport queueing. A continuation may
-enter transport only before account expiry and within one configured execution-delay
-interval from the wave start. The initial cancellation and submitted requests retain their normal
-transport timeouts. Stop after an unacknowledged or ambiguous response, changed
-required facts, or newly applicable protection. When at least one member entered
-transport, request each member's confirmation after the wave. The wave admits only its cancels and
-ends when they finish. Creates in a cancelled symbol and position-side scope wait for a fresh
-ordinary plan. Every create waits if a cancellation spends realized-loss headroom. Other creates
-use normal connector admission, which still requires the current account cohort. This does not
-change the reconciliation or create-only replacement churn contracts.
+One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
+limit creates. Admit one write per independent exchange position scope, using
+symbol and position side in hedge mode and symbol in one-way mode. The configured
+batch capacity still applies. Before each request enters transport, recheck current
+account facts and expiry, the order's quote, write permission and HSL protection.
+Requests must enter within one configured execution-delay interval. Requests
+already in transport retain the connector's normal timeout.
+
+Stop the wave at the first unacknowledged, ambiguous, rejected, fill-bearing or
+contradictory response, changed required facts, denied admission or newly applicable
+HSL protection. Continuing after a limit create with no explicit zero-fill proof
+requires actual post-only submission. Request the union of confirmation surfaces
+once after the wave for the requests that entered transport. Every narrow confirmation
+still requires the exact per-order fill proof described above.
+
+An ordinary wave may run only when the plan has no panic or risk-critical create.
+Writes that can spend realized-loss headroom keep their existing admission and
+confirmation barriers. Confirm cancellations before further ordinary writes.
+A create in a cancelled scope always needs a fresh plan. Bitunix uses its
+[venue-specific cancellation and journaled close wave rules](features/exchanges/bitunix.md#recovery-of-ordinary-creations)
+with their stricter acknowledgement, capacity and protection constraints.
+
+The owner starts ordinary preparation once the required account confirmation has
+cleared. In-flight preparation can wake the next normal cycle early after a
+successful pass. Idle passes and repeated preparation deferrals preserve the
+execution-delay cadence, and exchange retry backoff takes precedence.
 
 An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
 candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
@@ -209,8 +222,12 @@ preconditions still apply across the batch. Candles and EMAs are required only f
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 
-A captured planning snapshot that fails its existing epoch, quote-presence, or quote-age checks
-is unavailable input, not a structural failure. The live owner defers before submitting that order
+Ordinary staged planning requires account surfaces to meet their pending confirmation epochs.
+The market snapshot must have a positive observation time and an epoch of at least one. Each
+required quote must be present, valid, and within the live quote safety TTL at capture and at
+subsequent snapshot checks. Advancing the account refresh epoch does not by itself expire quotes.
+A captured planning snapshot that fails its readiness checks becomes unavailable input.
+The live owner defers before submitting that order
 calculation to Rust or executing its exchange actions, then retries through normal scheduling.
 Preserve the rejected immutable cohort's readiness details even if a mutable provider has since
 refreshed. Direct protective planning scopes this known input failure to unavailable protective

@@ -222,6 +222,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `new_fill`
 - `new_fill_batch`
 - `no_entries_with_free_slots`
+- `no_resting_close`
 - `ohlc_envelope_repaired`
 - `open_orders_snapshot_delta`
 - `open_tail_projection`

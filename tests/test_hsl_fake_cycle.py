@@ -243,6 +243,7 @@ async def test_fake_cycle_returns_bounded_pending_while_protection_keeps_running
 
 def _admission_receipt_bot():
     from types import SimpleNamespace
+    from live.freshness import ACCOUNT_SURFACES, FreshnessLedger
     from passivbot import Passivbot
     from types import MethodType
 
@@ -277,8 +278,10 @@ def _admission_receipt_bot():
     bot.execute_orders, bot.execute_cancellations = create, cancel
     bot.execute_order_plan_to_exchange = execute
     bot._shutdown_requested = lambda: bot.stop_signal_received
-    ledger = SimpleNamespace(epoch=1, surfaces={surface: SimpleNamespace(epoch=1)
-                             for surface in ("balance", "positions", "open_orders", "fills")})
+    ledger = FreshnessLedger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1)
     bot._ensure_freshness_ledger = lambda: ledger
     bot._request_authoritative_confirmation = MethodType(
         Passivbot._request_authoritative_confirmation, bot

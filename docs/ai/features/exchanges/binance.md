@@ -47,7 +47,9 @@ symbols within the original time window before publishing the fill batch.
 ## Fill history
 
 USD-M income and user-trade history certify coverage only for a proven page. A
-full page overlaps its maximum timestamp and deduplicates. An omitted time range
+short page completes its requested window. The next request, if needed, begins
+one millisecond after that window ends. A full page overlaps its maximum timestamp
+and deduplicates. An omitted time range
 that returns a short page is the endpoint's complete default recent window. A
 full omitted-range page is not trusted as a prefix: the fetcher re-reads an
 explicit window from seven days before now through now plus one hour. A

@@ -56,6 +56,80 @@ async def _prime_and_finalize_ws_row(
 
 
 @pytest.mark.asyncio
+async def test_urgent_ema_uses_ws_close_before_rest_grace(tmp_path, monkeypatch):
+    symbol = "BTC/USDT:USDT"
+    boundary = 100 * ONE_MIN_MS
+    cm = CandlestickManager(
+        exchange=SimpleNamespace(id="bybit"), cache_dir=str(tmp_path),
+        urgent_1m_symbols_provider=lambda: [symbol],
+    )
+    cm._now_ms_callback = lambda: boundary + 1_000
+    cm._persist_batch(
+        symbol,
+        _candles((boundary - 2 * ONE_MIN_MS, 100, 100, 100, 100, 1)),
+        timeframe="1m", merge_cache=True, last_refresh_ms=boundary - 5_000,
+    )
+    assert await _prime_and_finalize_ws_row(
+        cm, symbol, [boundary - ONE_MIN_MS, 101, 102, 101, 102, 3]
+    ) == 1
+
+    async def unexpected_rest(*args, **kwargs):
+        pytest.fail("canonical WS candle should satisfy the live EMA read")
+
+    monkeypatch.setattr(cm, "_fetch_ohlcv_paginated", unexpected_rest)
+    metrics = await cm.get_latest_ema_metric_spans(symbol, {"close": [1]}, max_age_ms=60_000)
+    assert metrics["close"][1.0] == pytest.approx(102.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returns_candle", [True, False])
+async def test_urgent_minute_boundary_poll_waits_for_grace_and_coalesces(
+    tmp_path, monkeypatch, returns_candle
+):
+    symbol = "BTC/USDT:USDT"
+    boundary = 100 * ONE_MIN_MS
+    now_ms = boundary + 1_999
+    cm = CandlestickManager(
+        exchange=SimpleNamespace(id="bybit"), cache_dir=str(tmp_path),
+        urgent_1m_symbols_provider=lambda: [symbol],
+    )
+    cm._now_ms_callback = lambda: now_ms
+    monkeypatch.setattr("candlestick_manager._utc_now_ms", lambda: now_ms)
+    previous_ts = boundary - 2 * ONE_MIN_MS
+    latest_ts = boundary - ONE_MIN_MS
+    cm._persist_batch(
+        symbol, _candles((previous_ts, 100, 100, 100, 100, 1)),
+        timeframe="1m", merge_cache=True, last_refresh_ms=boundary - 30_000,
+    )
+    fetches = []
+
+    async def fetch(called_symbol, start, end, **kwargs):
+        fetches.append((called_symbol, start, end))
+        await asyncio.sleep(0)
+        if returns_candle:
+            return _candles((latest_ts, 100, 102, 100, 102, 1))
+        return _candles()
+
+    monkeypatch.setattr(cm, "_fetch_ohlcv_paginated", fetch)
+    request = dict(start_ts=previous_ts, end_ts=latest_ts, max_age_ms=60_000)
+    during_grace = await cm.get_candles(symbol, **request)
+    assert list(during_grace["ts"]) == [previous_ts]
+    now_ms += 1
+    cache_only = await cm.get_candles(symbol, allow_remote_fetch=False, **request)
+    assert list(cache_only["ts"]) == [previous_ts]
+    assert fetches == []
+
+    first, second = await asyncio.gather(
+        cm.get_candles(symbol, **request), cm.get_candles(symbol, **request)
+    )
+    expected = [previous_ts, latest_ts] if returns_candle else [previous_ts]
+    assert list(first["ts"]) == list(second["ts"]) == expected
+    assert list((await cm.get_candles(symbol, **request))["ts"]) == expected
+    assert len(fetches) == 1
+    assert fetches[0][0] == symbol and fetches[0][2] == boundary
+
+
+@pytest.mark.asyncio
 async def test_ws_requires_canonical_basis_then_persists_only_finalized_rows(
     tmp_path,
 ):
@@ -1132,7 +1206,7 @@ async def test_ws_failures_identify_stage_and_preserve_rest_fallback_cooldown(
 
 
 @pytest.mark.asyncio
-async def test_dynamic_subscriptions_follow_flat_forager_universe():
+async def test_dynamic_subscriptions_keep_urgent_symbols_when_forager_scope_changes():
     ccp = _BlockingCCP()
     bot = SimpleNamespace(
         config={"live": {"candles": {"enable_forager_ws_candles": True}}},
@@ -1152,10 +1226,10 @@ async def test_dynamic_subscriptions_follow_flat_forager_universe():
     added, removed = await candle_ws.reconcile_forager_ws_tasks(bot, tasks)
     await asyncio.sleep(0)
 
-    assert added == {"A/USDT:USDT"}
+    assert added == {"A/USDT:USDT", "ACTIVE/USDT:USDT"}
     assert removed == set()
-    assert set(tasks) == {"A/USDT:USDT"}
-    assert ccp.started == ["A/USDT:USDT"]
+    assert set(tasks) == {"A/USDT:USDT", "ACTIVE/USDT:USDT"}
+    assert set(ccp.started) == set(tasks)
 
     bot.approved_coins_minus_ignored_coins = {
         "long": {"B/USDT:USDT"},
@@ -1166,12 +1240,32 @@ async def test_dynamic_subscriptions_follow_flat_forager_universe():
 
     assert added == {"B/USDT:USDT"}
     assert removed == {"A/USDT:USDT"}
-    assert set(tasks) == {"B/USDT:USDT"}
+    assert set(tasks) == {"B/USDT:USDT", "ACTIVE/USDT:USDT"}
     assert ccp.unwatched == ["A/USDT:USDT"]
 
     for task in tasks.values():
         task.cancel()
     await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.parametrize("forager_mode", [True, False])
+def test_ws_subscription_cap_prioritizes_held_and_open_order_symbols(monkeypatch, forager_mode):
+    monkeypatch.setattr(candle_ws, "_MAX_1M_SUBSCRIPTIONS", 4)
+    bot = SimpleNamespace(
+        config={}, ws_enabled=True,
+        ccp=SimpleNamespace(has={"watchOHLCV": True}, watch_ohlcv=lambda *_args: None),
+        approved_coins_minus_ignored_coins={"long": {"A", "B"}},
+        is_forager_mode=lambda _side: forager_mode,
+        _urgent_active_candle_symbols=lambda: ["C", "Y", "Z"],
+        get_symbols_with_pos=lambda: {"Z"},
+        open_orders={"Y": [{}]},
+    )
+    expected = {"C", "Y", "Z"}
+    if forager_mode:
+        expected.add("A")
+    assert candle_ws.desired_forager_ws_symbols(bot) == expected
+    monkeypatch.setattr(candle_ws, "_MAX_1M_SUBSCRIPTIONS", 2)
+    assert candle_ws.desired_forager_ws_symbols(bot) == {"Y", "Z"}
 
 
 @pytest.mark.asyncio
@@ -1750,6 +1844,96 @@ async def test_forager_due_ws_audit_forces_rest_overlap(monkeypatch):
     bot = _AuditBot()
     await Passivbot._refresh_forager_candidate_candles(bot)
 
+    assert bot.cm.refresh_calls == [
+        (
+            symbol,
+            {
+                "through_ts": now_ms - ONE_MIN_MS,
+                "force_overlap": True,
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_active_refresh_due_ws_audit_forces_rest_overlap(monkeypatch):
+    import passivbot as passivbot_module
+
+    symbol = "BTC/USDT:USDT"
+    now_ms = 100 * ONE_MIN_MS
+    monkeypatch.setattr(passivbot_module, "utc_ms", lambda: now_ms)
+    monkeypatch.setattr(
+        Passivbot,
+        "_urgent_active_candle_symbols",
+        lambda _bot: [symbol],
+    )
+    monkeypatch.setattr(
+        Passivbot,
+        "_completed_candle_freshness_signature",
+        lambda *_args, **_kwargs: ("sig", []),
+    )
+
+    class _AuditCM:
+        default_window_candles = 120
+
+        def __init__(self):
+            self.refresh_calls = []
+
+        def is_rate_limited(self):
+            return False
+
+        def get_completed_candle_health(self, *_args, **_kwargs):
+            return {}
+
+        async def refresh(self, called_symbol, **kwargs):
+            self.refresh_calls.append((called_symbol, kwargs))
+
+        async def get_candles(self, *_args, **_kwargs):
+            raise AssertionError("due WS audit on active symbol must force REST overlap")
+
+    class _Ledger:
+        def __init__(self):
+            self.stamped = []
+
+        def stamp(self, *args, **kwargs):
+            self.stamped.append((args, kwargs))
+
+    ledger = _Ledger()
+    bot = SimpleNamespace(
+        config={
+            "live": {
+                "candles": {
+                    "forager_ws_candle_rest_audit_minutes": 30,
+                }
+            }
+        },
+        stop_signal_received=False,
+        _shutdown_in_progress=False,
+        cm=_AuditCM(),
+        _get_fetch_delay_seconds=lambda: 0.0,
+        _maybe_log_candle_refresh=lambda *args, **kwargs: None,
+        _ensure_freshness_ledger=lambda: ledger,
+    )
+    health = {
+        "coverage_ok": True,
+        "age_ms": 0,
+        "last_cached_ts": now_ms - ONE_MIN_MS,
+        "missing_candles": 0,
+        "tail_gap_candles": 0,
+        "tail_only": False,
+        "leading_gap_only": False,
+        "no_basis": False,
+        "last_refresh_ms": now_ms - 31 * ONE_MIN_MS,
+        "last_ws_persist_ms": now_ms - ONE_MIN_MS,
+        "ws_persisted_contributed_to_tail": True,
+    }
+    monkeypatch.setattr(
+        Passivbot,
+        "_candidate_candle_surface_health",
+        lambda *_args, **_kwargs: dict(health),
+    )
+
+    assert await Passivbot.update_ohlcvs_1m_for_actives(bot) is True
     assert bot.cm.refresh_calls == [
         (
             symbol,
