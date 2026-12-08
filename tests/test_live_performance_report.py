@@ -3551,6 +3551,79 @@ def test_live_performance_report_selects_active_scope_latest_when_newer_scope_re
     assert ema["latest"]["data"]["candidate_unavailable"] == ["BTC/USDT:USDT"]
 
 
+def test_live_performance_report_ema_debug_profile_applies_in_window_bot_started_cutoff(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                exchange="bybit",
+                user="bybit_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "debug_profile": "ema",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            ),
+            _monitor_row(
+                event_type="bot.started",
+                seq=2,
+                ts=2000,
+                exchange="bybit",
+                user="bybit_01",
+                component="lifecycle",
+                status="succeeded",
+                reason_code="bot_started",
+                data={
+                    "exchange": "bybit",
+                    "user": "bybit_01",
+                    "live_event_debug_profiles": ["ema"],
+                },
+            ),
+        ],
+    )
+
+    # Unfiltered and `--debug-profile ema` ending at startup both omit stale pre-start `latest`.
+    unfiltered = build_live_performance_report(tmp_path / "monitor")
+    ema_unfiltered = unfiltered["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_unfiltered["events"] == 1
+    assert "latest" not in ema_unfiltered
+
+    filtered = build_live_performance_report(
+        tmp_path / "monitor", debug_profile_filters=["ema"]
+    )
+    ema_filtered = filtered["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_filtered["events"] == 1
+    assert "latest" not in ema_filtered
+
+    # An `--until-ms` bound BEFORE startup still shows the historical warning as of that cutoff.
+    before_restart = build_live_performance_report(
+        tmp_path / "monitor", debug_profile_filters=["ema"], until_ms=1500
+    )
+    ema_before = before_restart["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_before["events"] == 1
+    assert ema_before["latest"]["status"] == "degraded"
+    assert ema_before["latest"]["data"]["candidate_unavailable"] == ["ETH/USDT:USDT"]
+
+
 def test_live_performance_report_forager_ema_readiness_whitelists_values(tmp_path):
     events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     _write_ndjson(

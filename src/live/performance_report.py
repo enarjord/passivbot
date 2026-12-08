@@ -5437,6 +5437,30 @@ def build_live_performance_report(
             user_filters=user_filter_set,
             debug_profile_filters=debug_profile_filter_set,
         ):
+            if (
+                debug_profile_filter_set
+                and str(live_event.get("event_type") or row.get("kind") or "")
+                == "bot.started"
+                and _matches_filters(
+                    row,
+                    live_event,
+                    bot_filters=bot_filter_set,
+                    exchange_filters=exchange_filter_set,
+                    user_filters=user_filter_set,
+                    debug_profile_filters=set(),
+                )
+            ):
+                in_window = True
+                if window_enabled:
+                    record_ts = _record_ts(row)
+                    if (
+                        record_ts is None
+                        or (since_filter is not None and record_ts < since_filter)
+                        or (until_filter is not None and record_ts > until_filter)
+                    ):
+                        in_window = False
+                if in_window:
+                    forager_ema_readiness.add(row=row, live_event=live_event)
             filters["events_skipped"] += 1
             return
         live_events += 1
