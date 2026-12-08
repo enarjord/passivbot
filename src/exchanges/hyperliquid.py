@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import random
+import re
 import time
 from copy import deepcopy
 from urllib.parse import urlsplit
@@ -1797,11 +1798,13 @@ class HyperliquidBot(CCXTBot):
             or _positive(ctx.get("markPx"))
             or _positive(ctx.get("oraclePx"))
         )
+        bid_from_fallback = bid is None
+        ask_from_fallback = ask is None
         source = "hyperliquid_hip3_asset_ctx"
-        if bid is None:
+        if bid_from_fallback:
             bid = last
             source = "hyperliquid_hip3_mid_fallback"
-        if ask is None:
+        if ask_from_fallback:
             ask = last
             source = "hyperliquid_hip3_mid_fallback"
         if last is None or bid is None or ask is None:
@@ -1810,6 +1813,14 @@ class HyperliquidBot(CCXTBot):
                 symbol_to_coin(symbol, verbose=False) or symbol,
             )
             return None
+        if bid > ask:
+            if bid_from_fallback and not ask_from_fallback:
+                bid = ask
+            elif ask_from_fallback and not bid_from_fallback:
+                ask = bid
+            else:
+                bid = ask = last
+                source = "hyperliquid_hip3_mid_fallback"
         return {"bid": bid, "ask": ask, "last": last, "source": source}
 
     async def fetch_ohlcv(self, symbol: str, timeframe="1m"):
@@ -2041,16 +2052,31 @@ class HyperliquidBot(CCXTBot):
             for elm in error_json["response"]["data"]["statuses"]:
                 if "error" in elm:
                     if "Order must have minimum value of $10" in elm["error"]:
-                        asset_id = int(elm["error"][elm["error"].find("asset=") + 6 :])
-                        for symbol in self.markets_dict:
+                        symbol = None
+                        match = re.search(r"\basset=(\d+)", elm["error"])
+                        if match is not None:
+                            asset_id = int(match.group(1))
+                            for candidate, mkt in self.markets_dict.items():
+                                base_id = (mkt.get("info") or {}).get("baseId")
+                                if base_id is None:
+                                    continue
+                                try:
+                                    if int(base_id) == asset_id:
+                                        symbol = candidate
+                                        break
+                                except (TypeError, ValueError):
+                                    continue
+                        if symbol is None and isinstance(order, dict):
+                            order_symbol = order.get("symbol")
                             if (
-                                "baseId" in self.markets_dict[symbol]["info"]
-                                and self.markets_dict[symbol]["info"]["baseId"]
-                                == asset_id
+                                order_symbol in self.markets_dict
+                                and order_symbol in self.min_costs
                             ):
-                                break
-                        else:
-                            raise Exception(f"No symbol match for asset_id={asset_id}")
+                                symbol = order_symbol
+                        if symbol is None:
+                            if match is not None:
+                                raise Exception(f"No symbol match for asset_id={asset_id}")
+                            continue
                         new_min_cost = pbr.round_(self.min_costs[symbol] * 1.1, 0.1)
                         logging.info(
                             "[order] increased exchange minimum cost | symbol=%s old=%g new=%g",

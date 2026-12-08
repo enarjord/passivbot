@@ -131,3 +131,65 @@ def test_hip3_ticker_labels_real_asset_context_source():
     assert ticker["ask"] == pytest.approx(7172.0)
     assert ticker["last"] == pytest.approx(7171.0)
     assert ticker["source"] == "hyperliquid_hip3_asset_ctx"
+
+
+def test_hip3_ticker_clamps_one_sided_impact_fallback_to_prevent_crossed_bbo():
+    missing_ask = HyperliquidBot._hip3_ticker_from_asset_ctx(
+        "XYZ-SP500/USDC:USDC",
+        {"impactPxs": ["7175.0", None], "oraclePx": "7170.0"},
+    )
+    assert missing_ask["bid"] == pytest.approx(7175.0)
+    assert missing_ask["ask"] == pytest.approx(7175.0)
+    assert missing_ask["bid"] <= missing_ask["ask"]
+    assert missing_ask["source"] == "hyperliquid_hip3_mid_fallback"
+
+    missing_bid = HyperliquidBot._hip3_ticker_from_asset_ctx(
+        "XYZ-SP500/USDC:USDC",
+        {"impactPxs": ["0", "7165.0"], "markPx": "7170.0"},
+    )
+    assert missing_bid["bid"] == pytest.approx(7165.0)
+    assert missing_bid["ask"] == pytest.approx(7165.0)
+    assert missing_bid["bid"] <= missing_bid["ask"]
+    assert missing_bid["source"] == "hyperliquid_hip3_mid_fallback"
+
+
+def test_adjust_min_cost_on_error_handles_missing_or_punctuated_asset_tag():
+    import json
+
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.markets_dict = {
+        "BTC/USDC:USDC": {"info": {"baseId": "0"}},
+        "ETH/USDC:USDC": {"info": {"baseId": 1}},
+    }
+    bot.min_costs = {"BTC/USDC:USDC": 10.0, "ETH/USDC:USDC": 10.0}
+
+    no_asset_payload = {
+        "response": {
+            "data": {
+                "statuses": [
+                    {"error": "Order must have minimum value of $10."}
+                ]
+            }
+        }
+    }
+    adjusted = bot.adjust_min_cost_on_error(
+        Exception(f"hyperliquid {json.dumps(no_asset_payload)}"),
+        order={"symbol": "BTC/USDC:USDC"},
+    )
+    assert adjusted is True
+    assert bot.min_costs["BTC/USDC:USDC"] == pytest.approx(11.0)
+
+    punctuated_payload = {
+        "response": {
+            "data": {
+                "statuses": [
+                    {"error": "Order must have minimum value of $10. asset=0."}
+                ]
+            }
+        }
+    }
+    adjusted_str_id = bot.adjust_min_cost_on_error(
+        Exception(f"hyperliquid {json.dumps(punctuated_payload)}"),
+    )
+    assert adjusted_str_id is True
+    assert bot.min_costs["BTC/USDC:USDC"] == pytest.approx(12.1)
