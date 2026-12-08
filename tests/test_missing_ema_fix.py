@@ -4360,7 +4360,7 @@ async def test_flat_candidate_throttling_and_recovery_are_independent_of_managed
     assert len(cycle1) == 2
     assert cycle1[0].data["transition"] == "entered"
     assert cycle1[0].data["candidate_unavailable"]["sample"] == [young]
-    assert "transition" not in cycle1[1].data
+    assert cycle1[1].data["transition"] == "entered"
     assert cycle1[1].data["candidate_unavailable"]["sample"] == [active_oo]
 
     # Cycles 2 & 3 within 30m cooldown: managed repeats without re-emitting flat or resetting reminder timer.
@@ -6259,7 +6259,7 @@ async def test_scope_transfer_queue_rejection_and_already_held_flat_promotion(
     ema2_held = [e for e in struct2.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
     assert [
         (ev.data.get("scope"), ev.data.get("transition")) for ev in ema2_held[-2:]
-    ] == [("managed", None), ("flat_candidates", "retired")]
+    ] == [("managed", "entered"), ("flat_candidates", "retired")]
     smoke2_held, perf2_held = replay("mon_r11_2_held", "bot_r11_2", ema2_held)
     assert smoke2_held["latest_candidate_unavailable_total"] == 1
     assert smoke2_held["latest_candidate_reason_symbols"] == {
@@ -6442,7 +6442,7 @@ async def test_partial_flat_promotion_rejection_and_single_console_owner_for_hel
     ema_ok = [e for e in struct.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
     assert [
         (ev.data.get("scope"), ev.data.get("transition")) for ev in ema_ok[-2:]
-    ] == [("managed", None), ("flat_candidates", "changed")]
+    ] == [("managed", "entered"), ("flat_candidates", "changed")]
     smoke_ok, _ = replay("mon_r12_ok", "bot_r12_1", ema_ok)
     assert smoke_ok["latest_candidate_unavailable_total"] == 2
 
@@ -6673,7 +6673,7 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     ema1_ok = [e for e in struct1.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
     assert [
         (ev.data.get("scope"), ev.data.get("transition")) for ev in ema1_ok[-2:]
-    ] == [("managed", None), ("flat_candidates", "retired")]
+    ] == [("managed", "entered"), ("flat_candidates", "retired")]
     assert ema1_ok[-2].data["action"] == "scope_consumers_in_rust"
     smoke1_ok, perf1_ok = replay("mon_r13_1_ok", "bot_r13_1", ema1_ok)
     assert smoke1_ok["latest_candidate_unavailable_total"] == 1
@@ -6745,7 +6745,7 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     ema3_mid = [e for e in struct3.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
     assert [
         (ev.data.get("scope"), ev.data.get("transition")) for ev in ema3_mid[-2:]
-    ] == [("managed", None), ("flat_candidates", "changed")]
+    ] == [("managed", "entered"), ("flat_candidates", "changed")]
     smoke3_mid, _ = replay("mon_r14_3_mid", "bot_r14_3", ema3_mid)
     assert smoke3_mid["latest_candidate_unavailable_total"] == 2
     assert smoke3_mid["latest_unavailable_total"] == 2
@@ -7019,7 +7019,7 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     ema7_mid = [e for e in struct7.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
     assert [
         (ev.data.get("scope"), ev.data.get("transition")) for ev in ema7_mid[-2:]
-    ] == [("managed", None), ("flat_candidates", "changed")]
+    ] == [("managed", "entered"), ("flat_candidates", "changed")]
     smoke7_mid, _ = replay("mon_r17_7_mid", "bot_r17_7", ema7_mid)
     assert smoke7_mid["latest_unavailable_total"] == 2
 
@@ -7481,5 +7481,43 @@ async def test_held_position_swap_beyond_sample_limit_surfaces_console_and_text_
         assert len(ema_events(structured)) == 4
         assert len(ema_events(console)) == 3
         assert len(ema_events(text)) == 3
+
+        # Cycle 5 (10s later): all held positions recover -> managed scope retires (debug-only).
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        failing_h1.clear()
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 5
+        assert ema_events(structured)[-1].data["scope"] == "managed"
+        assert ema_events(structured)[-1].data["transition"] == "retired"
+        assert len(ema_events(console)) == 3
+        assert len(ema_events(text)) == 3
+
+        # Cycle 6 (10s later, still within 15m console throttle): a new outage begins with the
+        # same count (13) and alphabetical top-12 (H01..H12 + H14). Must emit `entered` and reach
+        # both console and text immediately rather than being suppressed by the prior outage.
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        failing_h1.update(held_syms[:12] + [sym_14])
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 6
+        assert len(ema_events(console)) == 4
+        assert len(ema_events(text)) == 4
+        c6_data = ema_events(console)[-1].data
+        assert c6_data["action"] == "scope_consumers_in_rust"
+        assert c6_data["transition"] == "entered"
+        assert c6_data["candidate_unavailable"]["count"] == 13
+
+        # Cycle 7 (10s later, unchanged new outage): structured emitted, console & text throttled.
+        clock["now"] += 10.0
+        clock["utc_ms"] += 10_000
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, held_syms, mode_overrides)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 7
+        assert "transition" not in ema_events(structured)[-1].data
+        assert len(ema_events(console)) == 4
+        assert len(ema_events(text)) == 4
     finally:
         assert bot._live_event_pipeline.close(timeout=2.0) is True

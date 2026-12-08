@@ -17183,17 +17183,21 @@ class Passivbot:
                 <= self._orchestrator_allow_missing_strategy_inputs_symbols
             ):
                 emit_kwargs["action"] = "scope_consumers_in_rust"
-            if is_managed_required_unavail and prev_managed_pub:
-                newly_affected_managed = sorted(
-                    effective_managed_syms - prev_managed_pub
-                )
-                if newly_affected_managed:
-                    emit_kwargs["priority_symbols"] = newly_affected_managed
-                if (
-                    emission_item.transition is None
-                    and effective_managed_syms != prev_managed_pub
-                ):
-                    emit_kwargs["transition"] = "changed"
+            if is_managed_required_unavail:
+                if not prev_managed_pub:
+                    if emission_item.transition is None:
+                        emit_kwargs["transition"] = "entered"
+                else:
+                    newly_affected_managed = sorted(
+                        effective_managed_syms - prev_managed_pub
+                    )
+                    if newly_affected_managed:
+                        emit_kwargs["priority_symbols"] = newly_affected_managed
+                    if (
+                        emission_item.transition is None
+                        and effective_managed_syms != prev_managed_pub
+                    ):
+                        emit_kwargs["transition"] = "changed"
             if emission_item.transition is not None:
                 emit_kwargs["transition"] = emission_item.transition
             if emission_item.cleared_symbols:
@@ -18139,10 +18143,9 @@ class Passivbot:
             }
             if newly_affected_held:
                 held_emit_kwargs["priority_symbols"] = newly_affected_held
-            if (
-                prev_held_published
-                and set(combined_held_symbols) != prev_held_published
-            ):
+            if not prev_held_published:
+                held_emit_kwargs["transition"] = "entered"
+            elif set(combined_held_symbols) != prev_held_published:
                 held_emit_kwargs["transition"] = "changed"
             try:
                 self._last_ema_unavailable_delivery = None
