@@ -12,6 +12,8 @@ from typing import Iterable, Optional
 
 from live import event_emitters
 from live.diagnostic_safety import bounded_exception_type
+from live.event_bus import ReasonCodes
+from live.events import run_diagnostic_step
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.freshness import ACCOUNT_SURFACES
 from live.order_churn_gate import (
@@ -25,6 +27,9 @@ from live.order_churn_gate import (
 from passivbot_exceptions import FatalBotException
 from pure_funcs import determine_side_from_order_tuple, filter_orders, shorten_custom_id
 from utils import symbol_to_coin, ts_to_date, utc_ms as _utils_utc_ms
+
+
+UNSCOPED_OPEN_ORDERS = "<unknown>"
 
 
 def _passivbot_module():
@@ -3841,10 +3846,14 @@ async def calc_orders_to_cancel_and_create_from_ideal(
         bot._last_plan_detail = {}
 
     if actual_symbols is None:
+        open_orders = getattr(bot, "open_orders", {})
         actual_symbols = sorted(
             set(getattr(bot, "active_symbols", []) or [])
             | set(ideal_orders if isinstance(ideal_orders, dict) else {})
-            | set((getattr(bot, "open_orders", {}) or {}).keys())
+            | {
+                symbol for symbol in (open_orders if isinstance(open_orders, dict) else ())
+                if isinstance(symbol, str) and symbol
+            }
             | set((getattr(bot, "positions", {}) or {}).keys())
         )
     actual_orders = bot._snapshot_actual_orders(
@@ -3862,6 +3871,7 @@ async def calc_orders_to_cancel_and_create_from_ideal(
     malformed_actual_counts = dict(
         getattr(bot, "_malformed_actual_order_counts", {}) or {}
     )
+    unscoped_malformed = UNSCOPED_OPEN_ORDERS in malformed_actual_symbols
     connector_enabled = (
         connector_supports_order_churn_gate(bot)
         or (apply_mode_filters and bot._loss_gate_enabled())
@@ -3882,11 +3892,26 @@ async def calc_orders_to_cancel_and_create_from_ideal(
     )
     to_cancel, to_create = [], []
     plan_summaries = []
+    deferred_closes = []
     for symbol, symbol_orders in actual_orders.items():
         ideal_list = (
             ideal_orders.get(symbol, []) if isinstance(ideal_orders, dict) else []
         )
-        if symbol in malformed_actual_symbols:
+        if unscoped_malformed or symbol in malformed_actual_symbols:
+            position_sides = (
+                actual_psides_by_symbol.get(symbol, ())
+                if actual_psides_by_symbol is not None
+                else ("long", "short")
+            )
+            deferred_closes.extend(
+                {"symbol": symbol, "position_side": pside}
+                for pside in position_sides
+                if _held_position_size(bot, symbol, pside)
+                and not (
+                    apply_mode_filters
+                    and getattr(bot, "PB_modes", {}).get(pside, {}).get(symbol) == "manual"
+                )
+            )
             trace = _trace_record(
                 trace,
                 "record_blocked_orders",
@@ -3990,25 +4015,14 @@ async def calc_orders_to_cancel_and_create_from_ideal(
         to_cancel += cancel_
         to_create += create_
 
-    if malformed_actual_symbols and connector_enabled:
-        blocked = list(to_create)
-        blocked_cancellations = list(to_cancel)
-        to_cancel = []
-        to_create = []
-        trace = _trace_record(
-            trace,
-            "record_blocked_orders",
-            blocked,
-            "malformed_actual_orders",
-        )
-        logging.error(
-            "[order] blocking all exchange actions because the account-critical open-orders "
-            "snapshot is malformed | symbols=%s | blocked_cancellations=%d | blocked_creations=%d",
-            _pb_attr("Passivbot")._log_symbols(
-                sorted(malformed_actual_symbols), limit=8
+    if deferred_closes:
+        from passivbot_monitor import observe_close_deferral
+
+        run_diagnostic_step(
+            "observe malformed open-order close deferral",
+            lambda: observe_close_deferral(
+                bot, ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT, deferred_closes
             ),
-            len(blocked_cancellations),
-            len(blocked),
         )
     if sort_prices is None:
         to_cancel = await bot._sort_orders_by_market_diff(to_cancel, "to_cancel")
@@ -4080,36 +4094,23 @@ def snapshot_actual_orders(
     """Return a normalized snapshot of currently open orders keyed by symbol."""
     connector_enabled = connector_supports_order_churn_gate(bot) or bot._loss_gate_enabled()
     actual_orders: dict[str, list[dict]] = {}
-    malformed_symbols: set[str] = set()
     malformed_counts: dict[str, int] = {}
-    open_orders_by_symbol = getattr(bot, "open_orders", {}) or {}
+    error_types: set[str] = set()
+    open_orders_by_symbol = getattr(bot, "open_orders", {})
     if not isinstance(open_orders_by_symbol, dict):
         open_orders_by_symbol = {}
-        malformed_symbols.add("<unknown>")
-        malformed_counts["<unknown>"] = 1
-        logging.error(
-            "[order] malformed open-orders snapshot container; "
-            "marking account-critical open-orders surface unavailable"
-        )
+        malformed_counts[UNSCOPED_OPEN_ORDERS] = 1
+        error_types.add("TypeError")
     for raw_symbol, bucket_orders in open_orders_by_symbol.items():
-        bucket_symbol = str(raw_symbol or "").strip()
-        diagnostic_symbol = bucket_symbol or "<unknown>"
-        valid_bucket_symbol = isinstance(raw_symbol, str) and bool(bucket_symbol)
+        valid_bucket_symbol = (
+            isinstance(raw_symbol, str) and bool(raw_symbol) and raw_symbol == raw_symbol.strip()
+        )
         if not valid_bucket_symbol or not isinstance(bucket_orders, list):
-            malformed_symbols.add(diagnostic_symbol)
-            malformed_counts[diagnostic_symbol] = max(
-                1, len(bucket_orders) if isinstance(bucket_orders, list) else 1
+            symbol = raw_symbol if valid_bucket_symbol else UNSCOPED_OPEN_ORDERS
+            malformed_counts[symbol] = malformed_counts.get(symbol, 0) + max(
+                1, len(bucket_orders) if isinstance(bucket_orders, list) else 1,
             )
-            logging.error(
-                "[order] malformed open-orders snapshot bucket; "
-                "marking account-critical open-orders surface unavailable | symbol=%s | reason=%s",
-                _pb_attr("Passivbot")._log_symbol(diagnostic_symbol),
-                (
-                    "missing or non-string symbol"
-                    if not valid_bucket_symbol
-                    else "orders bucket is not a list"
-                ),
-            )
+            error_types.add("TypeError")
     if symbols is None:
         requested_symbols = set(
             set(getattr(bot, "active_symbols", []) or [])
@@ -4122,9 +4123,7 @@ def snapshot_actual_orders(
         )
     else:
         requested_symbols = {str(symbol) for symbol in symbols if symbol}
-    # A scoped protective reconciliation may return only selected symbols or
-    # psides, but the open-orders surface remains account-critical. Validate
-    # every currently known resting order before authorizing any account write.
+    # Also diagnose malformed rows outside the requested reconciliation scopes.
     validation_symbols = requested_symbols | set(
         symbol
         for symbol in open_orders_by_symbol
@@ -4142,40 +4141,37 @@ def snapshot_actual_orders(
         allowed_psides = (
             pside_filter.get(symbol, set()) if pside_filter is not None else None
         )
-        if allowed_psides == set() and not connector_enabled:
-            actual_orders[symbol] = symbol_orders
-            continue
         bucket_orders = open_orders_by_symbol.get(symbol, [])
-        if not isinstance(bucket_orders, list):
+        if not isinstance(bucket_orders, list) or symbol != symbol.strip():
             bucket_orders = []
         for order in bucket_orders:
+            # A bucket cannot establish scope when its row disagrees or carries no symbol.
+            order_symbol = order.get("symbol") if isinstance(order, dict) else None
+            if not isinstance(order_symbol, str) or not order_symbol or order_symbol != symbol:
+                malformed_counts[UNSCOPED_OPEN_ORDERS] = (
+                    malformed_counts.get(UNSCOPED_OPEN_ORDERS, 0) + 1
+                )
+                error_types.add("ValueError" if isinstance(order, dict) else "TypeError")
+                continue
             try:
-                if not isinstance(order, dict):
-                    raise TypeError(f"expected dict, got {type(order).__name__}")
                 exchange_order_id = extract_order_exchange_id(order)
                 if connector_enabled and not exchange_order_id:
                     raise ValueError("missing authoritative exchange order id")
                 missing = [
                     key
-                    for key in ("symbol", "side", "position_side", "price")
+                    for key in ("side", "position_side", "price")
                     if key not in order
                 ]
                 if missing:
                     raise ValueError(f"missing required fields {','.join(missing)}")
-                raw_symbol = order["symbol"]
                 raw_side = order["side"]
                 raw_position_side = order["position_side"]
-                if raw_symbol is None or raw_side is None or raw_position_side is None:
-                    raise ValueError("null symbol, side, or position_side")
-                order_symbol = str(raw_symbol).strip()
+                if raw_side is None or raw_position_side is None:
+                    raise ValueError("null side or position_side")
                 side = str(raw_side).strip().lower()
                 position_side = str(raw_position_side).strip().lower()
-                if not order_symbol or side not in {"buy", "sell"}:
-                    raise ValueError("empty symbol or invalid side")
-                if connector_enabled and order_symbol != symbol:
-                    raise ValueError(
-                        "open-order symbol contradicts its authoritative snapshot bucket"
-                    )
+                if side not in {"buy", "sell"}:
+                    raise ValueError("invalid side")
                 if position_side not in {"long", "short"}:
                     raise ValueError("invalid position_side")
                 if connector_enabled:
@@ -4196,7 +4192,7 @@ def snapshot_actual_orders(
                 preserve_candidate = close_unavailable and position_side in close_unavailable.get(symbol, ())
                 if preserve_candidate and not connector_enabled:
                     resolver = getattr(bot, "_canonical_open_order_reduce_only", extract_order_reduce_only)
-                    reduce_only = resolver(order) is True and order_symbol == symbol
+                    reduce_only = resolver(order) is True
                 if connector_enabled or (preserve_candidate and reduce_only):
                     remaining_qty = extract_order_remaining_qty(order)
                 else:
@@ -4255,35 +4251,30 @@ def snapshot_actual_orders(
                     }
                 )
             except (TypeError, KeyError, ValueError, OverflowError) as exc:
-                malformed_symbols.add(symbol)
                 malformed_counts[symbol] = malformed_counts.get(symbol, 0) + 1
-                logging.error(
-                    "[order] malformed open order snapshot; "
-                    "marking account-critical open-orders surface unavailable | symbol=%s | "
-                    "error_type=%s",
-                    _pb_attr("Passivbot")._log_symbol(symbol),
-                    bounded_exception_type(exc),
-                )
+                error_types.add(bounded_exception_type(exc))
         if return_symbol:
             actual_orders[symbol] = symbol_orders
-    bot._malformed_actual_order_symbols = malformed_symbols
+    bot._malformed_actual_order_symbols = set(malformed_counts)
     bot._malformed_actual_order_counts = malformed_counts
-    if malformed_symbols:
-        if hasattr(bot, "_mark_account_critical_state_dirty"):
-            bot._mark_account_critical_state_dirty(
-                reason="malformed_open_order_snapshot",
-                symbols=malformed_symbols,
-                source="snapshot_actual_orders",
-                level=logging.ERROR,
-            )
+    unscoped_malformed = UNSCOPED_OPEN_ORDERS in malformed_counts
+    if unscoped_malformed:
+        mark_dirty = getattr(bot, "_mark_account_critical_state_dirty", None)
+        kwargs = dict(
+            reason=ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT,
+            source="snapshot_actual_orders",
+            level=logging.ERROR,
+        )
+        if callable(mark_dirty):
+            mark_dirty(**kwargs)
         else:
-            mark_account_critical_state_dirty(
-                bot,
-                reason="malformed_open_order_snapshot",
-                symbols=malformed_symbols,
-                source="snapshot_actual_orders",
-                level=logging.ERROR,
-            )
+            mark_account_critical_state_dirty(bot, **kwargs)
+    run_diagnostic_step(
+        "report malformed open orders",
+        lambda: event_emitters.emit_malformed_open_orders(
+            bot, malformed_counts, error_types, account_wide=unscoped_malformed
+        ),
+    )
     return actual_orders
 
 

@@ -19,6 +19,7 @@ _PRIME_SCAN_BYTES = 64 * 1024
 _ANCHOR_HEAD_BYTES = 256
 _ANCHOR_TAIL_BYTES = 64
 _POLL_YIELD_MESSAGES = 32
+_TRADING_STALL_AFTER_MS = 300_000
 _DASHBOARD_ASSETS = {
     "dashboard.css": ("dashboard.css", "text/css"),
     "dashboard.js": ("dashboard.js", "application/javascript"),
@@ -30,6 +31,7 @@ class _PathState:
     dev: int
     ino: int
     offset: int
+    size: int
     mtime_ns: int
     ctime_ns: int
     anchor: tuple[bytes, bytes]
@@ -50,6 +52,7 @@ class _PathState:
             stat.st_dev,
             stat.st_ino,
             offset,
+            stat.st_size,
             stat.st_mtime_ns,
             stat.st_ctime_ns,
             cls.content_anchor(file, offset),
@@ -65,6 +68,7 @@ class _BotPresence:
     last_event_ts_ms: int = 0
     last_history_ts_ms: int = 0
     last_snapshot_seq: int = 0
+    last_cycle_ts_ms: int | None = None
 
 
 class MonitorRelay:
@@ -246,8 +250,11 @@ class MonitorRelay:
             )
             if last_activity_ts_ms > entry.last_activity_ts_ms:
                 entry.last_activity_ts_ms = last_activity_ts_ms
-            snapshot_meta = snapshot.get("meta", {}) if isinstance(snapshot, dict) else {}
+            snapshot_meta = snapshot.get("meta")
+            if not isinstance(snapshot_meta, dict):
+                snapshot_meta = {}
             snapshot_ts_ms = int(snapshot_meta.get("snapshot_ts_ms", 0) or 0)
+            entry.last_cycle_ts_ms = self._snapshot_cycle_timestamp(snapshot, snapshot_meta)
             if snapshot_ts_ms > entry.last_snapshot_ts_ms:
                 entry.last_snapshot_ts_ms = snapshot_ts_ms
             snapshot_seq = int(snapshot_meta.get("seq", 0) or 0)
@@ -256,6 +263,28 @@ class MonitorRelay:
             manifest_updated_ts_ms = int(manifest.get("updated_ts_ms", 0) or 0)
             if manifest_updated_ts_ms > entry.last_activity_ts_ms:
                 entry.last_activity_ts_ms = manifest_updated_ts_ms
+
+    @staticmethod
+    def _snapshot_cycle_timestamp(snapshot: dict, meta: dict) -> int | None:
+        if "ts_ms" in meta:
+            cycle = meta.get("current_cycle_ts_ms")
+            return cycle if type(cycle) is int and cycle > 0 else None
+        # Older snapshots wrote the snapshot time into current_cycle_ts_ms.
+        # The ordinary progress observation still carries the real cycle age.
+        health = snapshot.get("health")
+        progress = health.get("ordinary_progress") if isinstance(health, dict) else None
+        if not isinstance(progress, dict):
+            return None
+        age = progress.get("last_outer_cycle_age_ms")
+        built = meta.get("current_cycle_ts_ms", meta.get("snapshot_ts_ms"))
+        return built - age if type(age) is int and type(built) is int and 0 <= age < built else None
+
+    @staticmethod
+    def _trading_progress(cycle_ts: int | None, now_ms: int) -> dict[str, int | bool | None]:
+        if cycle_ts is None or cycle_ts > now_ms:
+            return {"last_cycle_age_ms": None, "trading_stalled": None}
+        age_ms = now_ms - cycle_ts
+        return {"last_cycle_age_ms": age_ms, "trading_stalled": age_ms >= _TRADING_STALL_AFTER_MS}
 
     def _presence_payload(
         self,
@@ -274,6 +303,7 @@ class MonitorRelay:
             "last_snapshot_seq": entry.last_snapshot_seq,
             "last_event_ts_ms": entry.last_event_ts_ms,
             "last_history_ts_ms": entry.last_history_ts_ms,
+            **self._trading_progress(entry.last_cycle_ts_ms, now_ms),
             "stale_after_ms": self._key_stale_after_ms(key),
             "prune_after_ms": self._key_prune_after_ms(key),
         }
@@ -355,7 +385,9 @@ class MonitorRelay:
 
     def build_snapshot_message(self, key: MonitorKey, snapshot: dict) -> dict:
         meta = snapshot.get("meta", {}) if isinstance(snapshot, dict) else {}
-        relay_meta = self._presence_payload(key)
+        now_ms = self._now_ms()
+        relay_meta = self._presence_payload(key, now_ms=now_ms)
+        relay_meta.update(self._trading_progress(self._snapshot_cycle_timestamp(snapshot, meta), now_ms))
         return {
             "type": "snapshot",
             "exchange": key[0],
@@ -388,6 +420,7 @@ class MonitorRelay:
         self._refresh_presence(now_ms=now_ms)
         discovered = self.discover_keys()
         subscribers = {}
+        bots = []
         for exchange, user in discovered:
             count = 0
             key = (exchange, user)
@@ -395,24 +428,23 @@ class MonitorRelay:
                 if subscription is None or subscription == key:
                     count += 1
             subscribers[f"{exchange}/{user}"] = count
+            presence = self._presence_payload(key, now_ms=now_ms)
+            bots.append({
+                "exchange": exchange,
+                "user": user,
+                "active": presence["status"] == "active",
+                "status": presence["status"],
+                "last_activity_ts_ms": presence["last_activity_ts_ms"],
+                "last_cycle_age_ms": presence["last_cycle_age_ms"],
+                "trading_stalled": presence["trading_stalled"],
+            })
         return {
             "status": "ok",
             "monitor_root": str(self.monitor_root),
             "poll_interval_ms": self.poll_interval_ms,
             "ws_replay_limit": self.ws_replay_limit,
             "uptime_ms": int((time.monotonic() - self.started_at_monotonic) * 1000.0),
-            "bots": [
-                {
-                    "exchange": exchange,
-                    "user": user,
-                    "active": self._presence_status((exchange, user), now_ms=now_ms) == "active",
-                    "status": self._presence_status((exchange, user), now_ms=now_ms),
-                    "last_activity_ts_ms": self._presence_payload(
-                        (exchange, user), now_ms=now_ms
-                    )["last_activity_ts_ms"],
-                }
-                for exchange, user in discovered
-            ],
+            "bots": bots,
             "subscribers": subscribers,
         }
 
@@ -471,14 +503,7 @@ class MonitorRelay:
                 scan_start += newline + 1
                 break
 
-        file.seek(scan_start)
-        last_row = file.read(size - scan_start).strip()
-        if last_row:
-            try:
-                json.loads(last_row)
-            except ValueError:
-                return scan_start
-        return size
+        return scan_start
 
     def _prime_offsets(self) -> None:
         for key in self.discover_keys():
@@ -507,7 +532,10 @@ class MonitorRelay:
         for key in self.discover_keys():
             for path in self._current_paths_for_key(key):
                 for message in self._read_updates(path):
-                    self._note_message(key, message, now_ms=now_ms)
+                    if message["type"] == "resync_required":
+                        message.update(exchange=key[0], user=key[1])
+                    else:
+                        self._note_message(key, message, now_ms=now_ms)
                     await self._broadcast(key, message)
                     emitted += 1
                     if emitted == batch_size:
@@ -534,12 +562,13 @@ class MonitorRelay:
 
     def _read_updates(self, path: Path) -> list[dict]:
         state = self._path_states.get(path)
+        messages: list[dict] = []
         try:
             stat = path.stat()
             if (
                 state is not None
                 and (state.dev, state.ino) == (stat.st_dev, stat.st_ino)
-                and state.offset == stat.st_size
+                and state.size == stat.st_size
                 and (state.mtime_ns, state.ctime_ns) == (stat.st_mtime_ns, stat.st_ctime_ns)
             ):
                 return []
@@ -552,26 +581,25 @@ class MonitorRelay:
                     self._path_states[path] = _PathState.capture(file, stat, offset)
                     return []
                 read_from = 0
-                if (
-                    state is not None
-                    and (state.dev, state.ino) == (stat.st_dev, stat.st_ino)
-                    and 0 < state.offset <= stat.st_size
-                    and state.anchor == _PathState.content_anchor(file, state.offset)
-                ):
-                    read_from = state.offset
+                if state is not None:
+                    if (
+                        (state.dev, state.ino) == (stat.st_dev, stat.st_ino)
+                        and state.offset <= stat.st_size
+                        and state.anchor == _PathState.content_anchor(file, state.offset)
+                    ):
+                        read_from = state.offset
+                    else:
+                        # The predecessor may have unread rows, including when
+                        # retention or compression has already removed its inode.
+                        messages.append({"type": "resync_required", "reason": "current_segment_changed"})
                 file.seek(read_from)
                 lines = file.readlines()
                 new_offset = file.tell()
                 if lines and not lines[-1].endswith(b"\n"):
-                    try:
-                        json.loads(lines[-1])
-                    except ValueError:
-                        # Retry an unfinished append, including a split UTF-8 character.
-                        new_offset -= len(lines.pop())
+                    new_offset -= len(lines.pop())
                 self._path_states[path] = _PathState.capture(file, stat, new_offset)
         except FileNotFoundError:
             return []
-        messages: list[dict] = []
         for raw_line in lines:
             line = raw_line.strip()
             if not line:
@@ -632,16 +660,9 @@ class MonitorRelay:
                     block = f.read(size)
                     blocks.append(block)
                     newline_count += block.count(b"\n")
-                # Include an unterminated final row, as binary iteration does.
                 lines = b"".join(reversed(blocks)).split(b"\n")
-                terminated = not lines[-1]
-                if terminated:
-                    lines.pop()
-                lines = lines[-limit:]
-                lines = [
-                    line + b"\n" if terminated or index < len(lines) - 1 else line
-                    for index, line in enumerate(lines)
-                ]
+                # The last element is empty or an unfinished append.
+                lines = lines[-limit - 1:-1]
         except FileNotFoundError:
             return []
         entries: list[dict] = []
@@ -652,8 +673,7 @@ class MonitorRelay:
             try:
                 entry = json.loads(line)
             except Exception as exc:
-                if raw_line.endswith(b"\n"):
-                    logging.warning("[monitor-relay] invalid JSON in %s: %s", path, exc)
+                logging.warning("[monitor-relay] invalid JSON in %s: %s", path, exc)
                 continue
             if isinstance(entry, dict):
                 entries.append(entry)

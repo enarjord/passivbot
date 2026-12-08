@@ -927,10 +927,6 @@ def test_actual_snapshot_uses_remaining_quantity_and_includes_open_order_only_sy
     "mutation",
     [
         pytest.param(lambda order: order.pop("id"), id="missing-id"),
-        pytest.param(
-            lambda order: order.update(symbol="ETH/USDT:USDT"),
-            id="symbol-bucket-mismatch",
-        ),
         pytest.param(lambda order: order.pop("side"), id="missing-side"),
         pytest.param(lambda order: order.update(side="hold"), id="invalid-side"),
         pytest.param(
@@ -955,7 +951,7 @@ def test_actual_snapshot_uses_remaining_quantity_and_includes_open_order_only_sy
         ),
     ],
 )
-def test_malformed_open_order_identity_makes_account_surface_unavailable(mutation):
+def test_malformed_open_order_identity_marks_its_symbol_unavailable(mutation):
     order = {
         "id": "1",
         "symbol": "BTC/USDT:USDT",
@@ -972,7 +968,67 @@ def test_malformed_open_order_identity_makes_account_surface_unavailable(mutatio
 
     assert reconciler.snapshot_actual_orders(bot)["BTC/USDT:USDT"] == []
     assert bot._malformed_actual_order_symbols == {"BTC/USDT:USDT"}
-    assert bot.dirty[0]["reason"] == "malformed_open_order_snapshot"
+    assert not bot.dirty
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row_fields",
+    [
+        pytest.param({"symbol": "ETH/USDT:USDT"}, id="symbol-bucket-mismatch"),
+        pytest.param({}, id="missing-symbol"),
+        pytest.param({"symbol": None}, id="null-symbol"),
+        pytest.param({"symbol": ""}, id="empty-symbol"),
+        pytest.param({"symbol": 123}, id="non-string-symbol"),
+        pytest.param({"symbol": " BTC/USDT:USDT "}, id="padded-symbol"),
+        pytest.param("invalid row", id="non-dict-row"),
+    ],
+)
+async def test_unattributed_row_blocks_reconciliation_on_another_symbol(row_fields):
+    healthy = "ETH/USDT:USDT"
+    order = {
+        "id": "1",
+        "side": "sell",
+        "position_side": "long",
+        "remaining": 1.5,
+        "price": 100.0,
+        "reduceOnly": True,
+        "type": "limit",
+    }
+    malformed = dict(order, **row_fields) if isinstance(row_fields, dict) else row_fields
+    bot = _SnapshotBot([malformed])
+    bot.open_orders[healthy] = [dict(order, id="eth-close", symbol=healthy)]
+    bot.positions[healthy] = {"long": {"size": 1.5, "price": 100.0}}
+    bot._snapshot_actual_orders = reconciler.snapshot_actual_orders.__get__(bot)
+    bot._reconcile_symbol_orders = reconciler.reconcile_symbol_orders.__get__(bot)
+    bot._sort_orders_by_market_diff = AsyncMock(side_effect=lambda orders, _: orders)
+    bot._annotate_order_deltas = lambda cancels, creates: (cancels, creates)
+    bot._apply_order_match_tolerance = lambda cancels, creates: (cancels, creates, 0)
+    ideal = {
+        healthy: [
+            dict(order, symbol=healthy, qty=1.5, price=102.0, reduce_only=True,
+                 pb_order_type="close_grid_long")
+        ]
+    }
+
+    async def plan():
+        return await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+            bot, ideal, actual_symbols=[healthy], apply_mode_filters=False,
+            collect_fresh_entry_eligibility=False,
+        )
+
+    assert await plan() == ([], [])
+    unknown = reconciler.UNSCOPED_OPEN_ORDERS
+    assert bot._malformed_actual_order_symbols == {unknown}
+    assert bot._malformed_actual_order_counts == {unknown: 1}
+    assert [entry["reason"] for entry in bot.dirty] == ["malformed_open_order_snapshot"]
+    assert bot._held_close_deferrals[(healthy, "long")][1] == "malformed_open_order_snapshot"
+
+    del bot.open_orders["BTC/USDT:USDT"]
+    cancels, creates = await plan()
+    assert [order["symbol"] for order in cancels] == [healthy]
+    assert [order["symbol"] for order in creates] == [healthy]
+    assert not bot._malformed_actual_order_symbols
 
 
 def test_scoped_protective_snapshot_still_validates_all_account_open_orders():
@@ -1009,14 +1065,13 @@ def test_scoped_protective_snapshot_still_validates_all_account_open_orders():
     assert list(snapshot) == ["BTC/USDT:USDT"]
     assert snapshot["BTC/USDT:USDT"][0]["id"] == "btc-1"
     assert bot._malformed_actual_order_symbols == {"ETH/USDT:USDT"}
-    assert bot.dirty[0]["symbols"] == {"ETH/USDT:USDT"}
+    assert not bot.dirty
 
 
-def test_malformed_unmanaged_order_still_blocks_account_open_order_surface():
+def test_malformed_unmanaged_order_is_still_diagnosed_in_its_symbol():
     symbol = "BTC/USDT:USDT"
     malformed_manual_order = {
-        # Missing exchange order ID remains account-critical even though the
-        # long side is otherwise outside bot-managed reconciliation scope.
+        # An order outside a managed side still belongs to the symbol's snapshot.
         "symbol": symbol,
         "side": "buy",
         "position_side": "long",
@@ -1030,27 +1085,29 @@ def test_malformed_unmanaged_order_still_blocks_account_open_order_surface():
 
     assert reconciler.snapshot_actual_orders(bot)[symbol] == []
     assert bot._malformed_actual_order_symbols == {symbol}
-    assert bot.dirty[0]["reason"] == "malformed_open_order_snapshot"
+    assert not bot.dirty
 
 
 @pytest.mark.parametrize(
-    "open_orders",
+    "open_orders, account_wide",
     [
-        {"": [{"id": "orphan"}]},
-        {None: [{"id": "orphan"}]},
-        {123: [{"id": "orphan"}]},
-        {"BTC/USDT:USDT": {"id": "not-a-list"}},
-        ["not-a-symbol-map"],
+        ({"": [{"id": "orphan"}]}, True),
+        ({None: [{"id": "orphan"}]}, True),
+        ({123: [{"id": "orphan"}]}, True),
+        ({"BTC/USDT:USDT": {"id": "not-a-list"}}, False),
+        (["not-a-symbol-map"], True),
     ],
 )
-def test_malformed_open_order_container_or_bucket_blocks_account_surface(open_orders):
+def test_malformed_open_order_container_or_bucket_preserves_known_scope(open_orders, account_wide):
     bot = _SnapshotBot([])
     bot.open_orders = open_orders
 
     reconciler.snapshot_actual_orders(bot)
 
     assert bot._malformed_actual_order_symbols
-    assert bot.dirty[0]["reason"] == "malformed_open_order_snapshot"
+    assert bool(bot.dirty) is account_wide
+    if account_wide:
+        assert bot.dirty[0]["reason"] == "malformed_open_order_snapshot"
 
 
 @pytest.mark.parametrize(
