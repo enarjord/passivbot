@@ -268,9 +268,9 @@ async def prepare_optimizer_inputs(config: dict, *, force_refetch_gaps: bool = F
 
 
 def dataset_summary(exchange: str, cache_dir, coins, rows: int) -> dict:
-    manifest = Path(cache_dir) / "manifest.json"
-    fact = _file_fact(manifest)
-    return {"exchange": exchange, "cache_dir": str(cache_dir), "ordered_coins": list(coins),
+    """Describe prepared inputs without claiming cache evidence for an uncached replay."""
+    fact = _file_fact(Path(cache_dir) / "manifest.json") if cache_dir is not None else {"present": False}
+    return {"exchange": exchange, "cache_dir": str(cache_dir) if cache_dir is not None else None, "ordered_coins": list(coins),
             "rows": int(rows), "manifest_present": fact["present"],
             "manifest_sha256": fact.get("sha256")}
 

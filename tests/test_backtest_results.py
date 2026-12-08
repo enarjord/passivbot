@@ -565,3 +565,32 @@ def test_idle_gaps_keep_integer_utc_clocks_with_strict_numpy_errors():
         converted = pd.to_datetime(x, unit="ms")
     assert x.dtype == np.int64 and not converted.isna().any()
     assert np.isnan(y[2]) and x[2] == timestamps[2]
+
+
+def test_absent_btc_denomination_is_preserved_in_numeric_archive(tmp_path):
+    """Missing optional BTC values survive storage without fabricated prices."""
+    _, frame = result(tmp_path)
+    frame["btc_total_equity"] = np.nan
+    frame["btc_total_balance"] = np.nan
+    write_equity(tmp_path, frame)
+    stored = ResultStore(tmp_path).equity()
+    assert stored.btc_total_equity.isna().all()
+    assert stored.btc_total_balance.isna().all()
+    np.testing.assert_array_equal(stored.strategy_equity, frame.strategy_equity)
+    from tools.backtest_dash import json_safe
+    view = equity_view(ResultStore(tmp_path), btc=True)
+    json.dumps(json_safe(view), allow_nan=False)
+
+
+@pytest.mark.parametrize("column,values", [
+    ("btc_total_equity", [np.nan, 1.0]),
+    ("btc_total_equity", [np.inf, np.inf]),
+    ("usd_total_equity", [np.nan, np.nan]),
+    ("strategy_equity", [np.nan, np.nan]),
+])
+def test_unavailable_btc_does_not_relax_other_equity_validation(tmp_path, column, values):
+    """Partial conversions and invalid authoritative equity remain errors."""
+    _, frame = result(tmp_path, (100.0, 110.0))
+    frame[column] = values
+    with pytest.raises(ValueError):
+        write_equity(tmp_path, frame)
