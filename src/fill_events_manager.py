@@ -38,7 +38,7 @@ from importlib import import_module
 from operator import attrgetter
 from pathlib import Path
 from threading import Lock
-from typing import Awaitable, Callable, Collection, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
+from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
 import passivbot_rust as pbr
 from ccxt.base.errors import OrderNotFound, RateLimitExceeded
@@ -3466,7 +3466,6 @@ class BaseFetcher:
     """Abstract interface for exchange-specific fill fetchers."""
 
     pnl_observations: List[PnlObservation] = []
-    supports_idle_incremental: bool = False
 
     async def fetch(
         self,
@@ -3904,8 +3903,6 @@ def _binance_trade_id(trade: Dict[str, object]) -> str:
 class BinanceFetcher(BaseFetcher):
     """Fetch realised PnL events for Binance by combining income and trade history."""
 
-    supports_idle_incremental: bool = True
-
     def __init__(
         self,
         api,
@@ -3939,8 +3936,6 @@ class BinanceFetcher(BaseFetcher):
         self._unsupported_symbols: set[str] = set()
         self._market_symbols: Optional[set[str]] = None
         self._markets_loaded = False
-        self._has_completed_trade_sweep = False
-        self._swept_income_identities: Dict[Tuple[object, ...], int] = {}
 
     async def _get_market_symbols(self) -> Optional[set[str]]:
         if self._market_symbols is not None:
@@ -3969,60 +3964,12 @@ class BinanceFetcher(BaseFetcher):
         self._unsupported_symbols.add(symbol)
         logger.debug("[fills] BinanceFetcher skipping unsupported symbol %s", symbol)
 
-    @classmethod
-    def _income_event_sweep_key(cls, event: Dict[str, object]) -> Tuple[object, ...]:
-        raw_rows = _normalize_raw_field(event.get("raw"))
-        if raw_rows and isinstance(raw_rows[0], dict):
-            source = str(raw_rows[0].get("source") or "")
-            raw_data = raw_rows[0].get("data")
-            if isinstance(raw_data, dict):
-                return (source, cls._income_pagination_identity(raw_data, event))
-        return (
-            "event",
-            str(event.get("id") or ""),
-            int(event.get("timestamp") or 0),
-            str(event.get("symbol") or ""),
-            float(event.get("pnl") or 0.0),
-            repr(event.get("fees")),
-        )
-
-    def _record_swept_income(
-        self,
-        income_events: Sequence[Dict[str, object]],
-        *,
-        since_ms: Optional[int],
-    ) -> None:
-        for ev in income_events:
-            self._swept_income_identities[self._income_event_sweep_key(ev)] = int(
-                ev.get("timestamp") or 0
-            )
-        if len(self._swept_income_identities) > 20_000:
-            cutoff = (
-                max(0, int(since_ms) - 86_400_000)
-                if since_ms is not None
-                else max(self._swept_income_identities.values(), default=0) - 7 * 86_400_000
-            )
-            self._swept_income_identities = {
-                key: ts
-                for key, ts in self._swept_income_identities.items()
-                if ts >= cutoff
-            }
-            if len(self._swept_income_identities) > 20_000:
-                ordered = sorted(
-                    self._swept_income_identities.items(), key=lambda item: item[1]
-                )
-                self._swept_income_identities = dict(ordered[-10_000:])
-        self._has_completed_trade_sweep = True
-
     async def fetch(
         self,
         since_ms: Optional[int],
         until_ms: Optional[int],
         detail_cache: Dict[str, Tuple[str, str]],
         on_batch: Optional[Callable[[List[Dict[str, object]]], None]] = None,
-        *,
-        idle_incremental: bool = False,
-        known_event_ids: Optional[Collection[str]] = None,
     ) -> List[Dict[str, object]]:
         logger.debug(
             "BinanceFetcher.fetch: start since=%s until=%s",
@@ -4039,32 +3986,6 @@ class BinanceFetcher(BaseFetcher):
         symbol_pool.update(ev["symbol"] for ev in income_events if ev.get("symbol"))
         if detail_cache is None:
             detail_cache = {}
-
-        preloaded_staged_symbols: Optional[set[str]] = None
-        if (
-            idle_incremental
-            and since_ms is not None
-            and until_ms is None
-            and self._has_completed_trade_sweep
-        ):
-            staged_symbols = (
-                await self._staged_symbols_provider()
-                if self._staged_symbols_provider is not None
-                else set()
-            )
-            preloaded_staged_symbols = set(self._collect_symbols(lambda: staged_symbols))
-            all_income_swept = all(
-                self._income_event_sweep_key(ev) in self._swept_income_identities
-                and (known_event_ids is None or str(ev["id"]) in known_event_ids)
-                for ev in income_events
-            )
-            if not preloaded_staged_symbols and all_income_swept:
-                logger.debug(
-                    "BinanceFetcher.fetch: idle incremental no-op (income=%d, skipped %d symbol trade sweeps)",
-                    len(income_events),
-                    len(symbol_pool),
-                )
-                return []
 
         supported_symbols = await self._get_market_symbols()
         fetched_symbols = set()
@@ -4093,15 +4014,12 @@ class BinanceFetcher(BaseFetcher):
             return [trade for batch in batches for trade in batch]
 
         async def fetch_additional_trades():
-            if preloaded_staged_symbols is not None:
-                additional = set(preloaded_staged_symbols)
-            else:
-                staged_symbols = (
-                    await self._staged_symbols_provider()
-                    if self._staged_symbols_provider is not None
-                    else set()
-                )
-                additional = set(self._collect_symbols(lambda: staged_symbols))
+            staged_symbols = (
+                await self._staged_symbols_provider()
+                if self._staged_symbols_provider is not None
+                else set()
+            )
+            additional = set(self._collect_symbols(lambda: staged_symbols))
             if not symbol_pool and not additional and self._allow_fallback_symbols:
                 additional = set(self._collect_symbols(lambda: self._fallback_symbols))
             return await fetch_trades(additional - symbol_pool)
@@ -4116,7 +4034,6 @@ class BinanceFetcher(BaseFetcher):
             known_trades, additional_trades = await asyncio.gather(*trade_tasks)
         if self._stop_requested():
             raise asyncio.CancelledError("shutdown requested during Binance trade refresh")
-        self._record_swept_income(income_events, since_ms=since_ms)
 
         trade_events: Dict[str, Dict[str, object]] = {}
         for trade in known_trades + additional_trades:
@@ -6373,7 +6290,6 @@ class FillEventsManager:
         prove_lookback: bool = False,
         observed_at_ms: Optional[int] = None,
         degraded_pnl_aux_range: Optional[Tuple[int, int]] = None,
-        idle_incremental: bool = False,
     ) -> FillRefreshWork:
         async with self._refresh_lock:
             return await self._refresh(
@@ -6383,7 +6299,6 @@ class FillEventsManager:
                 prove_lookback=prove_lookback,
                 observed_at_ms=observed_at_ms,
                 degraded_pnl_aux_range=degraded_pnl_aux_range,
-                idle_incremental=idle_incremental,
             )
 
     async def _refresh(
@@ -6395,7 +6310,6 @@ class FillEventsManager:
         prove_lookback: bool = False,
         observed_at_ms: Optional[int] = None,
         degraded_pnl_aux_range: Optional[Tuple[int, int]] = None,
-        idle_incremental: bool = False,
     ) -> FillRefreshWork:
         if prove_lookback and (
             start_ms is None or end_ms is not None or degraded_pnl_aux_range is not None
@@ -6653,22 +6567,6 @@ class FillEventsManager:
                     uta_start, end_ms, detail_cache, on_batch=collect_batch,
                     observed_at_ms=uta_observation,
                 )
-            elif (
-                idle_incremental
-                and getattr(self.fetcher, "supports_idle_incremental", False)
-                and not prove_lookback
-                and start_ms is not None
-                and end_ms is None
-                and degraded_pnl_aux_range is None
-            ):
-                fetched_events = await self.fetcher.fetch(
-                    start_ms,
-                    end_ms,
-                    detail_cache,
-                    on_batch=collect_batch,
-                    idle_incremental=True,
-                    known_event_ids=updated_map,
-                )
             else:
                 fetched_events = await self.fetcher.fetch(
                     start_ms, end_ms, detail_cache, on_batch=collect_batch
@@ -6825,7 +6723,6 @@ class FillEventsManager:
         *,
         overlap: int = 20,
         last_refresh_overlap_ms: Optional[int] = None,
-        idle_incremental: bool = False,
     ) -> FillRefreshWork:
         """Fetch recent fills, overlapping Hyperliquid by timestamp cohort."""
         await self.ensure_loaded()
@@ -6914,11 +6811,7 @@ class FillEventsManager:
                 old_synthetic_count,
                 synthetic_refresh_margin_ms / 60_000,
             )
-        return await self.refresh(
-            start_ms=start_ms,
-            end_ms=None,
-            idle_incremental=idle_incremental and not pnl_refresh_events,
-        )
+        return await self.refresh(start_ms=start_ms, end_ms=None)
 
     async def refresh_degraded_pnl_events(
         self,

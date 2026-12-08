@@ -11981,45 +11981,10 @@ class Passivbot:
                             if current_scope == "unknown":
                                 self._pnls_manager.set_history_scope("window")
                     else:
-                        refresh_latest_kwargs: dict[str, Any] = {
-                            "overlap": 20,
-                            "last_refresh_overlap_ms": int(overlap_minutes * 60 * 1000),
-                        }
-                        sync_state = getattr(self, "_position_fill_sync", None)
-                        trailing_pending = any(
-                            getattr(anchor, "timestamp", None) is None
-                            and int(getattr(self, "_trailing_fill_fetch_generation", 0) or 0)
-                            < int(getattr(anchor, "minimum_generation", 0) or 0)
-                            for anchor in (getattr(self, "_trailing_anchors", None) or {}).values()
-                        )
-                        guard_state = getattr(self, "_create_failure_guard", None)
-                        guard_pending = guard_state is not None and bool(
-                            getattr(guard_state, "unconfirmed_ids", None)
-                            or getattr(guard_state, "realized_close_attempts", None)
-                        )
-                        if (
-                            getattr(
-                                getattr(self._pnls_manager, "fetcher", None),
-                                "supports_idle_incremental",
-                                False,
-                            )
-                            and "idle_incremental"
-                            in inspect.signature(
-                                self._pnls_manager.refresh_latest
-                            ).parameters
-                            and not confirmation_refresh
-                            and (
-                                str(source) == "hsl"
-                                or str(source).startswith("routine_prefetch:")
-                            )
-                            and not getattr(sync_state, "pending", None)
-                            and not trailing_pending
-                            and not guard_pending
-                        ):
-                            refresh_latest_kwargs["idle_incremental"] = True
                         await refresh_evidence(
                             self._pnls_manager.refresh_latest,
-                            **refresh_latest_kwargs,
+                            overlap=20,
+                            last_refresh_overlap_ms=int(overlap_minutes * 60 * 1000),
                         )
                     fill_fetch_completed = True
             if degraded_repair_attempted:

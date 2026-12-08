@@ -912,6 +912,7 @@ class Owner:
         self._next_sources = self._next_history = 0.0
         self._last_periodic_history_at = 0.0
         self._next_history_is_idle = False
+        self._fill_task_is_idle_periodic = False
         self._ordinary = None
         self._ordinary_quote_retry = None
         self._account_report = None
@@ -1809,6 +1810,7 @@ class Owner:
                 self._history_window_retry_failures = 0
                 self._strict_lookback_retry_at = 0.0
             self._next_history_window = now + 900.0
+        self._fill_task_is_idle_periodic = False
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
 
     def _periodic_history_idle(self, now) -> bool:
@@ -1822,7 +1824,11 @@ class Owner:
         if runtime.enabled(bot):
             return False
         task = getattr(self, "_fill_task", None)
-        if task is not None and not task.done():
+        if (
+            task is not None
+            and not task.done()
+            and not getattr(self, "_fill_task_is_idle_periodic", False)
+        ):
             return False
         ledger = bot._ensure_freshness_ledger()
         fill_state = ledger.surfaces.get("fills")
@@ -1844,13 +1850,17 @@ class Owner:
             return False
         anchors = getattr(bot, "_trailing_anchors", None) or {}
         if anchors:
-            fetch_gen = int(getattr(bot, "_trailing_fill_fetch_generation", 0) or 0)
-            if any(
-                getattr(anchor, "timestamp", None) is None
-                and fetch_gen < int(getattr(anchor, "minimum_generation", 0) or 0)
-                for anchor in anchors.values()
-            ):
-                return False
+            anchor_now = float(sync.clock()) if sync is not None else float(now)
+            for anchor in anchors.values():
+                if getattr(anchor, "timestamp", None) is not None:
+                    continue
+                wait_started = getattr(anchor, "wait_started_monotonic", None)
+                if (
+                    wait_started is None
+                    or anchor_now - float(wait_started)
+                    < position_fill_sync.MAX_WAIT_SECONDS
+                ):
+                    return False
         guard = getattr(bot, "_create_failure_guard", None)
         if guard is not None and (
             getattr(guard, "unconfirmed_ids", None)
@@ -1882,14 +1892,23 @@ class Owner:
         if not idle:
             self._wake_idle_periodic_history()
         if now >= self._next_history:
+            prev_task = getattr(self, "_fill_task", None)
             self.schedule_history()
+            new_task = getattr(self, "_fill_task", None)
+            started_new_task = new_task is not None and new_task is not prev_task
+            if started_new_task:
+                self._fill_task_is_idle_periodic = idle
+            task_still_running = (
+                new_task is not None and not new_task.done() and not started_new_task
+            )
+            use_idle = idle and not task_still_running
             interval = (
                 _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS
-                if idle
+                if use_idle
                 else _PERIODIC_HISTORY_INTERVAL_SECONDS
             )
             self._last_periodic_history_at = now
-            self._next_history_is_idle = idle
+            self._next_history_is_idle = use_idle
             self._next_history = max(getattr(self, "_next_history", 0.0), now + interval)
 
     def _can_delay_periodic_history(self, now):

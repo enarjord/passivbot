@@ -58,10 +58,5 @@ pagination, a symbol-provider failure, and a shutdown error stay unproven. An
 omitted range does not prove `history_scope=all`. `set_history_scope("all")`
 is refused for Binance, including case and surrounding whitespace, and does not
 change the cached scope. A persisted `history_scope=all` is also ignored on
-read and reported as `unknown`, so it does not certify full history. After a
-completed trade sweep, routine idle incremental polls that observe no unseen
-income events and no staged symbols may skip per-symbol `fetch_my_trades`
-sweeps while preserving provider-error propagation; startup, lookback proofs,
-bounded gap repairs, confirmation refreshes, pending position/fill settling,
-and any unseen income event still sweep all live symbols. See
+read and reported as `unknown`, so it does not certify full history. See
 [fill events](../fill_events_manager.md).
