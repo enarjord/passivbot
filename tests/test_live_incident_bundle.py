@@ -2849,3 +2849,44 @@ def test_live_incident_bundle_preserves_matched_evidence_across_gzip_handoff(
     assert {item["path"] for item in manifest2["files"]} == {str(rotated_gz), str(gz2)}
     expected_bytes = rotated_gz.stat().st_size + gz2.stat().st_size
     assert manifest2["total_included_bytes"] == expected_bytes
+
+    # 3) Budget fits .gz sibling but NOT plain segment during post-rename/pre-unlink handoff:
+    #    _copy_event_segments must prefer the .gz sibling instead of rejecting as max_total_bytes.
+    plain3 = events_dir / "2026-06-25T00-00-03.ndjson"
+    gz3 = events_dir / "2026-06-25T00-00-03.ndjson.gz"
+    _write_ndjson(
+        plain3,
+        [
+            _monitor_row(
+                event_type="remote_call.failed",
+                seq=4,
+                ts=4000,
+                status="failed",
+                level="warning",
+                exchange="binance",
+                user="binance_01",
+                data={"blob": "Q" * 4000},
+            )
+        ],
+    )
+    with gzip_module.open(gz3, "wb") as gz_out:
+        gz_out.write(original_read_bytes(plain3))
+    plain3_size = plain3.stat().st_size
+    gz3_size = gz3.stat().st_size
+    assert gz3_size < plain3_size
+
+    bundle_root3 = tmp_path / "bundle3"
+    manifest3 = _copy_event_segments(
+        monitor_root=tmp_path / "monitor",
+        bundle_root=bundle_root3,
+        event_report={"query": {"events": [{"path": str(plain3)}]}},
+        window_report={},
+        problem_report={},
+        include_rotated=True,
+        include_segments=True,
+        max_total_bytes=gz3_size + 50,
+    )
+    assert len(manifest3["files"]) == 1
+    assert manifest3["files"][0]["path"] == str(gz3)
+    assert manifest3["files"][0]["included"] is True
+    assert manifest3["total_included_bytes"] == gz3_size

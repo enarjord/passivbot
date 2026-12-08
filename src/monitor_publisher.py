@@ -741,10 +741,7 @@ class MonitorPublisher:
                         dst.write(chunk)
             if self._compression_abort.is_set():
                 return None
-            try:
-                os.utime(temp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
-            except OSError:
-                pass
+            os.utime(temp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
             os.replace(temp_path, gz_path)
             path.unlink(missing_ok=True)
             return gz_path

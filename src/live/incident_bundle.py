@@ -1005,6 +1005,10 @@ def _copy_event_segments(
             continue
         seen_logical_keys.add(logical_key)
         active_path = path
+        if not active_path.name.endswith(".gz"):
+            gz_sibling = event_segment_sibling(active_path)
+            if gz_sibling is not None and gz_sibling.is_file():
+                active_path = gz_sibling
         item: dict[str, Any] = {"path": str(active_path)}
         try:
             stat = active_path.stat()
@@ -1032,6 +1036,18 @@ def _copy_event_segments(
             item.update({"included": False, "reason": "disabled"})
             files.append(item)
             continue
+        if total_bytes + size > budget_limit and not active_path.name.endswith(".gz"):
+            gz_sibling = event_segment_sibling(active_path)
+            if gz_sibling is not None:
+                try:
+                    gz_stat = gz_sibling.stat()
+                except OSError:
+                    gz_stat = None
+                if gz_stat is not None:
+                    active_path = gz_sibling
+                    size = int(gz_stat.st_size)
+                    item["path"] = str(active_path)
+                    item["size_bytes"] = size
         if total_bytes + size > budget_limit:
             item.update({"included": False, "reason": "max_total_bytes"})
             files.append(item)

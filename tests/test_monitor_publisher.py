@@ -4164,3 +4164,39 @@ def test_monitor_delayed_gzip_preserves_archive_mtime_across_queue_full_skip(
 
     assert not older_gz.exists()
     assert newest_plain.exists()
+
+
+def test_monitor_gzip_aborts_publication_when_utime_fails(tmp_path, monkeypatch):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.001,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    publisher.event_rotation_bytes = 200
+    now_ms = int(time.time() * 1000)
+
+    original_utime = monitor_publisher_module.os.utime
+
+    def failing_utime(target, *args, **kwargs):
+        if Path(target).name.startswith(".compression-") and Path(target).suffix == ".tmp":
+            raise OSError("simulated utime failure")
+        return original_utime(target, *args, **kwargs)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "utime", failing_utime)
+    assert publisher.record_event("utime.stage", ("test",), {"blob": "A" * 500}, ts=now_ms) is not None
+    assert (
+        publisher.record_event("utime.rotate", ("test",), {"blob": "B" * 500}, ts=now_ms + 60_000)
+        is not None
+    )
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    # Plain rotated segment stays intact with no .gz published and no temp left behind.
+    plain_segments = [
+        p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+    ]
+    assert len(plain_segments) == 1
+    assert list(publisher.events_dir.glob("*.ndjson.gz")) == []
+    assert list(publisher.root.glob(".compression-*.tmp")) == []
