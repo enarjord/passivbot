@@ -85,7 +85,7 @@ Trailing Martingale profile is shared through `bot.global` and inherited by each
 - Each side has 10 slots and a total wallet exposure limit of `1.5`.
 - The 37-coin approval list, forager ranking, and adaptive entry cooldown are shared.
 - Coin-scope HSL is disabled.
-- Backtesting uses a rolling end date and venue market settings. The five-scenario suite is
+- Backtesting uses a rolling end date and venue market settings. The seven-scenario suite is
   available with `--suite`.
 - CPU `pymoo` optimization uses explicit search ranges, a budget of 2,048 evaluations, and a
   population of 128. The enabled limit requires 100% backtest completion in every evaluated

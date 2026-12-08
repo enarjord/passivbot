@@ -28,7 +28,7 @@ def test_positive_half_lives_are_preserved(value):
 def test_omitted_half_life_uses_profile_and_explicit_null_uses_native_fallback():
     assert DEFAULT_EW_HALF_LIFE_DAYS == 180.0
     source = {"config_version": CONFIG_SCHEMA_VERSION}
-    assert prepare_config(source, verbose=False)["backtest"]["ew_half_life_days"] == 360.0
+    assert prepare_config(source, verbose=False)["backtest"]["ew_half_life_days"] == 900.0
     source["backtest"] = {"ew_half_life_days": None}
     assert (
         prepare_config(source, verbose=False)["backtest"]["ew_half_life_days"]
