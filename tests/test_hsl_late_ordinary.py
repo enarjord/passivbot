@@ -108,6 +108,46 @@ async def stop_preparation(owner, *previous):
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_hsl_disabled_preparation_waits_for_post_write_confirmation(owner_handoff):
+    fixture = owner_handoff
+    bot, owner, ledger = fixture.bot, fixture.owner, fixture.ledger
+    bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    released = asyncio.Event()
+
+    async def prior_plan():
+        await released.wait()
+        return [], [], object(), owner.capture()
+
+    async def protect(**_):
+        released.set()
+        await asyncio.sleep(0)
+        return False
+
+    async def execute(*_, **__):
+        bot._authoritative_pending_confirmations = {"open_orders": ledger.epoch + 1}
+
+    async def prepare():
+        return None
+
+    owner._service_ordinary = execute
+    owner._ordinary_plan = prepare
+    owner.protect = protect
+    previous = owner._ordinary = asyncio.create_task(prior_plan())
+    try:
+        result = await owner.cycle()
+        assert result["ordinary_executed"]
+        assert owner._awaiting_account_confirmation()
+        assert owner._ordinary is None
+
+        result = await owner.cycle()
+        assert result["ordinary_confirmation_cleared"]
+        assert not owner._awaiting_account_confirmation()
+        assert owner._ordinary is not None
+    finally:
+        await stop_preparation(owner, previous)
+
+
 def expire_prior_account(fixture):
     fixture.ledger.stamp(
         "balance",
@@ -449,6 +489,45 @@ async def test_protective_changes_fail_closed_before_market_commit(owner_handoff
         assert not fixture.captures
         assert ledger.surfaces["market_snapshot"].revision == 0
         assert [details["defer_reason"] for details in fixture.defers] == [reason]
+    finally:
+        await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
+async def test_missing_strategy_input_at_consumption_defers_without_ending_the_cycle(
+    owner_handoff,
+):
+    import passivbot_rust as pbr
+    from live.hsl_live import OrdinaryPlanDeferred
+
+    fixture = owner_handoff
+    owner = fixture.owner
+    task = await start_preparation(fixture)
+    try:
+        fixture.release.set()
+        await asyncio.wait_for(task, 1.0)
+
+        async def reconcile(strategy, quotes, receipts):
+            fixture.events.append("calculate")
+            # The shape Passivbot._calculate_prepared_ideal_orders raises when
+            # Rust reports a missing EMA input for the submitted cohort.
+            try:
+                raise pbr.MissingEmaError("MissingEma", 0)
+            except pbr.MissingEmaError as exc:
+                raise OrdinaryPlanDeferred("prepared_strategy_inputs_unavailable") from exc
+
+        fixture.bot._reconcile_prepared_ordinary = reconcile
+        result = await owner.cycle()
+
+        assert result["updated"] is True
+        assert result["ordinary_completed"] and not result["ordinary_executed"]
+        assert fixture.events[-1] == "calculate"
+        assert "execute" not in fixture.events
+        assert [details["defer_reason"] for details in fixture.defers] == [
+            "prepared_strategy_inputs_unavailable"
+        ]
+        # A fresh preparation is scheduled for the next cycle.
+        assert owner._ordinary is not None
     finally:
         await stop_preparation(owner, task)
 

@@ -53,10 +53,12 @@ the initial guard rejection is recorded in `cycle.completed.ordinary_admission`.
 
 ## Live Read Progress And Failures
 
-An HSL freshness loss without RED, unavailable account inputs, unavailable scopes, or
-a candle source failure uses a single compact warning. Its full prior observation
-remains in the structured event. Recovery and status transitions retain their existing
-visibility.
+An unreplaced HSL freshness loss without RED, raw-RED-pending scopes, unavailable account inputs,
+unavailable scopes, or a candle source failure uses a single compact warning (`WARNING`/`degraded`).
+When a pure expiry is immediately superseded by an equivalent current observation, it remains
+durable in the structured event stream at `DEBUG` with non-degraded (`succeeded`) status while
+retaining its full prior observation and freshness fields. Recovery and status transitions retain
+their existing visibility.
 
 `ema.rms_read_failed` records bounded RMS candle-read exception types and a single
 symbol sample, without exception text. The first failure per exception type and each
@@ -96,6 +98,20 @@ control, or event-pipeline isolation. Per-maintainer cancellation failures and t
 helper apply the same type-only boundary.
 
 ## Execution-Loop Incidents
+
+`cycle.completed` reports `ordinary_stalled` on HSL-owned outer cycles. The first stalled cycle
+also carries `ordinary_stall` with the wait duration, phase, reason, and missing surfaces.
+A preparation task pending for five minutes can establish a stall without a preceding
+deferral. Longer gaps between completed outer cycles carry forward the ordinary wait.
+`health.held_position_uncovered_close_stalled` reports a held side without a resting
+reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
+legitimately. When the configured realized-loss gate blocks all planned closes for a side,
+the monitor reports `realized_loss_gate_blocked` and clears the uncovered-close timer.
+The risk warning `risk.realized_loss_gate_blocked` remains visible. The watchdog starts a fresh
+interval when a close becomes eligible again. An admitted close, a close deferred by unavailable
+realized-loss memory, or an independent deferral can still trigger the alarm. Explicit deferrals
+and unavailable close inputs keep their blocking reasons. Otherwise the alarm uses
+`no_resting_close`.
 
 An execution-loop or startup failure publishes a bounded `error.bot` record and an equivalent
 operator signature. The stable diagnostic fields are incident id, operation/source, exception

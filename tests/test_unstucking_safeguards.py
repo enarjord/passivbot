@@ -1675,6 +1675,264 @@ async def test_orchestrator_invalid_output_emits_correlated_failed_return(
     assert isinstance(returned["error"], FatalBotException)
 
 
+def _flat_prepared_orchestrator_bot(monkeypatch, *, opened_after_preparation):
+    import passivbot_rust as pbr
+
+    # The module stub lacks the native admission predicate and error type.
+    monkeypatch.setattr(pbr, "coin_age_eligible", native_pbr.coin_age_eligible, raising=False)
+    monkeypatch.setattr(pbr, "MissingEmaError", native_pbr.MissingEmaError, raising=False)
+    bot = _make_dummy_bot(_dummy_config())
+    symbol = _set_basic_state(bot)
+    bot.markets_dict = {symbol: _active_market()}
+    bot.effective_min_cost = {symbol: 1.0}
+    bot.trailing_prices = {
+        symbol: {"long": _trailing_default(), "short": _trailing_default()}
+    }
+    if opened_after_preparation:
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+    captured, events = {}, []
+
+    async def fake_load_bundle(self, symbols, modes):
+        self._orchestrator_ema_unavailable_symbols = set()
+        self._orchestrator_allow_missing_strategy_inputs_symbols = set()
+        self._orchestrator_trailing_unavailable_symbols = set()
+        if opened_after_preparation:
+            # A resting entry fills after the flat-side bundle was requested.
+            self.positions[symbol]["long"] = {"size": 1.0, "price": 100.0}
+        return (
+            {symbol: {1.0: 100.0, 2.0: 100.0}},
+            {symbol: {10.0: 1_000.0}},
+            {symbol: {10.0: 0.01}},
+            {symbol: {10.0: 0.01}},
+            {},
+            {},
+        )
+
+    def fake_compute(input_json: str) -> str:
+        captured["input"] = json.loads(input_json)
+        return _empty_orchestrator_output(input_json)
+
+    bot._emit_rust_orchestrator_called_event = lambda **kwargs: events.append(
+        ("called", kwargs)
+    )
+    bot._emit_rust_orchestrator_returned_event = lambda **kwargs: events.append(
+        ("returned", kwargs)
+    )
+    monkeypatch.setattr(
+        bot, "_load_orchestrator_ema_bundle", types.MethodType(fake_load_bundle, bot)
+    )
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", fake_compute)
+    _stamp_staged_account_and_candles(bot)
+    return bot, symbol, captured, events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_after_preparation", [False, True])
+async def test_position_opened_after_preparation_scopes_unprepared_held_inputs(
+    monkeypatch, caplog, opened_after_preparation
+):
+    from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+
+    bot, symbol, captured, _events = _flat_prepared_orchestrator_bot(
+        monkeypatch, opened_after_preparation=opened_after_preparation
+    )
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=ConsoleSummarySink()
+    )
+    bot._live_event_pipeline = pipeline
+
+    with caplog.at_level(logging.WARNING):
+        await bot.calc_ideal_orders_orchestrator()
+        rust_symbol = captured["input"]["symbols"][0]
+        if opened_after_preparation:
+            # Repeat the same post-preparation open race; console output stays throttled.
+            bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+            await bot.calc_ideal_orders_orchestrator()
+    assert pipeline.close()
+
+    assert rust_symbol["long"]["position"]["size"] == 1.0
+    # Only a side that became held after its EMA bundle was requested is
+    # explicitly marked unavailable; a side held at preparation stays strict.
+    assert rust_symbol["allow_missing_strategy_inputs"] is opened_after_preparation
+    ema_events = [e for e in structured.events if e.event_type == "ema.unavailable"]
+    if opened_after_preparation:
+        assert len(ema_events) == 2
+        assert ema_events[0].data["action"] == "scope_consumers_in_rust"
+        reasons = ema_events[0].data["unavailable_reasons"]
+        assert any(
+            row["reason"] == "position_opened_after_preparation"
+            and symbol in row["symbols"]["sample"]
+            for row in reasons
+        )
+        assert caplog.text.count("action=scope_consumers_in_rust") == 1
+        assert "action=mark_nontradable_until_fresh" not in caplog.text
+    else:
+        assert not ema_events
+        assert "position_opened_after_preparation" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_held_post_prep_same_symbol_reentry_after_rejected_retirement(
+    monkeypatch,
+):
+    import queue as queue_mod
+    from live import event_bus
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+
+    clock = {"utc_ms": 1_700_000_000_000}
+    monkeypatch.setattr(event_bus.time, "time", lambda: clock["utc_ms"] / 1000.0)
+
+    bot, symbol, _captured, _events = _flat_prepared_orchestrator_bot(
+        monkeypatch, opened_after_preparation=True
+    )
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        console_sink=console,
+        text_sink=text,
+    )
+    bot._live_event_pipeline = pipeline
+
+    def ema_events(sink):
+        return [e for e in sink.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+
+    try:
+        # Cycle 1: position opens after preparation -> enters held_post_prep on both sinks.
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 1
+        assert ema_events(structured)[-1].data["scope"] == "held_post_prep"
+        assert ema_events(structured)[-1].data["transition"] == "entered"
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+
+        # Cycle 2: healthy preparation clears active held_post_prep while queue.Full rejects `retired`.
+        bot._held_post_prep_ema_unavailable_symbols = set()
+        bot._held_post_prep_ema_unavailable_pending_entered = False
+        assert bot._held_post_prep_ema_unavailable_published == {symbol}
+
+        # Cycle 3 (10s later): same symbol reopens after preparation, first rejected by queue.Full.
+        orig_put_nowait = pipeline._queue.put_nowait
+        reject_entered = {"enabled": True}
+
+        def flaky_put(item):
+            ev = getattr(item, "event", item)
+            if (
+                reject_entered["enabled"]
+                and getattr(ev, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+                and (getattr(ev, "data", None) or {}).get("scope") == "held_post_prep"
+                and (getattr(ev, "data", None) or {}).get("transition") == "entered"
+            ):
+                raise queue_mod.Full()
+            return orig_put_nowait(item)
+
+        pipeline._queue.put_nowait = flaky_put
+        clock["utc_ms"] += 10_000
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert bot._held_post_prep_ema_unavailable_pending_entered is True
+        assert len(ema_events(structured)) == 1
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+
+        # Cycle 4 (10s later): queue opens -> same symbol re-entry emits `entered` to both sinks!
+        reject_entered["enabled"] = False
+        pipeline._queue.put_nowait = orig_put_nowait
+        clock["utc_ms"] += 10_000
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert bot._held_post_prep_ema_unavailable_pending_entered is False
+        assert len(ema_events(structured)) == 2
+        assert ema_events(structured)[-1].data["scope"] == "held_post_prep"
+        assert ema_events(structured)[-1].data["transition"] == "entered"
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+
+        # Cycle 5 (10s later): unchanged same symbol stays throttled on console & text.
+        clock["utc_ms"] += 10_000
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 3
+        assert "transition" not in ema_events(structured)[-1].data
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+    finally:
+        assert pipeline.close(timeout=2.0) is True
+
+
+@pytest.mark.asyncio
+async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failure(
+    monkeypatch, caplog
+):
+    import passivbot_rust as pbr
+    from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+    from live.hsl_live import OrdinaryPlanDeferred
+
+    bot, symbol, _captured, _events = _flat_prepared_orchestrator_bot(
+        monkeypatch, opened_after_preparation=False
+    )
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=ConsoleSummarySink()
+    )
+    from passivbot import Passivbot
+
+    bot._live_event_pipeline = pipeline
+    bot._emit_rust_orchestrator_returned_event = types.MethodType(
+        Passivbot._emit_rust_orchestrator_returned_event, bot
+    )
+
+    def missing_ema(_input_json: str) -> str:
+        raise native_pbr.MissingEmaError("MissingEma", 0)
+
+    # Emit a recent debug succeeded return first; it must not throttle the
+    # warning defer or the subsequent error escalation.
+    await bot.calc_ideal_orders_orchestrator()
+    assert pipeline.flush()
+
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", missing_ema)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(OrdinaryPlanDeferred) as deferred:
+            await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush()
+
+    assert deferred.value.reason == "prepared_strategy_inputs_unavailable"
+    assert deferred.value.preserves_churn_history
+    assert isinstance(deferred.value.__cause__, native_pbr.MissingEmaError)
+    # Emitted once through the structured console projection, not duplicated.
+    assert caplog.text.count("action=defer_ordinary_plan") == 1
+    assert "TEST" in caplog.text
+
+    # Repeating on the immediately following fresh preparation escalates rather
+    # than deferring unrelated ordinary orders indefinitely, and the error
+    # escalation must not be suppressed by the prior defer warning throttle.
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(native_pbr.MissingEmaError):
+            await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush()
+    assert caplog.text.count("action=escalate") == 1
+
+    # A successful plan resets the streak so a later transient error defers once again.
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", _empty_orchestrator_output)
+    await bot.calc_ideal_orders_orchestrator()
+    monkeypatch.setattr(pbr, "compute_ideal_orders_json", missing_ema)
+    with pytest.raises(OrdinaryPlanDeferred):
+        await bot.calc_ideal_orders_orchestrator()
+    assert pipeline.close()
+
+    returned = [e for e in structured.events if e.event_type == "rust_orchestrator.returned"]
+    assert returned[1].data["missing_ema_symbol"] == symbol
+    assert returned[1].data["action"] == "defer_ordinary_plan"
+    assert returned[2].data["action"] == "escalate"
+
+
 def _supply_known_empty_realized_risk(bot):
     # These orchestrator-output fixtures explicitly start with no realized fills.
     # A scenario supplying a manager must retain the actual history/memory path.

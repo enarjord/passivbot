@@ -655,6 +655,36 @@ def _monitor_recent_orders_payload(
 CLOSE_STALL_SECONDS = 600
 
 
+def observe_planned_close_availability(
+    bot, out, idx_to_symbol, *, realized_loss_budget_degraded
+):
+    """Record close coverage expectations from one validated native result."""
+    diagnostics = out["diagnostics"]
+    current = {
+        (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
+        for row in diagnostics.get("close_availability", ())
+    }
+    admitted = {
+        (idx_to_symbol[order["symbol_idx"]], order["pside"])
+        for order in out["orders"]
+        if order["order_type"].startswith("close_")
+    }
+    for pair in admitted:
+        if current.get(pair) != "close_unavailable":
+            current[pair] = "evaluated_with_orders"
+
+    for row in diagnostics["loss_gate_blocks"]:
+        pair = idx_to_symbol[row["symbol_idx"]], row["pside"]
+        if pair in admitted or current.get(pair) == "close_unavailable":
+            continue
+        if realized_loss_budget_degraded:
+            current[pair] = ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED
+        else:
+            current[pair] = ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+
+    bot._monitor_close_availability = current
+
+
 def _close_availability(bot, symbol, pside):
     pair = symbol, pside
     status = getattr(bot, "_monitor_close_availability", {}).get(pair)
@@ -663,22 +693,23 @@ def _close_availability(bot, symbol, pside):
     transition = getattr(bot, "_close_availability_log_state", {}).get(pair)
     if status is None:
         status = transition[0] if transition is not None else "not_reported"
-    unavailable = status == "close_unavailable"
+    unavailable = status in {"close_unavailable", ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED}
+    policy_blocked = status == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
     trailing_sides = getattr(bot, "_orchestrator_trailing_unavailable_psides", {})
     reasons = (
         getattr(bot, "_orchestrator_trailing_unavailable_reasons", {}).get(symbol, ())
-        if unavailable and pside in trailing_sides.get(symbol, ())
+        if status == "close_unavailable" and pside in trailing_sides.get(symbol, ())
         else ()
     )
     if isinstance(reasons, str):
         reasons = (reasons,)
     return {
         "close_available": (
-            False if unavailable else True if status.startswith("evaluated_") else None
+            False if unavailable else True if policy_blocked or status.startswith("evaluated_") else None
         ),
         "close_availability_status": status,
         "close_availability_reason": (
-            (reasons[0] if reasons else "close_unavailable") if unavailable else None
+            (reasons[0] if reasons else status) if unavailable or policy_blocked else None
         ),
         "close_availability_input_reasons": list(reasons)[:6],
         "degraded_threshold_only": transition is not None and transition[1],
@@ -707,17 +738,49 @@ def observe_close_deferral(bot, reason, orders=None):
 
 
 def clear_close_deferrals(bot, scopes, *, before):
+    from live.event_bus import ReasonCodes
+    from live.reconciler import UNSCOPED_OPEN_ORDERS
+
     deferred = getattr(bot, "_held_close_deferrals", {})
+    malformed = getattr(bot, "_malformed_actual_order_symbols", ())
     for scope in scopes:
-        if scope in deferred and deferred[scope][0] <= before:
+        if scope in deferred and deferred[scope][0] <= before and not (
+            deferred[scope][1] == ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT
+            and (scope[0] in malformed or UNSCOPED_OPEN_ORDERS in malformed)
+        ):
             del deferred[scope]
+
+
+def _held_side_is_manual(bot, symbol, pside) -> bool:
+    pb_modes = getattr(bot, "PB_modes", None)
+    if isinstance(pb_modes, dict):
+        pside_modes = pb_modes.get(pside)
+        if isinstance(pside_modes, dict) and symbol in pside_modes:
+            mode = pside_modes[symbol]
+            if mode is not None:
+                return str(mode).strip().lower() in {"m", "manual"}
+    mode_override = getattr(bot, "_orchestrator_mode_override", None)
+    if callable(mode_override):
+        try:
+            mode = mode_override(pside, symbol)
+        except Exception:
+            mode = None
+        if mode is not None:
+            return str(mode).strip().lower() in {"m", "manual"}
+    config_get = getattr(bot, "config_get", None)
+    if callable(config_get):
+        try:
+            forced = config_get(["live", "modes", pside], symbol)
+        except Exception:
+            forced = None
+        if forced:
+            return str(forced).strip().lower() in {"m", "manual"}
+    return False
 
 
 def observe_held_close_liveness(bot, *, now=None):
     from time import monotonic
     from live import event_emitters, reconciler
-    from live.event_bus import EventTypes
-
     now = monotonic() if now is None else now
     held = {
         (symbol, pside)
@@ -733,10 +796,18 @@ def observe_held_close_liveness(bot, *, now=None):
         "open_orders", 0
     ):
         resting_orders = ()
+    malformed = getattr(bot, "_malformed_actual_order_symbols", ())
     for row in resting_orders:
+        if not isinstance(row, dict):
+            continue
         pair = row.get("symbol"), row.get("position_side")
         if pair not in held or row.get("side") != (
             "sell" if pair[1] == "long" else "buy"
+        ):
+            continue
+        if pair[0] in malformed and not (
+            reconciler.extract_order_exchange_id(row)
+            and _finite_non_negative_float(row.get("price"))
         ):
             continue
         if bot._canonical_open_order_reduce_only(row) is True:
@@ -753,14 +824,20 @@ def observe_held_close_liveness(bot, *, now=None):
     current = {}
     for symbol, pside in sorted(held):
         pair = symbol, pside
+        if resting_qty[pair] > 0 or _held_side_is_manual(bot, symbol, pside):
+            continue
         availability = _close_availability(bot, symbol, pside)
         available = availability["close_available"]
         if available is False:
             reason = availability["close_availability_reason"]
-        elif resting_qty[pair] == 0 and pair in deferrals:
+        elif pair in deferrals:
             reason = deferrals[pair][1]
-        else:
+        elif availability["close_availability_status"] in {
+            "waiting_threshold", "evaluated_none", ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+        }:
             continue
+        else:
+            reason = ReasonCodes.NO_RESTING_CLOSE
         started, last_alarm = prior.get(pair, (now, None))
         stalled = now - started
         if stalled > CLOSE_STALL_SECONDS and (
@@ -788,8 +865,9 @@ def observe_held_close_liveness(bot, *, now=None):
 
 def _build_monitor_market_section(self) -> dict[str, dict]:
     strategy_cache = {}
+    active_symbols = set(getattr(self, "active_symbols", []) or [])
     symbols = (
-        set(getattr(self, "active_symbols", []) or [])
+        active_symbols
         | set(getattr(self, "positions", {}).keys())
         | set(getattr(self, "open_orders", {}).keys())
         | set(getattr(self, "trailing_prices", {}).keys())
@@ -873,7 +951,7 @@ def _build_monitor_market_section(self) -> dict[str, dict]:
         if exchange_cooldown_blocks_symbol:
             tradability_reasons.append("exchange_symbol_unavailable_cooldown")
         entry: dict[str, Any] = {
-            "active_symbol": symbol in set(getattr(self, "active_symbols", []) or []),
+            "active_symbol": symbol in active_symbols,
             "tradable": bool(
                 market_active
                 and symbol not in ema_unavailable_symbols
@@ -1381,7 +1459,7 @@ def _build_monitor_unstuck_section(self) -> dict[str, Any]:
         "loss_gate_max_drawdown_fraction": cap,
         "drawdown": memory["drawdown"] if memory is not None else None,
     }
-    out["close_allocation"] = getattr(self, "_monitor_close_allocation", None)
+    out["close_allocation"] = deepcopy(getattr(self, "_monitor_close_allocation", None))
     return out
 
 
@@ -1966,26 +2044,36 @@ def _build_monitor_trailing_section(
     # the next snapshot observes current config and symbol overrides.
     strategy_cache = {}
     out: dict[str, dict[str, Any]] = {}
+    # The planning universe also contains flat candidates rejected by forager.
+    active_symbols = getattr(self, "_monitor_active_symbols", ())
+    open_orders = getattr(self, "open_orders", {})
     for symbol, market_entry in sorted(market.items()):
         if not isinstance(market_entry, dict):
+            continue
+        pos_entry = self.positions.get(symbol)
+        if not isinstance(pos_entry, dict):
+            pos_entry = {}
+        trailing_entry = market_entry.get("trailing")
+        if not isinstance(trailing_entry, dict):
+            trailing_entry = {}
+        if (
+            symbol not in active_symbols
+            and not open_orders.get(symbol)
+            and not any(isinstance(pos, dict) and pos.get("size", 0) for pos in pos_entry.values())
+            and not any(
+                0 < bundle.get("max_since_open", 0.0) < sys.float_info.max
+                for bundle in trailing_entry.values()
+                if isinstance(bundle, dict)
+            )
+        ):
             continue
         last_price_raw = market_entry.get("last_price")
         try:
             current_price = float(last_price_raw)
         except (TypeError, ValueError):
             continue
-        if current_price <= 0.0:
+        if not math.isfinite(current_price) or current_price <= 0.0:
             continue
-        trailing_entry = (
-            market_entry.get("trailing", {})
-            if isinstance(market_entry.get("trailing"), dict)
-            else {}
-        )
-        pos_entry = (
-            self.positions.get(symbol, {})
-            if isinstance(self.positions.get(symbol), dict)
-            else {}
-        )
         symbol_payload: dict[str, Any] = {}
         for pside in ("long", "short"):
             trailing_bundle_raw = (
@@ -2213,7 +2301,8 @@ async def _build_monitor_snapshot(self, *, now_ms: Optional[int] = None) -> dict
             "quote": self.quote,
             "pid": os.getpid(),
             "bot_start_ts_ms": self.start_time_ms,
-            "current_cycle_ts_ms": now_ms,
+            "ts_ms": now_ms,
+            "current_cycle_ts_ms": getattr(self, "_console_ordinary_outer_completed_ms", None),
             "runtime": (
                 getattr(self, "runtime_identity", None).to_dict()
                 if getattr(self, "runtime_identity", None) is not None
@@ -2262,7 +2351,7 @@ async def _monitor_flush_snapshot(
         self._monitor_snapshot_flush_lock = lock
     async with lock:
         try:
-            snapshot = deepcopy(await self._build_monitor_snapshot(now_ms=ts))
+            snapshot = await self._build_monitor_snapshot(now_ms=ts)
             cancelled = Event()
             write = asyncio.create_task(
                 asyncio.to_thread(

@@ -321,6 +321,7 @@ async def test_hyperliquid_preflight_posts_do_not_block_unstuck_close_order(capl
     bot._pnls_manager = SimpleNamespace(get_events=lambda start_ms, end_ms: [])
     bot._realized_loss_memory_diagnostics = {"now": 1_000}
     bot.open_orders = {}
+    bot.balance_raw = 1000.0
     bot.get_exchange_time = lambda: 1_000
     bot.live_value = lambda key: {
         "time_in_force": "post_only",

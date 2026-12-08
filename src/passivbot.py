@@ -24,6 +24,8 @@ import inspect
 from numbers import Integral
 from contextlib import nullcontext
 import contextvars
+import gc
+import weakref
 import passivbot_rust as pbr
 import logging
 import math
@@ -65,6 +67,7 @@ from live import (
     candle_ws,
     close_replacement_diagnostics,
     executor,
+    held_entry_availability,
     market_data,
     planning_gates,
     reconciler,
@@ -81,6 +84,8 @@ from live.order_churn_gate import (
 )
 from live.balance_composition import (
     balance_composition_signature,
+    balance_delta_is_material,
+    balance_observation_changed,
     format_balance_composition_sample,
     unavailable_balance_composition,
 )
@@ -108,6 +113,7 @@ from live.console_health import (
 from live.event_bus import (
     ConsoleSummarySink,
     EventTypes,
+    format_ema_unavailable_console,
     format_entry_distance_percent,
     format_forager_eligibility_console,
     format_market_snapshot_diagnostic_console,
@@ -220,6 +226,9 @@ class _OrchestratorPreparation:
     forager_signed_rms_directionality: dict
     rms_directionality_unavailable: dict
     forager_ranking_ready: dict[str, bool]
+    # (symbol, pside) pairs held when the EMA bundle was requested. Held sides
+    # need close and unstuck inputs that a flat side does not request.
+    held_position_sides: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1167,6 +1176,21 @@ class Passivbot:
         )
 
     @staticmethod
+    def _format_ema_unavailable_cleared_legacy_console(
+        cleared_symbols: Iterable[str],
+        *,
+        suppressed_cycles: int = 0,
+    ) -> str:
+        """Format the bounded legacy clear fallback from the structured console formatter."""
+        payload: dict[str, Any] = {
+            "transition": "cleared",
+            "cleared": live_event_emitters._ema_symbol_sample(cleared_symbols),
+        }
+        if int(suppressed_cycles or 0) > 0:
+            payload["suppressed_cycles"] = int(suppressed_cycles)
+        return format_ema_unavailable_console(payload)
+
+    @staticmethod
     def _format_forager_eligibility_legacy_console_summary(
         *, list_kind: str, operation: str, changes: dict[str, set[str]]
     ) -> str:
@@ -1683,6 +1707,7 @@ class Passivbot:
             config, "enable_archive_candle_fetch", False
         )
         cm_kwargs["archive_enabled"] = bool(archive_enabled)
+        cm_kwargs["urgent_1m_symbols_provider"] = self._urgent_active_candle_symbols
         self.cm = CandlestickManager(**cm_kwargs)
         self.cm.set_stop_requested_callback(self._shutdown_requested)
         self.market_snapshot_provider = MarketSnapshotProvider(
@@ -6303,21 +6328,28 @@ class Passivbot:
         if getattr(self, "_asyncio_exception_handler_loop", None) is loop:
             return
         self._asyncio_exception_handler_loop = loop
+        # The loop outlives in-process restarts and keeps this handler until a
+        # replacement bot installs its own. A strong reference would pin the
+        # retired bot's whole heap while its replacement is constructed.
+        bot_ref = weakref.ref(self)
+        failure_log_state: dict = {}
 
         def _handler(active_loop, context):
-            # Async background faults are observations, not execution failures:
-            # counting them must not consume the bot's restart budget.
-            self._health_asyncio_errors = int(getattr(self, "_health_asyncio_errors", 0)) + 1
+            bot = bot_ref()
             try:
-                if self._handle_asyncio_runtime_exception(context):
-                    return
+                if bot is not None:
+                    # Async background faults are observations, not execution
+                    # failures: counting them must not consume the restart budget.
+                    bot._health_asyncio_errors = (
+                        int(getattr(bot, "_health_asyncio_errors", 0)) + 1
+                    )
+                    if bot._handle_asyncio_runtime_exception(context):
+                        return
                 exc = context.get("exception") if isinstance(context, dict) else None
                 if isinstance(exc, BaseException):
-                    if not hasattr(self, "_asyncio_failure_log_state"):
-                        self._asyncio_failure_log_state = {}
                     _log_process_failure(
                         "[async] unhandled background failure", exc, action="observe",
-                        failure_state=self._asyncio_failure_log_state,
+                        failure_state=failure_log_state,
                         context={"stage": "asyncio", "incident_id": "background"},
                     )
                 else:
@@ -6741,6 +6773,8 @@ class Passivbot:
             "cancel_timeout_s",
             "threshold_s",
             "closed",
+            "error_type",
+            "action",
         ):
             if key in payload:
                 detail_parts.append(f"{key}={payload[key]}")
@@ -6764,7 +6798,9 @@ class Passivbot:
                 stage,
                 bounded_exception_type(exc),
             )
-        if emitted is None:
+        pipeline = getattr(self, "_live_event_pipeline", None)
+        was_delivered = getattr(pipeline, "was_delivered_to_console", None)
+        if emitted is None or (callable(was_delivered) and not was_delivered(emitted)):
             log_level = logging.INFO
             if level == "warning":
                 log_level = logging.WARNING
@@ -8037,8 +8073,14 @@ class Passivbot:
         tasks: list[asyncio.Task] = (
             list(snapshots.pending_tasks()) if snapshots is not None else []
         )
+        hsl_owner = getattr(self, "_hsl_live", None)
+        if hsl_owner is not None:
+            pending_owner_tasks = getattr(hsl_owner, "pending_tasks", None)
+            if callable(pending_owner_tasks):
+                tasks.extend(pending_owner_tasks())
         if snapshots is not None:
             snapshots.begin_shutdown()
+        # stop_data_maintainers cancels HSL owner inputs once along with maintainers.
         self.stop_data_maintainers(verbose=False)
         seen: set[int] = {id(task) for task in tasks}
         for task_map in task_maps:
@@ -8092,6 +8134,24 @@ class Passivbot:
                     "[restart] quote cleanup failed | error_type=%s action=continue_cleanup",
                     bounded_exception_type(exc),
                 )
+
+        cm = getattr(self, "cm", None)
+        if isinstance(cm, CandlestickManager):
+            # The candle manager's process-exit hook would otherwise pin it, its
+            # caches and this bot until the process exits.
+            try:
+                await cm.aclose()
+            except Exception as exc:
+                err_type = bounded_exception_type(exc)
+                self._emit_shutdown_stage(
+                    "candle_archive_close_failed",
+                    status="degraded",
+                    level="warning",
+                    message="candle archive session close failed",
+                    data={"error_type": err_type, "action": "continue_cleanup"},
+                )
+            finally:
+                cm.release_exit_hook()
 
         for attr, label in (("ccp", "public"), ("cca", "private")):
             client = getattr(self, attr, None)
@@ -9711,6 +9771,15 @@ class Passivbot:
         )
 
     def _open_orders_signature(self, orders: list[dict]) -> tuple:
+        def numeric_fact(value):
+            try:
+                number = float(value or 0.0)
+            except (TypeError, ValueError, OverflowError):
+                # Keep malformed values comparable without using them as prices
+                # or quantities. Reconciliation validates the original row.
+                return (1, str(value))
+            return (0, round(number, 12)) if math.isfinite(number) else (1, str(number))
+
         return tuple(
             sorted(
                 (
@@ -9718,8 +9787,8 @@ class Passivbot:
                     str(order.get("symbol") or ""),
                     str(order.get("side") or ""),
                     str(order.get("position_side") or ""),
-                    round(float(order.get("qty", order.get("amount", 0.0)) or 0.0), 12),
-                    round(float(order.get("price") or 0.0), 12),
+                    numeric_fact(order.get("qty", order.get("amount"))),
+                    numeric_fact(order.get("price")),
                     bool(order.get("reduce_only") or order.get("reduceOnly")),
                     str(
                         order.get("custom_id")
@@ -10822,6 +10891,7 @@ class Passivbot:
         if not upd_list or hsl_live.active_ordinary_create_wave(self) is not None:
             return False
         cancel_wave = hsl_live.active_ordinary_cancel_wave(self)
+        scope_wave = hsl_live.active_ordinary_scope_wave(self)
         recognized = 0
         for order in upd_list:
             if not isinstance(order, dict):
@@ -10831,6 +10901,8 @@ class Passivbot:
             # A self-echo cannot report a fill; one with fill evidence needs
             # full account and fill confirmation.
             if self._cancel_result_requires_full_authoritative_confirmation(order):
+                return False
+            if scope_wave is not None and executor.write_reply_reports_fill_or_conflict(order):
                 return False
             status = str(order.get("status") or "").lower()
             if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:
@@ -10851,7 +10923,12 @@ class Passivbot:
                 recognized += 1
                 continue
             if status == "open":
-                if cancel_wave is not None or not (
+                if scope_wave is not None:
+                    if scope_wave.action != "create" or not reconciler.order_matches_inflight_create(
+                        self, order
+                    ):
+                        return False
+                elif cancel_wave is not None or not (
                     self.order_matches_recent_execution(order)
                     or reconciler.order_matches_inflight_create(self, order)
                 ):
@@ -10859,6 +10936,16 @@ class Passivbot:
                 recognized += 1
                 continue
             if status in ("canceled", "cancelled"):
+                if scope_wave is not None and (
+                    scope_wave.action != "cancel"
+                    or not any(
+                        order.get("symbol") == submitted["symbol"]
+                        and reconciler.extract_order_exchange_id(order) == str(submitted["id"])
+                        and not reconciler.write_reply_conflicts_with_target(submitted, order)
+                        for submitted in scope_wave.submitted
+                    )
+                ):
+                    return False
                 if cancel_wave is not None and (
                     not cancel_wave.matches_submission(order)
                     or not self.cca.ordinary_cancel_echo_has_no_fill(order)
@@ -10932,30 +11019,32 @@ class Passivbot:
         balance_raw = self.get_raw_balance()
         balance_snapped = self.get_hysteresis_snapped_balance()
         composition = getattr(self, "_balance_composition", None)
-        composition_signature = balance_composition_signature(composition)
-        previous_composition_signature = getattr(
-            self, "_previous_balance_composition_signature", None
-        )
-        composition_changed = (
-            composition_signature is not None
-            and composition_signature != previous_composition_signature
-        )
+        observation = (balance_raw, balance_snapped, balance_composition_signature(composition))
+        previous = getattr(self, "_balance_update_observation", None)
+        if previous is None:
+            previous = self._balance_update_observation = (
+                self._previous_balance_raw,
+                self._previous_balance_snapped,
+                None,
+            )
         balance_changed = (
             balance_raw != self._previous_balance_raw
             or balance_snapped != self._previous_balance_snapped
         )
-        if balance_changed or composition_changed:
-            snap_changed = balance_snapped != self._previous_balance_snapped
-            try:
+        try:
+            if balance_observation_changed(previous, observation):
                 equity = balance_raw + (await self.calc_upnl_sum())
                 self._monitor_last_equity = float(equity)
-                if snap_changed and not Passivbot._live_event_console_available(self):
+                if (
+                    balance_delta_is_material(previous[1], balance_snapped)
+                    and not Passivbot._live_event_console_available(self)
+                ):
                     composition_sample = format_balance_composition_sample(composition)
                     logging.info(
                         "[balance] raw %.6f -> %.6f | snap %.6f -> %.6f | equity: %.4f source: %s%s",
-                        self._previous_balance_raw,
+                        previous[0],
                         balance_raw,
-                        self._previous_balance_snapped,
+                        previous[1],
                         balance_snapped,
                         equity,
                         source,
@@ -10965,11 +11054,9 @@ class Passivbot:
                     "account.balance",
                     ("account", "balance"),
                     {
-                        "previous_balance_raw": float(self._previous_balance_raw),
+                        "previous_balance_raw": float(previous[0]),
                         "balance_raw": float(balance_raw),
-                        "previous_balance_snapped": float(
-                            self._previous_balance_snapped
-                        ),
+                        "previous_balance_snapped": float(previous[1]),
                         "balance_snapped": float(balance_snapped),
                         "equity": float(equity),
                         "source": str(source),
@@ -10980,32 +11067,27 @@ class Passivbot:
                 )
                 if callable(emit_balance_changed):
                     emit_balance_changed(
-                        previous_balance_raw=float(self._previous_balance_raw),
+                        previous_balance_raw=float(previous[0]),
                         balance_raw=float(balance_raw),
-                        previous_balance_snapped=float(self._previous_balance_snapped),
+                        previous_balance_snapped=float(previous[1]),
                         balance_snapped=float(balance_snapped),
                         equity=float(equity),
                         source=str(source),
                         balance_composition=composition,
                     )
-            except Exception as e:
-                if self._log_noncritical_market_snapshot_error(
-                    "balance equity diagnostics", e
-                ):
-                    pass
-                else:
-                    logging.error(
-                        "[balance] equity diagnostics failed | "
-                        "error_type=%s action=preserve_balance_anchors_and_schedule",
-                        bounded_exception_type(e),
-                    )
-            finally:
-                self._previous_balance_raw = balance_raw
-                self._previous_balance_snapped = balance_snapped
-                if composition_signature is not None:
-                    self._previous_balance_composition_signature = composition_signature
-                if balance_changed:
-                    self.execution_scheduled = True
+                self._balance_update_observation = observation
+        except Exception as e:
+            if not self._log_noncritical_market_snapshot_error("balance equity diagnostics", e):
+                logging.error(
+                    "[balance] equity diagnostics failed | "
+                    "error_type=%s action=preserve_balance_anchors_and_schedule",
+                    bounded_exception_type(e),
+                )
+        finally:
+            self._previous_balance_raw = balance_raw
+            self._previous_balance_snapped = balance_snapped
+            if balance_changed:
+                self.execution_scheduled = True
 
     @staticmethod
     def _is_market_snapshot_error(exc: Exception) -> bool:
@@ -11508,31 +11590,33 @@ class Passivbot:
                 return keys
 
             def event_structure(event: object) -> tuple[object, ...]:
-                source_ids = tuple(
-                    sorted(
-                        str(value)
-                        for value in getattr(event, "source_ids", None) or ()
-                        if value
-                    )
-                )
+                raw_source_ids = getattr(event, "source_ids", None)
+                if raw_source_ids:
+                    if len(raw_source_ids) == 1:
+                        first_sid = raw_source_ids[0]
+                        source_ids = (str(first_sid),) if first_sid else ()
+                    else:
+                        source_ids = tuple(
+                            sorted(str(value) for value in raw_source_ids if value)
+                        )
+                else:
+                    source_ids = ()
                 if not source_ids:
                     event_id = str(getattr(event, "id", "") or "")
                     source_ids = (event_id,) if event_id else ()
-                structural_fields = (
-                    "timestamp",
-                    "symbol",
-                    "side",
-                    "qty",
-                    "price",
-                    "pb_order_type",
-                    "position_side",
-                    "client_order_id",
-                    "psize",
-                    "pprice",
-                    "c_mult",
-                )
-                return (source_ids,) + tuple(
-                    getattr(event, field, None) for field in structural_fields
+                return (
+                    source_ids,
+                    getattr(event, "timestamp", None),
+                    getattr(event, "symbol", None),
+                    getattr(event, "side", None),
+                    getattr(event, "qty", None),
+                    getattr(event, "price", None),
+                    getattr(event, "pb_order_type", None),
+                    getattr(event, "position_side", None),
+                    getattr(event, "client_order_id", None),
+                    getattr(event, "psize", None),
+                    getattr(event, "pprice", None),
+                    getattr(event, "c_mult", None),
                 )
 
             def index_existing_fills(events: list):
@@ -11540,21 +11624,25 @@ class Passivbot:
                 by_source_id: dict[str, tuple[tuple[object, ...], object | None]] = {}
                 existing_source_ids: set[str] = set()
                 for event in events:
+                    pnl_source = str(getattr(event, "pnl_source", "") or "").lower()
                     needs_enrichment = fill_event_pnl_pending(
                         event
-                    ) or bool(FillEventsManager.synthetic_pnl_events([event]))
+                    ) or pnl_source.startswith("synthetic_")
                     summary = (event_structure(event), event if needs_enrichment else None)
                     event_id = getattr(event, "id", None)
                     if event_id:
                         by_id[str(event_id)] = summary
                     source_ids = getattr(event, "source_ids", None)
                     if source_ids:
-                        for source_id in (str(value) for value in source_ids if value):
-                            existing_source_ids.add(source_id)
-                            by_source_id[source_id] = summary
+                        for value in source_ids:
+                            if value:
+                                source_id = str(value)
+                                existing_source_ids.add(source_id)
+                                by_source_id[source_id] = summary
                     elif event_id:
+                        sid = str(event_id)
                         existing_source_ids.add(event_id)
-                        by_source_id[str(event_id)] = summary
+                        by_source_id[sid] = summary
                 return by_id, by_source_id, existing_source_ids
 
             def collect_enriched_events() -> list[tuple[object, object]]:
@@ -11628,6 +11716,9 @@ class Passivbot:
 
             # Check whether the cache proves the configured fill-history
             # lookback before fill-dependent planning.
+            before_proof_digest = getattr(
+                getattr(self._pnls_manager, "_empty_refresh_proof", None), "digest", None
+            )
             events = self._pnls_manager.get_events()
             before_events_count = len(events)
             existing_by_id, existing_by_source_id, existing_source_ids = index_existing_fills(
@@ -11910,6 +12001,17 @@ class Passivbot:
 
             # Find and log new events (those not in cache before refresh)
             all_events = self._pnls_manager.get_events()
+            after_proof_digest = getattr(
+                getattr(self._pnls_manager, "_empty_refresh_proof", None), "digest", None
+            )
+            tape_unchanged_by_proof = (
+                refresh_work is not None
+                and refresh_work.replay_reused
+                and not degraded_repair_attempted
+                and before_proof_digest is not None
+                and after_proof_digest == before_proof_digest
+                and len(all_events) == before_events_count
+            )
             guard = getattr(self, "_create_failure_guard", None)
             if guard is not None and fill_fetch_completed:
                 guard.confirm(
@@ -11919,7 +12021,8 @@ class Passivbot:
                         for event in reversed(all_events)
                     ),
                 )
-            flush_enriched_events()
+            if not tape_unchanged_by_proof:
+                flush_enriched_events()
             # Trailing fill confirmation only needs proof that a fill-cache
             # refresh completed after the position snapshot. Keep this
             # separate from the planning-authoritative fills generation below.
@@ -11927,7 +12030,8 @@ class Passivbot:
             # when an enabled live risk feature consumes realized PnL.
             if fill_fetch_completed:
                 self._trailing_fill_fetch_generation = fill_refresh_attempt_generation
-            flush_new_fill_events()
+            if not tape_unchanged_by_proof:
+                flush_new_fill_events()
             # Certify only an ordered post-position tail with no new or
             # structurally corrected fills awaiting account confirmation.
             if fill_fetch_completed and not account_confirmation_requested:
@@ -11984,9 +12088,26 @@ class Passivbot:
                 coverage_ready_after = True
             fills_ready = coverage_ready_after and (pnls_safe or not post_pnl_required)
             if fills_ready:
-                self._record_authoritative_surface(
-                    "fills", self._fill_events_signature(all_events)
-                )
+                cached_sig = getattr(self, "_cached_fill_events_signature", None)
+                if (
+                    after_proof_digest is not None
+                    and cached_sig is not None
+                    and cached_sig[0] is self._pnls_manager
+                    and cached_sig[1] == after_proof_digest
+                    and len(cached_sig[2]) == len(all_events)
+                ):
+                    fill_signature = cached_sig[2]
+                else:
+                    fill_signature = self._fill_events_signature(all_events)
+                    if after_proof_digest is not None:
+                        self._cached_fill_events_signature = (
+                            self._pnls_manager,
+                            after_proof_digest,
+                            fill_signature,
+                        )
+                    else:
+                        self._cached_fill_events_signature = None
+                self._record_authoritative_surface("fills", fill_signature)
                 recovery = getattr(
                     getattr(self, "cca", None), "ordinary_create_recovery", None
                 )
@@ -12338,35 +12459,73 @@ class Passivbot:
         minimum = self._staged_planner_surface_min_epochs({"fills"})["fills"]
         return ledger.surface_epoch("fills") >= minimum
 
+    _FILL_RISK_TRANSIENT_REASONS = frozenset({"fills_unconfirmed"})
+    _FILL_RISK_WARNING_GRACE_SECONDS = 30.0
+
+    def _clear_fill_risk_degradation(self, consumer):
+        first_seen = getattr(self, "_fill_risk_first_seen", None)
+        if first_seen:
+            for key in [k for k in first_seen if k[0] == consumer]:
+                del first_seen[key]
+        reports = getattr(self, "_fill_risk_reports", None)
+        if reports:
+            reports.pop(consumer, None)
+
     def _report_fill_risk_degradation(self, consumer, reason, **data):
-        reports = getattr(self, "_fill_risk_reports", {})
         now = time.monotonic()
+        first_seen = getattr(self, "_fill_risk_first_seen", {})
+        for key in [k for k in first_seen if k[0] == consumer and k[1] != reason]:
+            del first_seen[key]
+        if reason in self._FILL_RISK_TRANSIENT_REASONS:
+            key = (consumer, reason)
+            started = first_seen.get(key)
+            if started is None or now < started:
+                started = first_seen[key] = now
+            self._fill_risk_first_seen = first_seen
+            level = (
+                "warning"
+                if now - started >= self._FILL_RISK_WARNING_GRACE_SECONDS
+                else "debug"
+            )
+        else:
+            level = "warning"
+        reports = getattr(self, "_fill_risk_reports", {})
         last = reports.get(consumer)
-        if last and last[0] == reason and last[1] == data and now - last[2] < 60:
+        if (
+            last
+            and last[0] == reason
+            and last[1] == data
+            and (len(last) < 4 or last[3] == level)
+            and now - last[2] < 60
+        ):
             return
-        reports[consumer] = (reason, data, now)
+        reports[consumer] = (reason, data, now, level)
         self._fill_risk_reports = reports
         self._emit_live_event(
-            EventTypes.RISK_INPUT_STATUS, level="warning", component="risk.fill_history",
+            EventTypes.RISK_INPUT_STATUS, level=level, component="risk.fill_history",
             status="degraded", reason_code=reason,
             message=f"{consumer} restricted by unavailable fill history ({reason})",
             data={"consumer": consumer, **data},
         )
 
-    def _cooldown_history_ready(self, start_ms, now_ms):
+    def _cooldown_history_unavailable_reason(self, start_ms, now_ms) -> str | None:
         if not self._fills_confirmed_for_risk():
-            return False
+            return "fills_unconfirmed"
         try:
             self._assert_pnl_history_coverage_for_risk(
                 context="entry cooldown", start_ms=start_ms, end_ms=now_ms
             )
-        except FillHistoryCoverageUnavailable:
-            return False
-        return True
+        except FillHistoryCoverageUnavailable as exc:
+            return exc.reason_code
+        return None
+
+    def _cooldown_history_ready(self, start_ms, now_ms):
+        return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
+        reasons = set()
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12380,17 +12539,23 @@ class Passivbot:
                     continue
                 if minutes not in readiness:
                     start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_ready(start, now_ms)
-                if not readiness[minutes]:
+                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[minutes]
+                if reason is not None:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
+                    reasons.add(reason)
         if blocked:
+            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(reasons)[0]
             self._report_fill_risk_degradation(
-                "entry_cooldown", "fill_history_unconfirmed_or_uncovered",
+                "entry_cooldown", reason,
                 affected_count=len(blocked), affected=blocked[:8],
             )
+        else:
+            self._clear_fill_risk_degradation("entry_cooldown")
 
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
@@ -12401,6 +12566,7 @@ class Passivbot:
     def _get_realized_loss_memory(self) -> dict | None:
         """Replay the account's canonical net-realized fills from the fixed origin."""
         if not self._orchestrator_uses_realized_pnl():
+            self._clear_fill_risk_degradation("realized_loss_memory")
             self._realized_loss_memory_diagnostics = None
             return None
         now_ms = int(self.get_exchange_time())
@@ -12465,6 +12631,7 @@ class Passivbot:
                 "(attenuation is not an economic error bound)",
                 origin, span, memory["prefix_attenuation"],
             )
+        self._clear_fill_risk_degradation("realized_loss_memory")
         self._realized_loss_memory_diagnostics = memory
         return memory
 
@@ -13019,6 +13186,7 @@ class Passivbot:
         self, out: dict, idx_to_symbol: dict[int, str],
         *,
         active_entry_cooldowns: set[tuple[int, str]] | None = None,
+        orchestrator_input: dict | None = None,
     ) -> None:
         """Emit throttled Rust-owned forager score and hysteresis diagnostics."""
         diagnostics = out.get("diagnostics", {}) if isinstance(out, dict) else {}
@@ -13027,9 +13195,17 @@ class Passivbot:
         if not isinstance(selections, list) or not selections:
             self._forager_health_state = {}
             return
+        twel_saturated = forager_health.twel_saturated_from_orchestrator_input(
+            orchestrator_input
+        )
         health_inputs = {
             selection["pside"]: {
                 **selection,
+                **(
+                    {"twel_saturated": twel_saturated[selection["pside"]]}
+                    if selection["pside"] in twel_saturated
+                    else {}
+                ),
                 "forager_mode": selection["ranking_required"] or (
                     hasattr(self, "approved_coins_minus_ignored_coins")
                     and self.is_forager_mode(selection["pside"])
@@ -14916,6 +15092,11 @@ class Passivbot:
         candidate_ema_unavailable_details: dict[
             str, list[tuple[str, str, tuple[str, ...], tuple[float, ...]]]
         ] = {}
+        held_missing_input_details: dict[
+            str, list[tuple[str, str, tuple[str, ...], tuple[float, ...]]]
+        ] = {}
+        held_missing_input_logs: list[tuple[str, str, str]] = []
+        held_missing_input_symbols: set[str] = set()
         optional_ema_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
         close_ema_recoveries: dict[str, list[tuple[float, int]]] = {}
         close_ema_fallbacks: dict[str, list[tuple[float, int, int, str, str]]] = {}
@@ -16573,14 +16754,13 @@ class Passivbot:
                         self._orchestrator_allow_missing_strategy_inputs_symbols.add(
                             sym
                         )
-                        log_ema_issue(
-                            ("strategy_inputs_unavailable", sym),
-                            logging.WARNING,
-                            "[ema] strategy inputs unavailable %s action=scope_consumers_in_rust error_type=%s | %s",
-                            Passivbot._log_symbol(sym),
-                            ema_error_type(exc),
-                            ema_candle_health_context(sym),
-                            interval_ms=15 * 60 * 1000,
+                        error_type, ema_types, spans = candidate_ema_detail(exc)
+                        held_missing_input_details.setdefault(
+                            "required_missing", []
+                        ).append((sym, error_type, ema_types, spans))
+                        held_missing_input_symbols.add(sym)
+                        held_missing_input_logs.append(
+                            (sym, ema_error_type(exc), ema_candle_health_context(sym))
                         )
                         return (
                             close,
@@ -16922,59 +17102,373 @@ class Passivbot:
             ]
             if alerting_items:
                 alerting_optional_ema_drops[key] = alerting_items
-        ema_unavailable_event_emitted = bool(
-            Passivbot._emit_ema_unavailable_event(
-                self,
-                optional_ema_drops=alerting_optional_ema_drops,
-                candidate_ema_unavailable_details=candidate_ema_unavailable_details,
-                ema_unavailable_reasons=ema_unavailable_reasons,
+        flat_candidate_symbols = {
+            s
+            for s in symbols
+            if s not in managed_priority_set
+            and (s in cache_only_symbols or candidate_only_forager_symbol(s))
+        }
+        errored_symbols = {sym for sym, _err in errors}
+        evaluated_flat_symbols = {
+            s
+            for s in flat_candidate_symbols
+            if s not in cache_only_never_fetched
+            and s not in errored_symbols
+            and s not in self._orchestrator_allow_missing_strategy_inputs_symbols
+        }
+        if held_missing_input_details:
+            plan_candidate_details = {
+                reason: list(items)
+                for reason, items in candidate_ema_unavailable_details.items()
+            }
+            plan_unavailable_reasons = {
+                reason: list(syms)
+                for reason, syms in ema_unavailable_reasons.items()
+            }
+            for reason, items in held_missing_input_details.items():
+                plan_candidate_details.setdefault(reason, []).extend(items)
+                plan_unavailable_reasons.setdefault(reason, []).extend(
+                    sym for sym, *_rest in items
+                )
+        else:
+            plan_candidate_details = candidate_ema_unavailable_details
+            plan_unavailable_reasons = ema_unavailable_reasons
+        non_flat_diagnostic_symbols = {
+            s for s in symbols if s not in flat_candidate_symbols
+        }
+        ema_unavailable_plan = live_event_emitters.plan_ema_unavailable_emission(
+            self,
+            optional_ema_drops=alerting_optional_ema_drops,
+            candidate_ema_unavailable_details=plan_candidate_details,
+            ema_unavailable_reasons=plan_unavailable_reasons,
+            flat_candidate_symbols=flat_candidate_symbols,
+            managed_symbols=non_flat_diagnostic_symbols,
+            evaluated_symbols=evaluated_flat_symbols,
+        )
+        structured_pipeline = getattr(self, "_live_event_pipeline", None)
+        if structured_pipeline is None:
+            structured_pipeline = getattr(self, "live_event_pipeline", None)
+        structured_pipeline_configured = bool(
+            structured_pipeline is not None
+            and callable(getattr(structured_pipeline, "emit", None))
+        )
+        structured_console_available = (
+            Passivbot._ema_unavailable_structured_console_available(self)
+        )
+        flat_state_committed = True
+        flat_item_attempted = False
+        flat_admitted_symbols: set[str] = set()
+        managed_required_rejected = False
+        managed_structured_console_delivered = False
+        managed_unavail_symbols_in_plan: set[str] = set()
+        managed_unavail_symbols_admitted: set[str] = set()
+        carried_pending_flat: set[str] = set()
+        prev_flat_state_raw = getattr(
+            self, "_flat_candidate_ema_unavailable_state", None
+        )
+        prev_flat_tracked_syms: set[str] = set()
+        if isinstance(prev_flat_state_raw, dict):
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("candidate_symbols") or ()
             )
-        )
-        required_ema_unavailable_structured_console = bool(
-            candidate_ema_unavailable_details
-            and ema_unavailable_event_emitted
-            and Passivbot._ema_unavailable_structured_console_available(self)
-        )
-        if (
-            candidate_ema_unavailable_details
-            and not required_ema_unavailable_structured_console
-        ):
-            parts = []
-            all_symbols: set[str] = set()
-            for reason, items in sorted(candidate_ema_unavailable_details.items()):
-                unique_symbols = sorted(
-                    {symbol for symbol, _error_type, _ema_types, _spans in items}
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("outstanding_symbols") or ()
+            )
+            prev_flat_tracked_syms.update(
+                prev_flat_state_raw.get("published_unavailable_symbols") or ()
+            )
+        symbols_set = set(symbols)
+        for emission_item in ema_unavailable_plan.emissions:
+            if (
+                emission_item.is_flat_candidate
+                and managed_required_rejected
+                and (
+                    emission_item.transition == "retired"
+                    or bool(prev_flat_tracked_syms & managed_unavail_symbols_in_plan)
                 )
-                all_symbols.update(unique_symbols)
-                error_types = sorted(
-                    {error_type for _symbol, error_type, _ema_types, _spans in items}
+            ):
+                flat_state_committed = False
+                continue
+            if emission_item.is_flat_candidate:
+                flat_item_attempted = True
+            item_candidate_details = emission_item.candidate_ema_unavailable_details
+            item_unavailable_reasons = emission_item.ema_unavailable_reasons
+            is_managed_required_unavail = bool(
+                not emission_item.is_flat_candidate
+                and (
+                    any(item_candidate_details.values())
+                    or any(item_unavailable_reasons.values())
                 )
-                ema_types = sorted(
-                    {
-                        ema_type
-                        for _symbol, _error_type, item_ema_types, _spans in items
-                        for ema_type in item_ema_types
-                    }
+            )
+            effective_managed_syms: set[str] = set()
+            prev_managed_tracked: set[str] = set()
+            if is_managed_required_unavail:
+                managed_item_syms = {
+                    sym
+                    for items in item_candidate_details.values()
+                    for sym, *_rest in items
+                } | {
+                    sym
+                    for syms in item_unavailable_reasons.values()
+                    for sym in syms
+                }
+                prev_managed_active = set(
+                    getattr(self, "_managed_ema_unavailable_symbols", set()) or set()
                 )
-                parts.append(
-                    "%s:n=%d symbols=%s error_types=%s ema_types=%s"
-                    % (
-                        reason,
-                        len(unique_symbols),
-                        Passivbot._log_symbols(unique_symbols, limit=10),
-                        ",".join(error_types[:4]),
-                        ",".join(ema_types[:4]) or "-",
+                raw_prev_managed_pub = getattr(
+                    self, "_managed_ema_unavailable_published", None
+                )
+                prev_managed_pub = (
+                    set(prev_managed_active)
+                    if raw_prev_managed_pub is None
+                    else set(raw_prev_managed_pub)
+                )
+                prev_managed_tracked = prev_managed_active | prev_managed_pub
+                carried_managed = sorted(
+                    sym
+                    for sym in prev_managed_active
+                    if sym not in managed_item_syms
+                    and not (
+                        sym in flat_candidate_symbols
+                        and flat_item_attempted
+                        and flat_state_committed
+                        and sym in flat_admitted_symbols
+                    )
+                    and (
+                        sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                        or sym in ema_unavailable_symbols
+                        or (sym not in symbols_set and self.has_position(symbol=sym))
                     )
                 )
-            log_ema_issue(
-                ("required_ema_unavailable_summary",),
-                logging.WARNING,
-                "[ema] required EMA unavailable summary | unavailable=%d groups=%d action=scope_unavailable_inputs | %s",
-                len(all_symbols),
-                len(candidate_ema_unavailable_details),
-                "; ".join(parts[:4]),
-                interval_ms=15 * 60 * 1000,
+                if not flat_item_attempted:
+                    carried_pending_flat.update(
+                        sym for sym in carried_managed if sym in flat_candidate_symbols
+                    )
+                if carried_managed:
+                    item_candidate_details = {
+                        reason: list(items)
+                        for reason, items in item_candidate_details.items()
+                    }
+                    item_unavailable_reasons = {
+                        reason: list(syms)
+                        for reason, syms in item_unavailable_reasons.items()
+                    }
+                    item_candidate_details.setdefault("required_missing", []).extend(
+                        (sym, "MissingRequiredEma", (), ()) for sym in carried_managed
+                    )
+                    item_unavailable_reasons.setdefault("required_missing", []).extend(
+                        carried_managed
+                    )
+                effective_managed_syms = managed_item_syms | set(carried_managed)
+            emit_kwargs: dict[str, Any] = {
+                "optional_ema_drops": emission_item.optional_ema_drops,
+                "candidate_ema_unavailable_details": item_candidate_details,
+                "ema_unavailable_reasons": item_unavailable_reasons,
+                "scope": (
+                    "flat_candidates"
+                    if emission_item.is_flat_candidate
+                    else "managed"
+                ),
+            }
+            if (
+                is_managed_required_unavail
+                and effective_managed_syms
+                and effective_managed_syms
+                <= self._orchestrator_allow_missing_strategy_inputs_symbols
+            ):
+                emit_kwargs["action"] = "scope_consumers_in_rust"
+            managed_needs_entered = False
+            if is_managed_required_unavail:
+                prev_managed_pending_entered = bool(
+                    getattr(self, "_managed_ema_unavailable_pending_entered", False)
+                )
+                managed_needs_entered = bool(
+                    not prev_managed_active
+                    or not prev_managed_pub
+                    or prev_managed_pending_entered
+                )
+                if managed_needs_entered:
+                    if emission_item.transition is None:
+                        emit_kwargs["transition"] = "entered"
+                else:
+                    newly_affected_managed = sorted(
+                        effective_managed_syms - prev_managed_pub
+                    )
+                    if newly_affected_managed:
+                        emit_kwargs["priority_symbols"] = newly_affected_managed
+                    if (
+                        emission_item.transition is None
+                        and effective_managed_syms != prev_managed_pub
+                    ):
+                        emit_kwargs["transition"] = "changed"
+            if emission_item.transition is not None:
+                emit_kwargs["transition"] = emission_item.transition
+            if emission_item.cleared_symbols:
+                emit_kwargs["cleared_symbols"] = emission_item.cleared_symbols
+            if emission_item.suppressed_cycles > 0:
+                emit_kwargs["suppressed_cycles"] = emission_item.suppressed_cycles
+            try:
+                self._last_ema_unavailable_delivery = None
+            except Exception:
+                pass
+            item_event_emitted = bool(
+                Passivbot._emit_ema_unavailable_event(self, **emit_kwargs)
             )
+            delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+            if isinstance(delivery, tuple) and len(delivery) == 2:
+                structured_enqueued = bool(delivery[0])
+                console_delivered_ok = bool(delivery[1])
+            else:
+                structured_enqueued = item_event_emitted
+                console_delivered_ok = item_event_emitted
+            if is_managed_required_unavail:
+                managed_unavail_symbols_in_plan.update(effective_managed_syms)
+                if structured_enqueued or not structured_pipeline_configured:
+                    managed_unavail_symbols_admitted.update(effective_managed_syms)
+                if (
+                    console_delivered_ok
+                    and structured_console_available
+                    and emit_kwargs.get("action") == "scope_consumers_in_rust"
+                ):
+                    managed_structured_console_delivered = True
+                if structured_enqueued:
+                    self._managed_ema_unavailable_symbols = set(effective_managed_syms)
+                    self._managed_ema_unavailable_published = set(effective_managed_syms)
+                    self._managed_ema_unavailable_pending_entered = False
+                elif structured_pipeline_configured:
+                    managed_required_rejected = True
+                    self._managed_ema_unavailable_symbols = set(effective_managed_syms)
+                    self._managed_ema_unavailable_pending_entered = bool(
+                        managed_needs_entered
+                    )
+                    if getattr(self, "_managed_ema_unavailable_published", None) is None:
+                        self._managed_ema_unavailable_published = set()
+            if emission_item.is_flat_candidate:
+                if structured_pipeline_configured and not structured_enqueued:
+                    flat_state_committed = False
+                elif structured_enqueued or not structured_pipeline_configured:
+                    flat_admitted_symbols.update(
+                        sym
+                        for items in item_candidate_details.values()
+                        for sym, *_rest in items
+                    )
+                    flat_admitted_symbols.update(
+                        sym
+                        for syms in item_unavailable_reasons.values()
+                        for sym in syms
+                    )
+            required_ema_unavailable_structured_console = bool(
+                emission_item.candidate_ema_unavailable_details
+                and console_delivered_ok
+                and structured_console_available
+            )
+            queue_rejected = bool(
+                structured_pipeline_configured and not structured_enqueued
+            )
+            if (
+                emission_item.transition == "cleared"
+                and emission_item.cleared_symbols
+                and not (console_delivered_ok and structured_console_available)
+            ):
+                log_ema_issue(
+                    ("required_ema_unavailable_cleared",),
+                    logging.INFO,
+                    "%s",
+                    Passivbot._format_ema_unavailable_cleared_legacy_console(
+                        emission_item.cleared_symbols,
+                        suppressed_cycles=emission_item.suppressed_cycles,
+                    ),
+                    interval_ms=15 * 60 * 1000 if queue_rejected else 0,
+                )
+            elif (
+                emission_item.candidate_ema_unavailable_details
+                and not required_ema_unavailable_structured_console
+            ):
+                summary_details = (
+                    {
+                        reason: [
+                            item
+                            for item in items
+                            if item[0] not in held_missing_input_symbols
+                        ]
+                        for reason, items in emission_item.candidate_ema_unavailable_details.items()
+                    }
+                    if not emission_item.is_flat_candidate and held_missing_input_symbols
+                    else emission_item.candidate_ema_unavailable_details
+                )
+                summary_details = {
+                    reason: items for reason, items in summary_details.items() if items
+                }
+                if summary_details:
+                    parts = []
+                    all_symbols: set[str] = set()
+                    for reason, items in sorted(summary_details.items()):
+                        unique_symbols = sorted(
+                            {symbol for symbol, _error_type, _ema_types, _spans in items}
+                        )
+                        all_symbols.update(unique_symbols)
+                        error_types = sorted(
+                            {
+                                error_type
+                                for _symbol, error_type, _ema_types, _spans in items
+                            }
+                        )
+                        ema_types = sorted(
+                            {
+                                ema_type
+                                for _symbol, _error_type, item_ema_types, _spans in items
+                                for ema_type in item_ema_types
+                            }
+                        )
+                        parts.append(
+                            "%s:n=%d symbols=%s error_types=%s ema_types=%s"
+                            % (
+                                reason,
+                                len(unique_symbols),
+                                Passivbot._log_symbols(unique_symbols, limit=10),
+                                ",".join(error_types[:4]),
+                                ",".join(ema_types[:4]) or "-",
+                            )
+                        )
+                    log_ema_issue(
+                        (
+                            "required_ema_unavailable_summary",
+                            "flat" if emission_item.is_flat_candidate else "managed",
+                        ),
+                        logging.WARNING,
+                        "[ema] required EMA unavailable summary | unavailable=%d groups=%d action=scope_unavailable_inputs | %s",
+                        len(all_symbols),
+                        len(summary_details),
+                        "; ".join(parts[:4]),
+                        interval_ms=(
+                            0
+                            if (
+                                emission_item.transition is not None
+                                and not queue_rejected
+                            )
+                            else 15 * 60 * 1000
+                        ),
+                    )
+        if held_missing_input_logs and not managed_structured_console_delivered:
+            for sym, err_type, candle_ctx in held_missing_input_logs:
+                log_ema_issue(
+                    ("strategy_inputs_unavailable", sym),
+                    logging.WARNING,
+                    "[ema] strategy inputs unavailable %s action=scope_consumers_in_rust error_type=%s | %s",
+                    Passivbot._log_symbol(sym),
+                    err_type,
+                    candle_ctx,
+                    interval_ms=15 * 60 * 1000,
+                )
+        if (
+            ema_unavailable_plan.next_state is not None
+            and flat_state_committed
+            and not (
+                managed_required_rejected
+                and bool(prev_flat_tracked_syms & managed_unavail_symbols_in_plan)
+            )
+        ):
+            self._flat_candidate_ema_unavailable_state = ema_unavailable_plan.next_state
         if errors:
             fatal = next(
                 (err for _sym, err in errors if not isinstance(err, Exception)), None
@@ -17231,6 +17725,200 @@ class Passivbot:
             symbol: dict(values) for symbol, values in forager_m1_log_range_emas.items()
         }
         self._orchestrator_ema_bundle_completed = True
+        managed_active = set(
+            getattr(self, "_managed_ema_unavailable_symbols", set()) or set()
+        )
+        raw_managed_published = getattr(self, "_managed_ema_unavailable_published", None)
+        managed_published = (
+            set(managed_active)
+            if raw_managed_published is None
+            else set(raw_managed_published)
+        )
+        tracked_managed = managed_active | managed_published
+        if tracked_managed and (
+            not managed_unavail_symbols_in_plan
+            or (carried_pending_flat and flat_state_committed)
+        ):
+            if raw_managed_published is None:
+                self._managed_ema_unavailable_published = set(managed_published)
+            unready_managed = {
+                sym
+                for sym in managed_active
+                if not (
+                    sym in flat_candidate_symbols
+                    and flat_state_committed
+                    and sym in flat_admitted_symbols
+                )
+                and (
+                    sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                    or sym in self._orchestrator_ema_unavailable_symbols
+                    or (sym not in symbols_set and self.has_position(symbol=sym))
+                )
+            }
+            self._managed_ema_unavailable_symbols = set(unready_managed)
+            if not unready_managed:
+                self._managed_ema_unavailable_pending_entered = False
+                if managed_published:
+                    try:
+                        self._last_ema_unavailable_delivery = None
+                    except Exception:
+                        pass
+                    retired_ok = bool(
+                        Passivbot._emit_ema_unavailable_event(
+                            self,
+                            transition="retired",
+                            scope="managed",
+                        )
+                    )
+                    retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                    retired_enqueued = (
+                        bool(retired_delivery[0])
+                        if isinstance(retired_delivery, tuple)
+                        and len(retired_delivery) == 2
+                        else retired_ok
+                    )
+                    if retired_enqueued or not structured_pipeline_configured:
+                        self._managed_ema_unavailable_published = set()
+            elif unready_managed != managed_published or getattr(
+                self, "_managed_ema_unavailable_pending_entered", False
+            ):
+                remaining_sorted = sorted(unready_managed)
+                managed_refresh_entered = bool(
+                    not managed_published
+                    or getattr(self, "_managed_ema_unavailable_pending_entered", False)
+                )
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                refreshed_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        candidate_ema_unavailable_details={
+                            "required_missing": [
+                                (sym, "MissingRequiredEma", (), ())
+                                for sym in remaining_sorted
+                            ]
+                        },
+                        ema_unavailable_reasons={
+                            "required_missing": remaining_sorted
+                        },
+                        action="scope_consumers_in_rust",
+                        scope="managed",
+                        transition="entered" if managed_refresh_entered else "changed",
+                    )
+                )
+                refreshed_delivery = getattr(
+                    self, "_last_ema_unavailable_delivery", None
+                )
+                refreshed_enqueued = (
+                    bool(refreshed_delivery[0])
+                    if isinstance(refreshed_delivery, tuple)
+                    and len(refreshed_delivery) == 2
+                    else refreshed_ok
+                )
+                if refreshed_enqueued or not structured_pipeline_configured:
+                    self._managed_ema_unavailable_published = set(unready_managed)
+                    self._managed_ema_unavailable_pending_entered = False
+        held_active = set(
+            getattr(self, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+        )
+        raw_held_published = getattr(
+            self, "_held_post_prep_ema_unavailable_published", None
+        )
+        held_published = (
+            set(held_active)
+            if raw_held_published is None
+            else set(raw_held_published)
+        )
+        tracked_held = held_active | held_published
+        if tracked_held:
+            if raw_held_published is None:
+                self._held_post_prep_ema_unavailable_published = set(held_published)
+            unready_held = {
+                sym
+                for sym in held_active
+                if not (
+                    sym in flat_candidate_symbols
+                    and flat_state_committed
+                    and sym in flat_admitted_symbols
+                )
+                and (
+                    sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                    or sym in self._orchestrator_ema_unavailable_symbols
+                    or (sym not in symbols_set and self.has_position(symbol=sym))
+                )
+                and sym not in managed_unavail_symbols_admitted
+            }
+            self._held_post_prep_ema_unavailable_symbols = set(unready_held)
+            if not unready_held:
+                self._held_post_prep_ema_unavailable_pending_entered = False
+                if held_published:
+                    try:
+                        self._last_ema_unavailable_delivery = None
+                    except Exception:
+                        pass
+                    retired_ok = bool(
+                        Passivbot._emit_ema_unavailable_event(
+                            self,
+                            transition="retired",
+                            scope="held_post_prep",
+                        )
+                    )
+                    retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                    retired_enqueued = (
+                        bool(retired_delivery[0])
+                        if isinstance(retired_delivery, tuple)
+                        and len(retired_delivery) == 2
+                        else retired_ok
+                    )
+                    if retired_enqueued or not structured_pipeline_configured:
+                        self._held_post_prep_ema_unavailable_published = set()
+            elif unready_held != held_published or getattr(
+                self, "_held_post_prep_ema_unavailable_pending_entered", False
+            ):
+                remaining_sorted = sorted(unready_held)
+                held_refresh_entered = bool(
+                    not held_published
+                    or getattr(
+                        self, "_held_post_prep_ema_unavailable_pending_entered", False
+                    )
+                )
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                refreshed_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        candidate_ema_unavailable_details={
+                            "position_opened_after_preparation": [
+                                (sym, "position_opened_after_preparation", (), ())
+                                for sym in remaining_sorted
+                            ]
+                        },
+                        ema_unavailable_reasons={
+                            "position_opened_after_preparation": remaining_sorted
+                        },
+                        action="scope_consumers_in_rust",
+                        scope="held_post_prep",
+                        transition="entered" if held_refresh_entered else "changed",
+                    )
+                )
+                refreshed_delivery = getattr(
+                    self, "_last_ema_unavailable_delivery", None
+                )
+                refreshed_enqueued = (
+                    bool(refreshed_delivery[0])
+                    if isinstance(refreshed_delivery, tuple)
+                    and len(refreshed_delivery) == 2
+                    else refreshed_ok
+                )
+                if refreshed_enqueued or not structured_pipeline_configured:
+                    self._held_post_prep_ema_unavailable_published = set(
+                        unready_held
+                    )
+                    self._held_post_prep_ema_unavailable_pending_entered = False
         # An age-bounded carry-forward may expire before a retained quote retry.
         # Refresh these features through the normal preparation on the next attempt.
         self._orchestrator_ema_bundle_allows_quote_retry = not (
@@ -17416,6 +18104,7 @@ class Passivbot:
             symbols
         )
 
+        held_position_sides = Passivbot._held_position_sides(self, symbols)
         (
             m1_close_emas,
             m1_volume_emas,
@@ -17473,7 +18162,41 @@ class Passivbot:
                 )
                 for side in ("long", "short")
             },
+            held_position_sides=held_position_sides,
         )
+
+    def _held_position_sides(self, symbols) -> frozenset[tuple[str, str]]:
+        return frozenset(
+            (symbol, pside)
+            for symbol in symbols
+            for pside in ("long", "short")
+            if Passivbot.has_position(self, pside=pside, symbol=symbol)
+        )
+
+    def _log_throttled_missing_ema_warning(
+        self,
+        *,
+        key: tuple,
+        message: str,
+        args: tuple,
+        level: int = logging.WARNING,
+        cooldown_seconds: float = 60.0,
+    ) -> None:
+        if level >= logging.ERROR:
+            logging.log(level, message, *args)
+            return
+        state = getattr(self, "_missing_ema_warning_last_log", None)
+        if not isinstance(state, dict):
+            state = {}
+            self._missing_ema_warning_last_log = state
+        now = time.monotonic()
+        last = state.get(key)
+        if last is not None and now - float(last) < cooldown_seconds:
+            return
+        if len(state) >= 64:
+            state.clear()
+        state[key] = now
+        logging.log(level, message, *args)
 
     def _calculate_prepared_ideal_orders(
         self,
@@ -17496,7 +18219,109 @@ class Passivbot:
         m1_log_range_emas = preparation.m1_log_range_emas
         h1_log_range_emas = preparation.h1_log_range_emas
         ema_unavailable_symbols = preparation.ema_unavailable_symbols
-        allow_missing_strategy_inputs_symbols = preparation.allow_missing_strategy_inputs_symbols
+        allow_missing_strategy_inputs_symbols = set(
+            preparation.allow_missing_strategy_inputs_symbols
+        )
+        # A position opened after preparation needs held-side EMAs the bundle
+        # did not request. Mark them explicitly unavailable so Rust scopes only
+        # the consumers that need them; the next preparation loads them.
+        newly_held = (
+            Passivbot._held_position_sides(self, symbols)
+            - preparation.held_position_sides
+        )
+        newly_held_symbols = sorted(
+            {
+                symbol
+                for symbol, _ in newly_held
+                if symbol not in allow_missing_strategy_inputs_symbols
+            }
+        )
+        if newly_held_symbols:
+            allow_missing_strategy_inputs_symbols.update(newly_held_symbols)
+            prev_held_active = set(
+                getattr(self, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+            )
+            raw_prev_held_published = getattr(
+                self, "_held_post_prep_ema_unavailable_published", None
+            )
+            prev_held_published = (
+                set(prev_held_active)
+                if raw_prev_held_published is None
+                else set(raw_prev_held_published)
+            )
+            combined_held_symbols = sorted(prev_held_active | set(newly_held_symbols))
+            prev_held_pending_entered = bool(
+                getattr(self, "_held_post_prep_ema_unavailable_pending_entered", False)
+            )
+            held_needs_entered = bool(
+                not prev_held_active
+                or not prev_held_published
+                or prev_held_pending_entered
+            )
+            newly_affected_held = (
+                sorted(set(combined_held_symbols) - prev_held_published)
+                if (prev_held_published and not held_needs_entered)
+                else []
+            )
+            held_emit_kwargs: dict[str, Any] = {
+                "candidate_ema_unavailable_details": {
+                    "position_opened_after_preparation": [
+                        (symbol, "position_opened_after_preparation", (), ())
+                        for symbol in combined_held_symbols
+                    ]
+                },
+                "ema_unavailable_reasons": {
+                    "position_opened_after_preparation": combined_held_symbols
+                },
+                "action": "scope_consumers_in_rust",
+                "scope": "held_post_prep",
+            }
+            if newly_affected_held:
+                held_emit_kwargs["priority_symbols"] = newly_affected_held
+            if held_needs_entered:
+                held_emit_kwargs["transition"] = "entered"
+            elif set(combined_held_symbols) != prev_held_published:
+                held_emit_kwargs["transition"] = "changed"
+            try:
+                self._last_ema_unavailable_delivery = None
+            except Exception:
+                pass
+            emitted = Passivbot._emit_ema_unavailable_event(self, **held_emit_kwargs)
+            delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+            enqueued = (
+                bool(delivery[0])
+                if isinstance(delivery, tuple) and len(delivery) == 2
+                else bool(emitted)
+            )
+            structured_pipeline = getattr(self, "_live_event_pipeline", None)
+            if structured_pipeline is None:
+                structured_pipeline = getattr(self, "live_event_pipeline", None)
+            pipeline_configured = bool(
+                structured_pipeline is not None
+                and callable(getattr(structured_pipeline, "emit", None))
+            )
+            if enqueued or pipeline_configured:
+                self._held_post_prep_ema_unavailable_symbols = set(
+                    combined_held_symbols
+                )
+                self._held_post_prep_ema_unavailable_published = (
+                    set(combined_held_symbols) if enqueued else prev_held_published
+                )
+                self._held_post_prep_ema_unavailable_pending_entered = (
+                    False if enqueued else bool(held_needs_entered)
+                )
+            if not emitted:
+                Passivbot._log_throttled_missing_ema_warning(
+                    self,
+                    key=("position_opened_after_preparation", tuple(newly_held_symbols)),
+                    message=(
+                        "[ema] held-side inputs not prepared %s "
+                        "reason=position_opened_after_preparation action=scope_consumers_in_rust"
+                    ),
+                    args=(
+                        ",".join(Passivbot._log_symbol(s) for s in newly_held_symbols[:6]),
+                    ),
+                )
         forager_m1_log_range_emas = preparation.forager_m1_log_range_emas
         trailing_unavailable_symbols = set(
             getattr(self, "_orchestrator_trailing_unavailable_symbols", set())
@@ -17537,7 +18362,8 @@ class Passivbot:
         # Python only proves the realized-PnL inputs are safe to expose; Rust
         # uses one account memory for both realized-loss policies.
         realized_memory = self._get_realized_loss_memory()
-        auto_unstuck_allowed = realized_memory is not None and self._auto_unstuck_configured_live()
+        auto_unstuck_configured = self._auto_unstuck_configured_live()
+        auto_unstuck_allowed = realized_memory is not None and auto_unstuck_configured
         now_ms = int(self.get_exchange_time())
         self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
@@ -17549,9 +18375,22 @@ class Passivbot:
         last_increase_fill_timestamps = self._merge_entry_cooldown_anchors(
             fill_increase_timestamps, delta_increase_timestamps
         )
-        _, loss_gate_enabled, loss_gate_cap = require_loss_realization_policy(self.config)
-        if loss_gate_enabled and realized_memory is None:
-            loss_gate_cap = 0.0
+        _, loss_gate_enabled, configured_loss_gate_cap = require_loss_realization_policy(
+            self.config
+        )
+        realized_loss_budget_degraded = bool(
+            loss_gate_enabled
+            and realized_memory is None
+            and configured_loss_gate_cap > 0.0
+        )
+        auto_unstuck_degraded = bool(
+            auto_unstuck_configured and realized_memory is None
+        )
+        loss_gate_cap = (
+            0.0
+            if (loss_gate_enabled and realized_memory is None)
+            else configured_loss_gate_cap
+        )
 
         global_bp = {
             "long": self._bot_params_to_rust_dict("long", None),
@@ -17754,25 +18593,76 @@ class Passivbot:
                 )
             )
             reconciler.observe_close_availability(self, out, idx_to_symbol)
+            reconciler.observe_degraded_loss_gate_blocked_closes(
+                self,
+                out,
+                idx_to_symbol,
+                realized_loss_budget_degraded=realized_loss_budget_degraded,
+            )
+            reconciler.observe_degraded_unstuck_psides(
+                self,
+                out,
+                idx_to_symbol,
+                auto_unstuck_degraded=auto_unstuck_degraded,
+            )
+            self._consecutive_missing_ema_defers = 0
         except Exception as e:
             elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
-            if isinstance(e, getattr(pbr, "MissingEmaError", ())):
-                idx = e.args[1]
-                symbol = idx_to_symbol.get(idx)
-                if symbol:
-                    logging.error(
-                        "[ema] Missing EMA for %s (symbol_idx=%d)",
-                        Passivbot._log_symbol(symbol),
-                        idx,
-                    )
-            self._emit_rust_orchestrator_returned_event(
+            missing_ema = isinstance(e, getattr(pbr, "MissingEmaError", ()))
+            missing_ema_symbol = None
+            missing_ema_action = None
+            defer_missing_ema = False
+            if missing_ema:
+                idx = e.args[1] if len(e.args) > 1 else None
+                missing_ema_symbol = idx_to_symbol.get(idx)
+                streak = int(getattr(self, "_consecutive_missing_ema_defers", 0)) + 1
+                self._consecutive_missing_ema_defers = streak
+                defer_missing_ema = streak == 1
+                missing_ema_action = (
+                    "defer_ordinary_plan" if defer_missing_ema else "escalate"
+                )
+            returned_kwargs = dict(
                 rust_call_id=rust_call_id,
                 status="failed",
                 input_hash=input_hash,
                 elapsed_ms=int(elapsed_ms),
                 error=e,
             )
+            if missing_ema:
+                returned_kwargs["missing_ema_symbol"] = missing_ema_symbol
+                returned_kwargs["missing_ema_action"] = missing_ema_action
+            self._emit_rust_orchestrator_returned_event(**returned_kwargs)
+            if missing_ema and getattr(
+                getattr(self, "_live_event_pipeline", None), "console_sink", None
+            ) is None:
+                Passivbot._log_throttled_missing_ema_warning(
+                    self,
+                    key=("missing_ema_error", missing_ema_symbol, missing_ema_action),
+                    message="[ema] Missing EMA for %s (symbol_idx=%s) action=%s",
+                    args=(
+                        Passivbot._log_symbol(missing_ema_symbol)
+                        if missing_ema_symbol
+                        else "unknown",
+                        idx,
+                        missing_ema_action,
+                    ),
+                    level=logging.WARNING if defer_missing_ema else logging.ERROR,
+                )
+            if defer_missing_ema:
+                # First missing-EMA occurrence is treated as transient unavailable
+                # input: discard this plan and re-prepare instead of restarting.
+                # A repeat on the immediately following fresh preparation escalates.
+                raise hsl_live.OrdinaryPlanDeferred(
+                    "prepared_strategy_inputs_unavailable"
+                ) from e
             raise
+        run_diagnostic_step(
+            "observe planned close availability",
+            lambda: pb_monitor.observe_planned_close_availability(
+                self, out, idx_to_symbol,
+                realized_loss_budget_degraded=realized_loss_budget_degraded,
+            ),
+        )
         elapsed_ms = max(0, int(utc_ms()) - orchestrator_started_ms)
         output_hash = payload_hash_raw(out_json)
         self._emit_rust_orchestrator_returned_event(
@@ -17797,13 +18687,21 @@ class Passivbot:
             "observe native unstuck decision",
             lambda: unstuck_diagnostics.observe(self, diagnostics, idx_to_symbol),
         )
+        run_diagnostic_step(
+            "observe held entry availability",
+            lambda: held_entry_availability.observe(self, out, input_dict, idx_to_symbol),
+        )
         self._log_realized_loss_gate_blocks(out, idx_to_symbol)
         if hasattr(self, "_log_min_effective_cost_blocks"):
             self._log_min_effective_cost_blocks(out, idx_to_symbol)
         else:
             Passivbot._log_min_effective_cost_blocks(self, out, idx_to_symbol)
         Passivbot._log_forager_selection_diagnostics(
-            self, out, idx_to_symbol, active_entry_cooldowns=active_entry_cooldowns
+            self,
+            out,
+            idx_to_symbol,
+            active_entry_cooldowns=active_entry_cooldowns,
+            orchestrator_input=input_dict,
         )
         if hasattr(self, "_apply_orchestrator_symbol_states"):
             self._apply_orchestrator_symbol_states(
@@ -18197,6 +19095,8 @@ class Passivbot:
         apply_mode_filters: bool = True,
         return_unfiltered_create: bool = False,
         close_unavailable_psides: Iterable[str] = (),
+        degraded_loss_gate_blocked_closes: Iterable[dict] = (),
+        degraded_unstuck_psides: Iterable[str] = (),
     ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], list[dict]]:
         """Return cancel/create lists for a single symbol after mode filtering."""
         return reconciler.reconcile_symbol_orders(
@@ -18208,6 +19108,8 @@ class Passivbot:
             apply_mode_filters=apply_mode_filters,
             return_unfiltered_create=return_unfiltered_create,
             close_unavailable_psides=close_unavailable_psides,
+            degraded_loss_gate_blocked_closes=degraded_loss_gate_blocked_closes,
+            degraded_unstuck_psides=degraded_unstuck_psides,
         )
 
     def _annotate_order_deltas(
@@ -18221,13 +19123,22 @@ class Passivbot:
         return reconciler.annotate_order_deltas(self, to_cancel, to_create)
 
     def _apply_order_match_tolerance(
-        self, to_cancel: list[dict], to_create: list[dict]
+        self,
+        to_cancel: list[dict],
+        to_create: list[dict],
+        *,
+        remaining_close_budgets=None,
     ) -> tuple[list[dict], list[dict], int]:
         """Drop cancel/create pairs that are within tolerance to avoid churn.
 
         Returns (remaining_cancel, remaining_create, skipped_pairs)
         """
-        return reconciler.apply_order_match_tolerance(self, to_cancel, to_create)
+        return reconciler.apply_order_match_tolerance(
+            self,
+            to_cancel,
+            to_create,
+            remaining_close_budgets=remaining_close_budgets,
+        )
 
     def _apply_mode_filters(
         self,
@@ -18768,9 +19679,12 @@ class Passivbot:
         # Historical repair shares the fetch budget without delaying tail refreshes.
         target_age_ms = self._forager_target_staleness_ms(len(surface_specs), max_calls)
 
-        # Historical repair uses 1m rows but has an independent scheduling key
-        # and shares the fetch budget without changing the tail-age allowance.
+        # Historical repair uses 1m rows; coarse supplementation warms native
+        # 15m/1h shards for cache-only planning when 1m history is incomplete or
+        # venue-bounded. Both have independent scheduling keys and share the
+        # fetch budget without changing the tail-age allowance.
         history_job = "1m_history"
+        rms_coarse_job = "rms_coarse"
         rms_spans: dict[str, float] = {}
         required_by_side = {
             side: {
@@ -18813,6 +19727,10 @@ class Passivbot:
             (history_job, symbol, self.cm.rms_history_candle_count(span))
             for symbol, span in rms_spans.items()
         )
+        optional_coarse_specs: List[Tuple[str, str, int]] = [
+            (rms_coarse_job, symbol, self.cm.rms_history_candle_count(span))
+            for symbol, span in rms_spans.items()
+        ]
         attempted_surfaces: set[tuple[str, str]] = set()
         Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
         if not surface_specs:
@@ -18820,7 +19738,7 @@ class Passivbot:
         required_surface_count = len(surface_specs)
         eligible_surface_keys = {
             (sym, timeframe) for timeframe, sym, _ in surface_specs
-        }
+        } | {(sym, timeframe) for timeframe, sym, _ in optional_coarse_specs}
         surface_attempts = {
             key: int(value)
             for key, value in surface_attempts.items()
@@ -18847,7 +19765,7 @@ class Passivbot:
             key=lambda item: (
                 int(surface_checks.get((item[1], item[0]), 0) or 0),
                 str(item[1]),
-                0 if item[0] == "1m" else 1,
+                0 if item[0] == "1m" else 1 if item[0] == "1h" else 2,
             )
         )
         health_scan_budget = min(len(surface_specs), max(8, int(budget) * 4))
@@ -18943,51 +19861,55 @@ class Passivbot:
             )
             stale.append((priority, sym, timeframe, required_candles, surface_health))
         Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
+        stale.sort(key=lambda item: item[0])
+        max_cycle_tokens = min(int(budget), int(cycle_cap))
+        ready_sides = getattr(self, "_forager_startup_ready_sides", set())
+        startup_ready = all(
+            side in ready_sides for side, req in required_by_side.items() if req
+        )
         self._forager_surface_attempt_ms = surface_attempts
         self._forager_surface_success_ms = surface_successes
         self._forager_surface_check_ms = surface_checks
         self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
-        if not stale:
+        if not stale and not (optional_coarse_specs and startup_ready and max_cycle_tokens > 0):
             return
 
-        stale.sort(key=lambda item: item[0])
         if max_refresh_ms > 0 and utc_ms() - refresh_started_ms >= max_refresh_ms:
             return
         # The earlier non-consuming peek bounds this cycle. Consume one token
         # immediately before each actual REST attempt below. Reserving the
         # whole selected batch here lets one slow surface exhaust the wall-time
         # cap while charging unattempted surfaces against the account budget.
-        to_refresh = stale[: min(int(budget), int(cycle_cap), len(stale))]
-        if not to_refresh:
-            return
+        required_to_refresh = stale[: min(max_cycle_tokens, len(stale))]
         stale_by_surface = {
             (sym, timeframe): int(surface_health.get("age_ms", 0) or 0)
             for _priority, sym, timeframe, _required, surface_health in stale
         }
 
-        # Throttled visibility into forager refresh behavior (debug only).
-        try:
-            now = utc_ms()
-            boot_delay_ms = int(
-                getattr(self, "candle_refresh_log_boot_delay_ms", 300_000) or 0
-            )
-            boot_elapsed = int(now - getattr(self, "start_time_ms", now))
-            if boot_elapsed >= boot_delay_ms:
-                last_log = int(getattr(self, "_forager_refresh_log_last_ms", 0) or 0)
-                if (now - last_log) >= 90_000:
-                    oldest_ms = max(stale_by_surface.values(), default=0)
-                    logging.debug(
-                        "[candle] forager refresh slots_open=%s surfaces=%d stale=%d budget=%d oldest=%ds target=%ds",
-                        "yes" if slots_open_any else "no",
-                        required_surface_count,
-                        len(stale),
-                        len(to_refresh),
-                        int(oldest_ms / 1000),
-                        int(target_age_ms / 1000),
-                    )
-                    self._forager_refresh_log_last_ms = int(now)
-        except Exception:
-            pass
+        if required_to_refresh:
+            # Throttled visibility into forager refresh behavior (debug only).
+            try:
+                now = utc_ms()
+                boot_delay_ms = int(
+                    getattr(self, "candle_refresh_log_boot_delay_ms", 300_000) or 0
+                )
+                boot_elapsed = int(now - getattr(self, "start_time_ms", now))
+                if boot_elapsed >= boot_delay_ms:
+                    last_log = int(getattr(self, "_forager_refresh_log_last_ms", 0) or 0)
+                    if (now - last_log) >= 90_000:
+                        oldest_ms = max(stale_by_surface.values(), default=0)
+                        logging.debug(
+                            "[candle] forager refresh slots_open=%s surfaces=%d stale=%d budget=%d oldest=%ds target=%ds",
+                            "yes" if slots_open_any else "no",
+                            required_surface_count,
+                            len(stale),
+                            len(required_to_refresh),
+                            int(oldest_ms / 1000),
+                            int(target_age_ms / 1000),
+                        )
+                        self._forager_refresh_log_last_ms = int(now)
+            except Exception:
+                pass
 
         end_ts_by_timeframe = {
             "1m": (now // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS,
@@ -18997,230 +19919,49 @@ class Passivbot:
         fetch_delay_s = self._get_fetch_delay_seconds()
         last_progress_ms = refresh_started_ms
         refreshed_count = 0
+        attempted_tokens = 0
+        total_selected = len(required_to_refresh)
         paused_by_cap = False
-        try:
-            last_start_log = int(
-                getattr(self, "_forager_refresh_start_log_last_ms", 0) or 0
-            )
-            if refresh_started_ms - last_start_log >= 60_000:
-                oldest_ms = max(stale_by_surface.values(), default=0)
-                logging.debug(
-                    "[candle] forager refresh starting slots_open=%s surfaces=%d stale=%d refreshing=%d oldest=%ds target=%ds",
-                    "yes" if slots_open_any else "no",
-                    required_surface_count,
-                    len(stale),
-                    len(to_refresh),
-                    int(oldest_ms / 1000),
-                    int(target_age_ms / 1000),
-                )
-                self._forager_refresh_start_log_last_ms = int(refresh_started_ms)
-        except Exception:
-            pass
-
-        for idx, (_priority, sym, job_kind, required_candles, pre_health) in enumerate(
-            to_refresh, start=1
-        ):
-            surface_time_slice_expired = False
-            repair_history = job_kind == history_job
-            timeframe = "1m" if repair_history else job_kind
-            surface_key = (sym, job_kind)
-            if Passivbot._shutdown_requested(self):
-                logging.debug("[shutdown] aborting forager candle refresh")
-                return
-            elapsed_ms = int(max(0, utc_ms() - refresh_started_ms))
-            if max_refresh_ms > 0 and elapsed_ms >= max_refresh_ms:
-                paused_by_cap = True
-                Passivbot._log_forager_refresh_wall_time_cap(
-                    self,
-                    symbol=sym,
-                    max_refresh_ms=int(max_refresh_ms),
-                    stale_age_ms=int(stale_by_surface.get(surface_key, 0)),
-                    target_age_ms=int(target_age_ms),
-                    refreshed_count=int(refreshed_count),
-                    total_count=len(to_refresh),
-                )
-                break
-            attempt_budget = self._forager_refresh_budget(
-                max_calls,
-                max_cycle_budget=1,
-                initial_tokens=cycle_cap,
-                consume=True,
-            )
-            if attempt_budget <= 0:
-                break
+        if required_to_refresh:
             try:
-                period_ms = ONE_MIN_MS if timeframe != "1h" else 60 * ONE_MIN_MS
-                end_ts = int(end_ts_by_timeframe[timeframe])
-                start_ts = end_ts - period_ms * max(1, int(required_candles))
-                if repair_history:
-                    start_ts, end_ts = pre_health["repair_page"]
-                surface_checks[surface_key] = int(utc_ms())
-                self._forager_surface_check_ms = surface_checks
-                surface_attempts[surface_key] = int(utc_ms())
-                self._forager_surface_attempt_ms = surface_attempts
-                attempted_surfaces.add(surface_key)
-                Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
-                if repair_history:
-                    candle_task = self.cm.repair_completed_minute_page(sym, start_ts, end_ts)
-                elif Passivbot._forager_ws_rest_audit_due(
-                    self,
-                    timeframe,
-                    pre_health,
-                    now_ms=now,
-                ):
-                    # A canonical WS tail is already fresh, so the ordinary
-                    # get_candles/refresh path would skip network I/O. Force a
-                    # bounded overlap specifically for the REST integrity audit.
-                    candle_task = self.cm.refresh(
-                        sym,
-                        through_ts=end_ts,
-                        force_overlap=True,
-                    )
-                else:
-                    candle_task = self.cm.get_candles(
-                        sym,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        # Background candidate refresh is best-effort. A 1ms TTL
-                        # still forces an ordinary stale read while allowing a
-                        # successful partial sparse response to reach gap repair
-                        # instead of aborting at a terminal empty page.
-                        max_age_ms=1,
-                        timeframe=timeframe,
-                        strict=False,
-                        max_lookback_candles=int(required_candles),
-                    )
-                if max_refresh_ms > 0:
-                    # Share the remaining cycle time across the remaining
-                    # selected surfaces. A sparse market may paginate or repair
-                    # gaps for much longer than a normal refresh; allowing it
-                    # to consume the whole remainder starves every later
-                    # candidate. Fast surfaces return early, so their unused
-                    # share naturally remains available to later work.
-                    elapsed_before_fetch_ms = int(max(0, utc_ms() - refresh_started_ms))
-                    remaining_surface_count = max(1, len(to_refresh) - idx + 1)
-                    remaining_s = max(
-                        0.001,
-                        float(max_refresh_ms - elapsed_before_fetch_ms)
-                        / float(remaining_surface_count)
-                        / 1000.0,
-                    )
-                    candle_fetch_task = asyncio.create_task(candle_task)
-                    try:
-                        completed_tasks, _pending_tasks = await asyncio.wait(
-                            {candle_fetch_task}, timeout=remaining_s
-                        )
-                    except asyncio.CancelledError:
-                        candle_fetch_task.cancel()
-                        await asyncio.gather(candle_fetch_task, return_exceptions=True)
-                        raise
-                    if not completed_tasks:
-                        surface_time_slice_expired = True
-                        candle_fetch_task.cancel()
-                        await asyncio.gather(candle_fetch_task, return_exceptions=True)
-                        raise TimeoutError("forager surface time slice expired")
-                    refreshed = candle_fetch_task.result()
-                else:
-                    refreshed = await candle_task
-                if repair_history:
-                    if not refreshed:
-                        surface_failure_retry_after[surface_key] = (
-                            int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
-                        )
-                    else:
-                        surface_failure_retry_after.pop(surface_key, None)
+                last_start_log = int(
+                    getattr(self, "_forager_refresh_start_log_last_ms", 0) or 0
+                )
+                if refresh_started_ms - last_start_log >= 60_000:
+                    oldest_ms = max(stale_by_surface.values(), default=0)
                     logging.debug(
-                        "[candle] RMS history repair | symbol=%s start=%d end=%d rows=%d required=%d",
-                        Passivbot._log_symbol(sym), start_ts, end_ts, refreshed, required_candles,
+                        "[candle] forager refresh starting slots_open=%s surfaces=%d stale=%d refreshing=%d oldest=%ds target=%ds",
+                        "yes" if slots_open_any else "no",
+                        required_surface_count,
+                        len(stale),
+                        len(required_to_refresh),
+                        int(oldest_ms / 1000),
+                        int(target_age_ms / 1000),
                     )
-                else:
-                    post_health = Passivbot._candidate_candle_surface_health(
-                        self,
-                        sym,
-                        timeframe,
-                        required_candles,
-                        now_ms=utc_ms(),
-                    )
-                    pre_last = pre_health.get("last_cached_ts")
-                    post_last = post_health.get("last_cached_ts")
-                    no_progress = post_last is None or (
-                        pre_last is not None and int(post_last) <= int(pre_last)
-                    )
-                    empty_or_unchanged_tail = bool(
-                        not post_health.get("coverage_ok")
-                        and no_progress
-                        and (post_health.get("no_basis") or post_health.get("tail_only"))
-                    )
-                    if empty_or_unchanged_tail:
-                        surface_failure_retry_after[surface_key] = int(
-                            utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
-                        )
-                        logging.debug(
-                            "[candle] forager refresh made no tail progress | "
-                            "symbol=%s timeframe=%s action=defer_surface_retry",
-                            Passivbot._log_symbol(sym),
-                            timeframe,
-                        )
-                    else:
-                        surface_failure_retry_after.pop(surface_key, None)
-                    self._forager_surface_failure_retry_after_ms = (
-                        surface_failure_retry_after
-                    )
-                    if timeframe == "1h":
-                        try:
-                            refreshed_rows = int(refreshed.size)
-                        except (AttributeError, TypeError, ValueError):
-                            try:
-                                refreshed_rows = len(refreshed)
-                            except (TypeError, ValueError):
-                                refreshed_rows = 0
-                        success_key = (sym, timeframe, int(required_candles))
-                        if refreshed_rows > 0 and bool(post_health.get("leading_gap_only")):
-                            surface_successes[success_key] = int(utc_ms())
-                        else:
-                            surface_successes.pop(success_key, None)
-                    self._forager_surface_success_ms = surface_successes
-                refreshed_count += 1
-                if fetch_delay_s > 0:
-                    sleep_s = fetch_delay_s
-                    if max_refresh_ms > 0:
-                        elapsed_after_fetch_ms = int(
-                            max(0, utc_ms() - refresh_started_ms)
-                        )
-                        remaining_s = max(
-                            0.0,
-                            float(max_refresh_ms - elapsed_after_fetch_ms) / 1000.0,
-                        )
-                        if remaining_s <= 0.0:
-                            paused_by_cap = True
-                            break
-                        sleep_s = min(float(fetch_delay_s), remaining_s)
-                    await Passivbot._sleep_unless_shutdown(
-                        self, sleep_s, stage="forager_candidate_candle_refresh"
-                    )
-                now_ms = utc_ms()
-                if len(to_refresh) > 1 and now_ms - last_progress_ms >= 30_000:
-                    elapsed_s = int(max(0, now_ms - refresh_started_ms) / 1000)
-                    logging.debug(
-                        "[candle] forager refresh progress %d/%d last=%s elapsed=%ds",
-                        idx,
-                        len(to_refresh),
-                        f"{Passivbot._log_symbol(sym)}:{timeframe}",
-                        elapsed_s,
-                    )
-                    last_progress_ms = now_ms
-            except TimeoutError as exc:
-                surface_failure_retry_after[surface_key] = int(
-                    utc_ms() + _FORAGER_TRANSIENT_FAILURE_RETRY_MS
+                    self._forager_refresh_start_log_last_ms = int(refresh_started_ms)
+            except Exception:
+                pass
+
+        async def _run_refresh_batch(batch) -> bool:
+            nonlocal last_progress_ms, refreshed_count, attempted_tokens, paused_by_cap
+            for idx, (_priority, sym, job_kind, required_candles, pre_health) in enumerate(
+                batch, start=1
+            ):
+                surface_time_slice_expired = False
+                repair_history = job_kind == history_job
+                supplement_coarse = job_kind == rms_coarse_job
+                timeframe = (
+                    pre_health["coarse_supplement"][0]
+                    if supplement_coarse
+                    else ("1m" if repair_history else job_kind)
                 )
-                self._forager_surface_failure_retry_after_ms = (
-                    surface_failure_retry_after
-                )
-                paused_by_cap = bool(
-                    max_refresh_ms > 0
-                    and utc_ms() - refresh_started_ms >= max_refresh_ms
-                )
-                if paused_by_cap:
+                surface_key = (sym, job_kind)
+                if Passivbot._shutdown_requested(self):
+                    logging.debug("[shutdown] aborting forager candle refresh")
+                    return True
+                elapsed_ms = int(max(0, utc_ms() - refresh_started_ms))
+                if max_refresh_ms > 0 and elapsed_ms >= max_refresh_ms:
+                    paused_by_cap = True
                     Passivbot._log_forager_refresh_wall_time_cap(
                         self,
                         symbol=sym,
@@ -19228,61 +19969,362 @@ class Passivbot:
                         stale_age_ms=int(stale_by_surface.get(surface_key, 0)),
                         target_age_ms=int(target_age_ms),
                         refreshed_count=int(refreshed_count),
-                        total_count=len(to_refresh),
+                        total_count=total_selected,
                     )
                     break
-                if surface_time_slice_expired:
-                    logging.debug(
-                        "[candle] forager surface yielded after its fair time share | "
-                        "symbol=%s timeframe=%s action=defer_surface_retry",
-                        Passivbot._log_symbol(sym),
-                        timeframe,
-                    )
-                else:
-                    logging.warning(
-                        "Timed out refreshing candles for %s; forager refresh will retry "
-                        "| error_type=%s",
-                        Passivbot._log_symbol(sym),
-                        bounded_exception_type(exc),
-                    )
-            except Exception as exc:
-                error_type = bounded_exception_type(exc)
-                if isinstance(exc, OhlcvFetchError):
-                    if isinstance(exc, OhlcvTerminalEmptyPage):
-                        delay_ms = _FORAGER_TERMINAL_EMPTY_RETRY_MS
-                        state = "reached terminal empty page"
+                attempt_budget = self._forager_refresh_budget(
+                    max_calls,
+                    max_cycle_budget=1,
+                    initial_tokens=cycle_cap,
+                    consume=True,
+                )
+                if attempt_budget <= 0:
+                    break
+                attempted_tokens += 1
+                try:
+                    if supplement_coarse:
+                        timeframe, start_ts, end_ts = pre_health["coarse_supplement"]
+                    elif repair_history:
+                        start_ts, end_ts = pre_health["repair_page"]
                     else:
-                        delay_ms = _FORAGER_TRANSIENT_FAILURE_RETRY_MS
-                        state = "deferred after fetch failure"
-                    surface_failure_retry_after[surface_key] = int(utc_ms() + delay_ms)
-                    self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
-                    logging.debug(
-                        "[candle] forager refresh %s | "
-                        "symbol=%s timeframe=%s action=defer_surface_retry "
-                        "error_type=%s",
-                        state,
-                        Passivbot._log_symbol(sym),
+                        period_ms = ONE_MIN_MS if timeframe != "1h" else 60 * ONE_MIN_MS
+                        end_ts = int(end_ts_by_timeframe[timeframe])
+                        start_ts = end_ts - period_ms * max(1, int(required_candles))
+                    surface_checks[surface_key] = int(utc_ms())
+                    self._forager_surface_check_ms = surface_checks
+                    surface_attempts[surface_key] = int(utc_ms())
+                    self._forager_surface_attempt_ms = surface_attempts
+                    attempted_surfaces.add(surface_key)
+                    Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
+                    if supplement_coarse:
+                        candle_task = self.cm.supplement_rms_coarse_history(
+                            sym, timeframe, start_ts, end_ts
+                        )
+                    elif repair_history:
+                        candle_task = self.cm.repair_completed_minute_page(sym, start_ts, end_ts)
+                    elif Passivbot._forager_ws_rest_audit_due(
+                        self,
                         timeframe,
-                        error_type,
+                        pre_health,
+                        now_ms=now,
+                    ):
+                        # A canonical WS tail is already fresh, so the ordinary
+                        # get_candles/refresh path would skip network I/O. Force a
+                        # bounded overlap specifically for the REST integrity audit.
+                        candle_task = self.cm.refresh(
+                            sym,
+                            through_ts=end_ts,
+                            force_overlap=True,
+                        )
+                    else:
+                        candle_task = self.cm.get_candles(
+                            sym,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            # Background candidate refresh is best-effort. A 1ms TTL
+                            # still forces an ordinary stale read while allowing a
+                            # successful partial sparse response to reach gap repair
+                            # instead of aborting at a terminal empty page.
+                            max_age_ms=1,
+                            timeframe=timeframe,
+                            strict=False,
+                            max_lookback_candles=int(required_candles),
+                        )
+                    if max_refresh_ms > 0:
+                        # Share the remaining cycle time across the remaining
+                        # selected surfaces in this phase. A sparse market may
+                        # paginate or repair gaps for much longer than a normal
+                        # refresh; allowing it to consume the whole remainder
+                        # starves every later candidate. Fast surfaces return
+                        # early, so their unused share naturally remains available
+                        # to later work.
+                        elapsed_before_fetch_ms = int(max(0, utc_ms() - refresh_started_ms))
+                        remaining_surface_count = max(1, len(batch) - idx + 1)
+                        remaining_s = max(
+                            0.001,
+                            float(max_refresh_ms - elapsed_before_fetch_ms)
+                            / float(remaining_surface_count)
+                            / 1000.0,
+                        )
+                        candle_fetch_task = asyncio.create_task(candle_task)
+                        try:
+                            completed_tasks, _pending_tasks = await asyncio.wait(
+                                {candle_fetch_task}, timeout=remaining_s
+                            )
+                        except asyncio.CancelledError:
+                            candle_fetch_task.cancel()
+                            await asyncio.gather(candle_fetch_task, return_exceptions=True)
+                            raise
+                        if not completed_tasks:
+                            surface_time_slice_expired = True
+                            candle_fetch_task.cancel()
+                            await asyncio.gather(candle_fetch_task, return_exceptions=True)
+                            raise TimeoutError("forager surface time slice expired")
+                        refreshed = candle_fetch_task.result()
+                    else:
+                        refreshed = await candle_task
+                    if supplement_coarse:
+                        if not refreshed:
+                            surface_failure_retry_after[surface_key] = (
+                                int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                            )
+                        else:
+                            surface_failure_retry_after.pop(surface_key, None)
+                        self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
+                        logging.debug(
+                            "[candle] RMS coarse supplement | symbol=%s tf=%s start=%d end=%d rows=%d required=%d",
+                            Passivbot._log_symbol(sym), timeframe, start_ts, end_ts, refreshed, required_candles,
+                        )
+                    elif repair_history:
+                        if not refreshed:
+                            surface_failure_retry_after[surface_key] = (
+                                int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                            )
+                        else:
+                            surface_failure_retry_after.pop(surface_key, None)
+                        self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
+                        logging.debug(
+                            "[candle] RMS history repair | symbol=%s start=%d end=%d rows=%d required=%d",
+                            Passivbot._log_symbol(sym), start_ts, end_ts, refreshed, required_candles,
+                        )
+                    else:
+                        post_health = Passivbot._candidate_candle_surface_health(
+                            self,
+                            sym,
+                            timeframe,
+                            required_candles,
+                            now_ms=utc_ms(),
+                        )
+                        pre_last = pre_health.get("last_cached_ts")
+                        post_last = post_health.get("last_cached_ts")
+                        no_progress = post_last is None or (
+                            pre_last is not None and int(post_last) <= int(pre_last)
+                        )
+                        empty_or_unchanged_tail = bool(
+                            not post_health.get("coverage_ok")
+                            and no_progress
+                            and (post_health.get("no_basis") or post_health.get("tail_only"))
+                        )
+                        if empty_or_unchanged_tail:
+                            surface_failure_retry_after[surface_key] = int(
+                                utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                            )
+                            logging.debug(
+                                "[candle] forager refresh made no tail progress | "
+                                "symbol=%s timeframe=%s action=defer_surface_retry",
+                                Passivbot._log_symbol(sym),
+                                timeframe,
+                            )
+                        else:
+                            surface_failure_retry_after.pop(surface_key, None)
+                        self._forager_surface_failure_retry_after_ms = (
+                            surface_failure_retry_after
+                        )
+                        if timeframe == "1h":
+                            try:
+                                refreshed_rows = int(refreshed.size)
+                            except (AttributeError, TypeError, ValueError):
+                                try:
+                                    refreshed_rows = len(refreshed)
+                                except (TypeError, ValueError):
+                                    refreshed_rows = 0
+                            success_key = (sym, timeframe, int(required_candles))
+                            if refreshed_rows > 0 and bool(post_health.get("leading_gap_only")):
+                                surface_successes[success_key] = int(utc_ms())
+                            else:
+                                surface_successes.pop(success_key, None)
+                        self._forager_surface_success_ms = surface_successes
+                    refreshed_count += 1
+                    if fetch_delay_s > 0:
+                        sleep_s = fetch_delay_s
+                        if max_refresh_ms > 0:
+                            elapsed_after_fetch_ms = int(
+                                max(0, utc_ms() - refresh_started_ms)
+                            )
+                            remaining_s = max(
+                                0.0,
+                                float(max_refresh_ms - elapsed_after_fetch_ms) / 1000.0,
+                            )
+                            if remaining_s <= 0.0:
+                                paused_by_cap = True
+                                break
+                            sleep_s = min(float(fetch_delay_s), remaining_s)
+                        await Passivbot._sleep_unless_shutdown(
+                            self, sleep_s, stage="forager_candidate_candle_refresh"
+                        )
+                    now_ms = utc_ms()
+                    if len(batch) > 1 and now_ms - last_progress_ms >= 30_000:
+                        elapsed_s = int(max(0, now_ms - refresh_started_ms) / 1000)
+                        logging.debug(
+                            "[candle] forager refresh progress %d/%d last=%s elapsed=%ds",
+                            idx,
+                            len(batch),
+                            f"{Passivbot._log_symbol(sym)}:{timeframe}",
+                            elapsed_s,
+                        )
+                        last_progress_ms = now_ms
+                except TimeoutError as exc:
+                    surface_failure_retry_after[surface_key] = int(
+                        utc_ms() + _FORAGER_TRANSIENT_FAILURE_RETRY_MS
                     )
-                else:
-                    logging.error(
-                        "error refreshing forager candles for %s | error_type=%s",
-                        Passivbot._log_symbol(sym),
-                        error_type,
+                    self._forager_surface_failure_retry_after_ms = (
+                        surface_failure_retry_after
                     )
+                    paused_by_cap = bool(
+                        max_refresh_ms > 0
+                        and utc_ms() - refresh_started_ms >= max_refresh_ms
+                    )
+                    if paused_by_cap:
+                        Passivbot._log_forager_refresh_wall_time_cap(
+                            self,
+                            symbol=sym,
+                            max_refresh_ms=int(max_refresh_ms),
+                            stale_age_ms=int(stale_by_surface.get(surface_key, 0)),
+                            target_age_ms=int(target_age_ms),
+                            refreshed_count=int(refreshed_count),
+                            total_count=total_selected,
+                        )
+                        break
+                    if surface_time_slice_expired:
+                        logging.debug(
+                            "[candle] forager surface yielded after its fair time share | "
+                            "symbol=%s timeframe=%s action=defer_surface_retry",
+                            Passivbot._log_symbol(sym),
+                            timeframe,
+                        )
+                    else:
+                        logging.warning(
+                            "Timed out refreshing candles for %s; forager refresh will retry "
+                            "| error_type=%s",
+                            Passivbot._log_symbol(sym),
+                            bounded_exception_type(exc),
+                        )
+                except Exception as exc:
+                    error_type = bounded_exception_type(exc)
+                    if isinstance(exc, OhlcvFetchError):
+                        if isinstance(exc, OhlcvTerminalEmptyPage):
+                            delay_ms = _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                            state = "reached terminal empty page"
+                        else:
+                            delay_ms = _FORAGER_TRANSIENT_FAILURE_RETRY_MS
+                            state = "deferred after fetch failure"
+                        surface_failure_retry_after[surface_key] = int(utc_ms() + delay_ms)
+                        self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
+                        logging.debug(
+                            "[candle] forager refresh %s | "
+                            "symbol=%s timeframe=%s action=defer_surface_retry "
+                            "error_type=%s",
+                            state,
+                            Passivbot._log_symbol(sym),
+                            timeframe,
+                            error_type,
+                        )
+                    else:
+                        logging.error(
+                            "error refreshing forager candles for %s | error_type=%s",
+                            Passivbot._log_symbol(sym),
+                            error_type,
+                        )
+            return False
+
+        if required_to_refresh:
+            if await _run_refresh_batch(required_to_refresh):
+                return
+
+        # Plan and run optional RMS coarse pages only after required surfaces
+        # finish, and only while spare cycle tokens and wall-time remain.
+        remaining_cycle_tokens = max(0, max_cycle_tokens - attempted_tokens)
+        if (
+            not paused_by_cap
+            and not Passivbot._shutdown_requested(self)
+            and optional_coarse_specs
+            and startup_ready
+            and remaining_cycle_tokens > 0
+            and (max_refresh_ms <= 0 or utc_ms() - refresh_started_ms < max_refresh_ms)
+        ):
+            optional_budget = int(
+                self._forager_refresh_budget(
+                    max_calls,
+                    max_cycle_budget=remaining_cycle_tokens,
+                    initial_tokens=cycle_cap,
+                    consume=False,
+                )
+            )
+            if optional_budget > 0:
+                optional_coarse_specs.sort(
+                    key=lambda item: (
+                        int(surface_checks.get((item[1], item[0]), 0) or 0),
+                        str(item[1]),
+                    )
+                )
+                optional_scan_budget = min(
+                    len(optional_coarse_specs), max(8, optional_budget * 4)
+                )
+                stale_optional: List[
+                    Tuple[Tuple[int, int, int, int, str], str, str, int, Dict[str, Any]]
+                ] = []
+                optional_now = int(utc_ms())
+                optional_history_now = Passivbot._completed_candle_health_now_ms(self)
+                for job_kind, sym, required_candles in optional_coarse_specs[
+                    :optional_scan_budget
+                ]:
+                    if (
+                        max_refresh_ms > 0
+                        and utc_ms() - refresh_started_ms >= max_refresh_ms
+                    ):
+                        break
+                    surface_key = (sym, job_kind)
+                    retry_after_ms = int(
+                        surface_failure_retry_after.get(surface_key, 0) or 0
+                    )
+                    if retry_after_ms > optional_now:
+                        surface_checks[surface_key] = int(utc_ms())
+                        continue
+                    supplement = self.cm.plan_rms_coarse_supplement(
+                        sym, rms_spans[sym], now_ms=optional_history_now,
+                    )
+                    surface_checks[surface_key] = int(utc_ms())
+                    if supplement is not None:
+                        priority = (
+                            int(surface_attempts.get(surface_key, 0)),
+                            1,
+                            3,
+                            0,
+                            f"{sym}:{job_kind}",
+                        )
+                        stale_optional.append(
+                            (
+                                priority,
+                                sym,
+                                job_kind,
+                                required_candles,
+                                {"coarse_supplement": supplement},
+                            )
+                        )
+                self._forager_surface_check_ms = surface_checks
+                stale_optional.sort(key=lambda item: item[0])
+                optional_to_refresh = stale_optional[: min(optional_budget, len(stale_optional))]
+                if optional_to_refresh and (
+                    max_refresh_ms <= 0 or utc_ms() - refresh_started_ms < max_refresh_ms
+                ):
+                    total_selected += len(optional_to_refresh)
+                    if await _run_refresh_batch(optional_to_refresh):
+                        return
+
+        if total_selected <= 0:
+            return
         try:
             elapsed_s = int(max(0, utc_ms() - refresh_started_ms) / 1000)
             if paused_by_cap:
                 logging.debug(
                     "[candle] forager refresh cap exit refreshed=%d/%d elapsed=%ds cap=%ds remaining=%d",
                     refreshed_count,
-                    len(to_refresh),
+                    total_selected,
                     elapsed_s,
                     int(max_refresh_ms / 1000),
-                    max(0, len(to_refresh) - refreshed_count),
+                    max(0, total_selected - refreshed_count),
                 )
-            elif len(to_refresh) > 1 and elapsed_s >= 30:
+            elif total_selected > 1 and elapsed_s >= 30:
                 logging.debug(
                     "[candle] forager refresh complete refreshed=%d elapsed=%ds",
                     refreshed_count,
@@ -19354,14 +20396,7 @@ class Passivbot:
                 await asyncio.gather(task, return_exceptions=True)
 
     async def update_ohlcvs_1m_for_actives(self) -> bool:
-        """Ensure active symbols have fresh 1m candles in CandlestickManager (<=60s old).
-
-        Uses CandlestickManager.get_candles with max_age_ms=60_000 so it refreshes
-        only when its internal last refresh is older than the TTL. Fetches a small
-        recent window ending at the latest finalized minute.
-        """
-        # 1m candles only finalize once per minute; refreshing more often wastes API budget.
-        # Use 60s TTL so each symbol is fetched at most once per minute.
+        """Refresh active symbols through the latest finalized 1m candle."""
         max_age_ms = 60_000
         try:
             now = Passivbot._completed_candle_health_now_ms(self)
@@ -19397,14 +20432,40 @@ class Passivbot:
                     )
                     break
                 try:
-                    await self.cm.get_candles(
-                        sym,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        max_age_ms=max_age_ms,
-                        strict=False,
-                        max_lookback_candles=window,
-                    )
+                    ws_audit_due = False
+                    if callable(getattr(self.cm, "refresh", None)) and callable(
+                        getattr(self.cm, "get_completed_candle_health", None)
+                    ):
+                        surface_health = Passivbot._candidate_candle_surface_health(
+                            self,
+                            sym,
+                            "1m",
+                            window,
+                            now_ms=now,
+                        )
+                        ws_audit_due = bool(
+                            surface_health.get("coverage_ok")
+                        ) and Passivbot._forager_ws_rest_audit_due(
+                            self,
+                            "1m",
+                            surface_health,
+                            now_ms=now,
+                        )
+                    if ws_audit_due:
+                        await self.cm.refresh(
+                            sym,
+                            through_ts=end_ts,
+                            force_overlap=True,
+                        )
+                    else:
+                        await self.cm.get_candles(
+                            sym,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            max_age_ms=max_age_ms,
+                            strict=False,
+                            max_lookback_candles=window,
+                        )
                     if fetch_delay_s > 0:
                         await Passivbot._sleep_unless_shutdown(
                             self, fetch_delay_s, stage="active_candle_refresh"
@@ -20042,7 +21103,9 @@ class Passivbot:
             raise
         else:
             if guard is not None:
-                guard.completed(self, order, result=executed)
+                guard.completed(
+                    self, order, **hsl_live.create_guard_outcome(self, order, executed)
+                )
             return executed
         finally:
             if guard is not None:
@@ -20491,9 +21554,16 @@ async def _run_live(startup_context: dict):
         startup_context["stage"] = "restart_cooldown"
         # The old bot is already closed. A stop during this wait cancels the
         # lifecycle task without starting a second shutdown on that instance.
+        # ``bot`` is the module global here. Release it and collect the retired
+        # instance's reference cycles now, so its heap is reusable before the
+        # replacement is constructed instead of whenever a full GC next runs.
         bot = None
+        gc.collect()
         logging.info("[restart] waiting %ds before constructing a replacement", cooldown_secs)
         await asyncio.sleep(cooldown_secs)
+        # Collect again in case any cancelled background task finished unwinding
+        # during the cooldown wait.
+        gc.collect()
         restarts.append(utc_ms())
 
 

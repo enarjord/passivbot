@@ -20,6 +20,7 @@ def captured_snapshot(kind="fresh", *, symbols=(SYMBOL,)):
     ledger.begin_epoch(now_ms=NOW)
     for surface in ("positions", "open_orders", "market_snapshot"):
         ledger.stamp(surface, now_ms=NOW)
+    fetched_ms = {"stale": NOW - 10_001, "future": NOW + 1, "unstamped": 0}.get(kind, NOW)
     return PlanningSnapshot.capture(
         ts_ms=NOW, exchange="fake", user="synthetic", ledger=ledger,
         required_surfaces=("positions", "open_orders", "market_snapshot"),
@@ -27,8 +28,7 @@ def captured_snapshot(kind="fresh", *, symbols=(SYMBOL,)):
                     for surface in ("positions", "open_orders", "market_snapshot")},
         symbols=symbols,
         market_snapshots={} if kind == "missing" else {
-            symbol: MarketSnapshot(symbol, 100.0, 101.0, 100.5,
-                                   NOW - (10_001 if kind == "stale" else 0), "fixture")
+            symbol: MarketSnapshot(symbol, 100.0, 101.0, 100.5, fetched_ms, "fixture")
             for symbol in symbols
         },
         market_snapshot_max_age_ms=10_000,
@@ -39,6 +39,8 @@ def captured_snapshot(kind="fresh", *, symbols=(SYMBOL,)):
     ("epoch", "surface_epoch_too_old", "positions"),
     ("missing", "missing_symbols", "market_snapshot"),
     ("stale", "snapshot_too_old", "market_snapshot"),
+    ("future", "snapshot_invalid_timestamp", "market_snapshot"),
+    ("unstamped", "snapshot_invalid_timestamp", "market_snapshot"),
 ])
 def test_typed_failure_retains_exact_captured_readiness_without_provider_refresh(kind, reason, surface):
     snapshot = captured_snapshot(kind)
@@ -172,7 +174,7 @@ async def run_fake(tmp_path, monkeypatch, exercise):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["expiry", "pre_capture_expiry", "pre_capture_epoch", "unknown", "malformed_native"])
+@pytest.mark.parametrize("failure", ["expiry", "pre_capture_expiry", "pre_capture_unstamped", "unknown", "malformed_native"])
 async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_path, monkeypatch, failure):
     async def exercise(bot, clock):
         import passivbot_rust as pbr
@@ -212,7 +214,7 @@ async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_pat
                     if failure == "pre_capture_expiry":
                         clock[0] += 10_001
                     else:
-                        bot._ensure_freshness_ledger().begin_epoch()
+                        bot._ensure_freshness_ledger().surfaces["market_snapshot"].updated_ms = 0
                 return result
 
             monkeypatch.setattr(bot, "_get_orchestrator_market_snapshots", quotes)
@@ -229,7 +231,7 @@ async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_pat
         expected = {
             "expiry": PlanningSnapshotUnavailable,
             "pre_capture_expiry": planning_gates.StagedPlannerInputsUnavailable,
-            "pre_capture_epoch": planning_gates.StagedPlannerInputsUnavailable,
+            "pre_capture_unstamped": planning_gates.StagedPlannerInputsUnavailable,
             "unknown": RuntimeError,
             "malformed_native": FatalBotException,
         }[failure]
@@ -254,9 +256,8 @@ async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_pat
         assert ordinary_discard
         detail = details["invalid"]["market_snapshot"][0]
         assert details["missing"] == ["market_snapshot"]
-        if failure == "pre_capture_epoch":
-            assert detail["reason"] == "surface_epoch_too_old"
-            assert detail["epoch"] < detail["min_epoch"] == details["epoch"]
+        if failure == "pre_capture_unstamped":
+            assert detail["reason"] == "surface_not_recorded"
         else:
             assert detail["reason"] == ("stale" if failure == "pre_capture_expiry" else "snapshot_too_old")
             assert detail["age_ms"] > 10_000
@@ -270,6 +271,36 @@ async def test_actual_owner_defers_only_snapshot_readiness_then_recovers(tmp_pat
         recovered = await instance.cycle()
         assert recovered["ordinary_completed"] and recovered["ordinary_executed"]
         assert native.called
+
+    await run_fake(tmp_path, monkeypatch, exercise)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_owner_accepts_fresh_quotes_across_account_epoch(tmp_path, monkeypatch):
+    async def exercise(bot, clock):
+        instance = hsl_live.owner(bot)
+        instance.poll_inputs()
+        original_quotes = bot._get_orchestrator_market_snapshots
+        ledger = bot._ensure_freshness_ledger()
+
+        async def quotes(symbols, *, record_surface=True):
+            result = await original_quotes(symbols, record_surface=record_surface)
+            if record_surface:
+                ledger.begin_epoch()
+            return result
+
+        monkeypatch.setattr(bot, "_get_orchestrator_market_snapshots", quotes)
+        plan = await instance._ordinary_plan()
+        snapshot = plan[2]
+        market_stamp = next(surface for surface in snapshot.surfaces if surface.name == "market_snapshot")
+        assert 1 <= market_stamp.epoch < snapshot.epoch
+        assert snapshot.invalid_details(now_ms=clock[0]) == []
+
+        bot._authoritative_pending_confirmations["open_orders"] = ledger.epoch
+        ready, details = bot._staged_planner_precondition_state(symbols=snapshot.symbols)
+        assert not ready
+        assert details["missing"] == ["open_orders"]
+        assert details["invalid"]["open_orders"][0]["min_epoch"] == ledger.epoch
 
     await run_fake(tmp_path, monkeypatch, exercise)
 

@@ -155,6 +155,24 @@ def test_create_confirmation_scope(order, result, expected):
         pytest.param(
             _close(pb_order_type="close_unstuck_long"), {"id": "close"}, FULL, id="unstuck"
         ),
+        pytest.param(
+            _close(pb_order_type="close_unstuck_long"),
+            {"id": "close", "symbol": "BTC/USDT:USDT", "status": "canceled", "info": {}},
+            FULL,
+            id="unstuck-sparse-bitunix-ack",
+        ),
+        pytest.param(
+            _close(pb_order_type="close_unstuck_long"),
+            {"id": "close", "filled": 0.1},
+            FULL,
+            id="unstuck-filled",
+        ),
+        pytest.param(
+            _limit(),
+            {"id": "entry", "symbol": "ETH/USDT:USDT", "status": "canceled"},
+            FULL,
+            id="conflicting-symbol",
+        ),
     ],
 )
 def test_cancel_confirmation_scope(order, result, expected):
@@ -163,20 +181,109 @@ def test_cancel_confirmation_scope(order, result, expected):
     ) == expected
 
 
-@pytest.mark.parametrize("action", ["create", "cancel"])
-def test_loss_spending_close_and_errors_request_fills(action):
+def test_loss_spending_close_and_errors_request_fills():
+    from fractions import Fraction
+    from live import realized_close_admission
+
     bot = _WriteBot(loss_gate=True)
-    # Without a current allocation the close is treated as budget-consuming.
-    assert executor.write_confirmation_surfaces(
-        bot, _close(), action, result={"id": "close"}
-    ) == FULL
-    assert executor.write_confirmation_surfaces(
-        bot, _limit(), action, error=NetworkError("offline")
-    ) == FULL
-    # A loss gate does not escalate an entry.
-    assert executor.write_confirmation_surfaces(
-        bot, _limit(), action, result={"id": "entry"}
-    ) == OPEN_ORDERS
+    # Without a current allocation both creates and cancels of closes are treated
+    # as budget-consuming and require full account + fill confirmation.
+    for action in ("create", "cancel"):
+        assert executor.write_confirmation_surfaces(
+            bot, _close(), action, result={"id": "close"}
+        ) == FULL
+        assert executor.write_confirmation_surfaces(
+            bot,
+            _close(),
+            action,
+            result={"id": "close", "symbol": "BTC/USDT:USDT", "status": "canceled", "info": {}},
+        ) == FULL
+        assert executor.write_confirmation_surfaces(
+            bot,
+            _close(),
+            action,
+            result={"id": "close", "status": "canceled", "filled": 0},
+        ) == FULL
+    # With a current allocation, a resting close that spends headroom still requires FULL
+    # on cancel (even on a sparse Bitunix-style ack omitting filled or filled=0), while a
+    # proven non-loss-spending resting close can confirm through open orders only.
+    snapshot = object()
+    bot._current_planning_snapshot = snapshot
+    lossy_close = _close("lossy", price=90.0, qty=1.0)
+    profit_close = _close("profit", price=110.0, qty=1.0)
+    bot._realized_close_allocation = SimpleNamespace(
+        snapshot=snapshot,
+        headroom=Fraction(100),
+        positions={("BTC/USDT:USDT", "long"): {"size": 2.0, "price": 100.0}},
+        order_books={"BTC/USDT:USDT": {"bid": 99.0, "ask": 100.0}},
+        exchanges={
+            "BTC/USDT:USDT": {
+                "qty_step": 0.01,
+                "price_step": 0.1,
+                "min_qty": 0.01,
+                "min_cost": 1.0,
+                "c_mult": 1.0,
+                "maker_fee_fraction": 0.0,
+                "taker_fee_fraction": 0.0,
+            }
+        },
+        market_slippage=0.0,
+        loss_gate_enabled=True,
+        loss_gate_cap=0.1,
+    )
+    orig_project = realized_close_admission._project_loss
+    try:
+        realized_close_admission._project_loss = (
+            lambda _alloc, _sym, _pside, _qty, price, _route, **_kw: (
+                Fraction(10) if float(price) < 100.0 else Fraction(0)
+            )
+        )
+        # Loss-spending close cancel requires full confirmation even on sparse or zero-fill ack.
+        for reply in (
+            {"id": "lossy", "symbol": "BTC/USDT:USDT", "status": "canceled", "info": {}},
+            {"id": "lossy", "symbol": "BTC/USDT:USDT", "status": "canceled", "filled": 0},
+        ):
+            assert executor.write_confirmation_surfaces(
+                bot, lossy_close, "cancel", result=reply
+            ) == FULL
+        # Proven non-loss-spending close cancel can confirm via open orders only.
+        assert executor.write_confirmation_surfaces(
+            bot,
+            profit_close,
+            "cancel",
+            result={"id": "profit", "symbol": "BTC/USDT:USDT", "status": "canceled", "filled": 0},
+        ) == OPEN_ORDERS
+        # Explicit symbol mismatch on that same non-loss-spending close escalates to FULL.
+        assert executor.write_confirmation_surfaces(
+            bot,
+            profit_close,
+            "cancel",
+            result={"id": "profit", "symbol": "ETH/USDT:USDT", "status": "canceled", "filled": 0},
+        ) == FULL
+    finally:
+        realized_close_admission._project_loss = orig_project
+    # Fill-bearing, ambiguous, contradictory, rejected, or failed cancels still require fills.
+    for bad_result in (
+        {"id": "close", "status": "canceled", "filled": 0.25},
+        {"id": "close", "_passivbot_cancel_requires_full_authoritative_confirmation": True},
+        {"id": "close", "status": "open"},
+        {"id": "close", "status": "rejected"},
+        {"status": "ok"},
+    ):
+        assert executor.write_confirmation_surfaces(
+            bot, _close(), "cancel", result=bad_result
+        ) == FULL
+    for action in ("create", "cancel"):
+        assert executor.write_confirmation_surfaces(
+            bot, _limit(), action, error=NetworkError("offline")
+        ) == FULL
+        assert executor.write_confirmation_surfaces(
+            bot, _close(), action, error=NetworkError("offline")
+        ) == FULL
+        # A loss gate does not escalate an entry.
+        assert executor.write_confirmation_surfaces(
+            bot, _limit(), action, result={"id": "entry"}
+        ) == OPEN_ORDERS
 
 
 @pytest.mark.asyncio
@@ -380,6 +487,7 @@ async def test_proofs_match_rows_only_on_the_written_symbol(connector):
         pytest.param({"id": "B", "status": "canceled"}, id="dict"),
         pytest.param([{"id": "B", "status": "canceled"}], id="singleton-list"),
         pytest.param({"id": "A", "clientOrderId": "pb-other"}, id="client-id"),
+        pytest.param({"id": "A", "symbol": "ETH/USDT:USDT", "status": "canceled"}, id="symbol"),
     ],
 )
 async def test_cancel_reply_for_another_order_requests_fills(connector, reply):
@@ -393,6 +501,58 @@ async def test_cancel_reply_for_another_order_requests_fills(connector, reply):
     await _write(bot, "cancel", target, {"id": "A", "status": "canceled"})
     assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
     assert _refreshed(bot, rows=[{**target, "qty": 0.5}]) == FULL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conflicting_row",
+    [
+        pytest.param(
+            {"id": "B", "clientOrderId": "pb-a", "amount": 1.0, "filled": 0.4, "remaining": 0.6},
+            id="same-client-id-different-venue-id-filled",
+        ),
+        pytest.param(
+            {"id": "B", "clientOrderId": "pb-a", "amount": 1.0, "filled": 0.0, "remaining": 1.0},
+            id="same-client-id-different-venue-id-zero-fill",
+        ),
+        pytest.param(
+            {"id": "A", "clientOrderId": "pb-other", "amount": 1.0, "filled": 0.0, "remaining": 1.0},
+            id="same-venue-id-different-client-id",
+        ),
+    ],
+)
+async def test_cancel_absence_proof_escalates_on_partial_identity_conflict(
+    connector, conflicting_row
+):
+    bot = _WriteBot()
+    target = {**_SPARSE_ACK, "id": "A", "custom_id": "pb-a"}
+    await _write(bot, "cancel", target, {"id": "A", "symbol": target["symbol"], "status": "canceled"})
+    assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
+    row = {k: v for k, v in target.items() if k != "custom_id"}
+    row.update(conflicting_row)
+    # A same-symbol row matching clientOrderId with a conflicting venue id (or vice versa)
+    # must NOT be treated as proven zero-fill absence; it must escalate to FULL.
+    assert _refreshed(bot, rows=[row]) == FULL
+
+
+@pytest.mark.asyncio
+async def test_create_proof_escalates_on_symbol_or_partial_identity_conflict(connector):
+    bot = _WriteBot()
+    assert executor.write_confirmation_surfaces(
+        bot, _SPARSE_ACK, "create", result={"id": "9", "symbol": "ETH/USDT:USDT", "status": "open"}
+    ) == FULL
+    await _write(bot, "create", _SPARSE_ACK, {"id": "9"})
+    assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
+    conflicting = {k: v for k, v in _ROW.items() if k != "custom_id"}
+    conflicting.update({"id": "9", "clientOrderId": "pb-other", "amount": 1.0, "filled": 0.0})
+    assert _refreshed(bot, rows=[conflicting]) == FULL
+    # Same-client-id with conflicting venue id also escalates to FULL on create.
+    bot = _WriteBot()
+    await _write(bot, "create", _SPARSE_ACK, {"id": "9"})
+    assert set(bot._authoritative_pending_confirmations) == OPEN_ORDERS
+    conflicting_venue = {k: v for k, v in _ROW.items() if k != "custom_id"}
+    conflicting_venue.update({"id": "10", "clientOrderId": "pb-gtc", "amount": 1.0, "filled": 0.0})
+    assert _refreshed(bot, rows=[conflicting_venue]) == FULL
 
 
 def test_kucoin_creates_are_never_proven_post_only():
@@ -590,15 +750,53 @@ async def test_ordinary_cancel_wave_defers_only_cancelled_scopes(execution_shell
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "loss_gate, close_type, expected_surfaces",
+    [
+        pytest.param(True, "close_grid_long", FULL, id="loss-gate-close-barrier"),
+        pytest.param(False, "close_unstuck_long", FULL, id="unstuck-close-without-loss-gate"),
+    ],
+)
 async def test_ordinary_cancel_wave_keeps_account_barrier_for_loss_spending_close(
-    execution_shell,
+    execution_shell, loss_gate, close_type, expected_surfaces
 ):
-    stale_close = _close("stale-close")
+    stale_close = _close("stale-close", pb_order_type=close_type)
     bot, _wave, observed = _cancel_wave_bot(stale_close, _limit("stale-entry"))
-    bot._loss_gate_enabled = lambda: True
+    bot._loss_gate_enabled = lambda: loss_gate
     other_symbol = {**_order("other_symbol"), "symbol": "ETH/USDT:USDT"}
 
     await executor.execute_order_plan(bot, [stale_close, _limit("stale-entry")], [other_symbol])
 
-    assert bot.created == [] and observed == []
-    assert bot.confirmations == [FULL]
+    if loss_gate:
+        assert bot.created == [] and observed == []
+    assert bot.confirmations == [expected_surfaces]
+
+
+@pytest.mark.asyncio
+async def test_stripped_client_id_tracked_unstuck_cancel_requests_full_confirmation(connector):
+    from fractions import Fraction
+    from live import realized_close_admission as admission
+
+    bot = _WriteBot(loss_gate=False)
+    bot._create_failure_guard = SimpleNamespace(
+        realized_close_attempts={
+            ("BTC/USDT:USDT", "pb-unstuck"): admission.SubmittedClose(
+                "BTC/USDT:USDT", "long", "pb-unstuck", Fraction(1), Fraction(1), 99.0,
+                "limit", True, True, 1_000, "pb-unstuck", exchange_id="u-1",
+                submission_complete=True,
+            )
+        }
+    )
+    stripped = {
+        **_close("u-1", pb_order_type="unknown"),
+        "id": "u-1",
+        "custom_id": "",
+    }
+    reply = {"id": "u-1", "symbol": "BTC/USDT:USDT", "status": "canceled", "filled": 0}
+    assert executor.write_confirmation_surfaces(bot, stripped, "cancel", result=reply) == FULL
+
+    await _write(bot, "cancel", stripped, reply)
+    assert set(bot._authoritative_pending_confirmations) == FULL
+    (attempt,) = bot._create_failure_guard.realized_close_attempts.values()
+    assert attempt.terminal_fill_qty == Fraction(0)
+    assert attempt.confirmation is not None

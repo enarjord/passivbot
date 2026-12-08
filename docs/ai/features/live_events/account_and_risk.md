@@ -35,12 +35,18 @@ Non-unified responses are explicitly unavailable, while malformed unified
 shapes are malformed diagnostics. This parser uses the already-fetched balance
 response and does not alter scalar balance extraction or staged refresh calls.
 
-Balance publication occurs on the existing aggregate raw/snapped transition or
-on a changed full normalized composition signature, including a change in an
-omitted row. Deferred HSL account reports publish one initial balance snapshot, then raw/snapped or
-composition transitions, using presentation-only anchors and passive cached equity (unknown
-when current inputs are absent). Publication performs no fetches or execution scheduling. Presentation anchors advance only
-after successful event enqueue or console fallback, so transient observer failures can retry.
+Balance observations publish when either aggregate balance changes by at least 0.01 quote units
+and one basis point of the previous reported magnitude, when it crosses or reaches zero, or when
+the normalized composition signature changes. Signature changes cover asset amounts and
+liabilities at ten significant digits, including omitted rows, as well as status, collateral,
+and field availability. USD marks, unrealized PnL, and free or used margin amounts accompany
+published observations.
+
+Deferred HSL account reports publish one initial balance snapshot, then material transitions
+using presentation-only anchors and passive cached equity. This path performs no fetches or
+execution scheduling. Its anchors advance after successful enqueue or console fallback so
+transient observer failures can retry. Legacy refresh reporting also applies the materiality
+check before valuation. Its execution scheduling continues to track the observed balance.
 Balance-log equity requires complete held-position coverage and confirmed account state. It
 may reuse quotes already obtained for position logging within its 60-second diagnostic allowance,
 including completed-candle fallback; it performs no additional fetch. Trading and risk retain their
@@ -59,10 +65,16 @@ retain exception text, request URLs, credentials, response bodies, paths, or oth
 from the sink exception. Sink counters and pipeline timings remain available through health
 snapshots independently of the exception payload.
 
-Queue-full and pipeline-closing degradation diagnostics retain a canonical registered event type
-only. Unsafe, malformed, sensitive-marker-bearing, or unregistered labels normalize to
-`unknown_event` in the drop counter, message, and `dropped_event_type`; canonical event labels are
-unchanged. Monitor-delivery and generic emitter fallback warnings follow the same bounded event-type
+Queue-full drops update in-memory health counters immediately. The event worker emits a
+`sink.degraded` summary at most every five seconds during operation and flushes pending counts on
+orderly shutdown. It reports the total since the last summary in `dropped_count`,
+up to sixteen per-type counts in `dropped_event_types`, and the most frequent label in
+`dropped_event_type`. Monitor background compression queue saturation follows the same bounded
+summary cadence with `reason_code=monitor_compression_queue_full`, reporting `skipped_count`,
+`skipped_total`, queue depth/capacity, and bounded segment category counts (`events`, `history`,
+`checkpoints`, `other`) without file paths, and exposing current compression counters in health
+snapshots. Queue-full and pipeline-closing diagnostics use only canonical registered
+event types or `unknown_event`. Monitor-delivery and generic emitter fallback warnings follow the same bounded event-type
 and exception-type rule. These diagnostics remain isolated from event routing, queue semantics,
 sink timing/counters, caller return values, and trading behavior.
 
@@ -82,6 +94,14 @@ prove console delivery. Healthy console delivery produces one attempt record.
 Readiness polls inside the retry deadline neither increment the count nor repeat the warning.
 Recovery is immediate after the owning operation succeeds. See `../equity_hard_stop_loss.md` for
 retry, terminal-stop, and protection policy.
+
+Fill-history risk degradation (`component=risk.fill_history`, `status=degraded`) emits transient
+post-write `fills_unconfirmed` observations (across realized-loss memory and entry-cooldown
+consumers) at `debug` for a 30-second grace window per `(consumer, reason)` only while `fills`
+confirmation is pending, escalating to `warning` once the condition persists past grace and
+resetting the timer when the consumer clears or succeeds. Once `fills` is confirmed, coverage
+faults (`fill_history_coverage_unavailable`) and all other non-transient fill-risk reasons
+(`missing_fill_manager`, `pending_realized_pnl`, and `degraded_realized_pnl`) warn immediately.
 
 ## HSL Observations
 

@@ -485,7 +485,15 @@ def _register_exchange_data(
     hlcvs_spec, _ = array_manager.create_from(hlcvs_array)
     hlcvs_specs[exchange] = hlcvs_spec
     btc_usd_array = np.asarray(btc_usd_prices, dtype=np.float64, order="C")
-    validate_array(btc_usd_array, f"btc_usd_data for {exchange}", allow_nan=False)
+    unavailable_btc = (
+        config["backtest"].get("btc_collateral_target_ratio", 0.0) <= 0.0
+        and btc_usd_array.size > 0
+        and np.isnan(btc_usd_array).all()
+    )
+    if not unavailable_btc:
+        validate_array(btc_usd_array, f"btc_usd_data for {exchange}", allow_nan=False)
+        if np.any(btc_usd_array <= 0.0):
+            raise ValueError(f"btc_usd_data for {exchange} must be positive")
     btc_usd_spec, _ = array_manager.create_from(btc_usd_array)
     btc_usd_specs[exchange] = btc_usd_spec
     release_materialized_payload(prepared_hlcvs)

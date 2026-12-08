@@ -270,8 +270,9 @@ tracebacks. See `features/equity_hard_stop_loss.md` for the episode and terminal
 Fill refreshes lasting at least 10 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Order-wave summaries include bounded filter counts and symbol samples.
 
 The periodic heartbeat reports current open orders, last-loop duration, account observation age,
-and held close coverage (resting, waiting on a proven native trailing diagnostic, blocked, or
-unknown). A zero order count never implies either waiting or failure. Account age is unknown while
+and held close coverage (resting, waiting on a proven native trailing diagnostic, blocked by
+trailing-input unavailability or the realized-loss gate, or unknown). Realized-loss policy blocks
+do not increment trailing-input wait counters. A zero order count never implies either waiting or failure. Account age is unknown while
 required observations or confirmations are missing. Summary scheduling lateness of at least one second is labelled
 `summary_late`; reconnect/rate-limit counts are process totals. `execution_errors_1h`
 counts only failures charged to the execution restart budget; `async_errors_total` separately
@@ -288,12 +289,11 @@ restriction count, with one bounded effective-mode/cause example. Strategy close
 do not imply ordinary order permission. Pending confirmation epochs describe current waits;
 historical cancel-first outcomes retain their own age and cannot be displayed as active gates.
 
-The heartbeat also reports `ordinary_accepted_age`. After five minutes of continuing outer cycles
-without an accepted ordinary plan, a pending preparation with no observed defer gets one slow
-preparation warning with its pending age. A stall reports the last observed ordinary deferral when
-available. A later discard can trigger that warning while a replacement preparation is pending.
-Acceptance clears the episode, with one recovery line if a stall was reported. Before a stall is
-declared, a gap of at least five minutes between completions restarts the observation window.
+The heartbeat also reports `ordinary_accepted_age`. The ordinary-planning wait spans completed
+outer cycles, including gaps of five minutes or more. A pending preparation at least five
+minutes old establishes a stall even without an observed defer. The first stalled
+`cycle.completed` event supplies the console warning and includes the last observed deferral
+when available. Acceptance clears the episode, with one recovery line after a reported stall.
 
 An [explicit ordinary discard](features/live_events/lifecycle_and_health.md#planning-snapshot-readiness)
 always submits its bounded structured deferral. Recurring staged readiness diagnostics keep the
@@ -301,9 +301,9 @@ always submits its bounded structured deferral. Recurring staged readiness diagn
 their existing cadence.
 
 A prior GREEN/inactive HSL observation may expire immediately before an unchanged fresh observation
-replaces it. The producer marks only this proven replacement case; both events retain their durable
-severity and freshness. Its console projection uses DEBUG for replaced samples and retains a bounded count and maximum sample age until the next visible transition. This age is not an outage duration. Current stale
-observations, RED, unavailable scopes and changed semantic state remain immediate. Estimation
+replaces it. The producer marks only this proven replacement case; the superseded sample remains durable
+with its original freshness fields at DEBUG and non-degraded (`succeeded`) status. Its console projection uses DEBUG for replaced samples and retains a bounded count and maximum sample age until the next visible transition. This age is not an outage duration. Unreplaced stale
+observations, RED, raw-RED-pending scopes, unavailable scopes, account-generation changes, unavailable account inputs, candle source failures, and changed semantic state retain WARNING/degraded severity and remain immediate. Estimation
 provenance is labelled separately from freshness reasons. No trading authority uses these fields.
 
 Mode changes into and out of protective or unavailable-input states remain immediate;

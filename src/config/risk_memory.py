@@ -5,7 +5,7 @@ import math
 import struct
 
 
-DEFAULT_REALIZED_LOSS_MEMORY_EMA_SPAN_MINUTES = 85_511.137
+DEFAULT_REALIZED_LOSS_MEMORY_EMA_SPAN_MINUTES = 97_179.612
 LOSS_REALIZATION_PATH = ("bot", "portfolio", "risk", "loss_realization")
 LOSS_GATE_PATH = (*LOSS_REALIZATION_PATH, "loss_gate")
 LOSS_GATE_CAP_PATH = (*LOSS_GATE_PATH, "max_realized_drawdown_fraction")

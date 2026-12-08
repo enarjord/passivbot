@@ -29,6 +29,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `ema.bundle.completed`
 - `ema.bundle.started`
 - `ema.fallback_used`
+- `ema.rms_degraded_inputs`
 - `ema.rms_provisional_gaps_used`
 - `ema.rms_read_failed`
 - `ema.unavailable`
@@ -79,6 +80,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_admission`
 - `order.churn_evidence`
 - `order.close_replacement_timing`
+- `order.malformed_open_orders`
 - `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`
@@ -105,6 +107,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `state.refresh_progress`
 - `state.refresh_timing`
 - `strategy.close_availability`
+- `strategy.held_entry_availability`
 - `trailing.status`
 - `unstuck.selection`
 - `unstuck.status`
@@ -214,12 +217,15 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `length_mismatch`
 - `limit_order_create_market_distance`
 - `low_balance`
+- `malformed_open_order_snapshot`
 - `market_snapshot_diagnostic_skipped`
 - `memory_snapshot`
 - `min_effective_cost_blocked`
+- `monitor_compression_queue_full`
 - `new_fill`
 - `new_fill_batch`
 - `no_entries_with_free_slots`
+- `no_resting_close`
 - `ohlc_envelope_repaired`
 - `open_orders_snapshot_delta`
 - `open_tail_projection`
@@ -246,6 +252,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `realized_close_conflicting_resting_side`
 - `realized_close_duplicate_client_order_id`
 - `realized_close_duplicate_exchange_order_id`
+- `realized_close_invalid_resting_order`
 - `realized_close_lookup_unavailable`
 - `realized_close_lookup_unsupported`
 - `realized_close_missing_remaining_qty`
@@ -265,6 +272,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `startup_phase_ready`
 - `startup_refresh_pending`
 - `state_change_detected`
+- `strategy_input_unavailable`
 - `submitted_to_exchange`
 - `trailing_status`
 - `transport_write_classifier_failed`

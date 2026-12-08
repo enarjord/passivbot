@@ -77,6 +77,7 @@ async def test_completed_ordinary_input_failure_still_services_protection(
             "updated": True,
             "ordinary_completed": True,
             "ordinary_executed": False,
+            "ordinary_confirmation_cleared": False,
             "protective_work": True,
         }
         owner._defer_ordinary.assert_called_once_with(

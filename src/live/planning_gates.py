@@ -63,6 +63,8 @@ def staged_planner_surface_min_epochs(
     for surface in required:
         if surface in ACCOUNT_SURFACES:
             min_epochs[surface] = max(1, int(pending.get(surface, 0) or 0))
+        elif surface == "market_snapshot":
+            min_epochs[surface] = 1  # Quote freshness follows acquisition time.
         else:
             min_epochs[surface] = current_epoch
     return min_epochs
@@ -95,16 +97,20 @@ def staged_planner_precondition_state(
         and "market_snapshot" in required
         and "market_snapshot" not in missing
     ):
-        expected_market_symbols = tuple(
-            sorted(dict.fromkeys(str(symbol) for symbol in (symbols or []) if symbol))
-        )
-        if expected_market_symbols:
-            snapshot_invalid = bot._market_snapshot_signature_invalid(
-                expected_market_symbols
+        if ledger.surface_updated_ms("market_snapshot") <= 0:
+            snapshot_invalid = [{"reason": "surface_not_recorded"}]
+        else:
+            expected_market_symbols = tuple(
+                sorted(dict.fromkeys(str(symbol) for symbol in (symbols or []) if symbol))
             )
-            if snapshot_invalid:
-                missing.append("market_snapshot")
-                invalid["market_snapshot"] = snapshot_invalid
+            snapshot_invalid = (
+                bot._market_snapshot_signature_invalid(expected_market_symbols)
+                if expected_market_symbols
+                else []
+            )
+        if snapshot_invalid:
+            missing.append("market_snapshot")
+            invalid["market_snapshot"] = snapshot_invalid
     return not missing, {
         "missing": sorted(set(missing)),
         "required": sorted(required),
@@ -132,7 +138,7 @@ def assert_staged_planner_preconditions(
     required = ",".join(details["required"])
     raise StagedPlannerInputsUnavailable(
         f"staged planner precondition failed before {context}: "
-        f"missing current-epoch surfaces={missing} epoch={details['epoch']} "
+        f"missing or invalid surfaces={missing} epoch={details['epoch']} "
         f"required={required}",
         context=context,
         details=details,

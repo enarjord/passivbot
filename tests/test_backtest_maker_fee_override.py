@@ -180,7 +180,7 @@ def test_prep_backtest_args_preserves_active_gate_cap_and_shared_span():
     assert backtest_params["loss_gate_enabled"] is True
     assert backtest_params["loss_gate_max_drawdown_fraction"] == 0.1
     assert "realized_loss_gate_lookback_minutes" not in backtest_params
-    assert backtest_params["realized_loss_memory_ema_span_minutes"] == 85511.137
+    assert backtest_params["realized_loss_memory_ema_span_minutes"] == 97179.612
     assert "pnls_max_lookback_days" not in backtest_params
 
 

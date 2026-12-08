@@ -5563,6 +5563,92 @@ def test_close_availability_reaches_live_reconciler(threshold):
         assert not any(order["pside"] == "long" for order in orders)
 
 
+def test_held_close_watchdog_resets_when_native_loss_gate_blocks_the_only_close():
+    from types import SimpleNamespace
+
+    import passivbot_rust as pbr
+    from time import monotonic
+    from live.event_bus import EventTypes, ReasonCodes
+    from passivbot_monitor import (
+        _close_availability,
+        clear_close_deferrals,
+        observe_close_deferral,
+        observe_held_close_liveness,
+        observe_planned_close_availability,
+    )
+
+    scope = symbol_name, pside = ("BTC/USDT:USDT", "long")
+    symbols = {0: symbol_name}
+    long_bp = {
+        "wallet_exposure_limit_ratio": 0.1,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "risk_twel_enforcer_enabled": False,
+        "total_wallet_exposure_limit_ratio": 2.0,
+        "n_positions": 1,
+    }
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol_name: {pside: {"size": 6.0}}},
+        fetched_open_orders=[],
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+
+    def observe_plan(close_params):
+        sym = make_symbol(
+            0, bid=90.0, ask=90.0, long_pos_size=6.0, long_pos_price=100.0,
+            long_bp=long_bp, long_strategy=adaptive_strategy_params(close=close_params),
+        )
+        inp = make_input(balance=1_000.0, symbols=[sym], global_bp=bot_params_pair(long_overrides=long_bp))
+        inp["global"].update(loss_gate_enabled=True, loss_gate_max_drawdown_fraction=0.0)
+        out, orders = reconciler.parse_and_validate_rust_orchestrator_output(
+            pbr.compute_ideal_orders_json(json.dumps(inp)), symbols, inp
+        )
+        assert [row["order_type"] for row in out["diagnostics"]["loss_gate_blocks"]] == [
+            "close_auto_reduce_wel_long"
+        ]
+        observe_planned_close_availability(bot, out, symbols, realized_loss_budget_degraded=False)
+        return [order for order in orders if order["order_type"].startswith("close_")]
+
+    # A profitable grid close survives even though the same side has a gate block.
+    close, = observe_plan({})
+    assert close["price"] > 100.0
+    observe_held_close_liveness(bot, now=10)
+    assert scope in bot._held_close_stalls
+
+    # While the strategy waits for its trailing trigger, only the reducer is planned.
+    trailing = {"threshold_base": 0.02, "retracement_base": 0.01}
+    observe_close_deferral(bot, "staged_inputs_unavailable")
+    assert observe_plan(trailing) == []
+    # Accepting the plan clears prior deferrals; the watchdog then drops the stall timer.
+    clear_close_deferrals(bot, [scope], before=monotonic())
+    observe_held_close_liveness(bot, now=15)
+    assert not bot._held_close_stalls
+    assert _close_availability(bot, *scope)["close_availability_reason"] == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    for now in (611, 1_212, 1_813):
+        observe_held_close_liveness(bot, now=now)
+    assert not events
+
+    # A skip after the gate observation has its own interval until an accepted plan clears it.
+    observe_close_deferral(bot, "staged_inputs_unavailable")
+    observe_held_close_liveness(bot, now=1_814)
+    assert not events
+    assert observe_plan(trailing) == []
+    clear_close_deferrals(bot, [scope], before=monotonic())
+    observe_held_close_liveness(bot, now=1_815)
+    assert not bot._held_close_stalls
+
+    assert observe_plan({})
+    observe_held_close_liveness(bot, now=1_820)
+    observe_held_close_liveness(bot, now=2_420)
+    assert not events
+    observe_held_close_liveness(bot, now=2_421)
+    [(kind, fields)] = events
+    assert kind == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert fields["reason_code"] == ReasonCodes.NO_RESTING_CLOSE
+    assert fields["data"]["stalled_seconds"] == 601
+
+
 def test_missing_availability_cannot_cancel_held_side_closes():
     import passivbot_rust as pbr
 
@@ -5573,3 +5659,507 @@ def test_missing_availability_cannot_cancel_held_side_closes():
     out["diagnostics"].pop("close_availability")
     with pytest.raises(FatalBotException, match="missing held-side close_availability"):
         reconciler.validate_rust_orchestrator_output(out, {0: "BTC/USDT:USDT"}, inp)
+
+
+@pytest.mark.parametrize(
+    "wel_ratio, twel_ratio, expected_winner, expected_loser",
+    [
+        pytest.param(
+            0.4,
+            0.5,
+            "close_auto_reduce_wel_long",
+            "close_auto_reduce_twel_long",
+            id="wel-wins-over-twel",
+        ),
+        pytest.param(
+            0.5,
+            0.35,
+            "close_auto_reduce_twel_long",
+            "close_auto_reduce_wel_long",
+            id="twel-wins-over-wel",
+        ),
+    ],
+)
+def test_zero_cap_native_wel_and_twel_preserves_only_single_rust_preferred_reducer(
+    wel_ratio, twel_ratio, expected_winner, expected_loser
+):
+    from types import SimpleNamespace
+    import passivbot_rust as pbr
+
+    symbol_name = "BTC/USDT:USDT"
+    long_bp = {
+        "wallet_exposure_limit_ratio": wel_ratio,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "total_wallet_exposure_limit_ratio": twel_ratio,
+        "risk_twel_enforcer_threshold_ratio": 1.0,
+        "n_positions": 1,
+    }
+    global_bp = bot_params_pair(long_overrides=long_bp)
+    sym = make_symbol(
+        0,
+        bid=90.0,
+        ask=90.0,
+        long_pos_size=6.0,
+        long_pos_price=100.0,
+        long_bp=long_bp,
+    )
+    sym["exchange"].update(
+        {"qty_step": 0.01, "price_step": 0.1, "min_qty": 0.01, "min_cost": 1.0, "maker_fee_fraction": 0.0}
+    )
+
+    # First check what Rust selects when headroom is available.
+    headroom_inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[copy.deepcopy(sym)])
+    headroom_inp["global"]["loss_gate_enabled"] = True
+    headroom_inp["global"]["loss_gate_max_drawdown_fraction"] = 0.5
+    headroom_out = compute(pbr, headroom_inp)
+    reconciler.validate_rust_orchestrator_output(headroom_out, {0: symbol_name}, headroom_inp)
+    headroom_reducers = [
+        o for o in headroom_out["orders"] if o["order_type"].startswith("close_auto_reduce_")
+    ]
+    assert [o["order_type"] for o in headroom_reducers] == [expected_winner]
+    assert any(
+        row["order_type"] == expected_loser and row["reason"] == "superseded"
+        for row in headroom_out["diagnostics"]["close_allocations"]
+    )
+
+    # Now run the exact same inputs at zero cap (degraded realized-loss memory).
+    zero_inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[copy.deepcopy(sym)])
+    zero_inp["global"]["loss_gate_enabled"] = True
+    zero_inp["global"]["loss_gate_max_drawdown_fraction"] = 0.0
+    zero_out = compute(pbr, zero_inp)
+    reconciler.validate_rust_orchestrator_output(zero_out, {0: symbol_name}, zero_inp)
+    assert not any(
+        o["order_type"].startswith("close_auto_reduce_") for o in zero_out["orders"]
+    )
+
+    allocations = zero_out["diagnostics"]["close_allocations"]
+    exhausted_reducers = [
+        row
+        for row in allocations
+        if row["order_type"].startswith("close_auto_reduce_")
+        and row["outcome"] == "blocked"
+        and row["reason"] == "loss_gate_exhausted"
+    ]
+    superseded_reducers = [
+        row
+        for row in allocations
+        if row["order_type"].startswith("close_auto_reduce_")
+        and row["outcome"] == "blocked"
+        and row["reason"] == "superseded"
+    ]
+    assert [row["order_type"] for row in exhausted_reducers] == [expected_winner]
+    assert [row["order_type"] for row in superseded_reducers] == [expected_loser]
+
+    # Build exact resting matches for BOTH WEL and TWEL and run live reconciliation.
+    resting_orders = [
+        {
+            "id": f"resting-{row['order_type']}",
+            "symbol": symbol_name,
+            "side": "sell",
+            "position_side": "long",
+            "qty": abs(float(row["proposed_qty"])),
+            "price": float(row["price"]),
+            "reduce_only": True,
+            "type": "limit",
+            "pb_order_type": row["order_type"],
+            "custom_id": f"pb-{row['order_type']}",
+        }
+        for row in (exhausted_reducers[0], superseded_reducers[0])
+    ]
+    bot = SimpleNamespace(
+        positions={symbol_name: {"long": {"size": 6.0}}},
+        PB_modes={"long": {symbol_name: "normal"}},
+        live_value=lambda key: {"order_match_tolerance_fraction": 0.0}[key],
+        _loss_gate_enabled=lambda: True,
+        _emit_live_event=lambda *a, **kw: None,
+    )
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot, zero_out, {0: symbol_name}, realized_loss_budget_degraded=True
+    )
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+    to_cancel, to_create = reconciler.reconcile_symbol_orders(
+        bot,
+        symbol_name,
+        resting_orders,
+        [],
+        keys,
+        apply_mode_filters=False,
+        degraded_loss_gate_blocked_closes=blocked[symbol_name],
+    )
+    assert to_create == []
+    assert [order["pb_order_type"] for order in to_cancel] == [expected_loser]
+    kept = [order for order in resting_orders if order not in to_cancel]
+    assert [order["pb_order_type"] for order in kept] == [expected_winner]
+
+
+def _native_orders_to_executable_map(symbol_name: str, out: dict) -> dict[str, list[dict]]:
+    ideals = []
+    for idx, order in enumerate(out["orders"]):
+        order_type = str(order["order_type"])
+        pside = str(order["pside"])
+        qty = abs(float(order["qty"]))
+        side = (
+            ("sell" if pside == "long" else "buy")
+            if order_type.startswith("close_")
+            else ("buy" if pside == "long" else "sell")
+        )
+        ideals.append(
+            {
+                "symbol": symbol_name,
+                "side": side,
+                "position_side": pside,
+                "qty": qty,
+                "price": float(order["price"]),
+                "reduce_only": order_type.startswith("close_"),
+                "type": str(order["execution_type"]),
+                "pb_order_type": order_type,
+                "execution_priority": str(order["execution_priority"]),
+                "custom_id": f"pb-ideal-{idx}-{order_type}",
+            }
+        )
+    return {symbol_name: ideals}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("churn_gate_enabled", [False, True])
+async def test_native_zero_cap_final_plan_enforces_held_size_budget_across_tolerance_matching(
+    churn_gate_enabled,
+):
+    from types import SimpleNamespace
+    import passivbot_rust as pbr
+    from passivbot import Passivbot
+
+    symbol_name = "BTC/USDT:USDT"
+    long_bp = {
+        "wallet_exposure_limit_ratio": 0.4,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "risk_twel_enforcer_threshold_ratio": 1.0,
+        "n_positions": 1,
+    }
+    global_bp = bot_params_pair(long_overrides=long_bp)
+    sym = make_symbol(
+        0,
+        bid=90.0,
+        ask=90.0,
+        long_pos_size=6.0,
+        long_pos_price=100.0,
+        long_bp=long_bp,
+        long_strategy=adaptive_strategy_params(
+            close={
+                "threshold_base": 0.05,
+                "retracement_base": 0.0,
+                "qty_fraction": 1.0,
+            }
+        ),
+    )
+    sym["exchange"].update(
+        {
+            "qty_step": 0.01,
+            "price_step": 0.1,
+            "min_qty": 0.01,
+            "min_cost": 1.0,
+            "maker_fee_fraction": 0.0,
+        }
+    )
+    inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[sym])
+    inp["global"]["loss_gate_enabled"] = True
+    inp["global"]["loss_gate_max_drawdown_fraction"] = 0.0
+    out = compute(pbr, inp)
+    reconciler.validate_rust_orchestrator_output(out, {0: symbol_name}, inp)
+
+    grid_ideals = [o for o in out["orders"] if o["order_type"] == "close_grid_long"]
+    wel_blocks = [
+        row
+        for row in out["diagnostics"]["close_allocations"]
+        if row["order_type"] == "close_auto_reduce_wel_long"
+        and row["outcome"] == "blocked"
+        and row["reason"] == "loss_gate_exhausted"
+    ]
+    assert len(grid_ideals) == 1
+    assert len(wel_blocks) == 1
+    planned_grid_qty = abs(float(grid_ideals[0]["qty"]))
+    blocked_wel_qty = abs(float(wel_blocks[0]["proposed_qty"]))
+    assert planned_grid_qty == pytest.approx(3.99, abs=0.02)
+    assert blocked_wel_qty == pytest.approx(2.01, abs=0.02)
+    assert planned_grid_qty + blocked_wel_qty == pytest.approx(6.0, abs=1e-9)
+
+    oversized_grid_qty = round(planned_grid_qty + 0.10, 2)
+    resting_orders = [
+        {
+            "id": "resting-grid-oversized",
+            "symbol": symbol_name,
+            "side": "sell",
+            "position_side": "long",
+            "qty": oversized_grid_qty,
+            "amount": round(oversized_grid_qty + 1.0, 2),
+            "filled": 1.0,
+            "remaining": oversized_grid_qty,
+            "price": float(grid_ideals[0]["price"]),
+            "reduce_only": True,
+            "reduceOnly": True,
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "custom_id": "pb-resting-grid",
+        },
+        {
+            "id": "resting-wel-exact",
+            "symbol": symbol_name,
+            "side": "sell",
+            "position_side": "long",
+            "qty": blocked_wel_qty,
+            "remaining": blocked_wel_qty,
+            "price": float(wel_blocks[0]["price"]),
+            "reduce_only": True,
+            "reduceOnly": True,
+            "type": "limit",
+            "pb_order_type": "close_auto_reduce_wel_long",
+            "custom_id": "pb-resting-wel",
+        },
+    ]
+
+    from live import realized_close_admission as admission
+
+    snapshot = SimpleNamespace(symbols=(symbol_name,), invalid_details=lambda *, now_ms: [])
+    bot = SimpleNamespace(
+        active_symbols=[symbol_name],
+        positions={symbol_name: {"long": {"size": 6.0, "price": 100.0}}},
+        PB_modes={"long": {symbol_name: "normal"}},
+        open_orders={symbol_name: list(resting_orders)},
+        live_value=lambda key: {"order_match_tolerance_fraction": 0.05}[key],
+        _loss_gate_enabled=lambda: True,
+        _order_churn_gate_enabled_for_connector=churn_gate_enabled,
+        _emit_live_event=lambda *a, **kw: None,
+        _apply_mode_filters=lambda sym_name, c, cr: (c, cr),
+        _sort_orders_at_market_prices=lambda orders, *_a, **_kw: orders,
+        _snapshot_actual_orders=lambda *a, **kw: {
+            symbol_name: [dict(o, qty=float(o["remaining"])) for o in resting_orders]
+        },
+        live_realized_loss_gate_config=lambda: {"enabled": True},
+        _venue_executable_price=lambda sym_name, side, price: float(price),
+        _maker_fee_for_symbol=lambda sym_name: 0.0,
+        price_steps={symbol_name: 0.1},
+        qty_steps={symbol_name: 0.01},
+        c_mults={symbol_name: 1.0},
+        _current_planning_snapshot=snapshot,
+        _realized_loss_memory_diagnostics={"drawdown": None, "now": 1_000},
+    )
+    bot._reconcile_symbol_orders = Passivbot._reconcile_symbol_orders.__get__(bot)
+    bot._annotate_order_deltas = Passivbot._annotate_order_deltas.__get__(bot)
+    bot._apply_order_match_tolerance = Passivbot._apply_order_match_tolerance.__get__(bot)
+
+    bind_inp = copy.deepcopy(inp)
+    bind_inp["symbols"][0]["symbol"] = symbol_name
+    admission.bind(bot, bind_inp, out["diagnostics"]["close_allocations"], snapshot)
+    ideal_map = _native_orders_to_executable_map(symbol_name, out)
+    assert not admission.spends_headroom(bot, ideal_map[symbol_name][0])
+    assert not admission.spends_headroom(bot, resting_orders[0], resting=True)
+
+    blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot, out, {0: symbol_name}, realized_loss_budget_degraded=True
+    )
+    to_cancel, to_create = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot,
+        ideal_map,
+        apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={symbol_name: 90.0},
+        degraded_loss_gate_blocked_closes=blocked,
+    )
+    assert [o["id"] for o in to_cancel] == ["resting-grid-oversized"]
+    assert [o["pb_order_type"] for o in to_create] == ["close_grid_long"]
+    cancel_ids = {o["id"] for o in to_cancel}
+    kept_qty = sum(o["remaining"] for o in resting_orders if o["id"] not in cancel_ids)
+    created_qty = sum(o["qty"] for o in to_create)
+    assert kept_qty == pytest.approx(blocked_wel_qty)
+    assert kept_qty + created_qty == pytest.approx(6.0, abs=1e-9)
+    assert kept_qty + created_qty <= 6.0 + 1e-12
+
+
+@pytest.mark.asyncio
+async def test_native_close_unavailable_and_loss_gate_overlap_honors_single_reducer_authority():
+    from types import SimpleNamespace
+    import passivbot_rust as pbr
+    from passivbot import Passivbot
+
+    symbol_name = "BTC/USDT:USDT"
+    long_bp = {
+        "wallet_exposure_limit_ratio": 0.4,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "total_wallet_exposure_limit_ratio": 0.5,
+        "risk_twel_enforcer_threshold_ratio": 1.0,
+        "n_positions": 1,
+    }
+    global_bp = bot_params_pair(long_overrides=long_bp)
+    sym = make_symbol(
+        0,
+        bid=90.0,
+        ask=90.0,
+        long_pos_size=6.0,
+        long_pos_price=100.0,
+        long_bp=long_bp,
+        long_strategy=adaptive_strategy_params(
+            close={"threshold_base": 0.0, "retracement_base": 0.01}
+        ),
+    )
+    sym["long"]["trailing_available"] = False
+    sym["exchange"].update(
+        {
+            "qty_step": 0.01,
+            "price_step": 0.1,
+            "min_qty": 0.01,
+            "min_cost": 1.0,
+            "maker_fee_fraction": 0.0,
+        }
+    )
+
+    def make_bot(resting_orders):
+        bot = SimpleNamespace(
+            active_symbols=[symbol_name],
+            positions={symbol_name: {"long": {"size": 6.0, "price": 100.0}}},
+            PB_modes={"long": {symbol_name: "normal"}},
+            open_orders={symbol_name: list(resting_orders)},
+            live_value=lambda key: {"order_match_tolerance_fraction": 0.05}[key],
+            _loss_gate_enabled=lambda: True,
+            _order_churn_gate_enabled_for_connector=True,
+            _emit_live_event=lambda *a, **kw: None,
+            _apply_mode_filters=lambda sym_name, c, cr: (c, cr),
+            _sort_orders_at_market_prices=lambda orders, *_a, **_kw: orders,
+            _snapshot_actual_orders=lambda *a, **kw: {
+                symbol_name: [dict(o) for o in resting_orders]
+            },
+            live_realized_loss_gate_config=lambda: {"enabled": True},
+            _venue_executable_price=lambda sym_name, side, price: float(price),
+            _maker_fee_for_symbol=lambda sym_name: 0.0,
+            price_steps={symbol_name: 0.1},
+            qty_steps={symbol_name: 0.01},
+            c_mults={symbol_name: 1.0},
+        )
+        bot._reconcile_symbol_orders = Passivbot._reconcile_symbol_orders.__get__(bot)
+        bot._annotate_order_deltas = Passivbot._annotate_order_deltas.__get__(bot)
+        bot._apply_order_match_tolerance = Passivbot._apply_order_match_tolerance.__get__(bot)
+        return bot
+
+    # Case 1: close_unavailable + zero effective loss-gate cap (degraded fill history).
+    # Rust marks WEL (2.01) as loss_gate_exhausted and TWEL (1.00) as superseded.
+    zero_inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[copy.deepcopy(sym)])
+    zero_inp["global"]["loss_gate_enabled"] = True
+    zero_inp["global"]["loss_gate_max_drawdown_fraction"] = 0.0
+    zero_out = compute(pbr, zero_inp)
+    reconciler.validate_rust_orchestrator_output(zero_out, {0: symbol_name}, zero_inp)
+    unavailable = reconciler.close_unavailable_pairs_from_rust_output(zero_out, {0: symbol_name})
+    assert unavailable == {(symbol_name, "long")}
+    allocs = zero_out["diagnostics"]["close_allocations"]
+    wel_row = next(r for r in allocs if r["order_type"] == "close_auto_reduce_wel_long")
+    twel_row = next(r for r in allocs if r["order_type"] == "close_auto_reduce_twel_long")
+    assert (wel_row["outcome"], wel_row["reason"]) == ("blocked", "loss_gate_exhausted")
+    assert (twel_row["outcome"], twel_row["reason"]) == ("blocked", "superseded")
+
+    resting_grid = {
+        "id": "resting-grid",
+        "symbol": symbol_name,
+        "side": "sell",
+        "position_side": "long",
+        "qty": 2.0,
+        "price": 105.0,
+        "reduce_only": True,
+        "type": "limit",
+        "pb_order_type": "close_grid_long",
+        "custom_id": "pb-grid",
+    }
+    resting_wel = {
+        "id": "resting-wel",
+        "symbol": symbol_name,
+        "side": "sell",
+        "position_side": "long",
+        "qty": abs(float(wel_row["proposed_qty"])),
+        "price": float(wel_row["price"]),
+        "reduce_only": True,
+        "type": "limit",
+        "pb_order_type": "close_auto_reduce_wel_long",
+        "custom_id": "pb-wel",
+    }
+    resting_twel = {
+        "id": "resting-twel",
+        "symbol": symbol_name,
+        "side": "sell",
+        "position_side": "long",
+        "qty": abs(float(twel_row["proposed_qty"])),
+        "price": float(twel_row["price"]),
+        "reduce_only": True,
+        "type": "limit",
+        "pb_order_type": "close_auto_reduce_twel_long",
+        "custom_id": "pb-twel",
+    }
+    bot_zero = make_bot([resting_grid, resting_wel, resting_twel])
+    blocked_zero = reconciler.observe_degraded_loss_gate_blocked_closes(
+        bot_zero, zero_out, {0: symbol_name}, realized_loss_budget_degraded=True
+    )
+    to_cancel, to_create = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_zero,
+        _native_orders_to_executable_map(symbol_name, zero_out),
+        apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={symbol_name: 90.0},
+        close_unavailable=unavailable,
+        degraded_loss_gate_blocked_closes=blocked_zero,
+    )
+    assert to_create == []
+    assert [o["id"] for o in to_cancel] == ["resting-twel"]
+    kept_zero = [o for o in (resting_grid, resting_wel, resting_twel) if o["id"] != "resting-twel"]
+    assert sum(1 for o in kept_zero if reconciler._order_is_protective_reducer(o)) == 1
+    assert sum(o["qty"] for o in kept_zero) <= 6.0
+
+    # Case 2: close_unavailable + positive partial headroom where Rust admits a partial
+    # TWEL (0.10) and marks WEL superseded: reconciliation must cancel resting WEL and
+    # create only Rust's admitted TWEL while still preserving the resting strategy grid close.
+    partial_inp = make_input(balance=1_000.0, global_bp=global_bp, symbols=[copy.deepcopy(sym)])
+    partial_inp["global"]["loss_gate_enabled"] = True
+    partial_inp["global"]["loss_gate_max_drawdown_fraction"] = 0.001
+    partial_out = compute(pbr, partial_inp)
+    reconciler.validate_rust_orchestrator_output(partial_out, {0: symbol_name}, partial_inp)
+    partial_unavailable = reconciler.close_unavailable_pairs_from_rust_output(
+        partial_out, {0: symbol_name}
+    )
+    assert partial_unavailable == {(symbol_name, "long")}
+    admitted_reducers = [
+        o for o in partial_out["orders"] if o["order_type"].startswith("close_auto_reduce_")
+    ]
+    assert len(admitted_reducers) == 1
+    admitted_type = admitted_reducers[0]["order_type"]
+    superseded_type = (
+        "close_auto_reduce_wel_long"
+        if admitted_type == "close_auto_reduce_twel_long"
+        else "close_auto_reduce_twel_long"
+    )
+    assert any(
+        r["order_type"] == superseded_type and r["reason"] == "superseded"
+        for r in partial_out["diagnostics"]["close_allocations"]
+    )
+
+    resting_superseded = dict(
+        resting_wel if superseded_type == "close_auto_reduce_wel_long" else resting_twel,
+        id="resting-superseded",
+    )
+    bot_partial = make_bot([resting_grid, resting_superseded])
+    to_cancel_p, to_create_p = await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot_partial,
+        _native_orders_to_executable_map(symbol_name, partial_out),
+        apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+        sort_prices={symbol_name: 90.0},
+        close_unavailable=partial_unavailable,
+    )
+    assert [o["id"] for o in to_cancel_p] == ["resting-superseded"]
+    assert [o["pb_order_type"] for o in to_create_p] == [admitted_type]
+    kept_p = [o for o in (resting_grid, resting_superseded) if o["id"] != "resting-superseded"]
+    assert [o["id"] for o in kept_p] == ["resting-grid"]
+    total_protective = sum(
+        1
+        for o in (*kept_p, *to_create_p)
+        if reconciler._order_is_protective_reducer(o)
+    )
+    assert total_protective == 1
+    assert sum(o["qty"] for o in (*kept_p, *to_create_p)) <= 6.0

@@ -97,6 +97,7 @@ def _request_authoritative_confirmation(bot, passivbot_cls, surfaces) -> None:
         hsl_live.active_protective_batch(bot)
         or hsl_live.active_ordinary_cancel_wave(bot)
         or hsl_live.active_ordinary_create_wave(bot)
+        or hsl_live.active_ordinary_scope_wave(bot)
     )
     if batch is not None:
         batch.confirmations.update(surfaces)
@@ -160,6 +161,28 @@ _NOT_RESTING_CREATE_STATUSES = frozenset({"canceled", "cancelled", "expired"})
 _LIVE_ORDER_STATUSES = frozenset(
     {"open", "new", "live", "active", "pending", "pending_new", "untriggered"}
 )
+_WRITE_REPLY_FILL_FIELDS = (
+    "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
+    "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
+)
+
+
+def write_reply_reports_fill_or_conflict(result: dict) -> bool:
+    """A raw cumulative fill can contradict an optimistic unified response."""
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        for key in _WRITE_REPLY_FILL_FIELDS:
+            value = source.get(key)
+            if value in (None, ""):
+                continue
+            try:
+                quantity = Decimal(str(value))
+            except InvalidOperation:
+                return True
+            if not quantity.is_finite() or quantity != 0:
+                return True
+    return False
 
 
 def _write_result_statuses(result) -> set[str]:
@@ -185,14 +208,85 @@ def _write_result_contradicts_action(result, action: str) -> bool:
     return bool(statuses & _LIVE_ORDER_STATUSES)
 
 
+def _write_reply_reports_positive_fill(result) -> bool:
+    """Return True only when a write reply carries valid finite positive fill evidence."""
+    if not isinstance(result, dict):
+        return False
+    saw_fill_field = False
+    saw_positive = False
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        for key in _WRITE_REPLY_FILL_FIELDS:
+            value = source.get(key)
+            if value in (None, ""):
+                continue
+            saw_fill_field = True
+            try:
+                quantity = Decimal(str(value))
+            except InvalidOperation:
+                return False
+            if not quantity.is_finite() or quantity < 0:
+                return False
+            if quantity > 0:
+                saw_positive = True
+    if saw_fill_field:
+        return saw_positive
+    for source in (result, result.get("info")):
+        if not isinstance(source, dict):
+            continue
+        raw_amount = source.get("amount")
+        raw_remaining = source.get("remaining")
+        if raw_amount in (None, "") or raw_remaining in (None, ""):
+            continue
+        try:
+            amount = Decimal(str(raw_amount))
+            remaining = Decimal(str(raw_remaining))
+        except InvalidOperation:
+            return False
+        if not (amount.is_finite() and remaining.is_finite()):
+            return False
+        if amount <= 0 or remaining < 0 or remaining > amount:
+            return False
+        if remaining < amount:
+            return True
+    return False
+
+
+def create_reply_reports_failure(result) -> bool:
+    """Return whether a create reply reports failure or ended without a fill.
+
+    Such a reply cannot acknowledge a create, even when it names the order.
+    """
+    statuses = _write_result_statuses(result)
+    return bool(statuses & _FAILED_WRITE_STATUSES) or bool(
+        statuses & _NOT_RESTING_CREATE_STATUSES
+        and not _write_reply_reports_positive_fill(result)
+    )
+
+
+UNIDENTIFIED_CREATE_REPLY = "create reply did not identify the submitted order"
+
+
 def write_fill_may_spend_loss_headroom(bot, order: dict, *, resting: bool) -> bool:
     """Return whether a fill of this close could realize a budgeted loss."""
     if not _order_is_reduce_only(order):
         return False
-    if "unstuck" in _order_pb_type(order):
+    if "unstuck" in _order_pb_type(order) or (
+        resting and realized_close_admission.matches_tracked_unstuck(bot, order)
+    ):
         return True
-    return bot._loss_gate_enabled() and realized_close_admission.spends_headroom(
-        bot, order, resting=resting
+    if not bot._loss_gate_enabled():
+        return False
+    if not resting and realized_close_admission.proven_profitable_passive_close(bot, order):
+        return False
+    return realized_close_admission.spends_headroom(bot, order, resting=resting)
+
+
+def _close_spends_loss_headroom(bot, order: dict) -> bool:
+    """Return whether creating this close could spend realized-loss gate headroom."""
+    return bot._loss_gate_enabled() and write_fill_may_spend_loss_headroom(
+        bot, order, resting=False
     )
 
 
@@ -201,12 +295,13 @@ def write_confirmation_surfaces(
 ) -> set[str]:
     """Choose the post-write confirmation cohort for one connector write outcome.
 
-    An acknowledged limit write with no fill evidence proves only an
-    open-order change. The next open-order refresh must then prove zero fill
-    for each local create by exact identity, or it escalates to full
-    confirmation (see ``reconciler.local_writes_lack_fill_proof``). Fill
-    evidence, failed or contradictory replies, uncertainty, market, panic and
-    risk-critical execution and loss-spending closes require fills directly.
+    An acknowledged limit create or clean zero-fill cancel of a non-loss-spending
+    order proves only an open-order change. The next open-order refresh must then
+    prove absence for cancels or zero fill for creates by exact identity, or it
+    escalates to full confirmation (see ``reconciler.local_writes_lack_fill_proof``).
+    Fill evidence, failed or contradictory replies, uncertainty, market, panic and
+    risk-critical execution, and creates or cancels of loss-spending or unstuck
+    closes require fills directly.
     """
     if isinstance(result, list) and len(result) == 1:
         # Connectors may return the supported singleton-list reply shape.
@@ -223,6 +318,9 @@ def write_confirmation_surfaces(
     if action == "create":
         clean = (
             bot.did_create_order(result)
+            and not reconciler.write_reply_conflicts_with_target(
+                order, result, check_exchange_id=False
+            )
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
             and not bot._is_market_execution_order(order)
@@ -378,18 +476,33 @@ def _is_ordinary_limit_close(order: dict) -> bool:
 
 def _hyperliquid_close_priority(bot, orders: list[dict], snapshot) -> tuple[dict, dict]:
     """Return the account proof and per-order verdict used for capacity priority."""
-    if snapshot is not None and bot._loss_gate_enabled():
+    loss_spending = (
+        {id(order) for order in orders if _close_spends_loss_headroom(bot, order)}
+        if snapshot is not None and bot._loss_gate_enabled()
+        else set()
+    )
+    if loss_spending and len(loss_spending) == len(orders):
         # Keep the native order when Rust allocated the realized-loss budget.
         reason = "realized_loss_order_preserved"
         return {"reason": reason}, dict.fromkeys(map(id, orders), reason)
 
     groups, proof, resting_reasons = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     if proof["reason"] != "account_snapshot_confirmed":
-        return proof, dict.fromkeys(map(id, orders), proof["reason"])
+        return proof, {
+            id(order): (
+                "realized_loss_order_preserved"
+                if id(order) in loss_spending
+                else proof["reason"]
+            )
+            for order in orders
+        }
 
     positions = getattr(bot, "positions", {})
     reasons = {}
     for order in orders:
+        if id(order) in loss_spending:
+            reasons[id(order)] = "realized_loss_order_preserved"
+            continue
         scope = _cancel_first_scope(bot, order)
         if scope is None:
             reason = "close_scope_unavailable"
@@ -421,6 +534,7 @@ def _apply_creation_batch_capacity(
     wave=None,
     planning_snapshot=None,
     planned_creations: list[dict] | None = None,
+    scope_wave=None,
 ) -> list[dict]:
     """Order admitted creates by stable execution priority and apply batch capacity."""
     if not orders:
@@ -443,15 +557,13 @@ def _apply_creation_batch_capacity(
         )
         uncovered.update(id(order) for order in orders if id(order) in candidates)
     if uncovered:
-        if bot._loss_gate_enabled():
-            uncovered.clear()
-        else:
-            uncovered = {
-                id(order)
-                for order in orders
-                if id(order) in uncovered
-                and position_fill_sync.permits(bot, order, "create")
-            }
+        uncovered = {
+            id(order)
+            for order in orders
+            if id(order) in uncovered
+            and not _close_spends_loss_headroom(bot, order)
+            and position_fill_sync.permits(bot, order, "create")
+        }
 
     proof, close_reasons = {}, {}
     if exchange == "hyperliquid":
@@ -471,8 +583,12 @@ def _apply_creation_batch_capacity(
         return 1 if id(order) in uncovered else 2
 
     prioritized_orders = sorted(orders, key=creation_priority)
-    selected = prioritized_orders[:max_batch]
-    deferred = prioritized_orders[max_batch:]
+    if scope_wave is None:
+        selected = prioritized_orders[:max_batch]
+        deferred = prioritized_orders[max_batch:]
+    else:
+        selected = scope_wave.independent_orders(prioritized_orders)[:max_batch]
+        deferred = _orders_removed_by_identity(prioritized_orders, selected)
     for order in deferred:
         order["_churn_gate_reason"] = "batch_capacity"
     if deferred:
@@ -634,13 +750,14 @@ def _close_first_creations(bot, cancels, creates, snapshot):
         return []
     scopes = {_cancel_first_scope(bot, order) for order in cancels}
     loss_gate = getattr(bot, "_loss_gate_enabled", None)
-    if None in scopes or not callable(loss_gate) or loss_gate():
+    if None in scopes or not callable(loss_gate):
         return []
     candidates = _uncovered_close_candidates(bot, creates, snapshot)
     return [
         order
         for order in creates
         if id(order) in candidates
+        and not _close_spends_loss_headroom(bot, order)
         and _cancel_first_scope(bot, order) not in scopes
         and not _ordinary_create_recovery_blocks(bot, order)
         and position_fill_sync.permits(bot, order, "create")
@@ -722,10 +839,16 @@ def _apply_order_churn_admission(
         churn_evidenced = bool(order.get("_churn_evidence"))
         admission_status, exempt = admission[id(order)]
         if admission_status != "ready":
-            deferred.append(order)
-            order["_churn_gate_reason"] = admission_status
-            continue
-        if (
+            if uncovered_close_candidates is None:
+                uncovered_close_candidates = _uncovered_close_candidates(
+                    bot, planned_creations, planning_snapshot
+                )
+            if id(order) not in uncovered_close_candidates:
+                deferred.append(order)
+                order["_churn_gate_reason"] = admission_status
+                continue
+            reason = "uncovered_close_exempt"
+        elif (
             activation_count > 0
             and churn_evidenced
             and not exempt
@@ -929,10 +1052,6 @@ def _definitive_create_response(result: dict) -> bool:
         return False
 
     zero_fill = False
-    fill_fields = (
-        "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
-        "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
-    )
     for source in (result, result.get("info")):
         if not isinstance(source, dict):
             continue
@@ -941,7 +1060,7 @@ def _definitive_create_response(result: dict) -> bool:
             for key in ("status", "state", "ordStatus", "orderStatus")
         ):
             return False
-        for key in fill_fields:
+        for key in _WRITE_REPLY_FILL_FIELDS:
             if key not in source:
                 continue
             try:
@@ -1098,19 +1217,21 @@ async def execute_order_plan(
     planned_generation = int(
         getattr(snapshot, "account_invalidation_generation", 0) or 0
     )
-    may_create_wave = (
+    may_batch_ordinary = (
         configure_creations
         and not bot.debug_mode
+        and not any(
+            _order_is_panic(order) or _order_is_risk_critical(order)
+            for order in to_create
+        )
+    )
+    may_create_wave = (
+        may_batch_ordinary
         and not to_cancel
         and len(to_create) >= 2
         and getattr(getattr(bot, "cca", None), "supports_ordinary_create_wave", False)
         and getattr(bot.cca, "ordinary_create_recovery", None) is not None
-        and not any(
-            _order_is_panic(order)
-            or _order_is_risk_critical(order)
-            or "unstuck" in _order_pb_type(order)
-            for order in to_create
-        )
+        and not any("unstuck" in _order_pb_type(order) for order in to_create)
     )
     order_wave = passivbot_cls._begin_order_wave(bot, to_cancel, to_create)
     if configure_creations and not bot.debug_mode:
@@ -1138,9 +1259,15 @@ async def execute_order_plan(
         )
     )
     connector_cancel_barrier = connector_supports_order_churn_gate(bot)
+    scope_cancel_wave = (
+        hsl_live.bind_ordinary_scope_wave(bot, "cancel", to_cancel, snapshot)
+        if may_batch_ordinary and not account_close_barrier
+        and hsl_live.active_ordinary_cancel_wave(bot) is None
+        else None
+    )
     cancel_first_barrier = (
         bool(to_cancel) and not bot.debug_mode
-        and (account_close_barrier or connector_cancel_barrier)
+        and (account_close_barrier or connector_cancel_barrier or scope_cancel_wave is not None)
     )
     protective_batch = (
         hsl_live.active_protective_batch(bot) if not configure_creations else None
@@ -1241,9 +1368,12 @@ async def execute_order_plan(
         res = None
         bot._order_wave_in_progress = order_wave
         try:
-            res = await bot.execute_cancellations_parent(to_cancel)
+            with hsl_live.ordinary_scope_dispatch(bot, scope_cancel_wave):
+                res = await bot.execute_cancellations_parent(to_cancel)
         finally:
-            if (connector_cancel_barrier or account_close_barrier) and protective_batch is None and (
+            if scope_cancel_wave is None and (
+                connector_cancel_barrier or account_close_barrier
+            ) and protective_batch is None and (
                 ordinary_cancel_wave is None or ordinary_cancel_wave.confirmations
             ):
                 # Clean passive cancels need only the fast open-order cohort.
@@ -1253,6 +1383,10 @@ async def execute_order_plan(
                     res is None or (postponed_cancels and len(res) != len(to_cancel))
                     or not configure_creations
                     or account_close_barrier
+                    or any(
+                        write_fill_may_spend_loss_headroom(bot, order, resting=True)
+                        for order in to_cancel
+                    )
                     or bot.state_change_detected_by_symbol
                 ):
                     surfaces = set(ACCOUNT_SURFACES)
@@ -1336,7 +1470,7 @@ async def execute_order_plan(
                     and realized_close_admission.spends_headroom(bot, order)
                 )
                 or (
-                    connector_cancel_barrier
+                    (connector_cancel_barrier or scope_cancel_wave is not None)
                     and (has_unscoped_cancel or scope is None or scope in cancel_scopes)
                 )
             )
@@ -1665,15 +1799,31 @@ async def execute_order_plan(
                 0,
                 len(before_churn_admission) - len(to_create_mod),
             )
+        to_create_mod, exact_balance_deferred = (
+            hsl_live.filter_stale_exact_raw_balance_creates(bot, to_create_mod)
+        )
+        if exact_balance_deferred:
+            _observe_close_create_defer(
+                bot, exact_balance_deferred, "raw_balance_changed"
+            )
+            if order_wave is not None:
+                order_wave["deferred_create"] += len(exact_balance_deferred)
         before_capacity = to_create_mod
         if market_panics:
             to_create_mod.sort(key=lambda order: not bot._is_market_execution_order(order))
+        to_create_mod = realized_close_admission.prioritize(bot, to_create_mod)
+        scope_create_wave = (
+            hsl_live.bind_ordinary_scope_wave(bot, "create", to_create_mod, snapshot)
+            if may_batch_ordinary and not to_cancel and not postponed_cancels
+            else None
+        )
         to_create_mod = _apply_creation_batch_capacity(
             bot,
-            realized_close_admission.prioritize(bot, to_create_mod),
+            to_create_mod,
             wave=order_wave,
             planning_snapshot=snapshot,
             planned_creations=planned_creations,
+            scope_wave=scope_create_wave,
         )
         capacity_deferred = _orders_removed_by_identity(before_capacity, to_create_mod)
         if capacity_deferred:
@@ -1745,7 +1895,8 @@ async def execute_order_plan(
                             )
                             if create_wave is not None:
                                 bot._hsl_live._ordinary_create_wave = create_wave
-                        res = await bot.execute_orders_parent(to_create_mod)
+                        with hsl_live.ordinary_scope_dispatch(bot, scope_create_wave):
+                            res = await bot.execute_orders_parent(to_create_mod)
                         release_cancels = isinstance(res, _AllCreatesDeferredOrRejected)
                     finally:
                         try:
@@ -1908,6 +2059,59 @@ async def _execute_ordinary_creates_serially(bot, orders, wave):
     return results
 
 
+async def _execute_scope_wave_serially(bot, orders, wave):
+    """Keep the connector's singleton handling and stop before sending a sibling."""
+    create = wave.action == "create"
+    submit = bot.execute_orders if create else bot.execute_cancellations
+
+    def deferred():
+        return (
+            DeferredOrderCreation(ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED)
+            if create else DeferredOrderCancellation()
+        )
+
+    results = []
+    for index, order in enumerate(orders):
+        try:
+            response = await submit([order])
+            result = response[0] if len(response) == 1 else (
+                None if create else _UnconfirmedCancelResponse(len(response))
+            )
+        except BaseException:
+            if wave.submitted_order(order):
+                wave.confirmations.update(ACCOUNT_SURFACES)
+            raise
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        proceed = wave.acknowledge(bot, order, result)
+        # An accepted create keeps its exchange reply even when the wave stops.
+        if not proceed and not wave.accepted_submission(order) and not isinstance(
+            result, (DeferredOrderCreation, DeferredOrderCancellation)
+        ):
+            reports_success = (
+                bot.did_create_order(result) if create else bot.did_cancel_order(result, order)
+            )
+            if not wave.submitted_order(order):
+                if reports_success:
+                    # The connector bypassed its write guard. Assume the
+                    # request may exist and discard the rest of the wave.
+                    wave.confirmations.update(ACCOUNT_SURFACES)
+                else:
+                    result = deferred()
+            if create and not isinstance(result, (Exception, DeferredOrderCreation)):
+                if not definitive_create_rejection(bot, result, order=order):
+                    # Preserve the submitted identity. An apparent success
+                    # can still describe a different order.
+                    result = RuntimeError(UNIDENTIFIED_CREATE_REPLY)
+            elif not create and reports_success:
+                result = _UnconfirmedCancelResponse()
+        results.append(result)
+        if not proceed:
+            results.extend(deferred() for _ in orders[index + 1 :])
+            break
+    return results
+
+
 class _AllCreatesDeferredOrRejected(list):
     """Empty acknowledged list with definitive non-submission or rejection for every order."""
 
@@ -1925,6 +2129,7 @@ async def execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
 async def _execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
     passivbot_cls = _pb_attr("Passivbot")
     create_wave = hsl_live.active_ordinary_create_wave(bot)
+    scope_wave = hsl_live.active_ordinary_scope_wave(bot)
     if create_wave is not None:
         selected = [member.order for member in create_wave.members]
         capacity_deferred = _orders_removed_by_identity(orders, selected)
@@ -1995,10 +2200,12 @@ async def _execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
     }
     bot._execution_connector_call_context = connector_call_context
     try:
-        if create_wave is None:
-            res = await bot.execute_orders(orders)
-        else:
+        if create_wave is not None:
             res = await _execute_ordinary_creates_serially(bot, orders, create_wave)
+        elif scope_wave is not None:
+            res = await _execute_scope_wave_serially(bot, orders, scope_wave)
+        else:
+            res = await bot.execute_orders(orders)
         guard = getattr(bot, "_create_failure_guard", None)
         if guard is not None:
             guard.check(bot)
@@ -2008,8 +2215,9 @@ async def _execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
         raise
     except Exception as exc:
         for idx, order in enumerate(orders):
-            if create_wave is not None and not any(
-                order is submitted for submitted in create_wave.submitted
+            guarded_wave = create_wave or scope_wave
+            if guarded_wave is not None and not any(
+                order is submitted for submitted in guarded_wave.submitted
             ):
                 continue
             passivbot_cls._emit_execution_order_event(
@@ -2233,8 +2441,14 @@ async def _execute_ordinary_cancels_serially(bot, orders, wave):
             response[0] if len(response) == 1 else _UnconfirmedCancelResponse(len(response))
         )
         acknowledged = bot.did_cancel_order(result, order)
-        if acknowledged and not bot.cca.ordinary_cancel_acknowledged(order, result):
+        if acknowledged and (
+            not bot.cca.ordinary_cancel_acknowledged(order, result)
+            or bot._cancel_result_requires_full_authoritative_confirmation(result)
+            or write_reply_reports_fill_or_conflict(result)
+        ):
             result = _UnconfirmedCancelResponse()
+            if wave.submitted:
+                wave.confirmations.update(ACCOUNT_SURFACES)
         results.append(result)
         if not acknowledged or isinstance(result, _UnconfirmedCancelResponse):
             results.extend(DeferredOrderCancellation() for _ in orders[index + 1 :])
@@ -2250,10 +2464,11 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
     if not orders:
         return []
     protective_batch = hsl_live.active_protective_batch(bot)
+    scope_wave = hsl_live.active_ordinary_scope_wave(bot)
     if protective_batch is not None:
         orders.sort(key=_order_is_reduce_only)
     requested_orders = list(orders)
-    if len(orders) > max_cancellations:
+    if len(orders) > max_cancellations or scope_wave is not None:
         if protective_batch is None:
             try:
                 orders.sort(key=lambda order: not _order_is_reduce_only(order))
@@ -2263,7 +2478,10 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                     bounded_exception_type(exc),
                 )
                 orders = requested_orders
-        orders = orders[:max_cancellations]
+    if scope_wave is not None:
+        orders = scope_wave.independent_orders(orders)
+    orders = orders[:max_cancellations]
+    if len(orders) < len(requested_orders):
         deferred = _orders_removed_by_identity(requested_orders, orders)
         emitter = getattr(bot, "_emit_execution_cancel_filter_event", None)
         if callable(emitter):
@@ -2295,12 +2513,14 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
     bot._execution_connector_call_context = connector_call_context
     try:
         ordinary_cancel_wave = hsl_live.active_ordinary_cancel_wave(bot)
-        if ordinary_cancel_wave is None:
-            res = await bot.execute_cancellations(orders)
-        else:
+        if ordinary_cancel_wave is not None:
             res = await _execute_ordinary_cancels_serially(
                 bot, orders, ordinary_cancel_wave
             )
+        elif scope_wave is not None:
+            res = await _execute_scope_wave_serially(bot, orders, scope_wave)
+        else:
+            res = await bot.execute_cancellations(orders)
     except (RestartBotException, FatalBotException):
         raise
     except Exception as exc:
@@ -2408,6 +2628,7 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
         )
         if ambiguous_terminal_state:
             bot.state_change_detected_by_symbol.add(order["symbol"])
+        raw_cancel_response = dict(ex)
         normalized_fields: dict[str, list[str]] = {}
         for key in order:
             if key not in ex:
@@ -2436,6 +2657,9 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                 result=ex,
             )
         else:
+            realized_close_admission.cancel_result(
+                bot, order, response=raw_cancel_response
+            )
             if wave and wave.get("close_replacement_candidates"):
                 run_diagnostic_step(
                     "observe close replacement cancel acknowledgment",

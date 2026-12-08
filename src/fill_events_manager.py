@@ -177,8 +177,13 @@ def _format_ms(ts: Optional[int]) -> str:
     return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+@lru_cache(maxsize=4096)
+def _day_key_for_index(day_index: int) -> str:
+    return datetime.fromtimestamp(day_index * 86_400, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
 def _day_key(timestamp_ms: int) -> str:
-    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    return _day_key_for_index(int(timestamp_ms) // 86_400_000)
 
 
 def _merge_fee_lists(fees_a: object, fees_b: object) -> Optional[List[Dict[str, object]]]:
@@ -2210,6 +2215,7 @@ def _is_provenance_scalar(value: object) -> bool:
 @dataclass(frozen=True, slots=True)
 class _FillRuntimeSnapshot:
     items: tuple[tuple[str, object], ...]
+    digest: bytes = field(default=b"", repr=False, compare=False)
 
     def __deepcopy__(self, memo):
         return self
@@ -2228,7 +2234,8 @@ def _intern_runtime_snapshot(encoded: bytes) -> _FillRuntimeSnapshot:
                 ),
             )
             for key, value in marshal.loads(encoded).items()
-        )
+        ),
+        hashlib.sha256(encoded).digest(),
     )
 
 
@@ -2284,9 +2291,12 @@ class _CompactFillRaw:
     """Process-local compressed marshal v2, built only from Python values."""
 
     _compressed: bytes
+    _digest: bytes
 
     def __init__(self, raw: list):
-        object.__setattr__(self, "_compressed", zlib.compress(marshal.dumps(raw, 2), 1))
+        encoded = marshal.dumps(raw, 2)
+        object.__setattr__(self, "_compressed", zlib.compress(encoded, 1))
+        object.__setattr__(self, "_digest", hashlib.sha256(encoded).digest())
 
     def expand(self) -> list:
         return marshal.loads(zlib.decompress(self._compressed))
@@ -2651,25 +2661,111 @@ def _encodable_fill_evidence(
     return value_type is str or value_type is bool or value_type is int or value is None
 
 
+_STDLIB_MARSHAL_DUMPS = marshal.dumps
+
+
+def _encodable_fill_scalar(value: object) -> bool:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is bool or value is None:
+        return True
+    if value_type is float:
+        return value == value
+    return False
+
+
 def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes | None:
     digest = hashlib.sha256()
+    sha256 = hashlib.sha256
+    mdumps = marshal.dumps
+    other_fields = _fill_event_other_fields
+    stored_raw = _stored_fill_raw
+    stored_provenance = _stored_fill_provenance
+    compact_raw_type = _CompactFillRaw
+    runtime_snapshot_type = _FillRuntimeSnapshot
+    fill_event_type = FillEvent
+    raw_index = _FILL_RAW_INDEX
     try:
         digest.update(len(tape).to_bytes(8, "big"))
         for event in tape:
-            if type(event) is not FillEvent:
+            if type(event) is not fill_event_type:
                 return None
-            values = _fill_event_values(event, expand_raw=False)
-            raw = values[_FILL_RAW_INDEX]
-            if type(raw) is _CompactFillRaw:
-                prefix, suffix = values[:_FILL_RAW_INDEX], values[_FILL_RAW_INDEX + 1 :]
-                if validate and not _encodable_fill_evidence(prefix + suffix):
+            other = other_fields(event)
+            if validate:
+                for item in other:
+                    item_type = type(item)
+                    if (
+                        item_type is str
+                        or item_type is int
+                        or item_type is bool
+                        or item is None
+                    ):
+                        continue
+                    if item_type is float:
+                        if item != item:
+                            return None
+                        continue
+                    if item_type is list and len(item) == 1 and type(item[0]) is str:
+                        continue
+                    if not _encodable_fill_evidence(item):
+                        return None
+            raw = stored_raw(event)
+            if type(raw) is compact_raw_type:
+                raw_digest = raw._digest
+            elif type(raw) is list and not raw:
+                raw_digest = _EMPTY_FILL_RAW._digest
+            else:
+                if validate and not _encodable_fill_evidence(raw):
                     return None
-                values = (*prefix, raw.expand(), *suffix)
-            elif validate and not _encodable_fill_evidence(values):
-                return None
+                raw_digest = sha256(_STDLIB_MARSHAL_DUMPS(raw, 2)).digest()
+            provenance = stored_provenance(event)
+            if type(provenance) is dict:
+                if not provenance:
+                    prov_val: object = (0, provenance)
+                elif "runtime" in provenance:
+                    rt = provenance["runtime"]
+                    rt_type = type(rt)
+                    if rt_type is runtime_snapshot_type:
+                        rt_digest: bytes | None = rt.digest
+                    elif rt_type is dict:
+                        if validate and not _encodable_fill_evidence(rt):
+                            return None
+                        rt_digest = sha256(_STDLIB_MARSHAL_DUMPS(rt, 2)).digest()
+                    else:
+                        rt_digest = None
+                    if rt_digest is not None:
+                        prov_items = []
+                        for key, value in provenance.items():
+                            if type(key) is not str:
+                                return None
+                            if key == "runtime":
+                                prov_items.append((key, rt_digest))
+                            elif (
+                                not validate
+                                or _encodable_fill_scalar(value)
+                                or _encodable_fill_evidence(value)
+                            ):
+                                prov_items.append((key, value))
+                            else:
+                                return None
+                        prov_val = (1, tuple(prov_items))
+                    else:
+                        if validate and not _encodable_fill_evidence(provenance):
+                            return None
+                        prov_val = (0, provenance)
+                else:
+                    if validate and not _encodable_fill_evidence(provenance):
+                        return None
+                    prov_val = (0, provenance)
+            else:
+                if validate and not _encodable_fill_evidence(provenance):
+                    return None
+                prov_val = (0, provenance)
             # Format 2 preserves scalar types and signed zero without encoding
             # object sharing. Each frame contains exactly one event.
-            encoded = marshal.dumps(values, 2)
+            encoded = mdumps(
+                (*other[:raw_index], raw_digest, *other[raw_index:], prov_val),
+                2,
+            )
             digest.update(len(encoded).to_bytes(8, "big"))
             digest.update(encoded)
     except (TypeError, ValueError, OverflowError, RecursionError):
@@ -2992,10 +3088,17 @@ class FillEventCache:
             for day, events in day_events.items():
                 path = self.root / f"{day}.json"
                 payload = [event.to_dict() for event in sorted(events, key=lambda ev: ev.timestamp)]
+                encoded = json.dumps(payload)
                 if path.exists():
                     try:
-                        with path.open("r", encoding="utf-8") as fh:
-                            current = json.load(fh)
+                        existing_text = path.read_text(encoding="utf-8")
+                    except Exception:
+                        existing_text = None
+                    if existing_text == encoded:
+                        logger.debug("FillEventCache.save_days: %s unchanged", path.name)
+                        continue
+                    try:
+                        current = json.loads(existing_text) if existing_text is not None else None
                     except Exception:
                         current = None
                     if current == payload and _same_nested_fill_evidence(current, payload):
@@ -3006,7 +3109,7 @@ class FillEventCache:
                     prefix=f".{path.stem}.", suffix=".tmp", delete=False,
                 ) as fh:
                     staged.append((Path(fh.name), path, len(payload)))
-                    json.dump(payload, fh)
+                    fh.write(encoded)
         except BaseException as exc:
             self._discard_day_writes(staged)
             if _is_disk_full_error(exc):
@@ -4184,36 +4287,22 @@ class BinanceFetcher(BaseFetcher):
             str(raw.get("symbol")),
         )
 
-    def _raise_if_binance_page_cannot_advance(
-        self,
+    @staticmethod
+    def _binance_full_page_cursor(
         *,
         surface: str,
-        full_page: bool,
         cursor: int,
         max_ts: int,
         boundary_count: int,
         limit: int,
     ) -> int:
-        """Return the next inclusive-or-exclusive time cursor for one Binance page.
-
-        A short page has exhausted its window, so the next query starts after the
-        page maximum. A full page may still have unseen rows on that maximum
-        millisecond. Resume there and let the caller deduplicate. A full page that
-        does not move past the current cursor, or that is filled by one
-        millisecond, cannot prove those rows were not truncated.
-        """
-        if full_page and (max_ts <= cursor or boundary_count >= limit):
+        """Overlap the newest millisecond of a full page to retain tied rows."""
+        if max_ts <= cursor or boundary_count >= limit:
             raise AuthoritativeSurfaceUnavailable(
                 "fills",
                 f"Binance {surface} full page cannot prove the boundary millisecond",
             )
-        next_cursor = max_ts if full_page else max_ts + 1
-        if next_cursor <= cursor:
-            raise AuthoritativeSurfaceUnavailable(
-                "fills",
-                f"Binance {surface} pagination cursor did not advance",
-            )
-        return next_cursor
+        return max_ts
 
     def _explicit_window_for_full_omitted_page(
         self,
@@ -4255,6 +4344,39 @@ class BinanceFetcher(BaseFetcher):
             raise AuthoritativeSurfaceUnavailable("fills", message)
         return since_ms, until_ms
 
+    @staticmethod
+    def _validate_binance_page_timestamps(
+        rows: object,
+        *,
+        surface: str,
+        timestamp_of: Callable[[Dict[str, object]], object],
+    ) -> List[int]:
+        if not isinstance(rows, list):
+            raise AuthoritativeSurfaceUnavailable("fills", f"Binance {surface} page is not a list")
+        timestamps: List[int] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills", f"Binance {surface} row is not an object"
+                )
+            raw_ts = timestamp_of(row)
+            if isinstance(raw_ts, bool) or raw_ts in (None, ""):
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills", f"Binance {surface} page lacks a valid timestamp"
+                )
+            try:
+                ts_val = int(raw_ts)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills", f"Binance {surface} page lacks a valid timestamp"
+                ) from exc
+            if ts_val <= 0:
+                raise AuthoritativeSurfaceUnavailable(
+                    "fills", f"Binance {surface} page lacks a valid timestamp"
+                )
+            timestamps.append(ts_val)
+        return timestamps
+
     async def _fetch_income_by_type(
         self,
         income_type: str,
@@ -4274,6 +4396,9 @@ class BinanceFetcher(BaseFetcher):
                 income_type,
             )
             payload = await income_method(params=params)
+            self._validate_binance_page_timestamps(
+                payload, surface="income", timestamp_of=_binance_income_timestamp
+            )
             if len(payload) < self.income_limit:
                 return sorted(
                     [self._normalize_income(x, income_type=income_type) for x in payload],
@@ -4291,13 +4416,9 @@ class BinanceFetcher(BaseFetcher):
             since_ms = max(0, until_ms - _BINANCE_DEFAULT_LOOKBACK_MS)
         elif until_ms is None:
             until_ms = int(self._now_func()) + _BINANCE_OPEN_ENDED_MARGIN_MS
-        week_buffer_ms = 1000 * 60 * 60 * 24 * 6.95
-        params = {
-            "incomeType": income_type,
-            "limit": self.income_limit,
-            "startTime": int(since_ms),
-            "endTime": int(min(int(until_ms), int(since_ms) + week_buffer_ms)),
-        }
+        week_buffer_ms = int(1000 * 60 * 60 * 24 * 6.95)
+        cursor = int(since_ms)
+        end_bound = int(until_ms)
         events: List[Dict[str, object]] = []
         seen_ids: set[Tuple[object, ...]] = set()
         for raw in omitted_payload or []:
@@ -4309,9 +4430,16 @@ class BinanceFetcher(BaseFetcher):
             events.append(event)
         previous_key: Optional[Tuple[Tuple[str, object], ...]] = None
         fetch_count = 0
-        while True:
+        while cursor <= end_bound:
             if self._stop_requested():
                 raise asyncio.CancelledError("shutdown requested during Binance income fetch")
+            window_end = min(end_bound, cursor + week_buffer_ms)
+            params = {
+                "incomeType": income_type,
+                "limit": self.income_limit,
+                "startTime": cursor,
+                "endTime": window_end,
+            }
             key = _check_pagination_progress(
                 previous_key,
                 params,
@@ -4325,6 +4453,9 @@ class BinanceFetcher(BaseFetcher):
             previous_key = key
             fetch_count += 1
             payload = await income_method(params=params)
+            self._validate_binance_page_timestamps(
+                payload, surface="income", timestamp_of=_binance_income_timestamp
+            )
             if fetch_count > 1:
                 payload_size = len(payload) if payload else 0
                 # Only log at INFO when there's actual data; DEBUG otherwise
@@ -4336,12 +4467,6 @@ class BinanceFetcher(BaseFetcher):
                     _format_ms(params.get("endTime")),
                     payload_size,
                 )
-            if payload == []:
-                if params["startTime"] + week_buffer_ms >= until_ms:
-                    break
-                params["startTime"] = int(params["startTime"] + week_buffer_ms)
-                params["endTime"] = int(min(until_ms, params["startTime"] + week_buffer_ms))
-                continue
             page = sorted(
                 (
                     (raw, self._normalize_income(raw, income_type=income_type))
@@ -4349,27 +4474,23 @@ class BinanceFetcher(BaseFetcher):
                 ),
                 key=lambda item: int(item[1]["timestamp"]),
             )
-            max_ts = int(page[-1][1]["timestamp"])
-            boundary_count = sum(1 for _raw, event in page if int(event["timestamp"]) == max_ts)
             for raw, event in page:
                 identity = self._income_pagination_identity(raw, event)
                 if identity in seen_ids:
                     continue
                 seen_ids.add(identity)
                 events.append(event)
-            cursor = int(params["startTime"])
-            next_start = self._raise_if_binance_page_cannot_advance(
+            if len(payload) < self.income_limit:
+                cursor = window_end + 1
+                continue
+            max_ts = int(page[-1][1]["timestamp"])
+            cursor = self._binance_full_page_cursor(
                 surface="income",
-                full_page=len(payload) >= self.income_limit,
                 cursor=cursor,
                 max_ts=max_ts,
-                boundary_count=boundary_count,
+                boundary_count=sum(1 for _, event in page if int(event["timestamp"]) == max_ts),
                 limit=self.income_limit,
             )
-            params["startTime"] = int(next_start)
-            params["endTime"] = int(min(until_ms, params["startTime"] + week_buffer_ms))
-            if params["startTime"] > until_ms:
-                break
         return sorted(events, key=lambda event: int(event["timestamp"]))
 
     async def _fetch_symbol_trades(
@@ -4383,6 +4504,9 @@ class BinanceFetcher(BaseFetcher):
             omitted_batch: Optional[List[Dict[str, object]]] = None
             if since_ms is None and until_ms is None:
                 batch = await self.api.fetch_my_trades(ccxt_symbol, limit=limit)
+                self._validate_binance_page_timestamps(
+                    batch, surface="trade", timestamp_of=_binance_trade_timestamp
+                )
                 if len(batch) < limit:
                     return batch
                 since_ms, until_ms = self._explicit_window_for_full_omitted_page(
@@ -4433,6 +4557,9 @@ class BinanceFetcher(BaseFetcher):
                     limit=limit,
                     params=dict(params),
                 )
+                timestamps = self._validate_binance_page_timestamps(
+                    batch, surface="trade", timestamp_of=_binance_trade_timestamp
+                )
                 if fetch_count > 1:
                     batch_size = len(batch) if batch else 0
                     # Only log at INFO when there's actual data; DEBUG otherwise
@@ -4445,39 +4572,19 @@ class BinanceFetcher(BaseFetcher):
                         _format_ms(params["endTime"]),
                         batch_size,
                     )
-                if not batch:
-                    cursor = window_end + 1
-                    continue
-                timestamps: List[int] = []
                 for trade in batch:
                     fetched[_binance_trade_id(trade)] = trade
-                    raw_ts = trade.get("timestamp")
-                    if raw_ts in (None, ""):
-                        raw_ts = (trade.get("info") or {}).get("time")
-                    if raw_ts not in (None, ""):
-                        timestamps.append(int(raw_ts))
-                full_page = len(batch) >= limit
-                if len(timestamps) != len(batch):
-                    if full_page:
-                        raise AuthoritativeSurfaceUnavailable(
-                            "fills",
-                            "Binance trade full page lacks a timestamp",
-                        )
-                    # A short page has exhausted [cursor, window_end]. Advance
-                    # to the next window instead of trusting an unsorted tail.
+                if len(batch) < limit:
                     cursor = window_end + 1
                     continue
                 max_ts = max(timestamps)
-                cursor = self._raise_if_binance_page_cannot_advance(
+                cursor = self._binance_full_page_cursor(
                     surface="trade",
-                    full_page=full_page,
                     cursor=cursor,
                     max_ts=max_ts,
                     boundary_count=sum(1 for ts in timestamps if ts == max_ts),
                     limit=limit,
                 )
-                if cursor > end_bound:
-                    break
 
             ordered = sorted(
                 fetched.values(),

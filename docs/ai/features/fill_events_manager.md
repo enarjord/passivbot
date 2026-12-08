@@ -155,9 +155,13 @@ replay-derived position annotations may be copied from the matching cached row f
 Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
 path. For encodable fills, the disposable proof retains a 32-byte SHA-256 digest of all fields
 in replay order. It hashes the event count and one length-framed, type-preserving event at a
-time, including source IDs, raw evidence, fees, and provenance. The digest must match before and
+time, including source IDs, raw evidence, fees, and provenance (reusing precomputed digests
+for immutable compacted raw and runtime-snapshot payloads so unchanged proof checks do not
+decompress compacted raw payloads). The digest must match before and
 after replay. Evidence outside the supported encoding uses a deep copy and exact recursive
 comparison. NaN prevents proof reuse. The proof is saved only after successful publication.
+When `update_pnls` completes an unchanged `replay_reused` refresh with a matching proof digest,
+it may reuse the cached fill-surface signature and skip redundant new/enrichment full-tape scans.
 Duplicate days are verified once using final annotated rows, so a missing or partially published
 file can be repaired without rewriting unchanged data. Fetches, failure propagation, coverage repair,
 metadata, and refresh checkpoints still run. Restart or loss of the proof requires a full replay
@@ -343,7 +347,8 @@ cap exhaustion when another page would be required. A failed bounded traversal l
 interval retryable and does not advance coverage or the refresh checkpoint.
 
 Binance income and user-trade pages certify a window only when the page is short of its
-limit. A full page resumes at that page's maximum timestamp, including an unsorted page,
+limit. That completes the requested window even when its last row precedes the end. A full
+page resumes at that page's maximum timestamp, including an unsorted page,
 and deduplicates rows already seen. A repeated parameter set, a cursor that does not
 advance, or a full page saturated on one millisecond is unavailable. An omitted time
 range that returns a short page is the endpoint's complete default recent window. A full

@@ -161,3 +161,46 @@ def test_gpu_native_policy_metadata_requires_actual_booleans(flag):
     with pytest.raises(TypeError):
         passivbot_rust.core_metrics_from_gpu_observations(
             packet, [CAGR], 0, 60000, 60000, None, [flag])
+
+
+@pytest.mark.parametrize("metrics_only", [False, True])
+@pytest.mark.parametrize("collateral", [0.0, -0.5])
+def test_usd_replay_without_btc_preserves_native_economics(replay, metrics_only, collateral):
+    """Absent denomination leaves every USD metric, fill and clock unchanged."""
+    config, candles, markets, btc, timestamps, reference = replay
+    config = deepcopy(config)
+    config["backtest"]["btc_collateral_target_ratio"] = collateral
+    reference = execute_backtest(build_backtest_payload(
+        candles, markets, config, "binance", btc, timestamps, metrics_only=metrics_only), config)
+    payload = build_backtest_payload(candles, markets, config, "binance",
+                                     np.full_like(btc, np.nan), timestamps,
+                                     metrics_only=metrics_only)
+    fills, equity, analysis = execute_backtest(payload, config)
+    assert analysis == reference[2]
+    json.dumps(analysis, allow_nan=False)
+    if metrics_only:
+        assert fills is equity is None
+        return
+    np.testing.assert_array_equal(equity[:, [0, 1, 3]], reference[1][:, [0, 1, 3]])
+    assert np.isnan(equity[:, 2]).all()
+    assert len(fills) == len(reference[0]) > 0
+    # BTC price/balance fields may be absent; native USD fills must be identical.
+    for actual, expected in zip(fills, reference[0]):
+        for column in (0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13):
+            assert actual[column] == expected[column]
+
+
+@pytest.mark.parametrize("bad", ["partial", "zero", "negative", "infinity", "collateral"])
+def test_native_replay_rejects_invalid_btc_conversion(replay, bad):
+    """Only a wholly absent benchmark in an uncollateralized replay is allowed."""
+    config, candles, markets, btc, timestamps, _ = replay
+    config = deepcopy(config)
+    config["backtest"]["btc_collateral_target_ratio"] = 0.5 if bad == "collateral" else 0.0
+    prices = btc.copy()
+    if bad == "collateral":
+        prices[:] = np.nan
+    else:
+        prices[0] = {"partial": np.nan, "zero": 0.0, "negative": -1.0, "infinity": np.inf}[bad]
+    payload = build_backtest_payload(candles, markets, config, "binance", prices, timestamps)
+    with pytest.raises(ValueError, match="BTC/USD prices"):
+        execute_backtest(payload, config)

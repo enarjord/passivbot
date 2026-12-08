@@ -2063,6 +2063,7 @@ mod core {
         pside: PositionSide,
         slot: usize,
         reducers: Vec<CloseCandidate>,
+        blocked_by_loss_gate: Vec<CloseCandidate>,
     }
 
     fn collect_close_positions(
@@ -2115,7 +2116,12 @@ mod core {
             if reducers.is_empty() {
                 s.closes = finalize(None, false);
             } else {
-                positions.push(ClosePosition { pside, slot, reducers });
+                positions.push(ClosePosition {
+                    pside,
+                    slot,
+                    reducers,
+                    blocked_by_loss_gate: Vec::new(),
+                });
             }
         }
         Ok(())
@@ -2148,17 +2154,32 @@ mod core {
             // remaining headroom. Only the global winner commits a reservation.
             let mut nominees = Vec::with_capacity(positions.len());
             for (i, position) in positions.iter_mut().enumerate() {
-                position.reducers.retain(|candidate| {
-                    let reason = if picked_unstuck && candidate.unstuck.is_some() {
-                        "unstuck_already_selected"
+                let mut remaining = Vec::with_capacity(position.reducers.len());
+                for candidate in position.reducers.drain(..) {
+                    if picked_unstuck && candidate.unstuck.is_some() {
+                        candidate.observe(
+                            input,
+                            gate.as_ref(),
+                            0.0,
+                            "unstuck_already_selected",
+                            false,
+                            diagnostics,
+                        );
                     } else if candidate.size(input, gate.as_ref()).is_none() {
-                        candidate.blocked_reason(input, gate.as_ref())
+                        let reason = candidate.blocked_reason(input, gate.as_ref());
+                        if reason == "loss_gate_exhausted" {
+                            // Defer observing loss-gate-blocked reducers until this
+                            // position resolves so at most one preferred reducer is
+                            // marked loss_gate_exhausted when no reducer fits.
+                            position.blocked_by_loss_gate.push(candidate);
+                        } else {
+                            candidate.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                        }
                     } else {
-                        return true;
-                    };
-                    candidate.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
-                    false
-                });
+                        remaining.push(candidate);
+                    }
+                }
+                position.reducers = remaining;
                 let selected = position.reducers.iter().enumerate().filter_map(|(j, candidate)| {
                     candidate.size(input, gate.as_ref()).map(|qty| (j, qty))
                 }).min_by(|&(a, a_qty), &(b, b_qty)| {
@@ -2205,12 +2226,50 @@ mod core {
                         symbol_idx: Some(s.symbol_idx),
                     });
                 }
+                for blocked in &position.blocked_by_loss_gate {
+                    let reason = if picked_unstuck && blocked.unstuck.is_some() {
+                        "unstuck_already_selected"
+                    } else {
+                        "loss_gate_exhausted"
+                    };
+                    blocked.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                }
                 let candidate = &position.reducers[j];
                 for other in position.reducers.iter().skip(1) {
                     other.observe(input, gate.as_ref(), 0.0, "superseded", false, diagnostics);
                 }
                 picked_unstuck |= candidate.unstuck.is_some();
                 candidate.commit(input, &mut gate, qty, diagnostics);
+            } else if !position.blocked_by_loss_gate.is_empty() {
+                // Match the exact single-reducer precedence used when headroom is available:
+                // largest unconstrained executable quantity first, then cmp_priority.
+                let preferred = position
+                    .blocked_by_loss_gate
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, candidate)| {
+                        if picked_unstuck && candidate.unstuck.is_some() {
+                            return None;
+                        }
+                        candidate.size(input, None).map(|qty| (k, qty))
+                    })
+                    .min_by(|&(a, a_qty), &(b, b_qty)| {
+                        b_qty.total_cmp(&a_qty).then_with(|| {
+                            position.blocked_by_loss_gate[a]
+                                .cmp_priority(&position.blocked_by_loss_gate[b], input)
+                        })
+                    })
+                    .map(|(k, _)| k);
+                for (k, blocked) in position.blocked_by_loss_gate.iter().enumerate() {
+                    let reason = if picked_unstuck && blocked.unstuck.is_some() {
+                        "unstuck_already_selected"
+                    } else if preferred == Some(k) {
+                        "loss_gate_exhausted"
+                    } else {
+                        "superseded"
+                    };
+                    blocked.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                }
             }
             s.closes = finalized;
         }
@@ -9944,6 +10003,136 @@ mod core {
             assert_eq!(closes[0].qty, -4.0);
             assert_eq!(diagnostics.close_allocations[0].reason, "superseded");
             assert_eq!(diagnostics.close_allocations[1].headroom_after, Some(10.0));
+        }
+
+        #[test]
+        fn zero_cap_loss_gate_marks_only_single_preferred_reducer_exhausted() {
+            for (wel_qty, twel_qty, expected_winner, expected_loser) in [
+                (
+                    -2.01,
+                    -1.0,
+                    OrderType::CloseAutoReduceWelLong,
+                    OrderType::CloseAutoReduceTwelLong,
+                ),
+                (
+                    -1.0,
+                    -2.5,
+                    OrderType::CloseAutoReduceTwelLong,
+                    OrderType::CloseAutoReduceWelLong,
+                ),
+            ] {
+                let mut sym = make_basic_symbol(0);
+                sym.order_book = OrderBook {
+                    bid: 90.0,
+                    ask: 90.0,
+                };
+                sym.exchange.qty_step = 0.01;
+                sym.exchange.maker_fee_fraction = 0.0;
+                sym.exchange.taker_fee_fraction = 0.0;
+                sym.long.position = Position {
+                    size: 6.0,
+                    price: 100.0,
+                };
+
+                let make_per_long = || {
+                    vec![Some(PerSymbolOrders {
+                        symbol_idx: 0,
+                        entries: vec![],
+                        closes: vec![
+                            IdealOrder {
+                                passive_only: false,
+                                symbol_idx: 0,
+                                pside: PositionSide::Long,
+                                qty: wel_qty,
+                                price: 90.0,
+                                order_type: OrderType::CloseAutoReduceWelLong,
+                            },
+                            IdealOrder {
+                                passive_only: false,
+                                symbol_idx: 0,
+                                pside: PositionSide::Long,
+                                qty: twel_qty,
+                                price: 90.0,
+                                order_type: OrderType::CloseAutoReduceTwelLong,
+                            },
+                        ],
+                        pos: sym.long.position,
+                        mode: TradingMode::Normal,
+                    })]
+                };
+
+                // Zero-cap run: only the preferred reducer is loss_gate_exhausted; the other is superseded.
+                let zero_cap_input = OrchestratorInput {
+                    timestamp_ms: 0,
+                    balance: 1000.0,
+                    balance_raw: 1000.0,
+                    global: OrchestratorGlobal {
+                        loss_gate_enabled: true,
+                        loss_gate_max_drawdown_fraction: Some(0.0),
+                        ..make_basic_global()
+                    },
+                    symbols: vec![sym.clone()],
+                    peek_hints: None,
+                    forager_hysteresis: None,
+                    forager_ranking_ready: Default::default(),
+                };
+                let mut zero_long = make_per_long();
+                let mut zero_short = vec![None];
+                let mut zero_diag = OrchestratorDiagnostics::default();
+                gate_lossy_closes_by_peak_balance(
+                    &zero_cap_input,
+                    &mut zero_long,
+                    &mut zero_short,
+                    &mut zero_diag,
+                )
+                .unwrap();
+
+                assert!(zero_long[0].as_ref().unwrap().closes.is_empty());
+                let exhausted: Vec<_> = zero_diag
+                    .close_allocations
+                    .iter()
+                    .filter(|row| row.outcome == "blocked" && row.reason == "loss_gate_exhausted")
+                    .collect();
+                let superseded: Vec<_> = zero_diag
+                    .close_allocations
+                    .iter()
+                    .filter(|row| row.outcome == "blocked" && row.reason == "superseded")
+                    .collect();
+                assert_eq!(exhausted.len(), 1);
+                assert_eq!(exhausted[0].order_type, expected_winner);
+                assert_eq!(superseded.len(), 1);
+                assert_eq!(superseded[0].order_type, expected_loser);
+                assert_eq!(zero_diag.loss_gate_blocks.len(), 1);
+                assert_eq!(zero_diag.loss_gate_blocks[0].order_type, expected_winner);
+
+                // Sufficient headroom run: selects the exact same winner and supersedes the same loser.
+                let headroom_input = OrchestratorInput {
+                    global: OrchestratorGlobal {
+                        loss_gate_enabled: true,
+                        loss_gate_max_drawdown_fraction: Some(0.5),
+                        ..make_basic_global()
+                    },
+                    ..zero_cap_input
+                };
+                let mut head_long = make_per_long();
+                let mut head_short = vec![None];
+                let mut head_diag = OrchestratorDiagnostics::default();
+                gate_lossy_closes_by_peak_balance(
+                    &headroom_input,
+                    &mut head_long,
+                    &mut head_short,
+                    &mut head_diag,
+                )
+                .unwrap();
+
+                let closes = &head_long[0].as_ref().unwrap().closes;
+                assert_eq!(closes.len(), 1);
+                assert_eq!(closes[0].order_type, expected_winner);
+                assert!(head_diag
+                    .close_allocations
+                    .iter()
+                    .any(|row| row.order_type == expected_loser && row.reason == "superseded"));
+            }
         }
 
         #[test]

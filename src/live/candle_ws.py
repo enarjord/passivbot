@@ -1,4 +1,4 @@
-"""Best-effort WebSocket candle ingestion for flat forager candidates.
+"""Best-effort WebSocket candle ingestion for urgent and forager symbols.
 
 Proven-final public 1m rows are persisted through CandlestickManager's
 canonical candle path. REST remains the complete fallback for startup basis,
@@ -18,6 +18,7 @@ from live.diagnostic_safety import bounded_exception_type
 
 
 _SUBSCRIPTION_RECONCILE_SECONDS = 5.0
+_MAX_1M_SUBSCRIPTIONS = 300
 _MAX_RECONNECT_DELAY_SECONDS = 30.0
 _FAILURES_BEFORE_COOLDOWN = 5
 _UNSTABLE_COOLDOWN_SECONDS = 300.0
@@ -39,11 +40,7 @@ def reconnect_delay_seconds(consecutive_failures: int) -> float:
 
 
 def forager_ws_candles_enabled(bot: Any) -> bool:
-    """Return whether the configured transport can maintain forager WS tasks.
-
-    The reconciler intentionally starts even before a side enters forager mode;
-    ``desired_forager_ws_symbols`` keeps its subscription set empty until then.
-    """
+    """Return whether the configured transport can maintain 1m WS tasks."""
     if not bool(
         get_optional_live_value(
             getattr(bot, "config", {}) or {},
@@ -76,7 +73,7 @@ def forager_ws_candles_enabled(bot: Any) -> bool:
 
 
 def desired_forager_ws_symbols(bot: Any) -> set[str]:
-    """Return flat candidate symbols eligible for a public 1m WS subscription."""
+    """Prioritize position and order symbols within the public 1m watcher cap."""
     if not forager_ws_candles_enabled(bot):
         return set()
     approved = getattr(bot, "approved_coins_minus_ignored_coins", {}) or {}
@@ -92,7 +89,17 @@ def desired_forager_ws_symbols(bot: Any) -> set[str]:
         )
     urgent_fn = getattr(bot, "_urgent_active_candle_symbols", None)
     urgent = set(urgent_fn() or []) if callable(urgent_fn) else set()
-    return candidates - urgent
+    held_fn = getattr(bot, "get_symbols_with_pos", None)
+    exposed = set(held_fn() or []) if callable(held_fn) else set()
+    exposed.update(
+        symbol
+        for symbol, orders in (getattr(bot, "open_orders", {}) or {}).items()
+        if orders
+    )
+    ordered = (
+        sorted(exposed) + sorted(urgent - exposed) + sorted(candidates - urgent - exposed)
+    )
+    return set(ordered[:_MAX_1M_SUBSCRIPTIONS])
 
 
 async def _sleep_unless_shutdown(bot: Any, delay_s: float, *, stage: str) -> None:
@@ -387,7 +394,7 @@ async def watch_forager_ws_symbol(bot: Any, symbol: str) -> None:
 async def reconcile_forager_ws_tasks(
     bot: Any, tasks: dict[str, asyncio.Task]
 ) -> tuple[set[str], set[str]]:
-    """Make per-symbol watcher tasks match the current flat forager universe."""
+    """Make per-symbol watcher tasks match the current prioritized universe."""
     desired = desired_forager_ws_symbols(bot)
     existing = set(tasks)
     removed = existing - desired
@@ -411,11 +418,11 @@ async def reconcile_forager_ws_tasks(
 
 
 async def maintain_forager_ws_candles(bot: Any) -> None:
-    """Maintain dynamic flat-candidate subscriptions until bot shutdown."""
+    """Maintain dynamic 1m subscriptions until bot shutdown."""
     tasks: dict[str, asyncio.Task] = {}
     bot.WS_ohlcvs_1m_tasks = tasks
     logging.info(
-        "[candle] starting finalized 1m websocket ingestion for flat forager candidates "
+        "[candle] starting finalized 1m websocket ingestion for urgent and forager symbols "
         "| persist=true rest_fallback=true"
     )
     try:

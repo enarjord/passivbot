@@ -90,6 +90,17 @@ unacknowledged or ambiguous outcome stops the batch and requires a fresh account
 read, as does completion of a submitted batch. Malformed or incomplete close
 batches are fatal.
 
+When a malformed resting open order belongs to a known symbol, defer reconciliation
+writes only on that symbol. This includes panic on the affected symbol because an
+unidentified resting order may add exposure after the close or reserve close quantity.
+Healthy symbols retain ordinary and protective admission. A malformed account container,
+an order bucket without a trustworthy symbol, or a row without an explicit symbol matching
+its bucket makes the account open-order surface unavailable. Report bounded counts and
+symbols through `order.malformed_open_orders`
+and record close deferral for each affected held side under bot management. The affected
+symbol remains blocked while the defect is present. The held-close watchdog escalates
+an uncovered side after ten minutes.
+
 Ordinary creates and cancels recheck current write admission at guarded
 transport boundaries after connector queueing. A denial before submission
 does not record an attempt or itself request post-write confirmation.
@@ -98,16 +109,19 @@ requirement.
 
 A confirmed uncovered held position can take the first ordinary write ahead of unrelated
 cancellations and entries. Priority applies only to an existing Rust reduce-only limit close.
-Same-scope cancellations, realized-loss allocation, protection and unresolved submission
-reservations retain precedence. Postponed cancellations may proceed from the same current plan
-when every priority close was withheld before submission or explicitly rejected. An acknowledged
-or uncertain submission retains the confirmation barrier.
+Same-scope cancellations, realized-loss allocation for loss-spending closes, protection and
+unresolved submission reservations retain precedence. Non-loss-spending uncovered closes retain
+close-first and batch-capacity priority when the realized-loss gate is enabled, and uncovered
+reduce-only limit closes are not deferred by missing churn-gate market distance. Postponed
+cancellations may proceed from the same current plan when every priority close was withheld before
+submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
+barrier.
 
 An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
 not fresh fills. A reported filled quantity is authoritative; without one, remaining different
 from amount is fill evidence. These outcomes require balance, positions, open orders and fills:
 - unacknowledged, raised or fill-bearing outcomes
-- replies that carry an ID but report a failed, filled or contradictory state
+- replies that carry an ID but report a failed, filled, or contradictory state or symbol/identity
 - market, panic and risk-critical creates
 - creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
 - every write in a dedicated HSL protection batch
@@ -121,35 +135,64 @@ that snapshot takes:
 - A created order's row must report zero fill.
 - A row without fill fields counts only for a create the connector submitted post-only.
 
-A shape-matched order or a different write cannot discharge it. An unproven write requests full
+A shape-matched order, a partial identity match with a conflicting venue or client ID, or a different write cannot discharge it. An unproven write requests full
 confirmation, as do positions that changed without a fill refresh. A WebSocket order update counts as a self-echo only without fill evidence; any other
 order or account update requires full confirmation. An exact echo of a create still awaiting its
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
-A connector may explicitly support a bounded ordinary cancellation wave while HSL
-is disabled and no panic or risk-critical create is planned. Submit the selected
-cancels serially from one confirmed ordinary plan,
-with current write admission checked after transport queueing. A continuation may
-enter transport only before account expiry and within one configured execution-delay
-interval from the wave start. The initial cancellation and submitted requests retain their normal
-transport timeouts. Stop after an unacknowledged or ambiguous response, changed
-required facts, or newly applicable protection. When at least one member entered
-transport, request each member's confirmation after the wave. The wave admits only its cancels and
-ends when they finish. Creates in a cancelled symbol and position-side scope wait for a fresh
-ordinary plan. Every create waits if a cancellation spends realized-loss headroom. Other creates
-use normal connector admission, which still requires the current account cohort. This does not
-change the reconciliation or create-only replacement churn contracts.
+One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
+limit creates. Admit one write per independent exchange position scope, using
+symbol and position side in hedge mode and symbol in one-way mode. The configured
+batch capacity still applies. Before each request enters transport, recheck current
+account facts and expiry, the order's quote, write permission and HSL protection.
+Requests must enter within one configured execution-delay interval. Requests
+already in transport retain the connector's normal timeout.
+
+Stop the wave at the first unacknowledged, ambiguous, rejected, fill-bearing or
+contradictory response, changed required facts, denied admission or newly applicable
+HSL protection. Continuing after a limit create with no explicit zero-fill proof
+requires actual post-only submission. A create reply that names its submitted order
+remains an acknowledged create when it stops the wave, including a reply without fill
+fields or with fill evidence. A reply is ambiguous when it names no order, another
+order, an order resting before the wave, or a venue ID that an open-order row
+observed since then gives a different client ID. A reply reporting an error or
+failure status, or a canceled or expired state without fill evidence, is also
+ambiguous. The sustained create failure guard counts an ambiguous reply as
+unconfirmed. Request the union of confirmation surfaces
+once after the wave for the requests that entered transport. Every narrow confirmation
+still requires the exact per-order fill proof described above.
+
+An ordinary wave may run only when the plan has no panic or risk-critical create.
+Writes that can spend realized-loss headroom keep their existing admission and
+confirmation barriers. Confirm cancellations before further ordinary writes.
+A create in a cancelled scope always needs a fresh plan. Bitunix uses its
+[venue-specific cancellation and journaled close wave rules](features/exchanges/bitunix.md#recovery-of-ordinary-creations)
+with their stricter acknowledgement, capacity and protection constraints.
+
+The owner starts ordinary preparation once the required account confirmation has
+cleared. In-flight preparation can wake the next normal cycle early after a
+successful pass. Idle passes and repeated preparation deferrals preserve the
+execution-delay cadence, and exchange retry backoff takes precedence.
 
 An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
-candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
-can survive a raw balance tick when snapped balance, its position and orders, and applicable loss
-budget remain valid. After three churn deferrals or 30 seconds, retain only eligible independent
-closes from the deferred Rust plan. Drop entries and cancels. Recheck account freshness, scoped
-position and order facts, HSL permission, and the quote at the connector boundary. An unavailable
-HSL scope can admit native take-profit intent and cancellation of entries with current inputs when
-manual mode is absent. Fill-dependent entries and loss-spending closes require current fill facts
-at submission.
+candle receipt alone does not invalidate an unchanged decision. Sub-tolerance raw-balance jitter
+(below 0.1%, capped by `live.account.balance_hysteresis_snap_fraction`) does not invalidate
+independent ordinary writes (entries, cancels, and non-loss-spending or zero-loss closes) when
+snapped balance, positions, open orders, low-balance threshold state, and applicable permissions
+remain unchanged; any snapped-balance change invalidates as `account_facts_changed`, and a
+material raw-balance change invalidates as `raw_balance_changed`. Loss-spending creates (positive
+projected loss under an enabled realized-loss gate), unstuck creates (`close_unstuck_*`), and
+TWEL auto-reduce creates (`close_auto_reduce_twel_*`) still
+require exact raw-balance equality with the bound plan and allocation until a fresh Rust plan
+confirms eligibility.
+An ordinary reduce-only limit close can survive a material raw balance tick when snapped balance,
+its position and orders, and applicable loss budget remain valid. After three churn deferrals or
+30 seconds, retain only eligible independent closes from the deferred Rust plan. Drop entries and
+cancels. Recheck account freshness, scoped position and order facts, HSL permission, and the quote
+at the connector boundary. An unavailable HSL scope can admit native take-profit intent and
+cancellation of entries with current inputs when manual mode is absent. Fill-dependent entries and
+loss-spending closes require current fill facts at submission.
 
 An enabled realized-loss gate reserves projected loss across symbols and sides. Native close
 projection supplies the loss of each remaining resting order and unresolved create. Live binding
@@ -159,13 +202,27 @@ recorded. The planned order keeps its price until that exchange finalization, wh
 rounding once. A later order that differs in symbol, position side, order type, quantity, price, or
 execution type fails closed. A standalone post-only strategy close can bypass the allocation when
 the current exchange position basis and a
-conservative fee and tick calculation prove the limit profitable. A loss-spending create rechecks
-its allocation under the connector write lock. A conflicting replacement waits for cancellation,
+conservative fee and tick calculation prove the limit profitable. A loss-spending, unstuck, or TWEL auto-reduce create rechecks
+its allocation (when applicable) and exact bound raw balance under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
-order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
-Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
-reservation with no matching order or fill may expire after 600 seconds and three distinct clean
-open-order and fill refresh pairs. Panic follows its independent admission path.
+order use one reservation. Zero-loss non-unstuck closes that require no headroom do not record
+transport reservation attempts. Exact working, terminal or fill evidence can reconcile a
+reservation, and regular recovery prunes settled working and confirmed terminal attempts without
+waiting for a subsequent loss-spending create. A clean cancellation carrying explicit terminal fill
+proof records that terminal quantity on any matching tracked attempt, while sparse cancellations
+without fill proof retain lookup recovery. Terminal evidence requires subsequent authoritative
+account and fill confirmation. An ambiguous
+completed submission can expire after 600 seconds and three distinct clean open-order and fill
+refresh pairs. When testing absence, an unidentified fill cannot match a close if it predates
+submission or proves incompatible direction or scope. Exact identity evidence still takes
+precedence. At 1,800 seconds from submission, release a remaining ambiguous reservation even
+when fill coverage cannot prove absence. An exact working order still consumes its reservation
+and known terminal evidence retains its confirmation requirement. Expiry is reported in
+`risk.realized_close_reservation_expired`, including which rule released the reservation.
+Current position, fill readiness and account-wide loss accounting remain required by their
+respective gates. Malformed evidence that prevents accounting for shared headroom or the
+account's unstuck slot defers actions that need it and emits a bounded reason and symbol when
+available. Panic follows its independent admission path.
 
 Bitunix records the exact wire request before placement and rechecks transport admission after
 persisting it. A pending attempt blocks ordinary entries account-wide and ordinary creates in its
@@ -211,8 +268,12 @@ preconditions still apply across the batch. Candles and EMAs are required only f
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 
-A captured planning snapshot that fails its existing epoch, quote-presence, or quote-age checks
-is unavailable input, not a structural failure. The live owner defers before submitting that order
+Ordinary staged planning requires account surfaces to meet their pending confirmation epochs.
+The market snapshot must have a positive observation time and an epoch of at least one. Each
+required quote must be present, valid, and within the live quote safety TTL at capture and at
+subsequent snapshot checks. Advancing the account refresh epoch does not by itself expire quotes.
+A captured planning snapshot that fails its readiness checks becomes unavailable input.
+The live owner defers before submitting that order
 calculation to Rust or executing its exchange actions, then retries through normal scheduling.
 Preserve the rejected immutable cohort's readiness details even if a mutable provider has since
 refreshed. Direct protective planning scopes this known input failure to unavailable protective
@@ -223,7 +284,12 @@ A failed urgent candle refresh is therefore an availability observation, not an 
 planning barrier. Live Python may explicitly mark a symbol's known missing EMA inputs or one
 position side's trailing extrema as unavailable. Rust remains strict by default, including
 backtests, and may scope only that explicit live absence to forager selection, one-way arbitration,
-strategy, or unstuck consumers that need it. A structurally required trailing bundle paired with
+strategy, or unstuck consumers that need it. A position side that becomes held after its EMA bundle
+was requested is such known missing input for that plan; the next preparation requests its
+held-side spans. A live `MissingEmaError` from Rust is unavailable input on its first occurrence:
+the owner discards that ordinary plan as `prepared_strategy_inputs_unavailable` and re-prepares it
+through normal scheduling; a repeat on the immediately following fresh preparation escalates through
+the runtime failure policy rather than deferring unrelated ordinary orders indefinitely. A structurally required trailing bundle paired with
 `trailing_available=false` is inert transport data and must be rejected before any consuming
 strategy branch can read it.
 CPU backtests may explicitly mark only known, incomplete RMS Forager replay windows
@@ -245,8 +311,9 @@ the previous close is known, overlap repair is scheduled, and the gap is within 
 stale tails must not be persisted or treated as verified zero-volume or zero-range history. Within
 the configured active-tail bound, an explicitly supported provisional in-memory projection may use
 flat zero-volume rows for active strategy inputs while authoritative overlap repair continues.
-Every deferral that blocks T0/T1 protection or closes must have a finite deadline and an
-explicit degraded tier, or declare a fatal failure. Trailing anchor confirmation waits at most
+Deferrals that block T0/T1 protection or closes require a finite deadline and an explicit
+degraded tier, or a fatal failure. A structurally invalid open order in a known symbol follows
+the scoped deferral and watchdog contract above. Trailing anchor confirmation waits at most
 15 seconds for a post-snapshot fill refresh and matching position size. At expiry use the
 latest available fill, exchange position or first-observation timestamp and report degradation.
 The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available
@@ -267,9 +334,24 @@ contexts or consecutive-use counters.
 
 Live RMS directionality uses the same per-gap and missing-minute limits over each full RMS
 replay window. A bounded internal gap repeats the previous close on the minute grid. Unverified
-leading and trailing gaps supply no RMS basis. Provisional scores leave background repair
-eligible, and canonical candle repair invalidates any affected score. The event stream reports
-provisional windows that passed the live scope's final availability check.
+trailing gaps and synthetic-only windows supply no RMS basis: every selected window must end on an
+authoritative 1m minute within its scope's age (checked against the final cutoff for Forager
+scope; `current` scope allows a bounded 20-second minute-rollover grace window after `:00` and
+single-boundary read straddles where the immediately preceding closed minute `end - 60s` remains
+acceptable while the newly closed 1m candle is in flight, failing closed once grace expires or the
+cache is older than one minute past rollover). When no complete exact window exists, live RMS is best-effort rather than unavailable.
+Missing history before that newest minute, including leading history and internal gaps beyond the
+bounded-gap limits, is supplemented in memory from complete 15m and then 1h candles; exact 1m
+rows always win and synthetic rows are never persisted. If the supplemented series is still short,
+its newest contiguous run ending on an authoritative 1m minute (at least two closes, starting after
+any over-budget bridged minute) is replayed with front-padding and closed-form short-window bias
+correction `1 / sqrt(1 - (1 - alpha)^k)` clamped to `[-1, 1]` so short histories do not gain an
+attenuation advantage in Forager ranking. Healthy complete 1m windows read no coarse tier and remain
+bit-identical to Rust. Backtests are unchanged. Best-effort and provisional scores leave background
+1m repair and coarse supplementation eligible, canonical 1m and coarse updates invalidate affected
+degraded scores (and concurrent 1m repairs prevent publishing stale pre-await snapshots), and the
+event stream reports each degraded window's source breakdown and lookback (debouncing brief
+`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability).
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
@@ -339,9 +421,27 @@ refresh or deferral, never a neutral history.
 
 Ordinary planning requires current balance, positions, and open orders. An unconfirmed fill
 surface or unproven cooldown horizon pauses new entries on the affected symbol and position side
-in take-profit-only mode. Resting entries admitted with proven cooldown history are not cancelled. Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
-realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes.
-A contradictory cache or invalid native result remains a contract failure.
+in take-profit-only mode. Resting entries admitted with proven cooldown history are not cancelled.
+Pending, degraded, or uncovered realized PnL disables auto-unstuck and sets an enabled
+realized-loss gate's loss budget to zero. Rust continues to evaluate non-loss-making closes. While a positive configured loss-gate cap is temporarily degraded to zero by unavailable realized
+PnL, Rust marks at most one preferred protective reducer per position side as
+`loss_gate_exhausted` (superseding competing reducers with the same precedence used when headroom
+is available), and reconciliation preserves already-resting reduce-only limit closes that match
+Rust's `loss_gate_exhausted` candidates one-to-one in cohort within
+`order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes). While
+realized PnL is transiently unavailable and auto-unstuck is configured, Rust marks eligible held
+non-panic, non-manual unstuck sides as `planning_disabled`, and reconciliation preserves at most one
+already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order across the account on
+such a side when no panic, WEL, or TWEL reducer (admitted, kept, or blocked as
+`loss_gate_exhausted`) supersedes it. `close_unavailable`, degraded-cap, and degraded-unstuck
+preservation share one per-side remaining held-size budget that charges kept actual closes, planned
+creates, and post-reconciliation `order_match_tolerance_fraction` substitutions so combined resting
+and created closes never exceed `abs(pos_size)`. `close_unavailable` preserves resting strategy
+closes only; protective reducers (WEL, TWEL, unstuck, and panic) remain under current Rust
+single-reducer authority across all preservation passes. Resting closes whose price or quantity
+drifted outside tolerance (for degraded-cap candidates) or that exceed the remaining held-size
+budget or single-slot unstuck constraint are cancelled normally. A contradictory cache or invalid
+native result remains a contract failure.
 
 Unavailable HSL permission selects take-profit-only planning with active entry cancellation.
 Explicit manual mode remains operator-owned. HSL uses its best-effort historical reconstruction
@@ -358,7 +458,7 @@ violate an explicit ownership or safety policy.
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible. | `risk.input.status` events and regression tests |
+| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero, and at most one already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order is preserved account-wide on an eligible side while configured auto-unstuck is transiently deferred by unavailable realized PnL. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |

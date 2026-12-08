@@ -659,6 +659,33 @@ def test_live_event_data_budget_revalidates_mutated_data_at_every_output_boundar
     assert pipeline.close(timeout=2.0) is True
 
 
+def test_unchanged_canonical_event_data_is_serialized_for_size_only_once(monkeypatch):
+    sizes = []
+    measure = live_event_bus_module._live_event_json_size
+
+    def count_size(data):
+        sizes.append(data)
+        return measure(data)
+
+    monkeypatch.setattr(live_event_bus_module, "_live_event_json_size", count_size)
+    event = LiveEvent(EventTypes.CYCLE_COMPLETED, data={"nested": [{"value": 2}]})
+    pipeline = LiveEventPipeline(context=LiveEventContext(bot_id="bot_a"), start=False)
+    emitted = pipeline.emit(event)
+    structured = emitted.to_dict()["data"]
+    _, _, monitor = emitted.to_monitor_event()
+    assert len(sizes) == 1
+    assert structured == monitor["_live_event"]["data"] == event.data
+    monitor["nested"][0]["value"] = 3
+    event.data["nested"][0]["value"] = 7
+    assert emitted.data == {"nested": [{"value": 2}]}
+    assert structured == emitted.data
+
+    # Equal Python values can have a different JSON representation.
+    emitted.data["nested"][0]["value"] = 2.0
+    assert type(emitted.to_dict()["data"]["nested"][0]["value"]) is float
+    assert len(sizes) == 2
+
+
 def test_live_event_data_budget_visible_metadata_cannot_erase_or_forge_counters():
     limited = LiveEvent(
         EventTypes.CYCLE_COMPLETED,
@@ -1004,11 +1031,17 @@ def test_pipeline_queue_overflow_is_observable_without_raising():
     assert first.event_type == EventTypes.DATA_PACKET_UPDATED
     assert second.event_type == EventTypes.DATA_PACKET_UPDATED
     assert pipeline.drop_counters[EventTypes.DATA_PACKET_UPDATED] == 1
+    assert not pipeline.degraded_events
+    pipeline.start()
+    assert pipeline.flush()
     assert pipeline.degraded_events[-1].event_type == EventTypes.SINK_DEGRADED
     assert pipeline.degraded_events[-1].reason_code == "queue_full"
     assert pipeline.degraded_events[-1].data == {
-        "dropped_event_type": EventTypes.DATA_PACKET_UPDATED
+        "dropped_event_type": EventTypes.DATA_PACKET_UPDATED,
+        "dropped_count": 1,
+        "dropped_event_types": [{"event_type": EventTypes.DATA_PACKET_UPDATED, "count": 1}],
     }
+    assert pipeline.close()
 
 
 def test_bounded_diagnostic_event_type_preserves_only_registered_labels():
@@ -1060,12 +1093,14 @@ def test_pipeline_health_snapshot_reports_queue_and_degraded_counters():
     assert snapshot["event_drop_counts"] == {EventTypes.DATA_PACKET_UPDATED: 1}
     assert snapshot["event_sink_error_total"] == 0
     assert snapshot["event_sink_error_counts"] == {}
-    assert snapshot["event_degraded_count"] == 1
+    assert snapshot["event_degraded_count"] == 0
     assert snapshot["event_pipeline_stopping"] is False
     assert snapshot["event_pipeline_worker_alive"] is False
 
-    pipeline._queue.get_nowait()
-    pipeline._queue.task_done()
+    pipeline.start()
+    assert pipeline.flush()
+    assert pipeline.health_snapshot()["event_degraded_count"] == 1
+    assert pipeline.close()
 
 
 def test_pipeline_health_snapshot_tracks_and_consumes_queue_timing(monkeypatch):
@@ -1650,8 +1685,28 @@ def test_pipeline_restore_merges_newly_processed_timing(monkeypatch):
     assert restored["event_monitor_sink_service_ms_max"] == 12
 
 
-def test_pipeline_queue_overflow_is_logged_and_monitor_visible(caplog):
-    monitor = ListEventSink()
+@pytest.mark.parametrize("flush_on_close", [True, False])
+def test_pipeline_queue_overflow_is_coalesced_by_monitor_worker(monkeypatch, caplog, flush_on_close):
+    monkeypatch.setattr(
+        live_event_bus_module, "_QUEUE_DROP_REPORT_INTERVAL_SECONDS", 60 if flush_on_close else 0.1
+    )
+    entering_sink = threading.Event()
+    allow_write = threading.Event()
+    final_report = threading.Event()
+    publisher_calls = []
+    caller_thread = threading.get_ident()
+
+    class Publisher:
+        def record_event(self, kind, tags, payload, **kwargs):
+            if payload.get("block"):
+                entering_sink.set()
+                assert allow_write.wait(2)
+            publisher_calls.append((threading.get_ident(), kind, payload))
+            if kind == EventTypes.SINK_DEGRADED and payload["dropped_count"] == 1:
+                final_report.set()
+            return True
+
+    monitor = MonitorEventSink(Publisher())
     pipeline = LiveEventPipeline(
         queue_maxsize=1,
         start=False,
@@ -1665,18 +1720,35 @@ def test_pipeline_queue_overflow_is_logged_and_monitor_visible(caplog):
 
     with caplog.at_level(logging.WARNING):
         assert pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED)) is not None
-        assert (
-            pipeline.emit(
+        for _ in range(3):
+            assert pipeline.emit(
                 LiveEvent(EventTypes.DATA_PACKET_UPDATED),
                 require_enqueue=True,
-            )
-            is None
-        )
+            ) is None
+        assert not publisher_calls
+        assert not pipeline.degraded_events
+        pipeline.start()
+        try:
+            assert pipeline.flush()
+            assert pipeline.degraded_events[-1].data["dropped_count"] == 3
+            pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED, data={"block": True}))
+            assert entering_sink.wait(2)
+            pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED))
+            assert pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED), require_enqueue=True) is None
+        finally:
+            allow_write.set()
+        assert pipeline.flush()
+        if flush_on_close:
+            assert len(pipeline.degraded_events) == 1
+        else:
+            assert final_report.wait(2)
+        assert pipeline.close()
 
-    assert pipeline.drop_counters[EventTypes.DATA_PACKET_UPDATED] == 1
-    assert monitor.events[-1].event_type == EventTypes.SINK_DEGRADED
-    assert monitor.events[-1].reason_code == "queue_full"
-    assert any("live event queue full" in record.message for record in caplog.records)
+    assert pipeline.drop_counters[EventTypes.DATA_PACKET_UPDATED] == 4
+    summaries = [payload for _, kind, payload in publisher_calls if kind == EventTypes.SINK_DEGRADED]
+    assert [payload["dropped_count"] for payload in summaries] == [3, 1]
+    assert all(thread != caller_thread for thread, _, _ in publisher_calls)
+    assert sum("live event queue full" in record.message for record in caplog.records) == 2
 
 
 def test_sink_failure_degrades_observability_without_raising(monkeypatch, caplog):
@@ -1805,10 +1877,14 @@ def test_drop_diagnostics_bound_hostile_event_types(caplog, pipeline_closing):
         if pipeline_closing:
             pipeline._stop.set()
         else:
-            assert pipeline.emit(LiveEvent(hostile_event_type)) is not None
+            assert pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED)) is not None
         assert (
             pipeline.emit(LiveEvent(hostile_event_type), require_enqueue=True) is None
         )
+        if not pipeline_closing:
+            pipeline.start()
+            assert pipeline.flush()
+            assert pipeline.close()
 
     expected_reason = (
         ReasonCodes.SINK_PIPELINE_CLOSING if pipeline_closing else ReasonCodes.QUEUE_FULL
@@ -1816,7 +1892,7 @@ def test_drop_diagnostics_bound_hostile_event_types(caplog, pipeline_closing):
     assert pipeline.drop_counters == {"unknown_event": 1}
     assert pipeline.health_snapshot()["event_drop_counts"] == {"unknown_event": 1}
     assert pipeline.degraded_events[-1].reason_code == expected_reason
-    assert pipeline.degraded_events[-1].data == {"dropped_event_type": "unknown_event"}
+    assert pipeline.degraded_events[-1].data["dropped_event_type"] == "unknown_event"
     assert monitor.events[-1] == pipeline.degraded_events[-1]
     emitted_diagnostics = "\n".join(
         [repr(pipeline.degraded_events), repr(monitor.events)]
@@ -2633,6 +2709,191 @@ def test_ema_unavailable_console_formatter_keeps_identity_under_pathological_len
     assert "ema=h1_log_range" in message
     assert "S" * 15 not in message
     assert event.to_dict() == before
+
+
+def test_ema_unavailable_console_formatter_and_routing_for_transitions_and_held_symbols():
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        monitor_sinks=[],
+        console_sink=console,
+        text_sink=text,
+    )
+    entered = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=1_000,
+        level="warning",
+        status="degraded",
+        data={
+            "transition": "entered",
+            "candidate_unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"]},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {"count": 1, "sample": ["NEW1/USDT:USDT"]},
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 1}],
+                    "spans": [3000.0],
+                }
+            ],
+        },
+    )
+    changed = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=5_000,
+        level="warning",
+        status="degraded",
+        data={
+            "transition": "changed",
+            "candidate_unavailable": {
+                "count": 2,
+                "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+            },
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {
+                        "count": 2,
+                        "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+                    },
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 2}],
+                    "spans": [3000.0],
+                }
+            ],
+        },
+    )
+    held_race = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=6_000,
+        level="warning",
+        status="degraded",
+        data={
+            "action": "scope_consumers_in_rust",
+            "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"]},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "position_opened_after_preparation",
+                    "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"]},
+                    "error_types": ["position_opened_after_preparation"],
+                    "ema_types": [],
+                    "spans": [],
+                }
+            ],
+        },
+    )
+    reminder = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=7_000,
+        level="warning",
+        status="degraded",
+        data={
+            "transition": "reminder",
+            "suppressed_cycles": 42,
+            "candidate_unavailable": {
+                "count": 2,
+                "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+            },
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {
+                        "count": 2,
+                        "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"],
+                    },
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 2}],
+                    "spans": [3000.0],
+                }
+            ],
+        },
+    )
+    cleared = LiveEvent(
+        EventTypes.EMA_UNAVAILABLE,
+        ts_ms=8_000,
+        level="info",
+        status="recovered",
+        data={
+            "transition": "cleared",
+            "cleared": {"count": 2, "sample": ["NEW1/USDT:USDT", "NEW2/USDT:USDT"]},
+            "suppressed_cycles": 5,
+            "candidate_unavailable": {"count": 0, "sample": []},
+            "candidate_unavailable_groups": [],
+        },
+    )
+
+    for ev in (entered, changed, held_race, reminder, cleared):
+        pipeline.emit(ev)
+
+    assert console.events == [entered, changed, held_race, reminder, cleared]
+    assert text.events == [entered, changed, held_race, reminder, cleared]
+    assert pipeline.flush(timeout=2.0) is True
+    assert structured.events == [entered, changed, held_race, reminder, cleared]
+    assert pipeline.close(timeout=2.0) is True
+
+    longest_prefix = "2026-07-15T23:45:40Z WARNING  [hyperliquid] "
+    reminder_msg = format_ema_unavailable_console(reminder.data)
+    assert "reminder" in reminder_msg
+    assert "suppressed=42" in reminder_msg
+    assert len(longest_prefix + reminder_msg) <= 240
+
+    cleared_msg = format_ema_unavailable_console(cleared.data)
+    assert cleared_msg == "[ema] unavailable cleared sym=2(NEW1,NEW2) suppressed=5"
+    assert len(longest_prefix + cleared_msg) <= 240
+
+    # Mixed groups prioritize non-flat active/held groups over flat cache-only groups.
+    mixed_msg = format_ema_unavailable_console(
+        {
+            "candidate_unavailable": {"count": 2, "sample": ["ACTIVE/USDT:USDT", "NEW1/USDT:USDT"]},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "cache_only_fetch_failed",
+                    "symbols": {"count": 1, "sample": ["NEW1/USDT:USDT"]},
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": 1}],
+                },
+                {
+                    "reason": "flat_active_required_ema_unavailable",
+                    "symbols": {"count": 1, "sample": ["ACTIVE/USDT:USDT"]},
+                    "error_types": ["MissingRequiredEma"],
+                    "ema_types": [{"ema_type": "m1_close", "count": 1}],
+                },
+            ],
+        }
+    )
+    assert "group=flat_active_required_ema_unavailable" in mixed_msg
+    assert "ACTIVE" in mixed_msg
+
+    # Pathological reminder & cleared messages stay within the 188-char record limit.
+    maximum = (1 << 63) - 1
+    pathological_reminder = format_ema_unavailable_console(
+        {
+            "transition": "reminder",
+            "suppressed_cycles": maximum,
+            "candidate_unavailable": {"count": maximum},
+            "candidate_unavailable_groups": [
+                {
+                    "reason": "r" * 10_000,
+                    "symbols": {"count": maximum, "sample": ["S" * 10_000] * 3},
+                    "error_types": ["E" * 10_000],
+                    "ema_types": [{"ema_type": "h1_log_range", "count": maximum}],
+                }
+            ],
+        }
+    )
+    assert len(pathological_reminder) <= 188
+    assert "reminder" in pathological_reminder
+    pathological_cleared = format_ema_unavailable_console(
+        {
+            "transition": "cleared",
+            "suppressed_cycles": maximum,
+            "cleared": {"count": maximum, "sample": ["S" * 10_000] * 3},
+        }
+    )
+    assert len(pathological_cleared) <= 188
+    assert pathological_cleared.startswith("[ema] unavailable cleared ")
 
 
 def test_state_refresh_timing_console_formatters_retain_operator_timing_signals():
@@ -4618,3 +4879,341 @@ def test_rust_returned_event_samples_close_availability_without_debug_profile():
     assert event.data["close_availability"] == [
         dict(row, symbol=symbols[row["symbol_idx"]]) for row in rows[:12]
     ]
+
+
+def test_pipeline_reports_monitor_compression_backpressure_via_event_stream_and_health_snapshot(
+    tmp_path, monkeypatch
+):
+    from live.event_bus import LIVE_EVENT_MONITOR_PAYLOAD_KEY
+    from monitor_publisher import MonitorPublisher
+
+    publisher = MonitorPublisher(
+        exchange="bybit",
+        user="user01",
+        root_dir=str(tmp_path),
+        snapshot_interval_seconds=1.0,
+        checkpoint_interval_minutes=0.0,
+        event_rotation_mib=0.00001,
+        event_rotation_minutes=60.0,
+        retain_days=7.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+        retain_price_ticks=False,
+        retain_candles=False,
+        retain_fills=False,
+        price_tick_min_interval_ms=1000,
+        emit_completed_candles=False,
+        include_raw_fill_payloads=False,
+    )
+    publisher._compression_queue_max_size = 1
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    paused_once = {"done": False}
+
+    def blocked_first_gzip(path):
+        if not paused_once["done"]:
+            paused_once["done"] = True
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_first_gzip)
+
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(
+        monitor_sinks=[MonitorEventSink(publisher, publisher_phase_timing=True)],
+        console_sink=console,
+    )
+
+    try:
+        # Emit enough events through the centralized pipeline to rotate 3 times while
+        # compression is blocked on the first rotated segment:
+        # 1st rotated -> active, 2nd rotated -> queued (1/1 full), 3rd rotated -> skipped!
+        for idx in range(4):
+            pipeline.emit(
+                LiveEvent(
+                    EventTypes.DATA_PACKET_UPDATED,
+                    ts_ms=1_700_000_000_000 + idx * 1_000,
+                    data={"seq_idx": idx, "blob": "x" * 128},
+                )
+            )
+            if idx == 1:
+                assert compression_started.wait(2.0)
+
+        assert pipeline.flush(timeout=5.0) is True
+
+        degraded = [
+            ev
+            for ev in pipeline.degraded_events
+            if ev.event_type == EventTypes.SINK_DEGRADED
+            and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+        ]
+        assert len(degraded) == 1
+        assert degraded[0].level == "warning"
+        assert degraded[0].status == "degraded"
+        assert degraded[0].data["sink"] == "monitor"
+        assert degraded[0].data["skipped_count"] >= 1
+        assert degraded[0].data["skipped_total"] >= 1
+        assert degraded[0].data["queue_depth"] == 1
+        assert degraded[0].data["queue_maxsize"] == 1
+        assert degraded[0].data["skipped_segment_category"] == "events"
+        assert degraded[0].data["skipped_segment_categories"] == [
+            {"category": "events", "count": degraded[0].data["skipped_count"]}
+        ]
+
+        console_degraded = [
+            ev
+            for ev in console.events
+            if ev.event_type == EventTypes.SINK_DEGRADED
+            and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+        ]
+        assert len(console_degraded) == 1
+        rendered = format_console_event(console_degraded[0])
+        assert "reason=monitor_compression_queue_full" in rendered
+        assert len(rendered) <= 240
+
+        snapshot = pipeline.health_snapshot()
+        assert snapshot["event_monitor_compression_queue_depth"] == 1
+        assert snapshot["event_monitor_compression_queue_maxsize"] == 1
+        assert snapshot["event_monitor_compression_active"] is True
+        assert snapshot["event_monitor_compression_skipped_total"] >= 1
+        assert snapshot["event_monitor_compression_skipped_by_category"]["events"] >= 1
+    finally:
+        release_compression.set()
+
+    assert pipeline.close(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    # Confirm the degraded event was persisted durably in monitor event segments on disk.
+    persisted_degraded = []
+    for seg_path in sorted(publisher.events_dir.iterdir()):
+        if seg_path.suffix == ".gz":
+            import gzip
+
+            raw_text = gzip.decompress(seg_path.read_bytes()).decode("utf-8")
+        elif seg_path.suffix == ".ndjson":
+            raw_text = seg_path.read_text(encoding="utf-8")
+        else:
+            continue
+        for line in raw_text.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            live = row.get("payload", {}).get(LIVE_EVENT_MONITOR_PAYLOAD_KEY, {})
+            if (
+                row.get("kind") == EventTypes.SINK_DEGRADED
+                and live.get("reason_code") == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+            ):
+                persisted_degraded.append(live)
+    assert len(persisted_degraded) >= 1
+    assert persisted_degraded[0]["data"]["sink"] == "monitor"
+    assert str(tmp_path) not in json.dumps(persisted_degraded)
+
+
+def test_pipeline_wakes_when_idle_for_direct_monitor_history_compression_backpressure(
+    tmp_path, monkeypatch
+):
+    from monitor_publisher import MonitorPublisher
+
+    publisher = MonitorPublisher(
+        exchange="bybit",
+        user="user01",
+        root_dir=str(tmp_path),
+        snapshot_interval_seconds=1.0,
+        checkpoint_interval_minutes=0.0,
+        event_rotation_mib=0.00001,
+        event_rotation_minutes=60.0,
+        retain_days=7.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+        retain_price_ticks=False,
+        retain_candles=False,
+        retain_fills=True,
+        price_tick_min_interval_ms=1000,
+        emit_completed_candles=False,
+        include_raw_fill_payloads=False,
+    )
+    publisher._compression_queue_max_size = 1
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    paused_once = {"done": False}
+
+    def blocked_first_gzip(path):
+        if not paused_once["done"]:
+            paused_once["done"] = True
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_first_gzip)
+
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(
+        monitor_sinks=[MonitorEventSink(publisher, publisher_phase_timing=True)],
+        console_sink=console,
+    )
+
+    try:
+        # Pipeline is completely idle (no events emitted via pipeline.emit).
+        # Trigger 3 direct history rotations while compression is blocked on the first:
+        # 1st rotated -> active, 2nd rotated -> queued (1/1 full), 3rd rotated -> skipped!
+        for idx in range(4):
+            assert (
+                publisher.record_history_entry(
+                    "fills",
+                    "fill",
+                    {"idx": idx, "blob": "h" * 128},
+                    ts=1_700_000_000_000 + idx * 1_000,
+                    symbol="BTC/USDT:USDT",
+                )
+                is not None
+            )
+            if idx == 1:
+                assert compression_started.wait(2.0)
+
+        # Without emitting any live event and without closing the pipeline,
+        # sink.degraded(monitor_compression_queue_full) must appear promptly.
+        deadline = time.monotonic() + 2.0
+        matched = []
+        while time.monotonic() < deadline:
+            matched = [
+                ev
+                for ev in list(pipeline.degraded_events)
+                if ev.event_type == EventTypes.SINK_DEGRADED
+                and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+            ]
+            if matched:
+                break
+            time.sleep(0.02)
+
+        assert len(matched) == 1
+        assert matched[0].data["sink"] == "monitor"
+        assert matched[0].data["skipped_count"] >= 1
+        assert matched[0].data["skipped_segment_category"] == "history"
+        assert pipeline.health_snapshot()["event_pipeline_processed_count"] == 0
+    finally:
+        release_compression.set()
+
+    assert pipeline.close(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+
+def test_pipeline_compression_backpressure_diagnostic_does_not_rotate_or_loop_while_idle(
+    tmp_path, monkeypatch
+):
+    from live import event_bus as event_bus_module
+    from monitor_publisher import MonitorPublisher
+
+    monkeypatch.setattr(event_bus_module, "_QUEUE_DROP_REPORT_INTERVAL_SECONDS", 0.05)
+
+    publisher = MonitorPublisher(
+        exchange="bybit",
+        user="user01",
+        root_dir=str(tmp_path),
+        snapshot_interval_seconds=1.0,
+        checkpoint_interval_minutes=0.0,
+        event_rotation_mib=0.00001,
+        event_rotation_minutes=60.0,
+        retain_days=7.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+        retain_price_ticks=False,
+        retain_candles=False,
+        retain_fills=True,
+        price_tick_min_interval_ms=1000,
+        emit_completed_candles=False,
+        include_raw_fill_payloads=False,
+    )
+    publisher._compression_queue_max_size = 1
+
+    # Seed current.ndjson so it is already rotation-due (> event_rotation_bytes)
+    # before backpressure happens, without having rotated yet.
+    assert (
+        publisher.record_event(
+            "seed.event",
+            ("test",),
+            {"blob": "e" * 128},
+            ts=1_700_000_000_000,
+        )
+        is not None
+    )
+    assert publisher.current_events_path.stat().st_size >= publisher.event_rotation_bytes
+    assert [p.name for p in publisher.events_dir.iterdir()] == ["current.ndjson"]
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    paused_once = {"done": False}
+
+    def blocked_first_gzip(path):
+        if not paused_once["done"]:
+            paused_once["done"] = True
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_first_gzip)
+
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(
+        monitor_sinks=[MonitorEventSink(publisher, publisher_phase_timing=True)],
+        console_sink=console,
+    )
+
+    try:
+        # Fill the compression queue via direct history rotations until exactly one
+        # history segment is skipped while the pipeline stays idle.
+        for idx in range(4):
+            assert (
+                publisher.record_history_entry(
+                    "fills",
+                    "fill",
+                    {"idx": idx, "blob": "h" * 128},
+                    ts=1_700_000_000_000 + (idx + 1) * 1_000,
+                    symbol="BTC/USDT:USDT",
+                )
+                is not None
+            )
+            if idx == 1:
+                assert compression_started.wait(2.0)
+
+        deadline = time.monotonic() + 2.0
+        matched = []
+        while time.monotonic() < deadline:
+            matched = [
+                ev
+                for ev in list(pipeline.degraded_events)
+                if ev.event_type == EventTypes.SINK_DEGRADED
+                and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+            ]
+            if matched:
+                break
+            time.sleep(0.01)
+
+        assert len(matched) == 1
+        assert matched[0].data["skipped_segment_category"] == "history"
+
+        # Wait multiple report intervals while idle: writing sink.degraded must not
+        # rotate the rotation-due event segment or generate follow-up "events" skips.
+        time.sleep(0.2)
+        matched_after = [
+            ev
+            for ev in list(pipeline.degraded_events)
+            if ev.event_type == EventTypes.SINK_DEGRADED
+            and ev.reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+        ]
+        assert len(matched_after) == 1
+        assert [p.name for p in publisher.events_dir.iterdir()] == ["current.ndjson"]
+        stats = publisher.health_stats()
+        assert stats["compression_skipped_by_category"] == {"history": 1}
+        assert stats["compression_skipped_total"] == 1
+        assert publisher.has_unreported_compression_backpressure() is False
+    finally:
+        release_compression.set()
+
+    assert pipeline.close(timeout=5.0) is True
+    publisher.close(timeout=5.0)

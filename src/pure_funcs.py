@@ -91,6 +91,13 @@ def sort_dict_keys(d):
     return {key: sort_dict_keys(d[key]) for key in sorted(d)}
 
 
+def _order_is_unstuck_family(order) -> bool:
+    return (
+        isinstance(order, dict)
+        and str(order.get("pb_order_type") or "").strip().lower().startswith("close_unstuck_")
+    )
+
+
 def filter_orders(
     actual_orders,
     ideal_orders,
@@ -105,8 +112,21 @@ def filter_orders(
 
     actual_orders = actual_orders.copy()
     orders_to_create = []
-    ideal_cropped = [{k: o[k] for k in keys} for o in ideal_orders]
-    actual_cropped = [{k: o[k] for k in keys} for o in actual_orders]
+    check_unstuck_family = "pb_order_type" not in keys
+    ideal_cropped = [
+        (
+            {k: o[k] for k in keys},
+            _order_is_unstuck_family(o) if check_unstuck_family else False,
+        )
+        for o in ideal_orders
+    ]
+    actual_cropped = [
+        (
+            {k: o[k] for k in keys},
+            _order_is_unstuck_family(o) if check_unstuck_family else False,
+        )
+        for o in actual_orders
+    ]
 
     for cropped, original in zip(ideal_cropped, ideal_orders):
         matches = [(a_c, a_o) for a_c, a_o in zip(actual_cropped, actual_orders) if a_c == cropped]

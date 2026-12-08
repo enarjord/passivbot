@@ -2,6 +2,8 @@
 import logging
 import re
 
+from live.event_bus import ReasonCodes
+
 
 _ORDINARY_STALL_MS = 300_000
 _ORDINARY_DEFER_NOTICE_MS = 30_000
@@ -28,6 +30,7 @@ _ORDINARY_DEFER_REASONS = {
     "ordinary_transport_unavailable",
     "prepared_market_inputs_unavailable",
     "prepared_strategy_inputs_expired",
+    "prepared_strategy_inputs_unavailable",
     "raw_balance_changed",
     "required_fill_facts_changed",
     "shutdown",
@@ -68,6 +71,7 @@ def observe_ordinary_defer(bot, details, now_ms):
             "current_account_inputs_unavailable": "account data not ready",
             "prepared_market_inputs_unavailable": "quotes unavailable for calculation",
             "prepared_strategy_inputs_expired": "prepared strategy inputs expired",
+            "prepared_strategy_inputs_unavailable": "strategy EMA inputs unavailable",
         }
         missing = defer["missing_surfaces"]
         cause = (
@@ -99,7 +103,6 @@ def observe_ordinary_acceptance(bot, now_ms):
     bot._console_ordinary_accepted_ms = now_ms
     bot._console_ordinary_wait_started_ms = None
     bot._console_ordinary_last_defer = None
-    bot._console_ordinary_slow_reported = False
     episode = getattr(bot, "_console_ordinary_defer_episode", None)
     bot._console_ordinary_defer_episode = None
     if getattr(bot, "_console_ordinary_stalled", False):
@@ -116,36 +119,34 @@ def observe_ordinary_acceptance(bot, now_ms):
 
 
 def observe_ordinary_outer_cycle(bot, now_ms, *, accepted):
-    """Require continuing outer-cycle completions before declaring a stall."""
+    """Track reconciliation progress across outer cycles and pending preparation."""
     previous = getattr(bot, "_console_ordinary_outer_completed_ms", None)
     bot._console_ordinary_outer_completed_ms = now_ms
     if accepted or getattr(bot, "_console_ordinary_stalled", False):
         return
     started = getattr(bot, "_console_ordinary_wait_started_ms", None)
-    if started is None or previous is None or not 0 <= now_ms - previous < _ORDINARY_STALL_MS:
-        bot._console_ordinary_wait_started_ms = now_ms
-        return
-    if now_ms - started < _ORDINARY_STALL_MS:
-        return
-    defer = getattr(bot, "_console_ordinary_last_defer", None) or {}
     pending_age = _ordinary_pending_age_ms(bot, now_ms)
-    if pending_age is not None and not defer:
-        if not getattr(bot, "_console_ordinary_slow_reported", False):
-            logging.warning(
-                "[health] ordinary preparation still running | pending_age=%.1fs",
-                pending_age / 1000.0,
-            )
-            bot._console_ordinary_slow_reported = True
+    pending_stalled = pending_age is not None and pending_age >= _ORDINARY_STALL_MS
+    if started is None or (previous is not None and now_ms < previous):
+        started = bot._console_ordinary_wait_started_ms = (
+            max(0, now_ms - pending_age) if pending_age is not None else now_ms
+        )
+    defer = getattr(bot, "_console_ordinary_last_defer", None) or {}
+    if not pending_stalled and (
+        now_ms - started < _ORDINARY_STALL_MS or (pending_age is not None and not defer)
+    ):
         return
     bot._console_ordinary_stalled = True
-    logging.warning(
-        "[health] ordinary planning stalled | no_accepted_plan=%.1fs "
-        "last_defer_phase=%s reason=%s missing=%s",
-        (now_ms - started) / 1000.0,
-        defer.get("phase", "unknown"),
-        defer.get("reason", "unknown"),
-        ",".join(defer.get("missing_surfaces", ())) or "-",
+    without_acceptance_ms = max(
+        now_ms - started,
+        pending_age if pending_age is not None else 0,
     )
+    return {
+        "without_acceptance_ms": without_acceptance_ms,
+        "phase": defer.get("phase", "unknown"),
+        "reason": defer.get("reason", "preparation_pending" if pending_stalled else "unknown"),
+        "missing_surfaces": list(defer.get("missing_surfaces", ())),
+    }
 
 
 def ordinary_progress_payload(bot, now_ms):
@@ -154,6 +155,7 @@ def ordinary_progress_payload(bot, now_ms):
     started = getattr(bot, "_console_ordinary_wait_started_ms", None)
     if completed is None and accepted is None:
         return {}
+    last_defer = getattr(bot, "_console_ordinary_last_defer", None)
     return {
         "ordinary_progress": dict(
             last_accepted_age_ms=(
@@ -168,7 +170,10 @@ def ordinary_progress_payload(bot, now_ms):
                 else None
             ),
             stalled=getattr(bot, "_console_ordinary_stalled", False),
-            last_defer=getattr(bot, "_console_ordinary_last_defer", None),
+            last_defer=(
+                dict(last_defer, missing_surfaces=list(last_defer.get("missing_surfaces", ())))
+                if last_defer is not None else None
+            ),
         )
     }
 
@@ -188,8 +193,13 @@ def readiness_payload(bot, now_ms):
                    in (('long', 'sell'), ('short', 'buy')))}
     reasons = getattr(bot, '_orchestrator_trailing_unavailable_reasons', {}) or {}
     unavailable_sides = getattr(bot, '_orchestrator_trailing_unavailable_psides', {}) or {}
-    blocked = {(symbol, side) for symbol, side in held if reasons.get(symbol)
-               and (not unavailable_sides.get(symbol) or side in unavailable_sides[symbol])}
+    trailing_blocked = {(symbol, side) for symbol, side in held if reasons.get(symbol)
+                        and (not unavailable_sides.get(symbol) or side in unavailable_sides[symbol])}
+    close_availability = getattr(bot, '_monitor_close_availability', {}) or {}
+    policy_blocked = {
+        pair for pair in held
+        if close_availability.get(pair) == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    }
     # Reuse the native strategy diagnostic; never infer "waiting" from zero orders.
     build = getattr(bot, '_build_trailing_status_items', None)
     items = build() if callable(build) else []
@@ -198,8 +208,13 @@ def readiness_payload(bot, now_ms):
                in ('waiting_threshold', 'waiting_retracement')}
     counts = dict(resting=0, waiting=0, blocked=0, unknown=0)
     for pair in held:
-        category = ('blocked' if pair in blocked else 'resting' if pair in resting else
-                    'waiting' if pair in waiting else 'unknown')
+        category = (
+            'blocked' if pair in trailing_blocked else
+            'resting' if pair in resting else
+            'blocked' if pair in policy_blocked else
+            'waiting' if pair in waiting else
+            'unknown'
+        )
         counts[category] += 1
     ledger = getattr(getattr(bot, 'freshness_ledger', None), 'surfaces', {})
     pending = getattr(bot, '_authoritative_pending_confirmations', {}) or {}
@@ -231,8 +246,8 @@ def readiness_payload(bot, now_ms):
     ordinary_observation = snapshot(bot, now_ms=now_ms)
     restricted = [row for row in ordinary_observation.get('scopes', [])
                   if row['held'] and row['effective_mode'] != 'normal']
-    return dict(trailing_wait_count=len({symbol for symbol, _ in active} | {symbol for symbol, _ in blocked}),
-                trailing_wait_overflow_count=len({symbol for symbol, _ in blocked} - set(waits)),
+    return dict(trailing_wait_count=len({symbol for symbol, _ in active} | {symbol for symbol, _ in trailing_blocked}),
+                trailing_wait_overflow_count=len({symbol for symbol, _ in trailing_blocked} - set(waits)),
                 trailing_wait_samples=details,
                 trailing_wait_max_ms=max((row['age_ms'] for row in details), default=None),
                 ordinary_pending_age_ms=_ordinary_pending_age_ms(bot, now_ms),

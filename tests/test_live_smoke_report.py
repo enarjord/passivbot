@@ -2794,6 +2794,549 @@ def test_live_smoke_report_summarizes_ema_readiness_health(tmp_path):
     }
 
 
+def test_live_smoke_report_ema_readiness_clears_latest_counts_on_recovery(tmp_path):
+    events_dir = tmp_path / "monitor" / "gateio" / "gateio_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_enter"},
+                data={
+                    "transition": "entered",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                        }
+                    ],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                status="recovered",
+                level="info",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_clear"},
+                data={
+                    "transition": "cleared",
+                    "cleared": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "suppressed_cycles": 4,
+                    "candidate_unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                    "candidate_unavailable_groups": [],
+                    "unavailable_reasons": [],
+                },
+            ),
+        ],
+    )
+
+    report = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    brief = summarize_live_smoke_report_brief(report)
+    health = report["ema_readiness_health"]
+
+    assert health["total"] == 1
+    assert health["recovered_total"] == 1
+    assert health["recovered_groups"] == 1
+    assert health["latest_candidate_unavailable_total"] == 0
+    assert health["latest_unavailable_total"] == 0
+    assert health["latest_candidate_reason_counts"] == {}
+    assert health["latest_unavailable_reason_counts"] == {}
+    assert health["latest_candidate_error_type_counts"] == {}
+    assert len(health["groups"]) == 1
+    group = health["groups"][0]
+    assert group["status"] == "recovered"
+    assert group["recovered"] is True
+    assert group["count"] == 1
+    assert group["recovered_count"] == 1
+    assert group["latest_candidate_unavailable_count"] == 0
+    assert group["latest_cleared_symbols"] == {
+        "count": 1,
+        "sample": ["NEW1/USDT:USDT"],
+        "truncated": 0,
+    }
+    assert group["latest_data"]["transition"] == "cleared"
+    assert group["latest_data"]["suppressed_cycles"] == 4
+    assert brief["ema_readiness"]["total"] == 1
+    assert brief["ema_readiness"]["recovered_total"] == 1
+    assert brief["ema_readiness"]["recovered_groups"] == 1
+    assert brief["ema_readiness"]["latest_candidate_unavailable_total"] == 0
+    assert brief["ema_readiness"]["latest_unavailable_total"] == 0
+
+
+def test_live_smoke_report_keeps_flat_and_managed_ema_readiness_independent(tmp_path):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_1"},
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "candidate_unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=1001,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_1"},
+                data={
+                    "scope": "managed",
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+        ],
+    )
+
+    report_both = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_both = report_both["ema_readiness_health"]
+    assert health_both["latest_candidate_unavailable_total"] == 2
+    assert health_both["latest_unavailable_total"] == 2
+    assert len(health_both["groups"]) == 2
+    assert {g["scope"] for g in health_both["groups"]} == {"flat_candidates", "managed"}
+
+    # Next cycle: flat clears while managed degradation continues.
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        for row in (
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=3,
+                ts=2000,
+                status="recovered",
+                level="info",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "cleared",
+                    "cleared": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "candidate_unavailable_groups": [],
+                    "unavailable_reasons": [],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=4,
+                ts=2001,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "managed",
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+        ):
+            fh.write(json.dumps(row) + "\n")
+
+    report_after = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_after = report_after["ema_readiness_health"]
+    assert health_after["latest_candidate_unavailable_total"] == 1
+    assert health_after["latest_unavailable_total"] == 1
+    assert health_after["recovered_total"] == 1
+    assert health_after["recovered_groups"] == 1
+    by_scope = {g["scope"]: g for g in health_after["groups"]}
+    assert by_scope["flat_candidates"]["recovered"] is True
+    assert by_scope["flat_candidates"]["latest_candidate_unavailable_count"] == 0
+    assert by_scope["flat_candidates"]["latest_cleared_symbols"]["sample"] == ["NEW1/USDT:USDT"]
+    assert by_scope["managed"].get("recovered", False) is False
+    assert by_scope["managed"]["latest_candidate_unavailable_count"] == 1
+
+
+def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_history(tmp_path):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            # Pre-upgrade unscoped warning for BTC.
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=900,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_0"},
+                data={
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+            # Flat candidate enters.
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_1"},
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+            # Next cycle: BTC promoted to managed -> flat scope emits retired, managed emits degraded.
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=3,
+                ts=2000,
+                status="skipped",
+                level="debug",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "retired",
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "candidate_unavailable_groups": [],
+                    "unavailable_reasons": [],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=4,
+                ts=2001,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "managed",
+                    "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "flat_active_required_ema_unavailable",
+                            "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        }
+                    ],
+                },
+            ),
+        ],
+    )
+
+    report = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health = report["ema_readiness_health"]
+    # Historical degraded events preserved (3: seq 1, 2, 4; retired seq 3 not counted as degraded or recovered).
+    assert health["total"] == 3
+    assert "recovered_total" not in health
+    assert "recovered_groups" not in health
+    # Latest totals count only the active managed group (1), neither the superseded unscoped group nor retired flat group.
+    assert health["latest_candidate_unavailable_total"] == 1
+    assert health["latest_unavailable_total"] == 1
+
+    # Late held-position post-prep warning has its own scope and does not overwrite managed bundle snapshot.
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=5,
+                    ts=2002,
+                    status="degraded",
+                    level="warning",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_2"},
+                    data={
+                        "scope": "held_post_prep",
+                        "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "candidate_unavailable_groups": [
+                            {
+                                "reason": "position_opened_after_preparation",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "error_types": ["position_opened_after_preparation"],
+                            }
+                        ],
+                        "unavailable_reasons": [
+                            {
+                                "reason": "position_opened_after_preparation",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                            }
+                        ],
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_post_prep = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_post_prep = report_post_prep["ema_readiness_health"]
+    assert health_post_prep["latest_candidate_unavailable_total"] == 2
+    assert health_post_prep["latest_unavailable_total"] == 2
+
+    # Next cycle: a newer managed warning alone does NOT implicitly hide held_post_prep;
+    # explicit scope retirements clear each scope cleanly.
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=6,
+                    ts=3000,
+                    status="degraded",
+                    level="warning",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_3"},
+                    data={
+                        "scope": "managed",
+                        "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        "candidate_unavailable_groups": [
+                            {
+                                "reason": "flat_active_required_ema_unavailable",
+                                "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                                "error_types": ["MissingRequiredEma"],
+                            }
+                        ],
+                        "unavailable_reasons": [
+                            {
+                                "reason": "flat_active_required_ema_unavailable",
+                                "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                            }
+                        ],
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_both_active = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_both = report_both_active["ema_readiness_health"]
+    assert health_both["latest_candidate_unavailable_total"] == 2
+    assert health_both["latest_unavailable_total"] == 2
+
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=7,
+                    ts=3100,
+                    status="skipped",
+                    level="debug",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_3"},
+                    data={
+                        "scope": "held_post_prep",
+                        "transition": "retired",
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_superseded = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_superseded = report_superseded["ema_readiness_health"]
+    assert health_superseded["latest_candidate_unavailable_total"] == 1
+    assert health_superseded["latest_unavailable_total"] == 1
+
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=8,
+                    ts=4000,
+                    status="skipped",
+                    level="debug",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_4"},
+                    data={
+                        "scope": "managed",
+                        "transition": "retired",
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_all_retired = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_all_retired = report_all_retired["ema_readiness_health"]
+    assert health_all_retired["latest_candidate_unavailable_total"] == 0
+    assert health_all_retired["latest_unavailable_total"] == 0
+
+    # A healthy next preparation retires an active held_post_prep snapshot without claiming recovery.
+    healthy_dir = tmp_path / "monitor_healthy" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        healthy_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_1"},
+                data={
+                    "scope": "held_post_prep",
+                    "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                    "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                status="skipped",
+                level="debug",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_2"},
+                data={
+                    "scope": "held_post_prep",
+                    "transition": "retired",
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                },
+            ),
+        ],
+    )
+    report_retired_held = build_live_smoke_report(tmp_path / "monitor_healthy", logs_root=None)
+    h_ret = report_retired_held["ema_readiness_health"]
+    assert h_ret["total"] == 1
+    assert h_ret["latest_candidate_unavailable_total"] == 0
+    assert h_ret["latest_unavailable_total"] == 0
+    assert "recovered_total" not in h_ret
+
+
 def test_live_smoke_report_summarizes_forager_feature_health(tmp_path):
     binance_events = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     gateio_events = tmp_path / "monitor" / "gateio" / "gateio_01" / "events"
@@ -9672,3 +10215,270 @@ def test_live_smoke_report_repository_metadata_is_observational_on_git_error(
         "tracked_changes": None,
         "error": "not_a_git_repo",
     }
+
+
+def test_live_smoke_report_deduplicates_plain_and_gzip_handoff_siblings(tmp_path):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.started",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+        for row in rotated_rows:
+            handle.write(json.dumps(row) + "\n")
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+    )
+    monitor = report["monitor"]
+    assert monitor["records_total"] == 3
+    assert monitor["live_events"] == 3
+    assert monitor["event_types"]["cycle.started"] == 1
+    assert monitor["event_types"]["cycle.completed"] == 2
+    assert monitor["file_discovery"]["event_segments"] == 2
+    assert monitor["files_scanned"] == 2
+    assert monitor["scan_cost"]["files_read"] == 2
+    assert monitor["scan_cost"]["records_read"] == 3
+
+    # Also verify direct window-selection deduplicates plain + .gz handoff siblings.
+    predecessor = events_dir / "2026-06-24T23-00-00.ndjson.gz"
+    with gzip.open(predecessor, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(rotated_rows[0]) + "\n")
+    selected, selection_report, selection_issues = (
+        smoke_report_module._select_event_segments_for_window(
+            [predecessor, plain_rotated, gz_rotated, events_dir / "current.ndjson"],
+            since_ms=1_782_345_600_000,
+            until_ms=1_782_345_610_000,
+            max_files_per_bot=10,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert selection_issues == []
+    assert selection_report["complete"] is True
+    assert selected == [gz_rotated, events_dir / "current.ndjson"]
+
+
+def test_live_smoke_report_preserves_segment_when_gzip_takes_over_during_discovery(
+    tmp_path, monkeypatch
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    rotated_rows = [
+        _monitor_row(
+            event_type="cycle.started",
+            seq=1,
+            ts=1_782_345_600_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=2,
+            ts=1_782_345_601_000,
+            ids={"cycle_id": "cy_rot"},
+        ),
+    ]
+    current_rows = [
+        _monitor_row(
+            event_type="cycle.completed",
+            seq=3,
+            ts=1_782_345_605_000,
+            ids={"cycle_id": "cy_cur"},
+        ),
+    ]
+    plain_rotated = events_dir / "2026-06-25T00-00-00.ndjson"
+    gz_rotated = events_dir / "2026-06-25T00-00-00.ndjson.gz"
+    _write_ndjson(plain_rotated, rotated_rows)
+    _write_ndjson(events_dir / "current.ndjson", current_rows)
+
+    original_is_file = Path.is_file
+    handed_off = {"done": False}
+
+    def gated_is_file(self_path: Path) -> bool:
+        if self_path == plain_rotated and not handed_off["done"]:
+            handed_off["done"] = True
+            with gzip.open(gz_rotated, "wt", encoding="utf-8") as handle:
+                for row in rotated_rows:
+                    handle.write(json.dumps(row) + "\n")
+            plain_rotated.unlink()
+        return original_is_file(self_path)
+
+    monkeypatch.setattr(Path, "is_file", gated_is_file)
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+    )
+    assert handed_off["done"] is True
+    assert not plain_rotated.exists()
+    assert gz_rotated.exists()
+    monitor = report["monitor"]
+    assert monitor["records_total"] == 3
+    assert monitor["live_events"] == 3
+    assert monitor["event_types"]["cycle.started"] == 1
+    assert monitor["event_types"]["cycle.completed"] == 2
+    assert monitor["file_discovery"]["event_segments"] == 2
+    assert monitor["files_scanned"] == 2
+
+
+def test_live_smoke_report_window_segment_selection_includes_full_terminal_timestamp_bucket(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    predecessor = events_dir / "1970-01-01T00-00-01.aaaaaaaa.ndjson.gz"
+    later_in_sec_lower_uuid = events_dir / "1970-01-01T00-00-02.00000001.ndjson.gz"
+    earlier_in_sec_higher_uuid = events_dir / "1970-01-01T00-00-02.ffff0001.ndjson.gz"
+    next_sec = events_dir / "1970-01-01T00-00-03.11111111.ndjson.gz"
+    current_path = events_dir / "current.ndjson"
+
+    events_dir.mkdir(parents=True, exist_ok=True)
+    for path, rows in (
+        (
+            predecessor,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=1,
+                    ts=1_500,
+                    ids={"cycle_id": "pred"},
+                )
+            ],
+        ),
+        (
+            earlier_in_sec_higher_uuid,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=2,
+                    ts=2_100,
+                    ids={"cycle_id": "in_window"},
+                )
+            ],
+        ),
+        (
+            later_in_sec_lower_uuid,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=3,
+                    ts=2_600,
+                    ids={"cycle_id": "after_window"},
+                )
+            ],
+        ),
+        (
+            next_sec,
+            [
+                _monitor_row(
+                    event_type="cycle.completed",
+                    seq=4,
+                    ts=3_100,
+                    ids={"cycle_id": "next_sec"},
+                )
+            ],
+        ),
+    ):
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+    _write_ndjson(
+        current_path,
+        [
+            _monitor_row(
+                event_type="cycle.completed",
+                seq=5,
+                ts=4_000,
+                ids={"cycle_id": "cur"},
+            )
+        ],
+    )
+
+    report = build_live_smoke_report(
+        tmp_path / "monitor",
+        logs_root=None,
+        include_rotated=True,
+        since_ms=2_001,
+        until_ms=2_500,
+        select_event_segments_for_window=True,
+        max_window_event_files_per_bot=10,
+        max_window_event_files_total=10,
+        max_window_event_bytes_total=1_000_000,
+    )
+    assert report["ok"] is True
+    assert report["event_window"]["segment_selection"]["complete"] is True
+    assert report["event_window"]["segment_selection"]["files_selected"] == 2
+    assert report["event_window"]["events_considered"] == 1
+    assert report["monitor"]["event_types"]["cycle.completed"] == 1
+
+    # Verify all terminal-bucket files are charged to max_files_per_bot (both UUID and legacy).
+    selected_limited, report_limited, issues_limited = (
+        smoke_report_module._select_event_segments_for_window(
+            [
+                predecessor,
+                later_in_sec_lower_uuid,
+                earlier_in_sec_higher_uuid,
+                next_sec,
+                current_path,
+            ],
+            since_ms=2_001,
+            until_ms=2_500,
+            max_files_per_bot=1,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert selected_limited == []
+    assert report_limited["complete"] is False
+    assert any(
+        issue["code"] == "event_window_segment_limit_exceeded"
+        for issue in issues_limited
+    )
+
+    legacy_dir = tmp_path / "legacy_monitor" / "bybit" / "bybit_01" / "events"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_pred = legacy_dir / "1970-01-01T00-00-01.ndjson.gz"
+    legacy_first = legacy_dir / "1970-01-01T00-00-02.ndjson.gz"
+    legacy_second = legacy_dir / "1970-01-01T00-00-02.1.ndjson.gz"
+    legacy_current = legacy_dir / "current.ndjson"
+    for p in (legacy_pred, legacy_first, legacy_second):
+        with gzip.open(p, "wt", encoding="utf-8") as handle:
+            handle.write("{}\n")
+    _write_ndjson(legacy_current, [])
+    selected_legacy, report_legacy, issues_legacy = (
+        smoke_report_module._select_event_segments_for_window(
+            [legacy_pred, legacy_first, legacy_second, legacy_current],
+            since_ms=2_001,
+            until_ms=2_500,
+            max_files_per_bot=10,
+            max_total_files=10,
+            max_total_bytes=1_000_000,
+        )
+    )
+    assert issues_legacy == []
+    assert report_legacy["complete"] is True
+    assert selected_legacy == sorted(
+        [legacy_first, legacy_second], key=lambda path: (str(path.parent), path.name)
+    )

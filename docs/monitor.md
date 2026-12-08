@@ -41,6 +41,7 @@ The relay is intended to be a single long-running process per repo checkout:
 
 - `GET /health`
   - Returns discovered monitor roots, relay presence status (`active`, `stale`, `offline`), and relay health metadata.
+  - `last_cycle_age_ms` and `trading_stalled` describe the last completed trading cycle independently of monitor file activity. Trading is stalled after five minutes. Both fields are null when there is no usable cycle timestamp.
 - `GET /snapshot`
   - Returns the latest snapshot envelope for one selected bot when `exchange` and `user` are provided.
   - Otherwise returns a `snapshot_bundle` containing the latest snapshot envelopes for all visible bots (`active` + sticky `stale`).
@@ -50,6 +51,7 @@ The relay is intended to be a single long-running process per repo checkout:
   - With `exchange` and `user`, streams one selected bot.
   - Without filters, sends startup snapshots for all visible bots, replays recent messages across all visible bots, then streams live updates from all visible bots on one websocket.
   - All snapshot, event, and history messages carry `exchange` and `user` so consumers can differentiate bots.
+  - A replaced current stream can send `resync_required` before continuing with the new segment. Consult rotated files for missed history.
 
 ## Notes
 

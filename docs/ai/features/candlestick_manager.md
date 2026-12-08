@@ -66,6 +66,36 @@
    in prepared market settings for offline and online runs. Offline snapshots
    retain their separate range proofs. Never synthesize a leading prefix. BTC
    benchmark candidates must cover the prepared timestamp range before alignment.
+   If none covers it, USD-only replay keeps the coin timeline and marks the entire
+   BTC denomination unavailable (all NaN), while BTC collateral still requires
+   complete coverage. Never invent BTC prices or backfill from a future close.
+   V2 candidates retain their validity mask for coverage checks; align only real
+   rows so tolerated internal gaps carry the preceding close. Automatic prepared
+   caches without BTC may be reused for offline USD-only replay. Online or BTC-funded
+   preparation retries BTC acquisition, and a complete newly acquired benchmark
+   replaces a BTC-less cache without downgrading an existing complete benchmark.
+   This protection also applies to forced, offline, and larger-warmup refreshes.
+   Under the publication lock, verify only the cached BTC and timestamp artifacts,
+   not the independent large candle array. If that benchmark has an exact real row
+   for every incoming timestamp, publish fresh candles and metadata with those BTC
+   prices. Never interpolate or invent a missing prefix. Otherwise retain the prior
+   bundle and its warmup/clock, but apply newer positive inception facts for matching
+   markets. If that optional facts-only publication fails, warn and retain the existing
+   bundle; cancellation still propagates. The current USD replay still uses its newly
+   prepared arrays; no cached benchmark is substituted into its missing-denomination
+   output. Borrowed BTC prices must not inherit the incoming coin-only offline proof;
+   omit that proof from both settings and manifest. If preserved clocks, candles or BTC
+   prices differ from this replay, return no current-run cache reference, including ordinary
+   cache reuse. Compare numeric arrays in bounded blocks, preserving NaN equality and
+   cancellation without payload-sized temporary masks. CLI, download, suite, iterative
+   and reproduction preparation consumers preserve the absent cache reference as
+   null, so dataset.json contains no paths or hashes belonging to another replay. Result data remains usable,
+   but dataset-dependent candle replay is unavailable for that uncached run.
+   Truncated or deflate-corrupt compressed artifacts are manifest integrity errors.
+   Invalid optional BTC evidence may be replaced with the freshly prepared USD-only bundle;
+   independent valid BTC/clock evidence remains usable even if old candles are corrupt.
+   Normal cache loads continue to verify
+   the complete bundle.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.
    Deduplicate external candle rows in memory without rewriting the source files.
@@ -122,6 +152,12 @@ requirements are unchanged. Positive integer and fractional caps are ceilings ra
 requests; only uncapped background candidate refresh retains its default minimum window. Direct
 live ranking readers pass floating EMA spans through to the candle manager without rounding them.
 
+The resolution ladder normally supplements only the leading prefix before the first exact 1m
+minute. With `fill_internal_gaps` it fills every missing minute from complete coarser buckets,
+requests a coarser tier only while minutes remain missing, and returns each row's source
+timeframe. Coarse-to-1m expansion is vectorized for buckets of four or more minutes and
+matches the scalar path row for row.
+
 Ordinary native higher-timeframe reads reuse verified persisted rows and fetch only missing spans,
 with one source bucket of overlap on each side. Overlapping requests are coalesced; the overlap
 retains within-response evidence for KuCoin's no-tick gaps. Pages persisted before a deadline or
@@ -130,11 +166,19 @@ Pagination stops when a nonempty response tail repeats or regresses. Best-effort
 retain all successful pages, including corrections in the stalled page. Accumulated output
 is sorted and unique by timestamp, with later pages winning corrections. Forced strict
 reads report the incomplete acquisition through the
-existing terminal-page failure contract. A moving request cursor alone is not progress. Forced
-`max_age_ms=0` reads still refetch the full requested range. A reusable native range is checked
-against the current canonical shard rows on every read. Corrections invalidate affected EMA
-continuation, and returned arrays are detached. Missing buckets remain unavailable;
-this acquisition optimization does not relax full-coverage EMA readiness or fabricate candles.
+existing terminal-page failure contract. A moving request cursor alone is not progress.
+A complete native range can serve detached copies after checking the index and daily shard file
+identities, including absent days, without reopening candle files. Source changes trigger canonical
+disk validation, and corrections invalidate affected EMA continuation. Windows uses canonical disk
+reads because file change times do not detect all in-place corrections there.
+
+Ordinary native reads defer repeated REST requests for an attempted missing leading interval
+per symbol and timeframe. A response that reaches its requested end with later-starting history,
+or an empty prefix with a later cached basis, can defer that prefix for 24 hours. An empty result
+without a cached basis, an incomplete result, or the cold OKX tail acquisition uses a five-minute
+retry. These clocks are in memory. Newly finalized candles and unrelated gaps remain fetchable.
+`force_refetch_gaps=True` bypasses the cooldown for missing spans, and `max_age_ms=0` refetches the
+full requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
 
 1. Runtime synthetic candles are not always persisted to disk shards.
 2. Real candles replacing synthetic candles must trigger EMA cache invalidation.
@@ -237,17 +281,43 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    contiguous seed close and for internal gaps that meet the shared
    [live EMA gap limits](../error_contract.md). Backtest preparation has a separate, configured internal
    gap tolerance (`backtest.gap_tolerance_ohlcvs_minutes`).
-   Forager ranking uses the newest complete window that meets the gap limits and the
-   candidate staleness allowance. A cache-only ranking read can carry it to a later
-   cutoff without loading the window again when the shared index, runtime
+   Only when no complete window qualifies, and the newest exact minute is within the scope's
+   age, live RMS calls the resolution ladder with `fill_internal_gaps`: exact and verified
+   no-trade 1m rows are authoritative, every selected window must end on an authoritative 1m
+   minute within its scope's age, and missing minutes before the newest exact minute come
+   from complete 15m, then 1h, buckets expanded in memory. Remote coarse reads are spaced at
+   most once per 15 minutes per symbol and timeframe (retained across symbol removals until TTL
+   expiry under an LRU bound); between them the persisted native rows are reused, and coarse
+   failures leave the exact series unchanged. A still-short series replays its newest
+   authoritative-ending contiguous run best-effort with closed-form bias correction (see the
+   [error contract](../error_contract.md)). Memos record the window's exact, 15m, 1h and bridged
+   minutes and its lookback, so a degraded memo keeps history repair eligible, allows a
+   remote-enabled caller to upgrade a cache-only observation at the same cutoff, is invalidated by
+   canonical 1m updates (and by 15m/1h updates when short or coarse-supplemented), validates
+   physical shard discovery before reusing degraded memos, and rebuilds rather than caching a
+   stale pre-await snapshot if a concurrent 1m repair lands during coarse I/O.
+   Forager ranking uses the newest complete authoritative-ending window that meets the gap limits
+   and the candidate staleness allowance checked at the final cutoff. A cache-only ranking read can
+   carry it to a later cutoff without loading the window again when the shared index, runtime
    tail and gap proofs show that no new minute is available.
-   Current-scope cooldown requires a window through the
-   latest completed minute and has its own cache namespace, even at the same
-   cutoff. Canonical candle and gap corrections invalidate both namespaces.
-   RMS ranking history and the ordinary 1m tail have independent scheduling
-   under the candidate fetch budget. Each history attempt uses a single page
+   Current-scope cooldown requires a window through the latest completed minute—with a bounded
+   20-second minute-rollover grace window after `:00` (and single-boundary read straddles) where
+   the immediately preceding closed minute `end - 60s` remains acceptable while the newly closed 1m
+   candle is in flight, extending the 1m lookback by one minute when active and failing closed once
+   grace expires—and has its own cache namespace, even at the same cutoff. During rollover grace,
+   `current` scope always tries the full resolution ladder at the newest endpoint `end` before
+   falling back to `end - 60s`. Canonical candle appends and corrections invalidate both namespaces
+   against memo cutoff so a late-arriving candle immediately replaces any rollover-grace memo, and
+   when a grace observation is invalidated in-flight during a multi-symbol read at the same minute
+   cutoff, live RMS collection performs one bounded cache-only re-read for the affected `current`
+   scope under the final age allowance before final validation.
+   RMS ranking history, coarse 15m/1h supplementation, and the ordinary 1m tail have independent
+   scheduling under the candidate fetch budget. Each 1m history attempt uses a single page
    sized to the venue and persists through the canonical store without advancing
-   the tail refresh clock. Repair can fetch the missing price seed immediately
+   the tail refresh clock; when 1m history remains incomplete or venue-bounded, optional background
+   coarse supplementation uses at most one native 15m/1h REST page per token only from spare
+   capacity after required-surface scans and startup readiness complete, so cache-only planning
+   reads warmed coarse shards locally without delaying required 1m refreshes. Repair can fetch the missing price seed immediately
    preceding a verified no-trade run that overlaps the start of the window,
    even when the seed lies outside the window. With the background candidate maintainer enabled,
    approved forager candidates read RMS from that store without deep repair
@@ -273,9 +343,9 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    warmup remains unavailable until enough real buckets exist; pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are
    open.
-   When enabled and supported by CCXT Pro, proven-final public 1m WebSocket rows for flat forager
-   candidates are persisted through the same canonical candle path as REST rows. Because CCXT may
-   repeat a sliding cache, the first nonempty snapshot of each watcher session only primes
+   When enabled and supported by CCXT Pro, proven-final public 1m WebSocket rows for urgent symbols
+   and flat forager candidates are persisted through the same canonical candle path as REST rows.
+   Because CCXT may repeat a sliding cache, the first nonempty snapshot of each watcher session only primes
    provenance. A changed row may correct its existing canonical timestamp, but extending canonical
    history requires a fresh successor timestamp proving a trusted preceding bucket closed;
    processing time is not post-boundary transport provenance. The current in-progress minute is
@@ -292,16 +362,18 @@ this acquisition optimization does not relax full-coverage EMA readiness or fabr
    bounded REST overlap even while the persisted WebSocket tail is current; a successful REST
    omission alone does not disprove a validated WebSocket candle. Repeated stream or ingestion errors
    enter a bounded cooldown while REST continues, then retry automatically. The subscription
-   reconciler remains alive when the transport is configured but no side is yet in forager mode, so
-   runtime mode transitions are handled without restart. Dynamic subscriptions include only sides
-   currently using forager mode, follow their flat approved universe, and are removed when a symbol
-   enters the urgent active-candle universe. Removal requests the CCXT Pro unsubscribe while the
+   reconciler remains alive when no side is in forager mode. The 300-subscription cap gives held
+   positions and resting orders first priority, followed by other urgent symbols and approved
+   candidates on sides using forager mode. A watched symbol keeps its subscription when it moves
+   between these groups and remains selected. Removal requests the CCXT Pro unsubscribe while the
    watcher still owns its pending `watch_ohlcv` future, lets that watcher consume the transport's
    unsubscribe wake-up, and uses cancellation only as a bounded fallback. Restart cleanup awaits
    this owner-managed teardown before closing exchange clients. An internal restart request only
    unwinds to that cleanup owner; it does not pre-cancel maintainers and then cancel them again.
    Removed watchers remain in the owner task map until retirement returns, so cancellation cannot
-   detach them from outer cleanup.
+   detach them from outer cleanup. Restart cleanup then closes the manager's archive HTTP session
+   and unregisters its process-exit hook, releasing any held fetch locks, so the retired manager
+   and its caches can be collected before the replacement bot is constructed.
    Bulk and singleton unsubscribe calls, the graceful watcher wait, and the post-cancellation wait
    all use hard deadlines which do not await cancellation-resistant connector work. An uncooperative
    unsubscribe task is cancelled, retained for exception consumption, and abandoned without
@@ -588,6 +660,12 @@ boundary must not be bridged by a projected candle; retrieval delay after finali
 is a separate availability problem.
 
 ## Live EMA preparation pacing
+
+Live urgent 1m reads with a regular refresh TTL can poll for a single missing newly finalized
+candle two seconds after the minute boundary, even when the previous REST checkpoint is within the
+TTL. A canonical WebSocket candle is available as soon as it is verified and persisted. Concurrent
+boundary polls recheck the checkpoint under the fetch lock. A completed poll with no new candle
+returns to the regular retry policy. Cache-only reads and older gaps retain their existing policy.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
 loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep

@@ -59,8 +59,10 @@ def _bot(connector_type=None):
         live_value=lambda key: {
             "time_in_force": "post_only", "order_match_tolerance_fraction": 0.01,
         }[key],
+        balance_raw=1000.0,
         get_exchange_time=lambda: 1_000,
     )
+    bot.get_raw_balance = lambda: bot.balance_raw
     bot._limit_orders_are_post_only = MethodType(
         connector_type._limit_orders_are_post_only, bot
     )
@@ -105,6 +107,7 @@ def _bind(
         bot._current_planning_snapshot = SimpleNamespace(
             symbols=tuple(indices), invalid_details=lambda *, now_ms: [],
         )
+    bot.balance_raw = balance
     admission.bind(
         bot,
         {
@@ -534,6 +537,7 @@ def test_allocation_validation_uses_global_market_slippage(native):
         ("duplicate_order", "realized_close_duplicate_exchange_order_id", 2, True),
         ("fill_identity", "realized_close_conflicting_fill_identity", 1, True),
         ("coalesced_fill", "realized_close_ambiguous_fill_identity", 1, True),
+        ("coalesced_without_ack_id", "realized_close_ambiguous_fill_identity", 1, True),
         ("fill_quantity", "realized_close_conflicting_fill_quantity", 1, True),
         ("fill_quantity", "realized_close_conflicting_fill_quantity", 1, False),
     ],
@@ -560,7 +564,10 @@ def test_unresolved_reservation_evidence_defers_with_bounded_warning(
     next_order = _close("B", pside="short", identifier="next", order_type="unstuck")
     _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
     admission.submitted(bot, initial)
-    admission.result(bot, initial, response={"id": "venue-private-id", "status": "open"})
+    response = {"status": "open"}
+    if problem != "coalesced_without_ack_id":
+        response["id"] = "venue-private-id"
+    admission.result(bot, initial, response=response)
     if problem == "duplicate_order":
         duplicate = {**initial, "custom_id": "duplicate"}
         admission.submitted(bot, duplicate)
@@ -569,6 +576,7 @@ def test_unresolved_reservation_evidence_defers_with_bounded_warning(
         order_ids = {
             "fill_identity": ["other"],
             "coalesced_fill": ["venue-private-id", "other"],
+            "coalesced_without_ack_id": ["venue-private-id", "other"],
             "fill_quantity": ["venue-private-id"],
         }[problem]
         fills.append(SimpleNamespace(
@@ -590,6 +598,7 @@ def test_unresolved_reservation_evidence_defers_with_bounded_warning(
     assert diagnostic.status == "deferred"
     assert diagnostic.reason_code == reason
     assert diagnostic.data == {"pending_count": pending_count}
+    assert diagnostic.symbol == (None if problem == "duplicate_order" else "unknown")
     formatted = format_console_event(diagnostic)
     assert reason in formatted
     assert f"pending={pending_count}" in formatted
@@ -637,6 +646,7 @@ def test_exact_terminal_fill_awaits_freshness_without_contradiction_warning(nati
         ("side", "realized_close_conflicting_resting_side"),
         ("execution_type", "realized_close_unknown_resting_execution_type"),
         ("missing_type", "realized_close_unknown_resting_execution_type"),
+        ("bad_price", "realized_close_invalid_resting_order"),
     ],
 )
 def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch, issue, reason):
@@ -651,20 +661,23 @@ def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch,
         return diagnostic
 
     bot._emit_live_event = emit
-    resting = _close("A", pside="long", identifier="venue-private-id")
-    bot.open_orders["A"] = [resting]
+    resting_symbol = "BTC/USDT:USDT"
+    resting = _close(resting_symbol, pside="long", identifier="venue-private-id")
+    bot.open_orders[resting_symbol] = [resting]
     if issue == "reduce_only":
         resting.pop("reduce_only")
     elif issue == "quantity":
         resting.pop("qty")
     elif issue == "client_id":
-        bot.open_orders["A"].append({**resting, "price": 98.9})
+        bot.open_orders[resting_symbol].append({**resting, "price": 98.9})
     elif issue == "side":
         resting["side"] = "buy"
+    elif issue == "bad_price":
+        resting["price"] = float("nan")
     else:
         resting["type"] = "market" if issue == "execution_type" else None
     proposed = _close("B", pside="short", identifier="next")
-    _bind(bot, [proposed], cap=0.01)
+    _bind(bot, [proposed], cap=0.01, symbols=(resting_symbol, "B"))
 
     assert not admission.permits(bot, proposed)
     assert not admission.permits(bot, proposed)
@@ -673,6 +686,7 @@ def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch,
     assert diagnostic.event_type == "risk.realized_close_recovery"
     assert diagnostic.level == "warning"
     assert diagnostic.reason_code == reason
+    assert diagnostic.symbol == resting_symbol
     assert diagnostic.data == {"pending_count": 0}
     assert "venue-private-id" not in format_console_event(diagnostic)
 
@@ -826,7 +840,114 @@ async def test_unresolved_reservation_expires_with_distinct_clean_pairs(
     ]
     assert alarm["level"] == "warning"
     assert (alarm["symbol"], alarm["pside"]) == ("A", "long")
-    assert alarm["data"] == {"age_seconds": 601, "clean_refreshes": 3}
+    assert alarm["data"] == {
+        "age_seconds": 601, "clean_refreshes": 3, "expiry": "clean_refreshes"
+    }
+
+
+@pytest.mark.parametrize("pside, side, qty", [("long", "sell", -1.0), ("short", "buy", 1.0)])
+def test_client_id_less_unrelated_activity_preserves_clean_refreshes(pside, side, qty):
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    entry_side = "buy" if side == "sell" else "sell"
+    bot.fetched_open_orders = [{"symbol": "A", "position_side": pside, "side": entry_side}]
+    related = dict(symbol="A", position_side=pside, client_order_id="", side=side, qty=qty)
+    fills = [
+        SimpleNamespace(**related, timestamp=999),
+        SimpleNamespace(**{**related, "side": entry_side, "qty": -qty}, timestamp=1100),
+        SimpleNamespace(**{**related, "qty": -qty}, timestamp=1100),
+        SimpleNamespace(**{**related, "symbol": "B"}, timestamp=1100),
+    ]
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **_: {"ready": True},
+        get_events=lambda **_: fills,
+    )
+    absence = admission.AbsenceEvidence()
+
+    def observe(now):
+        ledger.begin_epoch()
+        ledger.stamp("open_orders", now_ms=now + 1)
+        ledger.stamp("fills", now_ms=now + 1)
+        return absence.observe(
+            bot, fill_interval=(now, now + 1), refresh_after_ms=1100,
+            since_ms=0, symbol="A", pside=pside, client_id="submitted",
+            exchange_id="known", submitted_close_at_ms=1000,
+        )
+
+    assert not observe(1200)
+    assert not observe(1300)
+    assert observe(1400)
+    assert absence.clean_refreshes == 3
+    fills.append(SimpleNamespace(**related, timestamp=1000))
+    assert not observe(1500)
+    assert absence.clean_refreshes == 0
+    fills[-1] = SimpleNamespace(
+        **related, timestamp=999, raw=[{"data": {"order": "known"}}]
+    )
+    assert not observe(1600)
+    assert absence.clean_refreshes == 0
+
+
+@pytest.mark.asyncio
+async def test_unresolved_reservation_hard_ttl_releases_with_unready_fill_coverage(native, monkeypatch):
+    from live.event_bus import EventTypes
+
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **_: {"ready": False},
+        get_events=lambda **_: [],
+    )
+    events = []
+    bot._emit_live_event = lambda name, **fields: events.append(LiveEvent(name, **fields))
+    first = _close("A", pside="long", identifier="first", order_type="unstuck")
+    second = _close("B", pside="short", identifier="second", order_type="unstuck")
+    _bind(bot, [first], cap=0.01)
+    admission.submitted(bot, first)
+    admission.result(bot, first, response={"status": "open"})
+    [attempt] = admission._attempts(bot).values()
+    ledger.begin_epoch()
+    for surface in ("open_orders", "fills"):
+        ledger.stamp(surface, now_ms=attempt.completed_ms + 2)
+    bot._hsl_fill_capture_interval = attempt.completed_ms + 1, attempt.completed_ms + 2
+    _bind(bot, [second], cap=0.01)
+    assert not admission.permits(bot, second)
+
+    elapsed = admission.RESERVATION_MAX_AGE_SECONDS - 1
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    attempt.submitted_monotonic = 0
+    await admission.recover(bot)
+    assert attempt.absence.clean_refreshes == 0
+    assert admission._attempts(bot)
+    elapsed += 1
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, second)
+    [alarm] = [event for event in events if event.event_type == EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED]
+    assert (alarm.symbol, alarm.pside, alarm.level) == ("A", "long", "warning")
+    assert alarm.data == {"age_seconds": elapsed, "clean_refreshes": 0, "expiry": "hard_ttl"}
+    assert "expiry=hard_ttl" in format_console_event(alarm)
+
+
+@pytest.mark.parametrize("positive_evidence", ["working", "terminal"])
+def test_hard_ttl_preserves_reservations_with_positive_exchange_evidence(positive_evidence):
+    bot, _ = _bot()
+    order = _close("A", pside="long", identifier="first")
+    attempt = admission.SubmittedClose(
+        "A", "long", "first", Fraction(1), Fraction(2), order["price"],
+        "limit", True, False, 1000, "first", submission_complete=True,
+        completed_ms=1100, submitted_monotonic=0,
+    )
+    attempts = {("A", "first"): attempt}
+    if positive_evidence == "working":
+        bot.open_orders = {"A": [order]}
+    else:
+        attempt.terminal_fill_qty = Fraction(1)
+    admission._expire_unresolved(bot, attempts, now=admission.RESERVATION_MAX_AGE_SECONDS)
+    assert attempts == {("A", "first"): attempt}
 
 
 def _projection(native, *, pside, qty, price, position, exchange, order_book, enabled, cap):
@@ -847,6 +968,7 @@ def _projection(native, *, pside, qty, price, position, exchange, order_book, en
 
 def _executable_bot(gate_enabled):
     bot, _events = _bot()
+    bot.balance_raw = 1_000_000.0
     bot._loss_gate_enabled = lambda: gate_enabled
     bot._current_planning_snapshot = SimpleNamespace(
         symbols=("A",), invalid_details=lambda *, now_ms: [],
@@ -1176,3 +1298,596 @@ def test_hyperliquid_live_sequence_rounds_non_idempotent_prices_once(
     assert admission.permits(bot, close)
     assert not admission.permits(bot, {**close, "price": twice})
     assert not admission.permits(bot, {**close, "price": native_price})
+
+
+def test_gtc_zero_loss_non_unstuck_close_does_not_leak_attempts(native):
+    bot, _ = _kucoin_bot()
+    bot._loss_gate_enabled = lambda: True
+    for idx in range(5):
+        close = {
+            **_close("A", pside="long", identifier=f"gtc-tp-{idx}", order_type="grid"),
+            "price": 105.0,
+            "loss": 0.0,
+        }
+        assert not admission.proven_profitable_passive_close(bot, close)
+        _bind(bot, [close], cap=0.01, post_only=False)
+        assert admission.permits(bot, close)
+        admission.submitted(bot, close)
+        assert not admission._attempts(bot)
+
+    # Zero-loss unstuck closes still record an attempt to enforce the account-wide slot.
+    unstuck = {
+        **_close("A", pside="long", identifier="gtc-unstuck-0", order_type="unstuck"),
+        "price": 105.0,
+        "loss": 0.0,
+    }
+    _bind(bot, [unstuck], cap=0.01, post_only=False)
+    assert admission.permits(bot, unstuck)
+    admission.submitted(bot, unstuck)
+    assert len(admission._attempts(bot)) == 1
+
+
+@pytest.mark.asyncio
+async def test_recover_prunes_working_and_confirmed_terminal_attempts_without_new_loss_create(
+    native,
+):
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    bot._request_authoritative_confirmation = lambda *args, **kwargs: None
+
+    # 1. Working loss-spending close waits for open_orders confirmation, then prunes in recover().
+    lossy = _close("A", pside="long", identifier="lossy-1", order_type="grid")
+    _bind(bot, [lossy], cap=0.01)
+    assert admission.permits(bot, lossy)
+    admission.submitted(bot, lossy)
+    admission.result(bot, lossy, response={"id": "ex-1", "status": "open"})
+    bot.open_orders = {"A": [{**lossy, "id": "ex-1"}]}
+    bot._authoritative_pending_confirmations = {"open_orders": ledger.epoch + 1}
+    await admission.recover(bot)
+    assert len(admission._attempts(bot)) == 1
+
+    ledger.begin_epoch()
+    ledger.stamp("open_orders", now_ms=1_001)
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+
+    # 2. Stripped-client-id working unstuck keeps its attempt in recover() for attribution.
+    unstuck = _close("A", pside="long", identifier="unstuck-1", order_type="unstuck")
+    bot.open_orders = {}
+    _bind(bot, [unstuck], cap=0.01)
+    assert admission.permits(bot, unstuck)
+    admission.submitted(bot, unstuck)
+    admission.result(bot, unstuck, response={"id": "ex-u1", "status": "open"})
+    bot.open_orders = {
+        "A": [{**unstuck, "id": "ex-u1", "custom_id": "", "pb_order_type": ""}]
+    }
+    await admission.recover(bot)
+    assert len(admission._attempts(bot)) == 1
+
+    # 3. Terminal-confirmed zero-fill attempt prunes in recover() with no future permits() call.
+    bot.open_orders = {}
+    bot._authoritative_pending_confirmations = {}
+    bot._trailing_fill_refresh_started_generation = 1
+    rejected = _close("B", pside="short", identifier="rej-1", order_type="grid")
+    _bind(bot, [rejected], cap=0.01)
+    admission.submitted(bot, rejected)
+    admission.result(bot, rejected, response={"status": "rejected", "filled": 0})
+    assert ("B", "rej-1") in admission._attempts(bot)
+    await admission.recover(bot)
+    assert ("B", "rej-1") in admission._attempts(bot)
+
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_002)
+    bot._hsl_fill_capture_interval = (1_001, 1_002)
+    bot._trailing_fill_refresh_generation = 2
+    await admission.recover(bot)
+    assert ("B", "rej-1") not in admission._attempts(bot)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_clean_zero_fill_cancel_releases_tracked_unstuck_attempt_after_confirmation(
+    native, gate_enabled
+):
+    from passivbot import Passivbot
+
+    bot, _ = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    for name in (
+        "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    initial = _close("A", pside="long", identifier="unstuck-a", order_type="unstuck")
+    next_unstuck = _close("B", pside="short", identifier="unstuck-b", order_type="unstuck")
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    assert admission.permits(bot, initial)
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-1", "status": "open"})
+
+    # Venue strips custom_id on open orders so the attempt stays for unstuck attribution.
+    stripped = {**initial, "id": "u-1", "custom_id": "", "pb_order_type": "unknown"}
+    bot.open_orders = {"A": [stripped]}
+    assert admission.matches_tracked_unstuck(bot, stripped)
+    await admission.recover(bot)
+    assert len(admission._attempts(bot)) == 1
+
+    # Sparse cancel ack omitting fill fields must NOT falsely mark terminal_fill_qty = 0.
+    admission.cancel_result(
+        bot, stripped, response={"id": "u-1", "symbol": "A", "status": "canceled", "info": {}}
+    )
+    (attempt,) = admission._attempts(bot).values()
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+
+    # Clean zero-fill cancel ack marks terminal_fill_qty = 0 and requests confirmation.
+    admission.cancel_result(
+        bot, stripped, response={"id": "u-1", "symbol": "A", "status": "canceled", "filled": 0}
+    )
+    assert attempt.terminal_fill_qty == Fraction(0)
+    assert len(confirmations) == 1
+    assert confirmations[0][0] == set(ACCOUNT_SURFACES)
+
+    # Order removed from open orders, but before authoritative fill refresh settles,
+    # a second unstuck order remains blocked.
+    bot.open_orders = {}
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    # Once authoritative account + fill refresh settles with 0 fill, recover() prunes
+    # the cancelled attempt and the next unstuck order is admitted cleanly.
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_contradictory_cancel_reply_defers_terminal_qty_to_lookup_and_unblocks_next_unstuck(
+    native, gate_enabled
+):
+    from passivbot import Passivbot
+
+    bot, fills = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    for name in (
+        "did_cancel_order",
+        "_cancel_result_requires_full_authoritative_confirmation",
+    ):
+        setattr(bot, name, getattr(Passivbot, name).__get__(bot))
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    initial = _close("A", pside="long", identifier="unstuck-a", qty=1.0, order_type="unstuck")
+    next_unstuck = _close("B", pside="short", identifier="unstuck-b", qty=1.0, order_type="unstuck")
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    assert admission.permits(bot, initial)
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-1", "status": "open"})
+
+    stripped = {**initial, "id": "u-1", "custom_id": "", "pb_order_type": "unknown"}
+    bot.open_orders = {"A": [stripped]}
+    (attempt,) = admission._attempts(bot).values()
+
+    # Contradictory cancel replies (raw cumExecQty or unified remaining != 0/amount)
+    # must NOT record terminal_fill_qty = 0 so lookup recovery stays available.
+    contradictory_raw = {
+        "id": "u-1",
+        "symbol": "A",
+        "status": "canceled",
+        "filled": 0,
+        "info": {"cumExecQty": "0.5"},
+    }
+    admission.cancel_result(bot, stripped, response=contradictory_raw)
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+    assert admission._terminal_quantity(bot, attempt, contradictory_raw) is None
+
+    contradictory_remaining = {
+        "id": "u-1",
+        "symbol": "A",
+        "status": "canceled",
+        "filled": 0,
+        "amount": 1.0,
+        "remaining": 0.5,
+    }
+    admission.cancel_result(bot, stripped, response=contradictory_remaining)
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+    assert admission._terminal_quantity(bot, attempt, contradictory_remaining) is None
+
+    # Order leaves open orders; lookup recovery resolves the actual 0.5 partial fill.
+    bot.open_orders = {}
+    lookup_calls = []
+
+    async def fetch_order(order_id, symbol):
+        lookup_calls.append((order_id, symbol))
+        return {
+            "id": order_id,
+            "symbol": symbol,
+            "side": "sell",
+            "reduceOnly": True,
+            "status": "canceled",
+            "filled": 0.5,
+            "info": {"cumExecQty": "0.5"},
+        }
+
+    bot.realized_close_lookup_routes = (
+        lambda symbol, exchange_id, client_id, **_: [(fetch_order, (exchange_id, symbol), False)]
+    )
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    await admission.recover(bot)
+    assert lookup_calls == [("u-1", "A")]
+    assert attempt.terminal_fill_qty == Fraction("0.5")
+    assert len(confirmations) == 1
+    assert confirmations[0][0] == set(ACCOUNT_SURFACES)
+    assert not admission.permits(bot, next_unstuck)
+
+    # Once the authoritative refresh confirms the 0.5 fill, recover() prunes the
+    # attempt cleanly and subsequent unstuck creates are admitted.
+    fills.append(
+        SimpleNamespace(
+            symbol="A",
+            position_side="long",
+            client_order_id="",
+            id="fill-u1",
+            qty=-0.5,
+            timestamp=1_002,
+            raw=[{"data": {"order": "u-1"}}],
+        )
+    )
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_positive_terminal_lookup_conflict_rejects_row_and_keeps_recovery_available(
+    native, gate_enabled
+):
+    bot, fills = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    initial = _close("A", pside="long", identifier="unstuck-a", qty=1.0, order_type="unstuck")
+    next_unstuck = _close("B", pside="short", identifier="unstuck-b", qty=1.0, order_type="unstuck")
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    assert admission.permits(bot, initial)
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-1", "status": "open"})
+    (attempt,) = admission._attempts(bot).values()
+
+    base_row = {
+        "id": "u-1",
+        "symbol": "A",
+        "side": "sell",
+        "reduceOnly": True,
+        "status": "canceled",
+    }
+    # Contradictory positive cumulative raw fill or remaining/amount must be rejected.
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "info": {"cumExecQty": "0.5"}}
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "info": {"cumExecQty": "0"}}
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "amount": 1.0, "remaining": 0.5}
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot,
+            attempt,
+            {**base_row, "status": "closed", "filled": 0.25, "amount": 1.0, "remaining": 0.0},
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "info": {"fillSz": "0.5"}}
+        )
+        is None
+    )
+    # Consistent positive rows (including Bybit leavesQty=0 on canceled and OKX last fill <= accFillSz) pass.
+    assert admission._terminal_quantity(
+        bot,
+        attempt,
+        {
+            **base_row,
+            "filled": 0.25,
+            "amount": 1.0,
+            "remaining": 0.0,
+            "info": {"cumExecQty": "0.25"},
+        },
+    ) == Fraction("0.25")
+    assert admission._terminal_quantity(
+        bot,
+        attempt,
+        {
+            **base_row,
+            "filled": 0.5,
+            "amount": 1.0,
+            "remaining": 0.5,
+            "info": {"accFillSz": "0.5", "fillSz": "0.25"},
+        },
+    ) == Fraction("0.5")
+
+    # End-to-end recovery: first lookup returns conflicting filled=0.25 vs cumExecQty="0.5";
+    # recover() rejects it so terminal_fill_qty stays None and lookup recovery remains active.
+    bot.open_orders = {}
+    lookup_responses = [
+        {**base_row, "filled": 0.25, "info": {"cumExecQty": "0.5"}},
+        {
+            **base_row,
+            "filled": 0.5,
+            "amount": 1.0,
+            "remaining": 0.5,
+            "info": {"cumExecQty": "0.5"},
+        },
+    ]
+    lookup_calls = []
+
+    async def fetch_order(order_id, symbol):
+        lookup_calls.append((order_id, symbol))
+        return lookup_responses.pop(0)
+
+    bot.realized_close_lookup_routes = (
+        lambda symbol, exchange_id, client_id, **_: [(fetch_order, (exchange_id, symbol), False)]
+    )
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    await admission.recover(bot)
+    assert lookup_calls == [("u-1", "A")]
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+    assert not admission.permits(bot, next_unstuck)
+
+    # Next lookup resolves the consistent 0.5 fill and requests confirmation.
+    bot._create_failure_guard.next_realized_close_lookup = 0.0
+    attempt.next_lookup = 0.0
+    await admission.recover(bot)
+    assert lookup_calls == [("u-1", "A"), ("u-1", "A")]
+    assert attempt.terminal_fill_qty == Fraction("0.5")
+    assert len(confirmations) == 1
+    assert confirmations[0][0] == set(ACCOUNT_SURFACES)
+    assert not admission.permits(bot, next_unstuck)
+
+    # Once authoritative refresh confirms the 0.5 fill, attempt prunes and next unstuck is admitted.
+    fills.append(
+        SimpleNamespace(
+            symbol="A",
+            position_side="long",
+            client_order_id="",
+            id="fill-u1-pos",
+            qty=-0.5,
+            timestamp=1_002,
+            raw=[{"data": {"order": "u-1"}}],
+        )
+    )
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_terminal_quantity_precision_matches_terminal_confirmed_at_large_quantities(
+    native, gate_enabled
+):
+    bot, fills = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    bot.qty_steps = {"A": 0.1, "B": 0.1}
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    large_qty = 1_000_000_000.0
+    initial = _close(
+        "A", pside="long", identifier="unstuck-large", qty=large_qty, order_type="unstuck"
+    )
+    next_unstuck = _close(
+        "B", pside="short", identifier="unstuck-next", qty=1.0, order_type="unstuck"
+    )
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    bot._realized_close_allocation.symbols["A"]["long"]["position"]["size"] = large_qty
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-large", "status": "open"})
+    (attempt,) = admission._attempts(bot).values()
+
+    base_row = {
+        "id": "u-large",
+        "symbol": "A",
+        "side": "sell",
+        "reduceOnly": True,
+        "status": "canceled",
+    }
+    # At qty_step=0.1 and filled=800_000_000.0, a 0.5 (5-lot) disagreement in raw
+    # cumExecQty or amount - remaining exceeds _same_fill_qty()'s tolerance and must
+    # be rejected so terminal_fill_qty does not pin the reservation permanently.
+    conflicting_both = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "amount": 1_000_000_000.0,
+        "remaining": 199_999_999.5,
+        "info": {"cumExecQty": "800000000.5"},
+    }
+    conflicting_raw_only = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "info": {"cumExecQty": "800000000.5"},
+    }
+    conflicting_remaining_only = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "amount": 1_000_000_000.0,
+        "remaining": 199_999_999.5,
+    }
+    conflicting_sub_lot = {
+        **base_row,
+        "filled": 800_000_000.0,
+        "info": {"cumExecQty": "800000000.0005"},
+    }
+    assert admission._terminal_quantity(bot, attempt, conflicting_both) is None
+    assert admission._terminal_quantity(bot, attempt, conflicting_raw_only) is None
+    assert admission._terminal_quantity(bot, attempt, conflicting_remaining_only) is None
+    assert admission._terminal_quantity(bot, attempt, conflicting_sub_lot) is None
+
+    # Representation-only float noise (0.1 + 0.2 == 0.30000000000000004) remains accepted
+    # and agrees with _same_fill_qty() / _terminal_confirmed().
+    noisy_filled = 0.1 + 0.2
+    noisy_row = {
+        **base_row,
+        "filled": noisy_filled,
+        "amount": 1.0,
+        "remaining": 0.7,
+        "info": {"cumExecQty": "0.3", "fillSz": "0.3"},
+    }
+    noisy_qty = admission._terminal_quantity(bot, attempt, noisy_row)
+    assert noisy_qty == Fraction(str(noisy_filled))
+    assert admission._same_fill_qty(
+        bot._realized_close_allocation, attempt, Fraction("0.3"), noisy_qty, bot=bot
+    )
+
+    # End-to-end recovery: conflicting large-quantity lookup leaves terminal_fill_qty
+    # unset so a subsequent consistent lookup resolves and prunes cleanly.
+    bot.open_orders = {}
+    lookup_responses = [
+        conflicting_both,
+        {
+            **base_row,
+            "filled": 800_000_000.5,
+            "amount": 1_000_000_000.0,
+            "remaining": 199_999_999.5,
+            "info": {"cumExecQty": "800000000.5"},
+        },
+    ]
+    lookup_calls = []
+
+    async def fetch_order(order_id, symbol):
+        lookup_calls.append((order_id, symbol))
+        return lookup_responses.pop(0)
+
+    bot.realized_close_lookup_routes = (
+        lambda symbol, exchange_id, client_id, **_: [(fetch_order, (exchange_id, symbol), False)]
+    )
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    await admission.recover(bot)
+    assert lookup_calls == [("u-large", "A")]
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+
+    bot._create_failure_guard.next_realized_close_lookup = 0.0
+    attempt.next_lookup = 0.0
+    await admission.recover(bot)
+    assert lookup_calls == [("u-large", "A"), ("u-large", "A")]
+    assert attempt.terminal_fill_qty == Fraction("800000000.5")
+    assert len(confirmations) == 1
+
+    fills.append(
+        SimpleNamespace(
+            symbol="A",
+            position_side="long",
+            client_order_id="",
+            id="fill-u-large",
+            qty=-800_000_000.5,
+            timestamp=1_002,
+            raw=[{"data": {"order": "u-large"}}],
+        )
+    )
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)
+
+
+def test_loss_spending_and_unstuck_permits_require_exact_bound_raw_balance(native):
+    bot, _ = _bot()
+    lossy = _close("A", pside="long", identifier="lossy-a", qty=0.5)
+    lossy["loss"] = 0.0004
+    zero_loss = _close("B", pside="long", identifier="zero-b", qty=0.5)
+    zero_loss["loss"] = 0.0
+
+    assert native.calc_loss_gate_headroom_v9(1000.0, True, 0.001, 1.0005) > 0.0
+    assert native.calc_loss_gate_headroom_v9(999.1, True, 0.001, 1.0005) == 0.0
+
+    _bind(bot, [lossy, zero_loss], cap=0.001, enabled=True, balance=1000.0, drawdown=1.0005)
+    assert admission.permits(bot, lossy)
+    assert admission.permits(bot, zero_loss)
+
+    # Sub-tolerance raw-balance decrease (1000 -> 999.1) rejects loss-spending close
+    # while still permitting zero-loss closes.
+    bot.balance_raw = 999.1
+    assert not admission.permits(bot, lossy)
+    assert admission.permits(bot, zero_loss)
+
+    # Standalone unstuck (loss gate disabled) also requires exact bound raw balance,
+    # even when projected loss is zero.
+    bot._loss_gate_enabled = lambda: False
+    unstuck = _close("A", pside="long", identifier="unstuck-a", qty=0.5, order_type="unstuck")
+    unstuck["loss"] = 0.0
+    ordinary = _close("B", pside="long", identifier="ordinary-b", qty=0.5)
+    _bind(bot, [unstuck], cap=None, enabled=False, balance=1000.0, drawdown=0.0)
+    assert admission.permits(bot, unstuck)
+    assert admission.permits(bot, ordinary)
+
+    bot.balance_raw = 999.1
+    assert not admission.permits(bot, unstuck)
+    assert admission.permits(bot, ordinary)
+
+    _bind(bot, [unstuck], cap=None, enabled=False, balance=999.1, drawdown=0.0)
+    assert admission.permits(bot, unstuck)

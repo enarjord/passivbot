@@ -85,6 +85,27 @@ fallback selection, candidate availability, scheduling, retries, planning, order
 control flow. Downstream smoke and incident redaction remains defense in depth, not the primary
 payload boundary.
 
+Unselected flat forager candidate unavailability (`cache_only_fetch_failed` and
+`candidate_required_ema_unavailable`, excluding held positions and resting open orders) is
+partitioned (`scope=flat_candidates` vs `scope=managed`) and transition-driven on `ema.unavailable`
+independently of managed/active diagnostics: the first observation (`transition=entered`), any set
+or reason change (`transition=changed`), and full recovery once every outstanding previously warned
+in-scope candidate has been reevaluated with no remaining unavailability (`level=info`,
+`status=recovered`, `transition=cleared` with a bounded `cleared` symbol sample; stale-skipped
+`never_fetched_cache_only` symbols stay in the outstanding episode across cycles even when other
+candidates fail or recover, while out-of-scope departures emit a debug `transition=retired` event
+to clear flat readiness snapshots without claiming recovery) emit immediately
+across structured, console, and text sinks, while an unchanged set is suppressed for 30 minutes
+before emitting one periodic reminder (`transition=reminder` with bounded `suppressed_cycles`).
+Flat-candidate transition and cooldown checkpoints advance only after structured queue admission
+succeeds (or in legacy-only mode without a pipeline) rather than on console-sink delivery, so
+transient queue rejections retry on the next observation without duplicating already-queued
+transitions when only the console sink fails; legacy clear fallbacks reuse the bounded structured
+console formatter. Identical debug-only flat-candidate observations follow the same 30-minute
+unchanged suppression without emitting recovery notices. Held-position, open-order, and
+active-symbol EMA unavailability is never suppressed by the flat-candidate throttle and keeps
+independent console throttle keys so flat candidates cannot mask managed-symbol warnings.
+
 The generated value reference is `../../generated/live_event_registry.md`.
 
 ## Candle Remote-Fetch Diagnostics
@@ -116,6 +137,24 @@ independent of observability delivery.
 bounded unverified internal gaps. It counts current and forager windows separately and records
 the largest unverified minute count in any accepted window. The structured event appears at
 most once every five minutes per runtime.
+
+## RMS Degraded Inputs
+
+`ema.rms_degraded_inputs` reports accepted live RMS windows replayed from degraded inputs:
+synthetic 15m or 1h minutes, bridged unverified minutes, or a lookback shorter than the ideal
+20-span window. `kinds` aggregates those causes across current windows. Each of at most three
+samples (current scope first) carries the symbol, scope, span, exact 1m, synthetic 15m and 1h,
+bridged and lookback minutes, the ideal lookback, and bounded coarse-read failure types;
+`more_windows` counts the rest. A window entering or changing its kinds emits a warning, an
+unchanged set repeats at most every 15 minutes, recovery to complete exact-1m inputs emits one info
+record (`status=recovered`), sustained loss of availability emits a warning (`status=unavailable`)
+after a 30-second debounce window (so brief `degraded -> unavailable -> degraded` flickers with
+unchanged kinds do not churn warnings, while genuine recoveries and scope drops emit immediately as
+partial-clear info records with `transition=partial_cleared`, `status=degraded`, and
+`pending_unavailable_windows` without claiming all tracked inputs are complete while another
+degraded window is still debounced), and scope removal emits info
+(`transition=dropped`) without claiming complete inputs. Both levels project to the console and
+text log.
 
 ## EMA Preparation Timings
 

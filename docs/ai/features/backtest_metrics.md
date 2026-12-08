@@ -9,6 +9,12 @@ Definition version 2 attributes executed HSL fills to their originating controll
 episode even when a later risk observation is GREEN. Version 1 excluded such fills.
 Other quantities, trading decisions and lifecycle trigger counts retain their definitions.
 
+BTC denomination is optional for a USD-only wallet. If preparation cannot obtain a
+complete BTC reference, native replay accepts an all-NaN benchmark, preserves USD
+account/strategy equity and metrics, and exports unavailable BTC equity/balances.
+Partial, nonpositive or infinite conversions remain invalid, and BTC collateral
+always requires finite positive prices. No benchmark price is fabricated.
+
 ## Population, clocks and units
 
 - Use exactly 365.25 calendar days per year. Elapsed days are actual timestamp
@@ -93,7 +99,7 @@ and `w_k = 2^(-age_of_interval_endpoint_days / half_life_days)`:
 CAGR_EW = expm1(365.25 * sum(w_k * z_k) / sum(w_k * delta_k))
 ```
 
-One fixed positive half-life applies across a campaign. Authored omission defaults to 360 days.
+One fixed positive half-life applies across a campaign. Authored omission defaults to 900 days.
 Explicit null resolves to the native fallback of 180 days. Decaying prior numerator and
 denominator before adding the newest interval is equivalent and needs constant storage.
 As half-life tends to infinity, this tends to ordinary CAGR on the same window.

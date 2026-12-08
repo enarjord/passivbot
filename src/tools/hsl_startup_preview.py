@@ -10,6 +10,7 @@ from typing import Any
 
 from config.shared_bot import get_grouped_bot_value
 from live.event_bus import EventTypes, LIVE_EVENT_MONITOR_PAYLOAD_KEY
+from live.event_file_rows import event_segment_sibling
 from live.event_query import discover_event_files
 from live.smoke_report import _user_safe_display_path
 
@@ -287,15 +288,41 @@ def _scan_hsl_events(
     rows_scanned = 0
     hsl_events_seen = 0
     for path in files:
+        active_path = path
         try:
-            handle = _open_text(path)
+            handle = _open_text(active_path)
+        except FileNotFoundError as exc:
+            sibling = event_segment_sibling(active_path)
+            if sibling is None:
+                issues.append(
+                    _issue(
+                        "warning",
+                        "event_file_read_failed",
+                        f"could not read event file: {exc}",
+                        path=str(active_path),
+                    )
+                )
+                continue
+            active_path = sibling
+            try:
+                handle = _open_text(active_path)
+            except OSError as sibling_exc:
+                issues.append(
+                    _issue(
+                        "warning",
+                        "event_file_read_failed",
+                        f"could not read event file: {sibling_exc}",
+                        path=str(active_path),
+                    )
+                )
+                continue
         except OSError as exc:
             issues.append(
                 _issue(
                     "warning",
                     "event_file_read_failed",
                     f"could not read event file: {exc}",
-                    path=str(path),
+                    path=str(active_path),
                 )
             )
             continue
@@ -310,7 +337,7 @@ def _scan_hsl_events(
                             "warning",
                             "event_json_decode_failed",
                             "skipped malformed monitor event row",
-                            path=f"{path}:{line_no}",
+                            path=f"{active_path}:{line_no}",
                         )
                     )
                     continue

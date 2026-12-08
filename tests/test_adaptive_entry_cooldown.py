@@ -186,8 +186,19 @@ def test_rms_forager_prefers_lower_penalty_and_ignores_direction_sign():
     reconciler.validate_rust_orchestrator_output(result, {i: str(i) for i in range(3)}, inp)
 
 
-def _rms_source_fixture(get_candles):
-    from candlestick_manager import CandlestickManager
+def _rms_source_fixture(get_candles, coarse_candles=None):
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+
+    one_minute = get_candles
+
+    async def get_candles(symbol, *args, **kwargs):
+        # 1m mocks describe exact history only; coarse supplements are opt-in.
+        timeframe = kwargs.get("timeframe")
+        if timeframe in (None, "1m"):
+            return await one_minute(symbol, *args, **kwargs)
+        if coarse_candles is None:
+            return np.empty(0, dtype=CANDLE_DTYPE)
+        return await coarse_candles(symbol, *args, **kwargs)
 
     manager = CandlestickManager.__new__(CandlestickManager)
     manager._ema_cache = {}
@@ -196,7 +207,7 @@ def _rms_source_fixture(get_candles):
     # Keep sparse mock input strict. Canonical-cache gap synthesis has its own tests.
     manager.provisional_internal_gap_tolerance_minutes = 0
     manager._get_known_gaps_enhanced = lambda symbol: []
-    manager._ensure_symbol_index = lambda symbol: {}
+    manager._ensure_symbol_index = lambda symbol, timeframe=None, *, tf=None: {}
     manager.get_candles = get_candles
     return manager
 
@@ -247,8 +258,12 @@ async def test_live_rms_uses_completed_contiguous_rows_and_replays(monkeypatch, 
     rows = rows[np.arange(n) != n // 2]
     bot.cm._invalidate_ema_cache("BTC", timeframe="1m")
     second, ranking, missing = await read_required(bot, ["BTC"], {"BTC"})
-    assert missing == {"BTC": {"current": [span], "forager": [span] if scoring_weight else []}}
-    assert second["BTC"] == {}
+    # Without coarse history, the fresh post-gap run is replayed best-effort.
+    assert not missing
+    assert 0.99 < second["BTC"][span] <= 1.0
+    quality = bot.cm.rms_input_quality("BTC", "current", span)
+    assert quality["lookback_minutes"] == n - n // 2 - 1 < quality["ideal_lookback_minutes"]
+    assert quality["synthetic_15m_minutes"] == quality["synthetic_1h_minutes"] == 0
 
 
 def test_cooldown_cli_and_partial_override_keep_effective_weights():
@@ -609,7 +624,7 @@ async def test_live_rms_skips_dormant_side_spans(active_side):
 
     bot = SimpleNamespace(
         cm=_rms_source_fixture(candles),
-        get_exchange_time=lambda: 21 * 60000,
+        get_exchange_time=lambda: 21 * 60000 + 30000,
         is_forager_mode=lambda side: True,
         is_approved=lambda side, symbol: True,
         is_pside_enabled=lambda side: side == active_side,
@@ -1460,7 +1475,7 @@ async def test_stale_rms_ranking_cache_keeps_actual_age_and_refresh_policy():
     rows["ts"] = np.arange(21) * 60000
     rows["c"] = np.exp(np.arange(21) * .001)
     calls = 0
-    now = 22 * 60000
+    now = 22 * 60000 + 30000
 
     async def candles(*args, **kwargs):
         nonlocal calls
@@ -1645,7 +1660,7 @@ async def test_live_adverse_rms_respects_side_approval_and_transitions(side):
 
     bot = SimpleNamespace(
         cm=_rms_source_fixture(candles),
-        get_exchange_time=lambda: 21 * 60000,
+        get_exchange_time=lambda: 21 * 60000 + 30000,
         is_pside_enabled=lambda s: True, is_forager_mode=lambda s: True,
         is_approved=lambda s, symbol: symbol in approved[s],
         bot_value=lambda s, key: {"rms_directionality": scoring[s]} if key == "forager_score_weights" else spans[s],
@@ -1661,14 +1676,17 @@ async def test_live_adverse_rms_respects_side_approval_and_transitions(side):
     assert requests == [("BTC", 0)] and not missing
     assert current["BTC"][1.0] > .99
     approved[other].add("BTC")
-    _, _, missing = await read_required(bot, ["BTC"], set())
+    current, _, missing = await read_required(bot, ["BTC"], set())
     assert requests[-1][1] == (20 - 2000000) * 60000
-    assert missing["BTC"]["current"] == [100000.0]
+    # Far shorter history than the ideal lookback is still replayed best-effort.
+    assert not missing and 100000.0 in current["BTC"]
+    assert bot.cm.rms_input_quality("BTC", "current", 100000.0)["lookback_minutes"] == 21
     approved[other].remove("BTC")
     # Independent Forager demand must still retain the otherwise ineligible span.
     scoring[other] = 1.0
-    _, _, missing = await read_required(bot, ["BTC"], set())
-    assert missing["BTC"] == {"current": [], "forager": [100000.0]}
+    current, ranking, missing = await read_required(bot, ["BTC"], set())
+    assert not missing
+    assert 100000.0 not in current["BTC"] and 100000.0 in ranking["BTC"]
 
 
 @pytest.mark.asyncio
@@ -1710,6 +1728,18 @@ async def test_unapproved_held_graceful_stop_keeps_adverse_inputs_and_closes(sid
     # A missing score must defer only this entry consumer, never fail the batch.
     if not available:
         assert not any(o["pside"] == side and o["order_type"].startswith("entry_") for o in result["orders"])
+    # The skipped held entry branch is surfaced instead of staying silent.
+    from live import held_entry_availability
+
+    events = []
+    observer = SimpleNamespace(
+        _emit_live_event=lambda event_type, **kwargs: events.append((event_type, kwargs))
+    )
+    suppressed = held_entry_availability.observe(observer, result, inp, {0: "BTC"}, now=0.0)
+    assert suppressed == (set() if available else {("BTC", side)})
+    assert [kwargs["data"]["rms_current_unavailable_spans"] for _, kwargs in events] == (
+        [] if available else [[1.0]]
+    )
 
 
 @pytest.mark.asyncio
@@ -1747,31 +1777,57 @@ async def test_live_rms_uses_latest_complete_pre_gap_window(long_span, age_minut
             "entry_cooldown_max_duration_minutes": 60.0,
         }[key],
     )
+    from candlestick_manager import _rms_directionality_score
+
     result, rank, missing = await read_required(bot, ["BTC"], {"BTC"}, {"BTC": age_minutes * 60000})
-    assert set(result["BTC"]) == (set() if rollover else {1.0})
-    expected = {1.0, 2.5} if age_minutes >= 30 + int(rollover) else {1.0}
-    assert set(rank["BTC"]) == expected
-    assert missing["BTC"] == {"current": [1.0, 2.5] if rollover else [2.5],
-                              "forager": [] if 2.5 in expected else [2.5]}
-    if 2.5 in expected:
-        assert rank["BTC"][2.5] == pbr.calc_signed_rms_directionality(rows["c"][:51].tolist(), 2.5)
+    # A single minute rollover keeps current-scope values, while Forager scope
+    # checks strictly against final_end so age never exceeds forager_max_age_ms.
+    assert set(result["BTC"]) == {1.0, 2.5}
+    forager_pre_gap_expired = rollover and age_minutes == 30
+    if forager_pre_gap_expired:
+        assert set(rank["BTC"]) == {1.0}
+        assert missing == {"BTC": {"current": [], "forager": [2.5]}}
+    else:
+        assert set(rank["BTC"]) == {1.0, 2.5}
+        assert missing == {}
+    post_gap = rows["c"][51:].tolist()
+    best_effort = _rms_directionality_score(post_gap, 2.5, 51)
+    # The larger span's current window replays the fresh post-gap run best-effort.
+    assert result["BTC"][2.5] == best_effort
+    assert bot.cm.rms_input_quality("BTC", "current", 2.5) == {
+        "exact_1m_minutes": 29, "synthetic_15m_minutes": 0, "synthetic_1h_minutes": 0,
+        "bridged_minutes": 0, "lookback_minutes": 29, "ideal_lookback_minutes": 51,
+    }
+    if age_minutes >= 30:
+        if not forager_pre_gap_expired:
+            # A complete older exact window still wins within the ranking age.
+            assert rank["BTC"][2.5] == pbr.calc_signed_rms_directionality(rows["c"][:51].tolist(), 2.5)
         assert bot.cm._ema_cache["BTC"][("signed_rms_directionality", 2.5, "60000")][1] == 50 * 60000
+        assert bot.cm.rms_input_quality("BTC", "forager", 2.5) is None
+    else:
+        assert rank["BTC"][2.5] == best_effort
     assert bot.cm._ema_cache["BTC"][("signed_rms_directionality", 1.0, "60000")][1] == 80 * 60000
     if not rollover and age_minutes >= 30:
         assert await read_required(bot, ["BTC"], {"BTC"}, {"BTC": age_minutes * 60000}) == (result, rank, missing)
-        assert calls == 2  # Current still requires a separate complete window.
-        # Recheck each span's own source age on rollover.
+        assert calls == 1
+        # A rollover keeps current-scope values, while Forager enforces its final age cap.
         clock = iter([81 * 60000, 82 * 60000])
         bot.get_exchange_time = lambda: next(clock)
         cached_rollover = await read_required(bot, ["BTC"], {"BTC"}, {"BTC": age_minutes * 60000})
-        assert cached_rollover[0] == {"BTC": {}}
-        assert set(cached_rollover[1]["BTC"]) == ({1.0, 2.5} if age_minutes >= 31 else {1.0})
-        assert calls == 3
+        if age_minutes == 30:
+            assert cached_rollover == (
+                result,
+                {"BTC": {1.0: rank["BTC"][1.0]}},
+                {"BTC": {"current": [], "forager": [2.5]}},
+            )
+        else:
+            assert cached_rollover == (result, rank, missing)
+        assert calls == 1
         bot.get_exchange_time = lambda: now
         # Losing the memo reconstructs exactly the same bounded-age observation.
         bot.cm._ema_cache.clear()
         assert await read_required(bot, ["BTC"], {"BTC"}, {"BTC": age_minutes * 60000}) == (result, rank, missing)
-        assert calls == 4
+        assert calls == 2
 
 
 @pytest.mark.asyncio
