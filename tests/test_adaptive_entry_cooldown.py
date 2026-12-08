@@ -624,7 +624,7 @@ async def test_live_rms_skips_dormant_side_spans(active_side):
 
     bot = SimpleNamespace(
         cm=_rms_source_fixture(candles),
-        get_exchange_time=lambda: 21 * 60000,
+        get_exchange_time=lambda: 21 * 60000 + 30000,
         is_forager_mode=lambda side: True,
         is_approved=lambda side, symbol: True,
         is_pside_enabled=lambda side: side == active_side,
@@ -1475,7 +1475,7 @@ async def test_stale_rms_ranking_cache_keeps_actual_age_and_refresh_policy():
     rows["ts"] = np.arange(21) * 60000
     rows["c"] = np.exp(np.arange(21) * .001)
     calls = 0
-    now = 22 * 60000
+    now = 22 * 60000 + 30000
 
     async def candles(*args, **kwargs):
         nonlocal calls
@@ -1660,7 +1660,7 @@ async def test_live_adverse_rms_respects_side_approval_and_transitions(side):
 
     bot = SimpleNamespace(
         cm=_rms_source_fixture(candles),
-        get_exchange_time=lambda: 21 * 60000,
+        get_exchange_time=lambda: 21 * 60000 + 30000,
         is_pside_enabled=lambda s: True, is_forager_mode=lambda s: True,
         is_approved=lambda s, symbol: symbol in approved[s],
         bot_value=lambda s, key: {"rms_directionality": scoring[s]} if key == "forager_score_weights" else spans[s],

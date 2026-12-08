@@ -305,7 +305,10 @@ Live RMS directionality uses the same per-gap and missing-minute limits over eac
 replay window. A bounded internal gap repeats the previous close on the minute grid. Unverified
 trailing gaps and synthetic-only windows supply no RMS basis: every selected window must end on an
 authoritative 1m minute within its scope's age (checked against the final cutoff for Forager
-scope). When no complete exact window exists, live RMS is best-effort rather than unavailable.
+scope; `current` scope allows a bounded 20-second minute-rollover grace window after `:00` and
+single-boundary read straddles where the immediately preceding closed minute `end - 60s` remains
+acceptable while the newly closed 1m candle is in flight, failing closed once grace expires or the
+cache is older than one minute past rollover). When no complete exact window exists, live RMS is best-effort rather than unavailable.
 Missing history before that newest minute, including leading history and internal gaps beyond the
 bounded-gap limits, is supplemented in memory from complete 15m and then 1h candles; exact 1m
 rows always win and synthetic rows are never persisted. If the supplemented series is still short,
@@ -316,7 +319,8 @@ attenuation advantage in Forager ranking. Healthy complete 1m windows read no co
 bit-identical to Rust. Backtests are unchanged. Best-effort and provisional scores leave background
 1m repair and coarse supplementation eligible, canonical 1m and coarse updates invalidate affected
 degraded scores (and concurrent 1m repairs prevent publishing stale pre-await snapshots), and the
-event stream reports each degraded window's source breakdown and lookback.
+event stream reports each degraded window's source breakdown and lookback (debouncing brief
+`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability).
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.

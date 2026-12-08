@@ -4075,7 +4075,7 @@ class CandlestickManager:
                 continue
             if (
                 changed_from_ts is not None
-                and int(value[2 if key[0] == _RMS_EMA_METRICS["forager"] else 1])
+                and int(value[2 if isinstance(value, _RmsEmaMemo) else 1])
                 < int(changed_from_ts)
             ):
                 retained[key] = value
@@ -12414,9 +12414,13 @@ class CandlestickManager:
         end_ts: int,
         forager_max_age_ms: int,
         allow_remote_fetch: bool,
+        current_max_age_ms: int = 0,
     ) -> dict[str, dict[float, Tuple[float, int]]]:
         """Replay completed one-minute closes through Rust's RMS estimator."""
-        ages = {"current": 0, "forager": forager_max_age_ms}
+        ages = {
+            "current": max(0, int(current_max_age_ms)),
+            "forager": max(0, int(forager_max_age_ms)),
+        }
         result: dict[str, dict[float, Tuple[float, int]]] = {
             scope: {} for scope in spans_by_scope
         }
@@ -12451,7 +12455,7 @@ class CandlestickManager:
                 continue
             previous_end = memo[2]
             if previous_end == end_ts:
-                if is_degraded:
+                if is_degraded or memo[1] < end_ts:
                     if is_coarse_dependent not in physical_clean:
                         physical_clean[is_coarse_dependent] = self._rms_physical_sources_clean(
                             symbol, index, check_coarse=is_coarse_dependent
@@ -12476,7 +12480,7 @@ class CandlestickManager:
         if all(span in result[scope] for scope, span in requests):
             return result
         counts = {span: self.rms_history_candle_count(span) for _, span in requests}
-        lookback = math.ceil(forager_max_age_ms / ONE_MIN_MS)
+        lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
         start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
         for attempt in range(3):
@@ -12497,7 +12501,20 @@ class CandlestickManager:
             pending: list[Tuple[str, float]] = []
             for scope, span in requests:
                 result[scope].pop(span, None)
-                window = self._complete_rms_window(series, counts[span], ages[scope], end_ts)
+                if scope == "current" and ages["current"] > 0:
+                    # During rollover grace, prefer any usable score at the
+                    # newest endpoint (including via the resolution ladder)
+                    # before falling back to the preceding closed minute.
+                    window = self._complete_rms_window(series, counts[span], 0, end_ts)
+                    if window is None and self._newest_fresh_rms_run(series, 0) is not None:
+                        pending.append((scope, span))
+                        continue
+                    if window is None:
+                        window = self._complete_rms_window(
+                            series, counts[span], ages["current"], end_ts
+                        )
+                else:
+                    window = self._complete_rms_window(series, counts[span], ages[scope], end_ts)
                 if window is None:
                     pending.append((scope, span))
                     continue
@@ -12555,11 +12572,20 @@ class CandlestickManager:
                 )
             for scope, span in pending:
                 count = counts[span]
-                window = self._complete_rms_window(supplemented, count, ages[scope], end_ts)
-                if window is None:
-                    window = self._best_effort_rms_window(
-                        supplemented, count, ages[scope], end_ts
-                    )
+                scope_ages = (
+                    (0, ages[scope])
+                    if scope == "current" and ages[scope] > 0
+                    else (ages[scope],)
+                )
+                window = None
+                for age_ms in scope_ages:
+                    window = self._complete_rms_window(supplemented, count, age_ms, end_ts)
+                    if window is None:
+                        window = self._best_effort_rms_window(
+                            supplemented, count, age_ms, end_ts
+                        )
+                    if window is not None:
+                        break
                 if window is None:
                     continue
                 self._store_rms_window(
