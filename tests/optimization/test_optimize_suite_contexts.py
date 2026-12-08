@@ -29,6 +29,7 @@ class _FakeAttachment:
 
 @pytest.mark.asyncio
 async def test_prepare_suite_contexts_skips_missing_historical_coins(monkeypatch):
+    """Scenario contexts tolerate missing coins and an unavailable current-run cache."""
     from config.load import prepare_config
     from config.schema import get_template_config
     from config.universe import universe_source_view
@@ -56,19 +57,26 @@ async def test_prepare_suite_contexts_skips_missing_historical_coins(monkeypatch
         return None
 
     async def fake_prepare_master_datasets(*_args, **_kwargs):
-        return {"combined": _make_lazy_dataset(
+        dataset = _make_lazy_dataset(
             coins=("AAA", "CCC"), coin_exchange={"AAA": "binance", "CCC": "binance"},
             available_exchanges=["binance"],
-        )}
+        )
+        dataset.cache_dir = None
+        return {"combined": dataset}
 
     monkeypatch.setattr(optimize_suite, "load_markets", fake_load_markets)
     monkeypatch.setattr(optimize_suite, "format_approved_ignored_coins", fake_format_approved_ignored_coins)
     monkeypatch.setattr(optimize_suite, "prepare_master_datasets", fake_prepare_master_datasets)
+    report = {"datasets": []}
     contexts, _ = await optimize_suite.prepare_suite_contexts(
         config, optimize_suite.extract_suite_config(config, suite_override=None),
         shared_array_manager=_NoSharedArrayManager(),
+        preparation_report=report,
     )
 
+    assert report["datasets"][0]["cache_dir"] is None
+    assert report["datasets"][0]["manifest_present"] is False
+    assert report["datasets"][0]["manifest_sha256"] is None
     assert [context.label for context in contexts] == ["base", "subset", "ignored"]
     for context in contexts:
         columns = ["AAA"] if context.label == "subset" else ["AAA", "CCC"]

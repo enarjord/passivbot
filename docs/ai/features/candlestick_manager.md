@@ -66,6 +66,36 @@
    in prepared market settings for offline and online runs. Offline snapshots
    retain their separate range proofs. Never synthesize a leading prefix. BTC
    benchmark candidates must cover the prepared timestamp range before alignment.
+   If none covers it, USD-only replay keeps the coin timeline and marks the entire
+   BTC denomination unavailable (all NaN), while BTC collateral still requires
+   complete coverage. Never invent BTC prices or backfill from a future close.
+   V2 candidates retain their validity mask for coverage checks; align only real
+   rows so tolerated internal gaps carry the preceding close. Automatic prepared
+   caches without BTC may be reused for offline USD-only replay. Online or BTC-funded
+   preparation retries BTC acquisition, and a complete newly acquired benchmark
+   replaces a BTC-less cache without downgrading an existing complete benchmark.
+   This protection also applies to forced, offline, and larger-warmup refreshes.
+   Under the publication lock, verify only the cached BTC and timestamp artifacts,
+   not the independent large candle array. If that benchmark has an exact real row
+   for every incoming timestamp, publish fresh candles and metadata with those BTC
+   prices. Never interpolate or invent a missing prefix. Otherwise retain the prior
+   bundle and its warmup/clock, but apply newer positive inception facts for matching
+   markets. If that optional facts-only publication fails, warn and retain the existing
+   bundle; cancellation still propagates. The current USD replay still uses its newly
+   prepared arrays; no cached benchmark is substituted into its missing-denomination
+   output. Borrowed BTC prices must not inherit the incoming coin-only offline proof;
+   omit that proof from both settings and manifest. If preserved clocks, candles or BTC
+   prices differ from this replay, return no current-run cache reference, including ordinary
+   cache reuse. Compare numeric arrays in bounded blocks, preserving NaN equality and
+   cancellation without payload-sized temporary masks. CLI, download, suite, iterative
+   and reproduction preparation consumers preserve the absent cache reference as
+   null, so dataset.json contains no paths or hashes belonging to another replay. Result data remains usable,
+   but dataset-dependent candle replay is unavailable for that uncached run.
+   Truncated or deflate-corrupt compressed artifacts are manifest integrity errors.
+   Invalid optional BTC evidence may be replaced with the freshly prepared USD-only bundle;
+   independent valid BTC/clock evidence remains usable even if old candles are corrupt.
+   Normal cache loads continue to verify
+   the complete bundle.
    Retain internal-gap and offline-tail checks. An existing empty/unreadable daily file
    is an integrity error unless a healthy same-day variant can be loaded.
    Deduplicate external candle rows in memory without rewriting the source files.

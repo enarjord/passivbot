@@ -130,7 +130,8 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
             return Ok(());
         }
         let btc = self.completed_btc_price(k, at_bar_close)?;
-        if !btc.is_finite() || btc <= 0.0 {
+        let unavailable = btc.is_nan() && !self.balance.use_btc_collateral;
+        if !unavailable && (!btc.is_finite() || btc <= 0.0) {
             return Err("invalid BTC conversion for equity artifact".into());
         }
         if self.equities.timestamps_ms.last() == Some(&timestamp) {
