@@ -747,19 +747,28 @@ class MonitorPublisher:
                 return None
             self._compression_temp_paths.add(temp_path)
             self._compression_generation += 1
+        temp_opened = False
         try:
-            with path.open("rb") as src, temp_path.open("xb") as temp:
+            with path.open("rb") as src:
+                if self._compression_aborted():
+                    return None
                 src_stat = os.fstat(src.fileno())
-                with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
-                    while True:
-                        if self._compression_aborted():
-                            raise _CompressionAborted()
-                        chunk = src.read(_COMPRESSION_COPY_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        if self._compression_aborted():
-                            raise _CompressionAborted()
-                        dst.write(chunk)
+                if self._compression_aborted():
+                    return None
+                temp_opened = True
+                with temp_path.open("xb") as temp:
+                    if self._compression_aborted():
+                        raise _CompressionAborted()
+                    with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
+                        while True:
+                            if self._compression_aborted():
+                                raise _CompressionAborted()
+                            chunk = src.read(_COMPRESSION_COPY_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            if self._compression_aborted():
+                                raise _CompressionAborted()
+                            dst.write(chunk)
             if self._compression_aborted():
                 return None
             os.utime(temp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
@@ -774,7 +783,8 @@ class MonitorPublisher:
             return None
         finally:
             try:
-                temp_path.unlink(missing_ok=True)
+                if temp_opened:
+                    temp_path.unlink(missing_ok=True)
             except OSError as exc:
                 logging.warning(
                     "[monitor] failed to clean up compression temp %s: %s",
@@ -791,7 +801,12 @@ class MonitorPublisher:
             if self._compression_aborted():
                 return
             gz_path = path.with_suffix(path.suffix + ".gz")
-            if not path.exists() and gz_path.exists():
+            if not path.exists():
+                if self._compression_aborted():
+                    return
+                if gz_path.exists():
+                    return
+            if self._compression_aborted():
                 return
             self._gzip_file(path)
         except _CompressionAborted:
@@ -1140,14 +1155,14 @@ class MonitorPublisher:
                                 else:
                                     if check_abort and self._compression_aborted():
                                         break
-                                    if (
-                                        not path.exists()
-                                        and path.with_suffix(
+                                    if not path.exists():
+                                        if check_abort and self._compression_aborted():
+                                            break
+                                        if path.with_suffix(
                                             path.suffix + ".gz"
-                                        ).exists()
-                                    ):
-                                        scan_torn = True
-                                        continue
+                                        ).exists():
+                                            scan_torn = True
+                                            continue
                         inode_key = (
                             (file_stat.st_dev, file_stat.st_ino)
                             if file_stat.st_ino and not is_symlink

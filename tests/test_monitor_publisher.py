@@ -5385,3 +5385,134 @@ def test_monitor_close_positive_timeout_enforces_deadline_in_active_gzip_and_ret
     assert pub4._compression_abort.is_set() is True
     assert iter_next_calls["count"] == 1
     assert iter_closed["count"] == 1
+
+    # Case 5: gated source open("rb") returns after deadline while manifest write is blocked -> temp file is never opened.
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", original_scandir)
+    clock["now"] = 500.0
+    pub5 = _make_publisher(
+        tmp_path / "open_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    seg5 = pub5.events_dir / "2026-06-25T00-00-05.55555555.ndjson"
+    seg5.write_text('{"seq":5}\n', encoding="utf-8")
+
+    open5_entered = threading.Event()
+    release_open5 = threading.Event()
+    manifest5_entered = threading.Event()
+    release_manifest5 = threading.Event()
+    temp_open_calls = {"count": 0}
+    original_write_manifest5 = pub5._write_manifest
+
+    def gated_open5(self_path: Path, mode="r", *args, **kwargs):
+        if self_path == seg5 and mode == "rb":
+            open5_entered.set()
+            assert release_open5.wait(5.0)
+        elif self_path.name.startswith(".compression-") and mode == "xb":
+            temp_open_calls["count"] += 1
+        return original_open(self_path, mode, *args, **kwargs)
+
+    def gated_manifest5(*args, **kwargs):
+        manifest5_entered.set()
+        assert release_manifest5.wait(5.0)
+        return original_write_manifest5(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", gated_open5)
+    worker5 = None
+    try:
+        pub5._compress_rotated(seg5)
+        assert open5_entered.wait(2.0)
+        with pub5._compression_lock:
+            worker5 = pub5._compression_worker
+        assert worker5 is not None
+
+        monkeypatch.setattr(pub5, "_write_manifest", gated_manifest5)
+        close5 = threading.Thread(target=lambda: pub5.close(timeout=1.0), daemon=True)
+        close5.start()
+        assert manifest5_entered.wait(2.0)
+
+        clock["now"] = 502.0
+        release_open5.set()
+        worker5.join(timeout=3.0)
+        assert not worker5.is_alive()
+
+        release_manifest5.set()
+        close5.join(timeout=3.0)
+        assert not close5.is_alive()
+    finally:
+        release_open5.set()
+        release_manifest5.set()
+
+    assert pub5._compression_abort.is_set() is True
+    assert temp_open_calls["count"] == 0
+    assert not list(pub5.root.glob(".compression-*.tmp"))
+    assert seg5.exists()
+
+    # Case 6: retention plain archive exists() returns False after deadline while manifest write is blocked -> gzip sibling lookup is skipped.
+    monkeypatch.setattr(Path, "open", original_open)
+    clock["now"] = 600.0
+    pub6 = _make_publisher(
+        tmp_path / "sibling_lookup_case",
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    plain6 = pub6.events_dir / "2026-06-25T00-00-06.66666666.ndjson"
+    gz6 = plain6.with_suffix(".ndjson.gz")
+    plain6.write_text('{"seq":6}\n', encoding="utf-8")
+
+    plain6_exists_entered = threading.Event()
+    release_plain6_exists = threading.Event()
+    manifest6_entered = threading.Event()
+    release_manifest6 = threading.Event()
+    gz6_exists_calls = {"count": 0}
+    original_exists = Path.exists
+    original_write_manifest6 = pub6._write_manifest
+
+    def gated_exists6(self_path: Path):
+        if self_path == plain6:
+            plain6_exists_entered.set()
+            assert release_plain6_exists.wait(5.0)
+            return False
+        if self_path == gz6:
+            gz6_exists_calls["count"] += 1
+        return original_exists(self_path)
+
+    def gated_manifest6(*args, **kwargs):
+        manifest6_entered.set()
+        assert release_manifest6.wait(5.0)
+        return original_write_manifest6(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", gated_exists6)
+    worker6 = None
+    try:
+        with pub6._compression_lock:
+            pub6._retention_cap_recheck_pending = True
+            pub6._retention_cap_recheck_now_ms = now_ms
+            assert pub6._ensure_compression_worker_locked() is None
+            worker6 = pub6._compression_worker
+        assert worker6 is not None
+        assert plain6_exists_entered.wait(2.0)
+
+        monkeypatch.setattr(pub6, "_write_manifest", gated_manifest6)
+        close6 = threading.Thread(target=lambda: pub6.close(timeout=1.0), daemon=True)
+        close6.start()
+        assert manifest6_entered.wait(2.0)
+
+        clock["now"] = 602.0
+        release_plain6_exists.set()
+        worker6.join(timeout=3.0)
+        assert not worker6.is_alive()
+
+        release_manifest6.set()
+        close6.join(timeout=3.0)
+        assert not close6.is_alive()
+    finally:
+        release_plain6_exists.set()
+        release_manifest6.set()
+
+    assert pub6._compression_abort.is_set() is True
+    assert gz6_exists_calls["count"] == 0
