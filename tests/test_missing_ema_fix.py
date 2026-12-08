@@ -5452,3 +5452,286 @@ async def test_held_unready_stays_active_and_managed_retires_on_healthy_completi
     assert smoke_final["recovered_total"] == 1
     assert perf_final["recovered_events"] == 1
     assert perf_final["recovered"] is True
+
+
+@pytest.mark.asyncio
+async def test_staggered_partial_recovery_refreshes_remaining_symbols_in_both_scopes(
+    monkeypatch, tmp_path
+):
+    import json
+    import passivbot as pb_mod
+    from live import event_emitters
+    from live.event_bus import EventTypes, LiveEventPipeline
+    from live.performance_report import build_live_performance_report
+    from live.smoke_report import build_live_smoke_report
+
+    clock = {"now": 3_000.0}
+    monkeypatch.setattr(event_emitters, "monotonic", lambda: clock["now"])
+
+    eth = "ETH/USDT:USDT"
+    btc = "BTC/USDT:USDT"
+    symbols = [eth, btc]
+    span0, span1 = 10.0, 20.0
+    span2 = (span0 * span1) ** 0.5
+
+    def make_bot(user_name: str):
+        bot = _BundleReproBot(
+            eth,
+            close_mode="value",
+            projected_close_ema={span0: 100.0, span1: 100.0, span2: 100.0},
+        )
+        bot.PB_modes = {"long": {}, "short": {}}
+        bot.positions = {
+            eth: {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
+            btc: {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
+        }
+        bot.open_orders = {eth: [], btc: []}
+        bot.active_symbols = [eth, btc]
+        bot.has_position = pb_mod.Passivbot.has_position.__get__(bot, type(bot))
+        bot.exchange = "bybit"
+        bot.user = user_name
+        bot.bot_id = f"bybit_{user_name}"
+        bot.live_event_console_enabled = True
+        bot._live_event_current_cycle_id = f"cy_{user_name}"
+        now_ms = int(time.time() * 1000)
+        bot.cm.get_last_refresh_ms = lambda _symbol: now_ms
+        bot.cm.get_last_final_ts = lambda _symbol, timeframe=None: now_ms
+        bot._candle_staleness_ms = lambda _symbol, now_ms=None: 0
+        _enable_forager_required_ranking(bot)
+
+        def strategy_params_with_h1(_pside, _symbol=None):
+            params = _rust_strategy_params(
+                log_range_ema_span_minutes=10.0,
+                log_range_ema_span_1h_candles=3000.0,
+            )
+            params["entry"]["threshold_log_range_1h_slope"] = 1.0
+            return params
+
+        bot._strategy_params_to_rust_dict = strategy_params_with_h1
+
+        class _CollectingSink:
+            def __init__(self):
+                self.events = []
+
+            def write(self, event):
+                self.events.append(event)
+
+        structured = _CollectingSink()
+        pipeline = LiveEventPipeline(
+            structured_sinks=[structured],
+            monitor_sinks=[],
+            console_sink=_CollectingSink(),
+            text_sink=_CollectingSink(),
+        )
+        bot._live_event_pipeline = pipeline
+        bot._emit_live_event = pb_mod.Passivbot._emit_live_event.__get__(bot, type(bot))
+        bot._emit_ema_unavailable_event = (
+            pb_mod.Passivbot._emit_ema_unavailable_event.__get__(bot, type(bot))
+        )
+        bot._current_live_event_cycle_id = (
+            pb_mod.Passivbot._current_live_event_cycle_id.__get__(bot, type(bot))
+        )
+        real_emit = pipeline.emit
+        reject = {"enabled": False}
+
+        def maybe_reject(event, **kwargs):
+            if (
+                reject["enabled"]
+                and getattr(event, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+                and kwargs.get("require_enqueue")
+            ):
+                return None
+            return real_emit(event, **kwargs)
+
+        pipeline.emit = maybe_reject
+        return bot, pipeline, structured, reject
+
+    def replay(subdir: str, user_name: str, events):
+        monitor_root = tmp_path / subdir
+        events_dir = monitor_root / "bybit" / user_name / "events"
+        events_dir.mkdir(parents=True, exist_ok=True)
+        with (events_dir / "current.ndjson").open("w", encoding="utf-8") as fh:
+            for idx, ev in enumerate(events, start=1):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": 1_700_000_000_000 + idx * 1_000,
+                            "seq": idx,
+                            "kind": ev.event_type,
+                            "tags": list(ev.tags),
+                            "exchange": "bybit",
+                            "user": user_name,
+                            "payload": {"_live_event": ev.to_dict()},
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+        return (
+            build_live_smoke_report(monitor_root, logs_root=None)["ema_readiness_health"],
+            build_live_performance_report(monitor_root)["forager_ema_readiness"]["groups"][0][
+                "ema_unavailable"
+            ],
+        )
+
+    # --- Replay A: held_post_prep staggered openings and partial recovery ---
+    bot_h, pipe_h, struct_h, reject_h = make_bot("bot_h")
+    failing_h = {eth, btc}
+
+    async def get_lr_h(sym, span, tf=None, **_kw):
+        del span
+        return float("nan") if (tf == "1h" and sym in failing_h) else 0.01
+
+    bot_h.cm.get_latest_ema_log_range = get_lr_h
+    bot_h.positions[eth]["long"]["size"] = 1.0
+    # ETH opens post-prep (initial held_post_prep warning)
+    assert pb_mod.Passivbot._emit_ema_unavailable_event(
+        bot_h,
+        candidate_ema_unavailable_details={
+            "position_opened_after_preparation": [
+                (eth, "position_opened_after_preparation", (), ())
+            ]
+        },
+        ema_unavailable_reasons={"position_opened_after_preparation": [eth]},
+        action="scope_consumers_in_rust",
+        scope="held_post_prep",
+    ) is True
+    bot_h._held_post_prep_ema_unavailable_symbols = {eth}
+    bot_h._held_post_prep_ema_unavailable_published = {eth}
+
+    # BTC also opens post-prep while ETH is still unready: snapshot carries [BTC, ETH].
+    bot_h.positions[btc]["long"]["size"] = 1.0
+    combined_h = sorted({eth, btc})
+    assert pb_mod.Passivbot._emit_ema_unavailable_event(
+        bot_h,
+        candidate_ema_unavailable_details={
+            "position_opened_after_preparation": [
+                (s, "position_opened_after_preparation", (), ()) for s in combined_h
+            ]
+        },
+        ema_unavailable_reasons={"position_opened_after_preparation": combined_h},
+        action="scope_consumers_in_rust",
+        scope="held_post_prep",
+    ) is True
+    bot_h._held_post_prep_ema_unavailable_symbols = {eth, btc}
+    bot_h._held_post_prep_ema_unavailable_published = {eth, btc}
+    assert pipe_h.flush(timeout=2.0) is True
+
+    # BTC recovers while ETH stays unready; queue rejects first, then admits refresh of [ETH].
+    failing_h.discard(btc)
+    reject_h["enabled"] = True
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_h, symbols, bot_h.PB_modes)
+    assert pipe_h.flush(timeout=2.0) is True
+    assert bot_h._held_post_prep_ema_unavailable_symbols == {eth}
+    assert bot_h._held_post_prep_ema_unavailable_published == {eth, btc}
+
+    reject_h["enabled"] = False
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_h, symbols, bot_h.PB_modes)
+    assert pipe_h.flush(timeout=2.0) is True
+    assert bot_h._held_post_prep_ema_unavailable_symbols == {eth}
+    assert bot_h._held_post_prep_ema_unavailable_published == {eth}
+
+    ema_h = [e for e in struct_h.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke_h, perf_h = replay("mon_stagger_h", "bot_h", ema_h)
+    assert smoke_h["latest_candidate_unavailable_total"] == 1
+    assert smoke_h["latest_candidate_reason_symbols"] == {
+        "position_opened_after_preparation": {"count": 1, "sample": [eth], "truncated": 0}
+    }
+    assert perf_h["latest"]["data"]["candidate_unavailable"] == [eth]
+
+    # Final recovery of ETH retires held_post_prep.
+    failing_h.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_h, symbols, bot_h.PB_modes)
+    assert pipe_h.flush(timeout=2.0) is True
+    assert bot_h._held_post_prep_ema_unavailable_symbols == set()
+    assert bot_h._held_post_prep_ema_unavailable_published == set()
+    assert pipe_h.close(timeout=2.0) is True
+    ema_h_done = [e for e in struct_h.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke_h_done, _ = replay("mon_stagger_h_done", "bot_h", ema_h_done)
+    assert smoke_h_done["latest_candidate_unavailable_total"] == 0
+
+    # --- Replay B: managed ETH fills & stays unready, BTC warns then recovers ---
+    bot_m, pipe_m, struct_m, reject_m = make_bot("bot_m")
+    failing_m = {eth}
+
+    async def get_lr_m(sym, span, tf=None, **_kw):
+        del span
+        return float("nan") if (tf == "1h" and sym in failing_m) else 0.01
+
+    bot_m.cm.get_latest_ema_log_range = get_lr_m
+    bot_m.open_orders[eth] = [
+        {
+            "id": "ord_eth_1",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    # Cycle 1: ETH flat with resting open order warns in managed.
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_m, symbols, bot_m.PB_modes)
+    assert pipe_m.flush(timeout=2.0) is True
+    assert bot_m._managed_ema_unavailable_symbols == {eth}
+    assert bot_m._managed_ema_unavailable_published == {eth}
+
+    # Cycle 2: ETH fills into held position (stays unready); BTC has resting order & fails 1h EMA.
+    bot_m.open_orders[eth] = []
+    bot_m.positions[eth]["long"]["size"] = 1.0
+    bot_m.open_orders[btc] = [
+        {
+            "id": "ord_btc_1",
+            "symbol": btc,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    failing_m.add(btc)
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_m, symbols, bot_m.PB_modes)
+    assert pipe_m.flush(timeout=2.0) is True
+    assert bot_m._managed_ema_unavailable_symbols == {eth, btc}
+    assert bot_m._managed_ema_unavailable_published == {eth, btc}
+
+    # Cycle 3: BTC recovers while held ETH stays unready; queue rejects first, then admits [ETH].
+    failing_m.discard(btc)
+    reject_m["enabled"] = True
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_m, symbols, bot_m.PB_modes)
+    assert pipe_m.flush(timeout=2.0) is True
+    assert bot_m._managed_ema_unavailable_symbols == {eth}
+    assert bot_m._managed_ema_unavailable_published == {eth, btc}
+
+    reject_m["enabled"] = False
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_m, symbols, bot_m.PB_modes)
+    assert pipe_m.flush(timeout=2.0) is True
+    assert bot_m._managed_ema_unavailable_symbols == {eth}
+    assert bot_m._managed_ema_unavailable_published == {eth}
+
+    ema_m = [e for e in struct_m.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke_m, perf_m = replay("mon_stagger_m", "bot_m", ema_m)
+    assert smoke_m["latest_candidate_unavailable_total"] == 1
+    assert smoke_m["latest_candidate_reason_symbols"] == {
+        "required_missing": {"count": 1, "sample": [eth], "truncated": 0}
+    }
+    assert perf_m["latest"]["data"]["candidate_unavailable"] == [eth]
+
+    # Cycle 4: ETH finally recovers -> managed retires.
+    failing_m.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_m, symbols, bot_m.PB_modes)
+    assert pipe_m.flush(timeout=2.0) is True
+    assert bot_m._managed_ema_unavailable_symbols == set()
+    assert bot_m._managed_ema_unavailable_published == set()
+    assert pipe_m.close(timeout=2.0) is True
+    ema_m_done = [e for e in struct_m.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke_m_done, _ = replay("mon_stagger_m_done", "bot_m", ema_m_done)
+    assert smoke_m_done["latest_candidate_unavailable_total"] == 0
