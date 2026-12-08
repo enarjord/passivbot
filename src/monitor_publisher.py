@@ -1036,11 +1036,15 @@ class MonitorPublisher:
                         compressing_paths = set(self._compressing_paths)
                 entries = None
                 for _attempt in range(2):
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     try:
                         entries = os.scandir(directory)
                         break
                     except OSError:
                         continue
+                if check_abort and self._compression_abort.is_set():
+                    break
                 if entries is None:
                     continue
                 child_dirs: list[Path] = []
@@ -1583,9 +1587,6 @@ class MonitorPublisher:
                     self._compression_cond.notify_all()
 
     def _rotated_path(self, directory: Path, stem: str, suffix: str) -> Path:
-        path = directory / f"{stem}{suffix}"
-        if not path.exists() and not path.with_suffix(path.suffix + ".gz").exists():
-            return path
         for _ in range(1000):
             candidate = directory / f"{stem}.{uuid.uuid4().hex[:8]}{suffix}"
             if not candidate.exists() and not candidate.with_suffix(
@@ -2290,6 +2291,8 @@ class MonitorPublisher:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     timed_out = True
+                    self._compression_abort.set()
+                    self._compression_cond.notify_all()
                     break
                 if (
                     recheck_pending
