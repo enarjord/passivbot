@@ -6711,3 +6711,88 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert not any(
         "strategy inputs unavailable" in r.message for r in caplog.records
     )
+
+    # --- Case 3: Stale-skipped ETH moves to managed while BTC keeps failing -> flat refreshes, then ETH recovers ---
+    failing_3 = {eth, btc}
+    bot3, pipe3, struct3, _cons3 = make_bot("bot_r14_3", failing_3)
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot3, [eth, btc], bot3.PB_modes)
+    assert pipe3.flush(timeout=2.0) is True
+    # Simulate ETH aged into never_fetched_cache_only (BTC warns, both in unavailable & outstanding).
+    bot3._flat_candidate_ema_unavailable_state["candidate_sig"] = (
+        ("candidate_required_ema_unavailable", (btc,), ("MissingRequiredEma",), ("h1_log_range",)),
+    )
+    bot3._flat_candidate_ema_unavailable_state["candidate_symbols"] = (btc,)
+    bot3._flat_candidate_ema_unavailable_state["outstanding_symbols"] = (btc, eth)
+
+    # ETH becomes held while BTC continues failing: managed [ETH] admits first, flat `changed` refreshes to [BTC] only!
+    bot3.positions[eth]["long"]["size"] = 1.0
+    bot3.active_symbols = [eth]
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot3, [eth, btc], bot3.PB_modes)
+    assert pipe3.flush(timeout=2.0) is True
+    ema3_mid = [e for e in struct3.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert [
+        (ev.data.get("scope"), ev.data.get("transition")) for ev in ema3_mid[-2:]
+    ] == [("managed", None), ("flat_candidates", "changed")]
+    smoke3_mid, _ = replay("mon_r14_3_mid", "bot_r14_3", ema3_mid)
+    assert smoke3_mid["latest_candidate_unavailable_total"] == 2
+    assert smoke3_mid["latest_unavailable_total"] == 2
+
+    # ETH recovers and managed retires while BTC keeps failing: smoke counts 1 (BTC), perf latest is BTC only!
+    failing_3.discard(eth)
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot3, [eth, btc], bot3.PB_modes)
+    assert pipe3.flush(timeout=2.0) is True
+    assert pipe3.close(timeout=2.0) is True
+    ema3_done = [e for e in struct3.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    smoke3_done, perf3_done = replay("mon_r14_3_done", "bot_r14_3", ema3_done)
+    assert smoke3_done["latest_candidate_unavailable_total"] == 1
+    assert smoke3_done["latest_unavailable_total"] == 1
+    assert perf3_done["latest"]["data"]["scope"] == "flat_candidates"
+    assert perf3_done["latest"]["data"]["unavailable"] == [btc]
+
+    # --- Case 4: Mixed resting-order (BTC) + held-position (ETH) managed warning preserves held action in console ---
+    failing_4 = {btc}
+    bot4, pipe4, _struct4, cons4 = make_bot("bot_r14_4", failing_4)
+    bot4.open_orders[btc] = [
+        {
+            "id": "ord_btc_r14",
+            "symbol": btc,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot4.positions[eth]["long"]["size"] = 1.0
+    bot4.active_symbols = [btc, eth]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        # T=0: Only resting-order BTC fails -> structured console warns for BTC.
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot4, [btc, eth], bot4.PB_modes)
+        assert pipe4.flush(timeout=2.0) is True
+        assert not any(
+            "strategy inputs unavailable" in r.message for r in caplog.records
+        )
+
+        # T+30s: Held ETH newly fails in the same mixed managed bundle ->
+        # structured console updates for n=2 AND held ETH gets its scope_consumers_in_rust warning!
+        failing_4.add(eth)
+        clock["now"] += 30.0
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot4, [btc, eth], bot4.PB_modes)
+        assert pipe4.flush(timeout=2.0) is True
+    assert pipe4.close(timeout=2.0) is True
+    cons4_ema = [e for e in cons4.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert len(cons4_ema) == 2
+    assert cons4_ema[1].data["candidate_unavailable"]["count"] == 2
+    held_fallback_warns = [
+        r.message
+        for r in caplog.records
+        if "strategy inputs unavailable ETH" in r.message
+        and "action=scope_consumers_in_rust" in r.message
+    ]
+    assert len(held_fallback_warns) == 1
+    assert not any(
+        "required EMA unavailable summary" in r.message for r in caplog.records
+    )

@@ -4100,7 +4100,10 @@ def plan_ema_unavailable_emission(
     if flat_candidate_sig:
         if not prev_candidate_sig and not prev_outstanding_syms:
             transition = "entered"
-        elif flat_candidate_sig != prev_candidate_sig:
+        elif (
+            flat_candidate_sig != prev_candidate_sig
+            or next_outstanding_syms != prev_outstanding_syms
+        ):
             transition = "changed"
         elif (
             prev_emitted_at is None

@@ -17199,7 +17199,11 @@ class Passivbot:
                 managed_unavail_symbols_in_plan.update(effective_managed_syms)
                 if structured_enqueued or not structured_pipeline_configured:
                     managed_unavail_symbols_admitted.update(effective_managed_syms)
-                if console_delivered_ok and structured_console_available:
+                if (
+                    console_delivered_ok
+                    and structured_console_available
+                    and emit_kwargs.get("action") == "scope_consumers_in_rust"
+                ):
                     managed_structured_console_delivered = True
                 if structured_enqueued:
                     self._managed_ema_unavailable_symbols = set(effective_managed_syms)
