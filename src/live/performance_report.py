@@ -3570,11 +3570,6 @@ class _ForagerEmaReadinessAccumulator:
                     ),
                     default=None,
                 )
-                managed_pos = (
-                    latest_by_scope["managed"][0]
-                    if "managed" in latest_by_scope
-                    else None
-                )
                 active_scope_entries = [
                     (is_rec, is_ret)
                     for sc, (pos, is_rec, is_ret) in latest_by_scope.items()
@@ -3582,11 +3577,6 @@ class _ForagerEmaReadinessAccumulator:
                         sc == "default"
                         and newest_scoped_pos is not None
                         and newest_scoped_pos >= pos
-                    )
-                    and not (
-                        sc == "held_post_prep"
-                        and managed_pos is not None
-                        and managed_pos > pos
                     )
                 ]
                 latest_ema_recovered = bool(

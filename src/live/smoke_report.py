@@ -2481,7 +2481,6 @@ def _summarize_ema_readiness_health(
         )
 
     newest_scoped_by_bot_reason: dict[tuple[Any, Any], tuple[Any, ...]] = {}
-    newest_managed_by_bot_reason: dict[tuple[Any, Any], tuple[Any, ...]] = {}
     for group in groups.values():
         scope = group.get("scope")
         if scope in {"flat_candidates", "managed"}:
@@ -2490,10 +2489,6 @@ def _summarize_ema_readiness_health(
             prev_pos = newest_scoped_by_bot_reason.get(br_key)
             if prev_pos is None or pos > prev_pos:
                 newest_scoped_by_bot_reason[br_key] = pos
-            if scope == "managed":
-                prev_m = newest_managed_by_bot_reason.get(br_key)
-                if prev_m is None or pos > prev_m:
-                    newest_managed_by_bot_reason[br_key] = pos
 
     active_latest_groups = [
         group
@@ -2503,12 +2498,6 @@ def _summarize_ema_readiness_health(
             and (group.get("bot"), group.get("reason_code")) in newest_scoped_by_bot_reason
             and newest_scoped_by_bot_reason[(group.get("bot"), group.get("reason_code"))]
             >= _group_pos(group)
-        )
-        and not (
-            group.get("scope") == "held_post_prep"
-            and (group.get("bot"), group.get("reason_code")) in newest_managed_by_bot_reason
-            and newest_managed_by_bot_reason[(group.get("bot"), group.get("reason_code"))]
-            > _group_pos(group)
         )
     ]
 

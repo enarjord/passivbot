@@ -17038,8 +17038,8 @@ class Passivbot:
             Passivbot._ema_unavailable_structured_console_available(self)
         )
         flat_state_committed = True
-        managed_unavail_in_plan = False
-        managed_unavail_enqueued = False
+        managed_unavail_symbols_in_plan: set[str] = set()
+        managed_unavail_symbols_admitted: set[str] = set()
         for emission_item in ema_unavailable_plan.emissions:
             emit_kwargs: dict[str, Any] = {
                 "optional_ema_drops": emission_item.optional_ema_drops,
@@ -17080,9 +17080,22 @@ class Passivbot:
                     or any(emission_item.ema_unavailable_reasons.values())
                 )
             ):
-                managed_unavail_in_plan = True
+                managed_item_syms = {
+                    sym
+                    for items in emission_item.candidate_ema_unavailable_details.values()
+                    for sym, *_rest in items
+                } | {
+                    sym
+                    for syms in emission_item.ema_unavailable_reasons.values()
+                    for sym in syms
+                }
+                managed_unavail_symbols_in_plan.update(managed_item_syms)
                 if structured_enqueued or not structured_pipeline_configured:
-                    managed_unavail_enqueued = True
+                    managed_unavail_symbols_admitted.update(managed_item_syms)
+                if structured_enqueued:
+                    self._managed_ema_unavailable_symbols = set(
+                        getattr(self, "_managed_ema_unavailable_symbols", set()) or set()
+                    ) | managed_item_syms
             if (
                 emission_item.is_flat_candidate
                 and structured_pipeline_configured
@@ -17169,11 +17182,6 @@ class Passivbot:
                 )
         if ema_unavailable_plan.next_state is not None and flat_state_committed:
             self._flat_candidate_ema_unavailable_state = ema_unavailable_plan.next_state
-        if (
-            getattr(self, "_held_post_prep_ema_unavailable_active", False)
-            and managed_unavail_enqueued
-        ):
-            self._held_post_prep_ema_unavailable_active = False
         if errors:
             fatal = next(
                 (err for _sym, err in errors if not isinstance(err, Exception)), None
@@ -17430,30 +17438,78 @@ class Passivbot:
             symbol: dict(values) for symbol, values in forager_m1_log_range_emas.items()
         }
         self._orchestrator_ema_bundle_completed = True
-        if (
-            getattr(self, "_held_post_prep_ema_unavailable_active", False)
-            and not managed_unavail_in_plan
-        ):
-            try:
-                self._last_ema_unavailable_delivery = None
-            except Exception:
-                pass
-            retired_ok = bool(
-                Passivbot._emit_ema_unavailable_event(
-                    self,
-                    transition="retired",
-                    scope="held_post_prep",
+        symbols_set = set(symbols)
+        managed_active = set(
+            getattr(self, "_managed_ema_unavailable_symbols", set()) or set()
+        )
+        if managed_active and not managed_unavail_symbols_in_plan:
+            unready_managed = {
+                sym
+                for sym in managed_active
+                if sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                or sym in self._orchestrator_ema_unavailable_symbols
+                or (sym not in symbols_set and self.has_position(symbol=sym))
+            }
+            if not unready_managed:
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                retired_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        transition="retired",
+                        scope="managed",
+                    )
                 )
-            )
-            retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
-            retired_enqueued = (
-                bool(retired_delivery[0])
-                if isinstance(retired_delivery, tuple)
-                and len(retired_delivery) == 2
-                else retired_ok
-            )
-            if retired_enqueued or not structured_pipeline_configured:
-                self._held_post_prep_ema_unavailable_active = False
+                retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                retired_enqueued = (
+                    bool(retired_delivery[0])
+                    if isinstance(retired_delivery, tuple)
+                    and len(retired_delivery) == 2
+                    else retired_ok
+                )
+                if retired_enqueued or not structured_pipeline_configured:
+                    self._managed_ema_unavailable_symbols = set()
+            else:
+                self._managed_ema_unavailable_symbols = unready_managed
+        held_active = set(
+            getattr(self, "_held_post_prep_ema_unavailable_symbols", set()) or set()
+        )
+        if held_active:
+            unready_held = {
+                sym
+                for sym in held_active
+                if (
+                    sym in self._orchestrator_allow_missing_strategy_inputs_symbols
+                    or sym in self._orchestrator_ema_unavailable_symbols
+                    or (sym not in symbols_set and self.has_position(symbol=sym))
+                )
+                and sym not in managed_unavail_symbols_admitted
+            }
+            if not unready_held:
+                try:
+                    self._last_ema_unavailable_delivery = None
+                except Exception:
+                    pass
+                retired_ok = bool(
+                    Passivbot._emit_ema_unavailable_event(
+                        self,
+                        transition="retired",
+                        scope="held_post_prep",
+                    )
+                )
+                retired_delivery = getattr(self, "_last_ema_unavailable_delivery", None)
+                retired_enqueued = (
+                    bool(retired_delivery[0])
+                    if isinstance(retired_delivery, tuple)
+                    and len(retired_delivery) == 2
+                    else retired_ok
+                )
+                if retired_enqueued or not structured_pipeline_configured:
+                    self._held_post_prep_ema_unavailable_symbols = set()
+            else:
+                self._held_post_prep_ema_unavailable_symbols = unready_held
         # An age-bounded carry-forward may expire before a retained quote retry.
         # Refresh these features through the normal preparation on the next attempt.
         self._orchestrator_ema_bundle_allows_quote_retry = not (
@@ -17789,7 +17845,10 @@ class Passivbot:
             )
             delivery = getattr(self, "_last_ema_unavailable_delivery", None)
             if emitted or (isinstance(delivery, tuple) and delivery and delivery[0]):
-                self._held_post_prep_ema_unavailable_active = True
+                self._held_post_prep_ema_unavailable_symbols = set(
+                    getattr(self, "_held_post_prep_ema_unavailable_symbols", set())
+                    or set()
+                ) | set(newly_held_symbols)
             if not emitted:
                 Passivbot._log_throttled_missing_ema_warning(
                     self,

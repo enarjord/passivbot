@@ -3201,7 +3201,8 @@ def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_h
     assert health_post_prep["latest_candidate_unavailable_total"] == 2
     assert health_post_prep["latest_unavailable_total"] == 2
 
-    # Next cycle: a newer managed preparation supersedes the older held_post_prep warning (no double-count).
+    # Next cycle: a newer managed warning alone does NOT implicitly hide held_post_prep;
+    # explicit scope retirements clear each scope cleanly.
     with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
@@ -3215,21 +3216,47 @@ def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_h
                     ids={"cycle_id": "cy_3"},
                     data={
                         "scope": "managed",
-                        "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
-                        "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
+                        "unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
                         "candidate_unavailable_groups": [
                             {
                                 "reason": "flat_active_required_ema_unavailable",
-                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
                                 "error_types": ["MissingRequiredEma"],
                             }
                         ],
                         "unavailable_reasons": [
                             {
                                 "reason": "flat_active_required_ema_unavailable",
-                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "symbols": {"count": 1, "sample": ["BTC/USDT:USDT"], "truncated": 0},
                             }
                         ],
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_both_active = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_both = report_both_active["ema_readiness_health"]
+    assert health_both["latest_candidate_unavailable_total"] == 2
+    assert health_both["latest_unavailable_total"] == 2
+
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=7,
+                    ts=3100,
+                    status="skipped",
+                    level="debug",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_3"},
+                    data={
+                        "scope": "held_post_prep",
+                        "transition": "retired",
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
                     },
                 )
             )
@@ -3239,6 +3266,32 @@ def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_h
     health_superseded = report_superseded["ema_readiness_health"]
     assert health_superseded["latest_candidate_unavailable_total"] == 1
     assert health_superseded["latest_unavailable_total"] == 1
+
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=8,
+                    ts=4000,
+                    status="skipped",
+                    level="debug",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_4"},
+                    data={
+                        "scope": "managed",
+                        "transition": "retired",
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_all_retired = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_all_retired = report_all_retired["ema_readiness_health"]
+    assert health_all_retired["latest_candidate_unavailable_total"] == 0
+    assert health_all_retired["latest_unavailable_total"] == 0
 
     # A healthy next preparation retires an active held_post_prep snapshot without claiming recovery.
     healthy_dir = tmp_path / "monitor_healthy" / "kucoin" / "kucoin_01" / "events"
