@@ -87,15 +87,21 @@ payload boundary.
 
 Unselected flat forager candidate unavailability (`cache_only_fetch_failed` and
 `candidate_required_ema_unavailable`, excluding held positions and resting open orders) is
-transition-driven on `ema.unavailable`: the first observation (`transition=entered`), any set or
-reason change (`transition=changed`), and full recovery (`level=info`, `status=recovered`,
-`transition=cleared` with a bounded `cleared` symbol sample) emit immediately across structured,
-console, and text sinks, while an unchanged set is suppressed for 30 minutes before emitting one
-periodic reminder (`transition=reminder` with bounded `suppressed_cycles`). Identical debug-only
-flat-candidate observations follow the same 30-minute unchanged suppression without emitting
-recovery notices. Held-position, open-order, and active-symbol EMA unavailability is never
-suppressed by the flat-candidate throttle and keeps independent console throttle keys so flat
-candidates cannot mask managed-symbol warnings.
+partitioned and transition-driven on `ema.unavailable` independently of managed/active diagnostics:
+the first observation (`transition=entered`), any set or reason change (`transition=changed`), and
+full recovery after successful reevaluation with no remaining unavailability (`level=info`,
+`status=recovered`, `transition=cleared` with a bounded `cleared` symbol sample; stale-skipped
+`never_fetched_cache_only` and out-of-scope symbols do not trigger recovery) emit immediately
+across structured, console, and text sinks, while an unchanged set is suppressed for 30 minutes
+before emitting one periodic reminder (`transition=reminder` with bounded `suppressed_cycles`).
+Flat-candidate transition and cooldown checkpoints advance only after structured queue admission
+succeeds (or in legacy-only mode without a pipeline) rather than on console-sink delivery, so
+transient queue rejections retry on the next observation without duplicating already-queued
+transitions when only the console sink fails; legacy clear fallbacks reuse the bounded structured
+console formatter. Identical debug-only flat-candidate observations follow the same 30-minute
+unchanged suppression without emitting recovery notices. Held-position, open-order, and
+active-symbol EMA unavailability is never suppressed by the flat-candidate throttle and keeps
+independent console throttle keys so flat candidates cannot mask managed-symbol warnings.
 
 The generated value reference is `../../generated/live_event_registry.md`.
 

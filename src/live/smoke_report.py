@@ -2298,6 +2298,14 @@ def _sum_counter_maps(values: Iterable[Any]) -> dict[str, int]:
     return dict(counts.most_common())
 
 
+def _is_ema_readiness_recovery_event(
+    live_event: dict[str, Any], payload: dict[str, Any]
+) -> bool:
+    status = str(live_event.get("status") or "").lower()
+    transition = str(payload.get("transition") or "").lower()
+    return status == "recovered" or transition == "cleared"
+
+
 def _ema_readiness_group(
     *,
     bot_key: str,
@@ -2309,13 +2317,24 @@ def _ema_readiness_group(
     data = live_event.get("data")
     payload = data if isinstance(data, dict) else {}
     ids = _event_ids(live_event)
+    is_recovered = _is_ema_readiness_recovery_event(live_event, payload)
+    cleared_symbols = (
+        _summary_symbol_sample(
+            payload.get("cleared"),
+            limit=EMA_READINESS_REASON_SYMBOL_SAMPLE_LIMIT,
+        )
+        if is_recovered
+        else None
+    )
     return {
         "bot": bot_key,
         "reason_code": live_event.get("reason_code"),
         "status": live_event.get("status"),
         "level": live_event.get("level"),
         "component": live_event.get("component"),
-        "count": 1,
+        "count": 0 if is_recovered else 1,
+        "recovered_count": 1 if is_recovered else 0,
+        "recovered": bool(is_recovered),
         "latest_ts": row.get("ts"),
         "latest_seq": row.get("seq"),
         "latest_path": str(path),
@@ -2342,6 +2361,7 @@ def _ema_readiness_group(
         "candidate_error_type_counts": _candidate_error_type_counts(
             payload.get("candidate_unavailable_groups")
         ),
+        "latest_cleared_symbols": cleared_symbols or None,
         "latest_ids": {
             key: ids.get(key)
             for key in ("cycle_id", "snapshot_id", "plan_id", "action_id")
@@ -2358,13 +2378,15 @@ def _merge_ema_readiness_group(
     key = (
         group.get("bot"),
         group.get("reason_code"),
-        group.get("status"),
     )
     existing = groups.get(key)
     if existing is None:
         groups[key] = group
         return
-    existing["count"] = int(existing.get("count", 0)) + 1
+    existing["count"] = int(existing.get("count", 0)) + int(group.get("count", 0))
+    existing["recovered_count"] = int(existing.get("recovered_count", 0)) + int(
+        group.get("recovered_count", 0)
+    )
     current_key = _sort_event_position_key(
         ts=group.get("latest_ts"),
         seq=group.get("latest_seq"),
@@ -2379,8 +2401,10 @@ def _merge_ema_readiness_group(
     )
     if current_key > existing_key:
         for field in (
+            "status",
             "level",
             "component",
+            "recovered",
             "latest_ts",
             "latest_seq",
             "latest_path",
@@ -2393,6 +2417,7 @@ def _merge_ema_readiness_group(
             "candidate_reason_symbols",
             "unavailable_reason_symbols",
             "candidate_error_type_counts",
+            "latest_cleared_symbols",
             "latest_ids",
             "latest_data",
         ):
@@ -2419,10 +2444,18 @@ def _summarize_ema_readiness_health(
             for key, value in group.items()
             if key not in {"latest_path", "latest_line", "latest_seq"}
             and value not in (None, {}, [])
+            and not (key == "recovered" and value is False)
+            and not (key == "recovered_count" and int(value or 0) <= 0)
         }
         for group in ordered[:EMA_READINESS_GROUP_LIMIT]
     ]
-    return {
+    recovered_total = sum(
+        int(group.get("recovered_count") or 0) for group in groups.values()
+    )
+    recovered_groups = sum(
+        1 for group in groups.values() if bool(group.get("recovered"))
+    )
+    summary: dict[str, Any] = {
         "total": sum(int(group.get("count", 0)) for group in groups.values()),
         "groups_truncated": len(ordered) > EMA_READINESS_GROUP_LIMIT,
         "event_types": dict(event_type_counts.most_common()),
@@ -2455,6 +2488,11 @@ def _summarize_ema_readiness_health(
         ),
         "groups": compact_groups,
     }
+    if recovered_total > 0:
+        summary["recovered_total"] = recovered_total
+    if recovered_groups > 0:
+        summary["recovered_groups"] = recovered_groups
+    return summary
 
 
 def _forager_feature_health_group(
@@ -10814,6 +10852,13 @@ def summarize_live_smoke_report_brief(report: dict[str, Any]) -> dict[str, Any]:
         ),
         "event_types": ema_readiness_health.get("event_types") or {},
     }
+    for key in (
+        "recovered_total",
+        "recovered_groups",
+    ):
+        value = _count_value(ema_readiness_health.get(key))
+        if value > 0:
+            ema_readiness_brief[key] = value
     for key in (
         "latest_candidate_reason_counts",
         "latest_unavailable_reason_counts",

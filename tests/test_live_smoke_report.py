@@ -2794,6 +2794,120 @@ def test_live_smoke_report_summarizes_ema_readiness_health(tmp_path):
     }
 
 
+def test_live_smoke_report_ema_readiness_clears_latest_counts_on_recovery(tmp_path):
+    events_dir = tmp_path / "monitor" / "gateio" / "gateio_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                status="degraded",
+                level="warning",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_enter"},
+                data={
+                    "transition": "entered",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                        }
+                    ],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                status="recovered",
+                level="info",
+                reason_code="required_ema_unavailable",
+                ids={"cycle_id": "cy_clear"},
+                data={
+                    "transition": "cleared",
+                    "cleared": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "suppressed_cycles": 4,
+                    "candidate_unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                    "candidate_unavailable_groups": [],
+                    "unavailable_reasons": [],
+                },
+            ),
+        ],
+    )
+
+    report = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    brief = summarize_live_smoke_report_brief(report)
+    health = report["ema_readiness_health"]
+
+    assert health["total"] == 1
+    assert health["recovered_total"] == 1
+    assert health["recovered_groups"] == 1
+    assert health["latest_candidate_unavailable_total"] == 0
+    assert health["latest_unavailable_total"] == 0
+    assert health["latest_candidate_reason_counts"] == {}
+    assert health["latest_unavailable_reason_counts"] == {}
+    assert health["latest_candidate_error_type_counts"] == {}
+    assert len(health["groups"]) == 1
+    group = health["groups"][0]
+    assert group["status"] == "recovered"
+    assert group["recovered"] is True
+    assert group["count"] == 1
+    assert group["recovered_count"] == 1
+    assert group["latest_candidate_unavailable_count"] == 0
+    assert group["latest_cleared_symbols"] == {
+        "count": 1,
+        "sample": ["NEW1/USDT:USDT"],
+        "truncated": 0,
+    }
+    assert group["latest_data"]["transition"] == "cleared"
+    assert group["latest_data"]["suppressed_cycles"] == 4
+    assert brief["ema_readiness"]["total"] == 1
+    assert brief["ema_readiness"]["recovered_total"] == 1
+    assert brief["ema_readiness"]["recovered_groups"] == 1
+    assert brief["ema_readiness"]["latest_candidate_unavailable_total"] == 0
+    assert brief["ema_readiness"]["latest_unavailable_total"] == 0
+
+
 def test_live_smoke_report_summarizes_forager_feature_health(tmp_path):
     binance_events = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     gateio_events = tmp_path / "monitor" / "gateio" / "gateio_01" / "events"

@@ -3255,6 +3255,106 @@ def test_live_performance_report_forager_ema_readiness_from_existing_events(tmp_
     assert group["latest"]["event_type"] == "ema.fallback_used"
 
 
+def test_live_performance_report_forager_ema_readiness_tracks_entered_and_cleared_recovery(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "transition": "entered",
+                    "optional_drop_count": 0,
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                        }
+                    ],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                component="ema.bundle",
+                status="recovered",
+                reason_code="required_ema_unavailable",
+                data={
+                    "transition": "cleared",
+                    "cleared": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "suppressed_cycles": 4,
+                    "optional_drop_count": 0,
+                    "candidate_unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                },
+            ),
+        ],
+    )
+
+    report = build_live_performance_report(tmp_path / "monitor")
+    readiness = report["forager_ema_readiness"]
+    group = readiness["groups"][0]
+    ema = group["ema_unavailable"]
+
+    assert ema["events"] == 1
+    assert ema["recovered_events"] == 1
+    assert ema["recovered"] is True
+    assert ema["candidate_symbol_sample_count"] == 1
+    assert ema["unavailable_symbol_sample_count"] == 1
+    assert ema["candidate_symbols"] == {"count": 1, "sample": ["NEW1/USDT:USDT"]}
+    assert ema["cleared_symbols"] == {"count": 1, "sample": ["NEW1/USDT:USDT"]}
+    assert ema["transitions"] == {"entered": 1, "cleared": 1}
+    assert ema["latest"]["status"] == "recovered"
+    assert ema["latest"]["data"]["transition"] == "cleared"
+    assert ema["latest"]["data"]["cleared"] == ["NEW1/USDT:USDT"]
+    assert ema["latest"]["data"]["suppressed_cycles"] == 4
+
+
 def test_live_performance_report_forager_ema_readiness_whitelists_values(tmp_path):
     events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     _write_ndjson(

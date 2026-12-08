@@ -262,7 +262,10 @@ _FORAGER_FEATURE_UNAVAILABLE_NUMERIC_FIELDS = (
     "max_age_ms",
     "fetch_budget",
 )
-_EMA_UNAVAILABLE_NUMERIC_FIELDS = ("optional_drop_count",)
+_EMA_UNAVAILABLE_NUMERIC_FIELDS = ("optional_drop_count", "suppressed_cycles")
+_EMA_UNAVAILABLE_TRANSITIONS = frozenset(
+    ("entered", "changed", "reminder", "cleared")
+)
 _EMA_FALLBACK_NUMERIC_FIELDS = (
     "close_recovered_count",
     "close_fallback_count",
@@ -2634,16 +2637,25 @@ def _bounded_forager_feature_unavailable_data(data: Any) -> dict[str, Any]:
     return out
 
 
+def _safe_symbol_sample_list(value: Any, *, limit: int = 12) -> list[str]:
+    if isinstance(value, dict):
+        return _safe_string_list(value.get("sample"), limit=limit)
+    return _safe_string_list(value, limit=limit)
+
+
 def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     out: dict[str, Any] = {}
+    transition = data.get("transition")
+    if isinstance(transition, str) and transition in _EMA_UNAVAILABLE_TRANSITIONS:
+        out["transition"] = transition
     for key in _EMA_UNAVAILABLE_NUMERIC_FIELDS:
         value = _non_negative_number(data.get(key))
         if value is not None:
             out[key] = value
-    for key in ("candidate_unavailable", "unavailable"):
-        values = _safe_string_list(data.get(key), limit=12)
+    for key in ("candidate_unavailable", "unavailable", "cleared"):
+        values = _safe_symbol_sample_list(data.get(key), limit=12)
         if values:
             out[key] = values
     candidate_groups = []
@@ -2656,7 +2668,7 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
                 "reason": (
                     str(item.get("reason")) if item.get("reason") is not None else None
                 ),
-                "symbols": _safe_string_list(item.get("symbols"), limit=12),
+                "symbols": _safe_symbol_sample_list(item.get("symbols"), limit=12),
                 "error_types": _safe_string_list(item.get("error_types"), limit=4),
             }
             candidate_groups.append(
@@ -2678,7 +2690,7 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
                 "reason": (
                     str(item.get("reason")) if item.get("reason") is not None else None
                 ),
-                "symbols": _safe_string_list(item.get("symbols"), limit=12),
+                "symbols": _safe_symbol_sample_list(item.get("symbols"), limit=12),
             }
             unavailable_reasons.append(
                 {
@@ -2704,7 +2716,7 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
                 "reason": (
                     str(item.get("reason")) if item.get("reason") is not None else None
                 ),
-                "symbols": _safe_string_list(item.get("symbols"), limit=12),
+                "symbols": _safe_symbol_sample_list(item.get("symbols"), limit=12),
             }
             optional_groups.append(
                 {
@@ -3259,6 +3271,8 @@ class _ForagerEmaReadinessAccumulator:
                 "feature_unavailable_symbols": Counter(),
                 "ema_candidate_symbols": Counter(),
                 "ema_unavailable_symbols": Counter(),
+                "ema_cleared_symbols": Counter(),
+                "ema_transitions": Counter(),
                 "fallback_symbols": Counter(),
                 "selection_events": 0,
                 "selection_candidate_counts": [],
@@ -3275,6 +3289,7 @@ class _ForagerEmaReadinessAccumulator:
                 "feature_unavailable_max_age_ms": [],
                 "feature_unavailable_fetch_budget": [],
                 "ema_unavailable_events": 0,
+                "ema_recovered_events": 0,
                 "ema_optional_drop_count": 0,
                 "ema_candidate_unavailable_count": 0,
                 "ema_unavailable_count": 0,
@@ -3384,7 +3399,19 @@ class _ForagerEmaReadinessAccumulator:
             )
             state["latest_feature_unavailable"] = record
         elif event_type == "ema.unavailable":
-            state["ema_unavailable_events"] = int(state["ema_unavailable_events"]) + 1
+            transition = data.get("transition")
+            if isinstance(transition, str) and transition:
+                state["ema_transitions"][transition] += 1
+            is_recovery = (
+                str(status or "").lower() == "recovered" or transition == "cleared"
+            )
+            if is_recovery:
+                state["ema_recovered_events"] = int(state["ema_recovered_events"]) + 1
+                self._add_counter(state["ema_cleared_symbols"], data.get("cleared"))
+            else:
+                state["ema_unavailable_events"] = (
+                    int(state["ema_unavailable_events"]) + 1
+                )
             state["ema_optional_drop_count"] = int(
                 state["ema_optional_drop_count"]
             ) + int(_non_negative_number(data.get("optional_drop_count")) or 0)
@@ -3489,7 +3516,20 @@ class _ForagerEmaReadinessAccumulator:
                     "latest": state.get("latest_feature_unavailable"),
                 }
             ema_unavailable = {}
-            if int(state.get("ema_unavailable_events") or 0):
+            if int(state.get("ema_unavailable_events") or 0) or int(
+                state.get("ema_recovered_events") or 0
+            ):
+                latest_ema = state.get("latest_ema_unavailable")
+                latest_ema_recovered = bool(
+                    isinstance(latest_ema, dict)
+                    and (
+                        str(latest_ema.get("status") or "").lower() == "recovered"
+                        or (
+                            isinstance(latest_ema.get("data"), dict)
+                            and latest_ema["data"].get("transition") == "cleared"
+                        )
+                    )
+                )
                 ema_unavailable = {
                     "events": int(state.get("ema_unavailable_events") or 0),
                     "optional_drop_count": int(
@@ -3517,8 +3557,18 @@ class _ForagerEmaReadinessAccumulator:
                     "unavailable_symbols": self._symbols_summary(
                         state["ema_unavailable_symbols"]
                     ),
-                    "latest": state.get("latest_ema_unavailable"),
+                    "cleared_symbols": self._symbols_summary(
+                        state["ema_cleared_symbols"]
+                    ),
+                    "transitions": dict(state["ema_transitions"].most_common()),
+                    "latest": latest_ema,
                 }
+                if int(state.get("ema_recovered_events") or 0) > 0:
+                    ema_unavailable["recovered_events"] = int(
+                        state.get("ema_recovered_events") or 0
+                    )
+                if latest_ema_recovered:
+                    ema_unavailable["recovered"] = True
             ema_fallback = {}
             if int(state.get("ema_fallback_events") or 0):
                 ema_fallback = {
