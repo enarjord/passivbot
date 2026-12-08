@@ -123,3 +123,103 @@ def test_forager_monitor_renders_entry_stall():
         "entry_stall": {"duration_ms": 120_000, "reason": "no_entries_with_free_slots"},
     }}})
     assert any("free slots with no working entry for 2.0m" in line for line in lines)
+
+
+def test_entry_stall_suppressed_when_twel_saturated_and_resumes_when_headroom_reopens():
+    bot = SimpleNamespace(
+        config={
+            "logging": {"forager_no_entries_warning_minutes": 1.0},
+            "bot": {"long": {"risk": {"total_wallet_exposure_limit_ratio": 1.5}}},
+        },
+        balance=1000.0,
+        c_mults={"BTC/USDT:USDT": 1.0},
+        positions={"BTC/USDT:USDT": {"long": {"size": 15.0, "price": 100.0}}},
+        open_orders={},
+    )
+    selection = {
+        "excluded_candidates": [],
+        "forager_mode": True,
+        "slots_to_fill": 2,
+        "candidate_count": 3,
+        "eligible_count": 3,
+        "selected_symbol_indices": [1, 2],
+        "deferral_reason": None,
+    }
+    for now_ms in (0, 60_000, 120_000):
+        state = forager_health.observe(bot, {"long": selection}, now_ms=now_ms)["long"]
+        assert state["stall_ms"] == 0
+        assert not state["stall_warning"]
+        assert not state["stall_warning_due"]
+
+    # Reduce held exposure below TWEL so headroom reopens; timer starts fresh.
+    bot.positions["BTC/USDT:USDT"]["long"]["size"] = 10.0
+    for now_ms in (120_001, 180_000, 180_001):
+        state = forager_health.observe(bot, {"long": selection}, now_ms=now_ms)["long"]
+        assert state["stall_warning_due"] == (now_ms == 180_001)
+
+
+def test_entry_stall_suppressed_by_orchestrator_input_twel_saturation(monkeypatch):
+    from live.event_bus import EventTypes, ReasonCodes
+
+    orchestrator_input = {
+        "balance": 1000.0,
+        "global": {
+            "global_bot_params": {
+                "long": {"total_wallet_exposure_limit_ratio": 1.0},
+                "short": {"total_wallet_exposure_limit_ratio": 1.0},
+            }
+        },
+        "symbols": [
+            {
+                "symbol_idx": 0,
+                "exchange": {"c_mult": 1.0},
+                "long": {"position": {"size": 10.0, "price": 100.0}},
+                "short": {"position": {"size": -5.0, "price": 100.0}},
+            }
+        ],
+    }
+    saturated = forager_health.twel_saturated_from_orchestrator_input(orchestrator_input)
+    assert saturated == {"long": True, "short": False}
+
+    emitted = []
+    clock_ns = [0]
+    monkeypatch.setattr("passivbot.time.monotonic_ns", lambda: clock_ns[0])
+    bot = SimpleNamespace(
+        config={"logging": {"forager_no_entries_warning_minutes": 1.0}},
+        positions={"BTC/USDT:USDT": {"long": {"size": 10.0, "price": 100.0}}},
+        open_orders={},
+        _emit_live_event=lambda kind, **fields: emitted.append((kind, fields)),
+        _log_forager_selection_console=lambda *args, **kwargs: None,
+    )
+    out = {
+        "diagnostics": {
+            "forager_selections": [
+                {
+                    "pside": "long",
+                    "slots_to_fill": 1,
+                    "candidate_count": 2,
+                    "eligible_count": 2,
+                    "ranking_required": True,
+                    "selected_symbol_indices": [1],
+                    "incumbent_symbol_indices": [],
+                    "excluded_candidates": [],
+                    "deferral_reason": None,
+                    "top_scores": [],
+                    "hysteresis_events": [],
+                }
+            ]
+        }
+    }
+    idx_to_symbol = {0: "BTC/USDT:USDT", 1: "ETH/USDT:USDT"}
+    for ms in (0, 60_000, 120_000):
+        clock_ns[0] = ms * 1_000_000
+        Passivbot._log_forager_selection_diagnostics(
+            bot, out, idx_to_symbol, orchestrator_input=orchestrator_input
+        )
+    assert emitted
+    assert all(
+        kind == EventTypes.FORAGER_SELECTION
+        and fields["level"] == "info"
+        and fields["reason_code"] != ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
+        for kind, fields in emitted
+    )

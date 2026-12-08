@@ -91,6 +91,13 @@ Readiness polls inside the retry deadline neither increment the count nor repeat
 Recovery is immediate after the owning operation succeeds. See `../equity_hard_stop_loss.md` for
 retry, terminal-stop, and protection policy.
 
+Fill-history risk degradation (`component=risk.fill_history`, `status=degraded`) emits transient
+post-write `fills_unconfirmed` and `fill_history_unconfirmed_or_uncovered` observations at `debug`
+for a 30-second grace window per `(consumer, reason)`, escalating to `warning` once the condition
+persists past grace and resetting the timer when the consumer clears or succeeds. Non-transient
+fill-risk reasons (`missing_fill_manager`, `pending_realized_pnl`, `degraded_realized_pnl`, and
+`fill_history_coverage_unavailable`) warn immediately.
+
 ## HSL Observations
 
 HSL emits `hsl.status` with `engine=hsl` and one bounded aggregate per

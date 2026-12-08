@@ -1,9 +1,120 @@
 """Observe sustained forager exclusions and free slots without a working entry."""
 
+import math
+
 from config.access import get_optional_config_value
 
 EXCLUSION_WARNING_CYCLES = 10
 DEFAULT_NO_ENTRIES_WARNING_MINUTES = 15.0
+TWEL_SATURATION_EPS = 1e-12
+
+
+def _finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def twel_saturated_from_orchestrator_input(orchestrator_input: dict | None) -> dict[str, bool]:
+    """Compute per-side TWEL headroom saturation from one orchestrator input cohort."""
+    if not isinstance(orchestrator_input, dict):
+        return {}
+    balance = _finite_number(orchestrator_input.get("balance"))
+    global_bp = (orchestrator_input.get("global") or {}).get("global_bot_params") or {}
+    symbols = orchestrator_input.get("symbols") or ()
+    result: dict[str, bool] = {}
+    for pside in ("long", "short"):
+        side_bp = global_bp.get(pside)
+        if not isinstance(side_bp, dict):
+            continue
+        twel = _finite_number(side_bp.get("total_wallet_exposure_limit_ratio"))
+        if twel is None:
+            continue
+        if twel <= 0.0:
+            result[pside] = True
+            continue
+        if balance is None or balance <= 0.0:
+            continue
+        current_twe = 0.0
+        for symbol_input in symbols:
+            if not isinstance(symbol_input, dict):
+                continue
+            pos = (symbol_input.get(pside) or {}).get("position") or {}
+            size = _finite_number(pos.get("size", 0.0))
+            price = _finite_number(pos.get("price", 0.0))
+            c_mult = _finite_number((symbol_input.get("exchange") or {}).get("c_mult"))
+            if size is None or price is None or c_mult is None:
+                continue
+            if size == 0.0 or price <= 0.0 or c_mult <= 0.0:
+                continue
+            exposure = abs(size) * price * c_mult / balance
+            if math.isfinite(exposure):
+                current_twe += exposure
+        result[pside] = current_twe >= twel - TWEL_SATURATION_EPS
+    return result
+
+
+def _twel_saturated(bot, pside: str, selection: dict) -> bool:
+    explicit = selection.get("twel_saturated")
+    if isinstance(explicit, bool):
+        return explicit
+    twel_ratio = _finite_number(selection.get("twel_ratio"))
+    if twel_ratio is not None:
+        return twel_ratio >= 1.0 - TWEL_SATURATION_EPS
+
+    twel = None
+    bot_value = getattr(bot, "bot_value", None)
+    if callable(bot_value):
+        try:
+            twel = _finite_number(bot_value(pside, "total_wallet_exposure_limit_ratio"))
+        except (KeyError, TypeError, ValueError):
+            twel = None
+    if twel is None:
+        twel = _finite_number(
+            get_optional_config_value(
+                getattr(bot, "config", {}),
+                f"bot.{pside}.risk.total_wallet_exposure_limit_ratio",
+                None,
+            )
+        )
+    if twel is None:
+        return False
+    if twel <= 0.0:
+        return True
+
+    get_balance = getattr(bot, "get_hysteresis_snapped_balance", None)
+    balance = _finite_number(
+        get_balance() if callable(get_balance) else getattr(bot, "balance", None)
+    )
+    if balance is None or balance <= 0.0:
+        return False
+
+    positions = getattr(bot, "positions", {})
+    c_mults = getattr(bot, "c_mults", None)
+    current_twe = 0.0
+    for symbol, sides in positions.items():
+        if not isinstance(sides, dict):
+            continue
+        pos = sides.get(pside, {})
+        if not isinstance(pos, dict):
+            continue
+        size = _finite_number(pos.get("size", 0.0))
+        price = _finite_number(pos.get("price", 0.0))
+        if size is None or price is None or size == 0.0 or price <= 0.0:
+            continue
+        if isinstance(c_mults, dict):
+            if symbol not in c_mults:
+                continue
+            c_mult = _finite_number(c_mults[symbol])
+        else:
+            c_mult = 1.0
+        if c_mult is None or c_mult <= 0.0:
+            continue
+        exposure = abs(size) * price * c_mult / balance
+        if math.isfinite(exposure):
+            current_twe += exposure
+    return current_twe >= twel - TWEL_SATURATION_EPS
 
 
 def observe(
@@ -57,6 +168,7 @@ def observe(
         cooling_down = bool(selected) and all(
             (idx, pside) in active_entry_cooldowns for idx in selected
         )
+        twel_saturated = _twel_saturated(bot, pside, selection)
         stalled = (
             threshold_ms > 0
             and selection["forager_mode"]
@@ -64,6 +176,7 @@ def observe(
             and selection["candidate_count"] > 0
             and not selection["deferral_reason"]
             and not cooling_down
+            and not twel_saturated
             and not working_entry
         )
         since_ms = prior.get("since_ms")
