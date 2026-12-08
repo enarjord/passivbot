@@ -730,6 +730,7 @@ class MonitorPublisher:
             self._compression_generation += 1
         try:
             with path.open("rb") as src, temp_path.open("xb") as temp:
+                src_stat = os.fstat(src.fileno())
                 with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
                     while True:
                         if self._compression_abort.is_set():
@@ -740,6 +741,10 @@ class MonitorPublisher:
                         dst.write(chunk)
             if self._compression_abort.is_set():
                 return None
+            try:
+                os.utime(temp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+            except OSError:
+                pass
             os.replace(temp_path, gz_path)
             path.unlink(missing_ok=True)
             return gz_path

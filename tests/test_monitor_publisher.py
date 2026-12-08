@@ -4073,3 +4073,94 @@ def test_monitor_retention_inventory_handles_hard_linked_current_history_rename(
     # Both independent live pathnames (curr_a + rotated_b) remain charged cleanly under cap.
     assert settled_total >= (2 * link_size) + older_archive.stat().st_size
     assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_delayed_gzip_preserves_archive_mtime_across_queue_full_skip(
+    tmp_path, monkeypatch
+):
+    from live.event_query import _limit_recent_event_files_per_bot
+
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.001,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    publisher.event_rotation_bytes = 200
+    publisher._compression_queue_max_size = 1
+    now_ms = int(time.time() * 1000)
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    original_gzip = publisher._gzip_file
+    gated = {"armed": True}
+
+    def gated_gzip(path: Path):
+        if gated["armed"]:
+            gated["armed"] = False
+            first_started.set()
+            assert release_first.wait(5.0)
+        return original_gzip(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", gated_gzip)
+    try:
+        # 1) Create and rotate an older segment (held in worker), with distinct older mtime.
+        assert publisher.record_event("age.first", ("test",), {"blob": "A" * 500}, ts=now_ms) is not None
+        assert (
+            publisher.record_event("age.rotate1", ("test",), {"blob": "B" * 500}, ts=now_ms + 60_000)
+            is not None
+        )
+        assert first_started.wait(2.0)
+
+        # 2) Rotate a second segment (fills the 1-slot queue).
+        assert (
+            publisher.record_event("age.rotate2", ("test",), {"blob": "C" * 500}, ts=now_ms + 120_000)
+            is not None
+        )
+        # 3) Rotate a third, newest segment while queue is full -> skipped and stays plain.
+        assert (
+            publisher.record_event("age.rotate3", ("test",), {"blob": "D" * 500}, ts=now_ms + 180_000)
+            is not None
+        )
+
+        plain_segments = sorted(
+            p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+        )
+        assert len(plain_segments) == 3
+        older_plain, middle_plain, newest_plain = plain_segments
+        # Assign well-separated recent mtimes (within retain_days) so age ordering is deterministic.
+        base_mtime = (now_ms / 1000.0) - 600.0
+        os.utime(older_plain, (base_mtime + 100.0, base_mtime + 100.0))
+        os.utime(middle_plain, (base_mtime + 200.0, base_mtime + 200.0))
+        os.utime(newest_plain, (base_mtime + 300.0, base_mtime + 300.0))
+        os.utime(publisher.current_events_path, (base_mtime + 50.0, base_mtime + 50.0))
+
+        release_first.set()
+        assert publisher.flush(timeout=5.0) is True
+    finally:
+        release_first.set()
+
+    older_gz = older_plain.with_suffix(older_plain.suffix + ".gz")
+    middle_gz = middle_plain.with_suffix(middle_plain.suffix + ".gz")
+    assert older_gz.exists()
+    assert middle_gz.exists()
+    assert newest_plain.exists()
+    # Delayed gzip preserved original mtimes (< newest_plain).
+    assert older_gz.stat().st_mtime < middle_gz.stat().st_mtime < newest_plain.stat().st_mtime
+
+    # 2-file per-bot selector must still select current + newest_plain (NOT older_gz).
+    limited, skipped, _groups = _limit_recent_event_files_per_bot(
+        [publisher.current_events_path, older_gz, middle_gz, newest_plain], 2
+    )
+    assert skipped == 2
+    assert set(limited) == {publisher.current_events_path, newest_plain}
+
+    # Cap pass just 1 byte over total must evict older_gz first, preserving newest_plain.
+    total_before, _ = publisher._retention_inventory()
+    publisher.max_total_bytes = total_before - 1
+    publisher._prune_retention(now_ms=now_ms + 300_000, force=True)
+    publisher.close(timeout=5.0)
+
+    assert not older_gz.exists()
+    assert newest_plain.exists()

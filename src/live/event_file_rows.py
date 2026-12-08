@@ -68,6 +68,7 @@ class EventRowWindow:
     method: str = "full_scan"
     physical_bytes_read: int | None = None
     decoded_bytes_read: int | None = None
+    resolved_path: Path | None = None
 
 
 def _open_text(path: Path):
@@ -190,6 +191,7 @@ def event_file_rows(path: Path, *, max_tail_lines: int = 0, text_opener=None):
                 raise
             active_path = sibling
             stream = opener(active_path)
+        window.resolved_path = active_path
         with stream:
             yield enumerate(stream, start=1), window
             window.physical_bytes_read, window.decoded_bytes_read = _full_scan_read_positions(
@@ -197,20 +199,26 @@ def event_file_rows(path: Path, *, max_tail_lines: int = 0, text_opener=None):
             )
         return
     if not path.name.endswith(".gz"):
+        active_path = path
         try:
             rows, window = _plain_tail_rows(path, max_lines=tail_lines)
         except FileNotFoundError:
             sibling = event_segment_sibling(path)
             if sibling is None:
                 raise
+            active_path = sibling
             rows, window = _gzip_tail_rows(sibling, max_lines=tail_lines)
+        window.resolved_path = active_path
         yield rows, window
         return
+    active_path = path
     try:
         rows, window = _gzip_tail_rows(path, max_lines=tail_lines)
     except FileNotFoundError:
         sibling = event_segment_sibling(path)
         if sibling is None:
             raise
+        active_path = sibling
         rows, window = _plain_tail_rows(sibling, max_lines=tail_lines)
+    window.resolved_path = active_path
     yield rows, window

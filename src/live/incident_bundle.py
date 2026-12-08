@@ -16,7 +16,13 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from live.event_bus import LIVE_EVENT_ID_KEYS, LIVE_EVENT_MONITOR_PAYLOAD_KEY
-from live.event_file_rows import event_file_rows
+from live.event_file_rows import (
+    deduplicate_event_segments,
+    event_file_rows,
+    event_segment_logical_key,
+    event_segment_sibling,
+    resolve_event_segment_file,
+)
 from live.event_query import (
     _limit_recent_event_files_per_bot,
     build_event_report,
@@ -970,10 +976,19 @@ def _copy_event_segments(
     event_files_skipped_by_limit = 0
     event_file_limit_groups = 0
     if matched_paths:
-        paths = [Path(path) for path in sorted(matched_paths)]
+        resolved_matched: list[Path] = []
+        for raw_path in sorted(matched_paths):
+            candidate = Path(raw_path)
+            resolved = resolve_event_segment_file(candidate)
+            resolved_matched.append(resolved if resolved is not None else candidate)
+        paths = deduplicate_event_segments(resolved_matched)
         selection = "matched_report_paths"
     else:
-        paths = discovered
+        resolved_discovered: list[Path] = []
+        for candidate in discovered:
+            resolved = resolve_event_segment_file(candidate)
+            resolved_discovered.append(resolved if resolved is not None else candidate)
+        paths = deduplicate_event_segments(resolved_discovered)
         selection = "fallback_discovered_paths"
         if max_event_file_count_per_bot and paths:
             event_files_before_limit = len(paths)
@@ -982,10 +997,31 @@ def _copy_event_segments(
             )
     total_bytes = 0
     files: list[dict[str, Any]] = []
+    seen_logical_keys: set[tuple[Path, str]] = set()
+    budget_limit = max(0, int(max_total_bytes))
     for path in paths:
-        item: dict[str, Any] = {"path": str(path)}
+        logical_key = event_segment_logical_key(path)
+        if logical_key in seen_logical_keys:
+            continue
+        seen_logical_keys.add(logical_key)
+        active_path = path
+        item: dict[str, Any] = {"path": str(active_path)}
         try:
-            stat = path.stat()
+            stat = active_path.stat()
+        except FileNotFoundError:
+            sibling = event_segment_sibling(active_path)
+            if sibling is None:
+                item.update({"included": False, "reason": f"No such file or directory: '{active_path}'"})
+                files.append(item)
+                continue
+            try:
+                stat = sibling.stat()
+            except OSError as exc:
+                item.update({"included": False, "reason": str(exc)})
+                files.append(item)
+                continue
+            active_path = sibling
+            item["path"] = str(active_path)
         except OSError as exc:
             item.update({"included": False, "reason": str(exc)})
             files.append(item)
@@ -996,22 +1032,59 @@ def _copy_event_segments(
             item.update({"included": False, "reason": "disabled"})
             files.append(item)
             continue
-        if total_bytes + size > max(0, int(max_total_bytes)):
+        if total_bytes + size > budget_limit:
             item.update({"included": False, "reason": "max_total_bytes"})
             files.append(item)
             continue
-        digest = hashlib.sha256(str(path).encode()).hexdigest()[:12]
-        dest = bundle_root / "event_segments" / f"{digest}_{path.name}"
+        try:
+            data = active_path.read_bytes()
+        except FileNotFoundError:
+            sibling = event_segment_sibling(active_path)
+            if sibling is None:
+                item.update({"included": False, "reason": f"No such file or directory: '{active_path}'"})
+                files.append(item)
+                continue
+            try:
+                sibling_stat = sibling.stat()
+            except OSError as exc:
+                item.update({"included": False, "reason": str(exc)})
+                files.append(item)
+                continue
+            active_path = sibling
+            size = int(sibling_stat.st_size)
+            item["path"] = str(active_path)
+            item["size_bytes"] = size
+            if total_bytes + size > budget_limit:
+                item.update({"included": False, "reason": "max_total_bytes"})
+                files.append(item)
+                continue
+            try:
+                data = active_path.read_bytes()
+            except OSError as exc:
+                item.update({"included": False, "reason": str(exc)})
+                files.append(item)
+                continue
+        except OSError as exc:
+            item.update({"included": False, "reason": str(exc)})
+            files.append(item)
+            continue
+        actual_size = len(data)
+        item["size_bytes"] = actual_size
+        if total_bytes + actual_size > budget_limit:
+            item.update({"included": False, "reason": "max_total_bytes"})
+            files.append(item)
+            continue
+        digest = hashlib.sha256(str(active_path).encode()).hexdigest()[:12]
+        dest = bundle_root / "event_segments" / f"{digest}_{active_path.name}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            data = path.read_bytes()
             item["sha256"] = hashlib.sha256(data).hexdigest()
             dest.write_bytes(data)
         except OSError as exc:
             item.update({"included": False, "reason": str(exc)})
             files.append(item)
             continue
-        total_bytes += size
+        total_bytes += actual_size
         item.update(
             {
                 "included": True,

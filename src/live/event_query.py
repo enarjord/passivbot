@@ -1548,6 +1548,8 @@ def build_event_report(
                 rows,
                 row_window,
             ):
+                if row_window.resolved_path is not None:
+                    path = row_window.resolved_path
                 if max_event_tail_lines and row_window.limited:
                     event_tail_limited_files += 1
                     if row_window.skipped_lines is None:
