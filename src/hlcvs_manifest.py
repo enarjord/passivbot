@@ -8,6 +8,7 @@ import platform
 import subprocess
 import sys
 import time
+import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -384,7 +385,10 @@ def _verify_array_artifact(cache_dir: Path, name: str, entry: dict[str, Any]) ->
         ) from exc
     if not path.exists():
         raise HlcvsManifestError(f"HLCV manifest file is missing: {path}")
-    actual = load_numpy_artifact(path)
+    try:
+        actual = load_numpy_artifact(path)
+    except (EOFError, zlib.error) as exc:
+        raise HlcvsManifestError(f"HLCV manifest array artifact cannot be decoded: {name}") from exc
     actual_hash = hash_logical_array(actual)
     if actual_hash != entry.get("sha256"):
         raise HlcvsManifestError(
@@ -468,6 +472,20 @@ def verify_hlcvs_manifest_metadata(
     if not isinstance(mss, dict) or any(not isinstance(mss.get(coin), dict) for coin in coins):
         raise HlcvsManifestError(f"HLCV market metadata must contain settings for every coin in {cache_dir}")
     return metadata
+
+
+def verify_hlcvs_btc_artifacts(cache_dir, manifest=None, *, expected_cache_hash=None, expected_exchange=None):
+    """Verify cached benchmark/clock evidence without materializing the independent candle payload."""
+    manifest = load_hlcvs_manifest(cache_dir) if manifest is None else manifest
+    metadata = verify_hlcvs_manifest_metadata(
+        cache_dir, manifest, expected_cache_hash=expected_cache_hash, expected_exchange=expected_exchange,
+    )
+    files = manifest["files"]
+    return (
+        metadata,
+        _verify_array_artifact(cache_dir, "btc_usd_prices", files["btc_usd_prices"]),
+        _verify_array_artifact(cache_dir, "timestamps", files["timestamps"]),
+    )
 
 
 def verify_hlcvs_manifest(
