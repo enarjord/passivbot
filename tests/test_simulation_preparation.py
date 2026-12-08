@@ -43,6 +43,44 @@ def canonical():
     return prepare_config(source_config(), verbose=False)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suite", [False, True])
+async def test_optimizer_input_preparation_reports_uncached_replay(tmp_path, monkeypatch, suite):
+    """Standalone and suite input preparation report missing cache evidence without inventing a path."""
+    import backtest
+    from ohlcv_catalog import OhlcvCatalog
+    from ohlcv_store import OhlcvStore
+
+    deny_network(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    write_metadata(tmp_path)
+    raw = source_config()
+    raw["backtest"].update(
+        offline=True, suite_enabled=suite, scenarios=[{"label": "base"}],
+        gap_tolerance_ohlcvs_minutes=0,
+    )
+    config = prepare_config(raw, verbose=False)
+    catalog = OhlcvCatalog(tmp_path / "caches/ohlcvs/catalog.sqlite")
+    store = OhlcvStore(tmp_path / "caches/ohlcvs", catalog)
+    ts = START + np.arange(-1, 1441, dtype=np.int64) * 60000
+    store.write_rows("binance", "1m", SYMBOL, ts,
+                     np.tile(np.array([101, 99, 100, 10], dtype=np.float32), (len(ts), 1)))
+    original = backtest.save_coins_hlcvs_to_cache
+
+    def cache_miss(*args, **kwargs):
+        """Exercise the data-preparation consumers of an unavailable run dataset."""
+        original(*args, **kwargs)
+        return None
+
+    monkeypatch.setattr(backtest, "save_coins_hlcvs_to_cache", cache_miss)
+    report = await prepare_optimizer_inputs(config)
+    assert len(report["datasets"]) == 1
+    dataset = report["datasets"][0]
+    assert dataset["cache_dir"] is None
+    assert dataset["manifest_present"] is False
+    assert dataset["manifest_sha256"] is None
+
+
 def deny_network(monkeypatch):
     def denied(*a, **kw):
         pytest.fail("preparation unexpectedly attempted network access")
