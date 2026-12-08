@@ -995,7 +995,9 @@ def requires_exact_raw_balance(bot, order) -> bool:
     order_type = _native_order_type(order)
     if order_type.startswith("close_panic_"):
         return False
-    if order_type.startswith("close_unstuck_"):
+    if order_type.startswith("close_unstuck_") or order_type.startswith(
+        "close_auto_reduce_twel_"
+    ):
         return True
     if not bot._loss_gate_enabled():
         return False

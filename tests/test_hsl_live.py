@@ -3740,11 +3740,19 @@ async def test_sub_tolerance_raw_balance_decrease_rejects_standalone_unstuck_wit
 @pytest.mark.parametrize(
     "drift_stage", ["before_freeze", "before_service", "during_execute"]
 )
-@pytest.mark.parametrize("exact_kind", ["unstuck_loss_gate_off", "loss_spending_loss_gate_on"])
+@pytest.mark.parametrize(
+    "exact_kind",
+    [
+        "unstuck_loss_gate_off",
+        "loss_spending_loss_gate_on",
+        "twel_long_loss_gate_off",
+        "twel_short_loss_gate_off",
+    ],
+)
 async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_capacity(
     monkeypatch, drift_stage, exact_kind
 ):
-    """A stale unstuck or loss-spending create must not steal batch_capacity from independent entries."""
+    """A stale unstuck, TWEL auto-reduce, or loss-spending create must not steal batch_capacity from independent entries."""
     from dataclasses import replace
     from types import SimpleNamespace
     from passivbot import Passivbot
@@ -3792,11 +3800,25 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
     bot._is_market_execution_order = lambda _o: False
     bot.did_create_order = lambda res: isinstance(res, dict) and bool(res.get("id"))
     bot.open_orders = {}
+    is_twel = exact_kind in {"twel_long_loss_gate_off", "twel_short_loss_gate_off"}
+    planned_raw_balance = 999.1 if is_twel else 1000.0
+    drifted_raw_balance = 1000.0 if is_twel else 999.1
+    close_pside = "short" if exact_kind == "twel_short_loss_gate_off" else "long"
+    close_side = "buy" if close_pside == "short" else "sell"
     bot.positions = {
-        "A": {"long": {"size": 2.0, "price": 100.0}, "short": {"size": 0.0, "price": 0.0}},
+        "A": {
+            "long": {
+                "size": 2.0 if close_pside == "long" else 0.0,
+                "price": 100.0 if close_pside == "long" else 0.0,
+            },
+            "short": {
+                "size": -2.0 if close_pside == "short" else 0.0,
+                "price": 100.0 if close_pside == "short" else 0.0,
+            },
+        },
         "B": {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
     }
-    bot.get_raw_balance = lambda: 1000.0
+    bot.get_raw_balance = lambda: planned_raw_balance
     bot.get_hysteresis_snapped_balance = lambda: 1000.0
     bot._current_planning_snapshot = SimpleNamespace(
         exchange="test",
@@ -3817,13 +3839,18 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
         Passivbot, "_record_order_churn_allowance_attempts", lambda *_, **__: None
     )
 
-    exact_order_type = "close_grid_long" if loss_gate_enabled else "close_unstuck_long"
+    exact_order_type = {
+        "unstuck_loss_gate_off": "close_unstuck_long",
+        "loss_spending_loss_gate_on": "close_grid_long",
+        "twel_long_loss_gate_off": "close_auto_reduce_twel_long",
+        "twel_short_loss_gate_off": "close_auto_reduce_twel_short",
+    }[exact_kind]
     stale_close = dict(
         closes[0],
         symbol="A",
-        side="sell",
-        position_side="long",
-        price=99.0,
+        side=close_side,
+        position_side=close_pside,
+        price=99.0 if close_pside == "long" else 101.0,
         qty=0.5,
         reduce_only=True,
         pb_order_type=exact_order_type,
@@ -3864,15 +3891,15 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
                 "limit_orders_post_only": True,
                 "auto_unstuck_allowed": not loss_gate_enabled,
             },
-            "balance_raw": 1000.0,
+            "balance_raw": planned_raw_balance,
             "symbols": [
                 {
                     "symbol": "A",
                     "symbol_idx": 0,
                     "exchange": exchange,
                     "order_book": {"bid": 99.0, "ask": 101.0},
-                    "long": {"position": {"size": 2.0, "price": 100.0}},
-                    "short": {"position": {"size": 0.0, "price": 0.0}},
+                    "long": {"position": bot.positions["A"]["long"]},
+                    "short": {"position": bot.positions["A"]["short"]},
                 }
             ],
         },
@@ -3880,9 +3907,9 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
             {
                 "outcome": "admitted",
                 "symbol_idx": 0,
-                "pside": "long",
+                "pside": close_pside,
                 "order_type": exact_order_type,
-                "final_qty": -stale_close["qty"],
+                "final_qty": -stale_close["qty"] if close_pside == "long" else stale_close["qty"],
                 "price": stale_close["price"],
                 "execution_type": "limit",
                 "estimated_loss": 0.5,
@@ -3895,7 +3922,7 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
         base_wave,
         positions=hsl_live.runtime.observe_positions(bot).payload,
         open_orders=hsl_live.runtime.observe_open_orders(bot),
-        balance=1000.0,
+        balance=planned_raw_balance,
         snapped_balance=1000.0,
         fill_write_facts=instance._fill_write_facts(),
         ordinary_receipts=instance.ordinary_receipts(),
@@ -3920,7 +3947,7 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
 
     if drift_stage == "during_execute":
         async def drift_during_market_filter(_bot, orders, *, planning_snapshot=None):
-            bot.get_raw_balance = lambda: 999.1
+            bot.get_raw_balance = lambda: drifted_raw_balance
             return list(orders)
 
         monkeypatch.setattr(
@@ -3939,22 +3966,22 @@ async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_c
         )
 
     if drift_stage == "before_freeze":
-        bot.get_raw_balance = lambda: 999.1
+        bot.get_raw_balance = lambda: drifted_raw_balance
 
     frozen = instance._freeze_ordinary_plan(account, [], creates)
     assert frozen is not None
     if drift_stage == "before_freeze":
         assert [order["custom_id"] for order in frozen[1]] == ["entry-b"]
-        assert ("A", "long") in frozen[3].omitted_close_scopes
+        assert ("A", close_pside) in frozen[3].omitted_close_scopes
     else:
         assert [order["custom_id"] for order in frozen[1]] == ["exact-a", "entry-b"]
 
     if drift_stage == "before_service":
-        bot.get_raw_balance = lambda: 999.1
+        bot.get_raw_balance = lambda: drifted_raw_balance
 
     result = await instance._service_ordinary(frozen, {"ordinary_execute": 0}, now=now)
     assert result is None
     assert sent == ["entry-b"]
     assert bot.created == ["entry-b"]
     assert bot.execution_scheduled is True
-    assert bot._held_close_deferrals[("A", "long")][1] == "raw_balance_changed"
+    assert bot._held_close_deferrals[("A", close_pside)][1] == "raw_balance_changed"

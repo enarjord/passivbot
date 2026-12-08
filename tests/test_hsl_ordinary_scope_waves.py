@@ -587,10 +587,28 @@ async def test_scope_wave_permits_sub_tolerance_raw_balance_jitter_for_independe
         reduce_only=True,
         pb_order_type="close_grid_short",
     )
+    twel_long_close = dict(
+        _order("twel-long-close"),
+        symbol=SYMBOL,
+        position_side="long",
+        id="twel-long-close",
+        custom_id="twel-long-close",
+        reduce_only=True,
+        pb_order_type="close_auto_reduce_twel_long",
+    )
+    twel_short_close = dict(
+        _order("twel-short-close"),
+        symbol=OTHER,
+        position_side="short",
+        id="twel-short-close",
+        custom_id="twel-short-close",
+        reduce_only=True,
+        pb_order_type="close_auto_reduce_twel_short",
+    )
     owner.bind(
         observation,
         [independent_cancel],
-        [independent_entry, unstuck_create, loss_close],
+        [independent_entry, unstuck_create, loss_close, twel_long_close, twel_short_close],
         ordinary=True,
     )
     token = independent_entry["_hsl_wave"]
@@ -605,6 +623,8 @@ async def test_scope_wave_permits_sub_tolerance_raw_balance_jitter_for_independe
             id(independent_entry): (OTHER, "long"),
             id(unstuck_create): (OTHER, "short"),
             id(loss_close): (SYMBOL, "short"),
+            id(twel_long_close): (SYMBOL, "long"),
+            id(twel_short_close): (OTHER, "short"),
         },
     )
     cancel_wave = hsl_live.OrdinaryScopeWave(
@@ -628,6 +648,10 @@ async def test_scope_wave_permits_sub_tolerance_raw_balance_jitter_for_independe
         is False
     )
     assert create_wave.permits(bot, unstuck_create, "create") is False
+    assert realized_close_admission.requires_exact_raw_balance(bot, twel_long_close) is True
+    assert realized_close_admission.requires_exact_raw_balance(bot, twel_short_close) is True
+    assert create_wave.permits(bot, twel_long_close, "create") is False
+    assert create_wave.permits(bot, twel_short_close, "create") is False
 
     bot._loss_gate_enabled = lambda: True
     monkeypatch.setattr(realized_close_admission, "proven_profitable_passive_close", lambda *_: False)

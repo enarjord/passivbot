@@ -160,7 +160,8 @@ independent ordinary writes (entries, cancels, and non-loss-spending or zero-los
 snapped balance, positions, open orders, low-balance threshold state, and applicable permissions
 remain unchanged; any snapped-balance change invalidates as `account_facts_changed`, and a
 material raw-balance change invalidates as `raw_balance_changed`. Loss-spending creates (positive
-projected loss under an enabled realized-loss gate) and unstuck creates (`close_unstuck_*`) still
+projected loss under an enabled realized-loss gate), unstuck creates (`close_unstuck_*`), and
+TWEL auto-reduce creates (`close_auto_reduce_twel_*`) still
 require exact raw-balance equality with the bound plan and allocation until a fresh Rust plan
 confirms eligibility.
 An ordinary reduce-only limit close can survive a material raw balance tick when snapped balance,
@@ -179,8 +180,8 @@ recorded. The planned order keeps its price until that exchange finalization, wh
 rounding once. A later order that differs in symbol, position side, order type, quantity, price, or
 execution type fails closed. A standalone post-only strategy close can bypass the allocation when
 the current exchange position basis and a
-conservative fee and tick calculation prove the limit profitable. A loss-spending or unstuck create rechecks
-its allocation and exact bound raw balance under the connector write lock. A conflicting replacement waits for cancellation,
+conservative fee and tick calculation prove the limit profitable. A loss-spending, unstuck, or TWEL auto-reduce create rechecks
+its allocation (when applicable) and exact bound raw balance under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
 order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
 Terminal evidence requires subsequent authoritative account and fill confirmation. An ambiguous
