@@ -5567,9 +5567,11 @@ def test_held_close_watchdog_resets_when_native_loss_gate_blocks_the_only_close(
     from types import SimpleNamespace
 
     import passivbot_rust as pbr
+    from time import monotonic
     from live.event_bus import EventTypes, ReasonCodes
     from passivbot_monitor import (
         _close_availability,
+        clear_close_deferrals,
         observe_close_deferral,
         observe_held_close_liveness,
         observe_planned_close_availability,
@@ -5617,17 +5619,23 @@ def test_held_close_watchdog_resets_when_native_loss_gate_blocks_the_only_close(
     trailing = {"threshold_base": 0.02, "retracement_base": 0.01}
     observe_close_deferral(bot, "staged_inputs_unavailable")
     assert observe_plan(trailing) == []
+    # Accepting the plan clears prior deferrals; the watchdog then drops the stall timer.
+    clear_close_deferrals(bot, [scope], before=monotonic())
+    observe_held_close_liveness(bot, now=15)
     assert not bot._held_close_stalls
     assert _close_availability(bot, *scope)["close_availability_reason"] == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
     for now in (611, 1_212, 1_813):
         observe_held_close_liveness(bot, now=now)
     assert not events
 
-    # A skip after the gate observation has its own interval. A fresh gate result clears it.
+    # A skip after the gate observation has its own interval until an accepted plan clears it.
     observe_close_deferral(bot, "staged_inputs_unavailable")
     observe_held_close_liveness(bot, now=1_814)
     assert not events
     assert observe_plan(trailing) == []
+    clear_close_deferrals(bot, [scope], before=monotonic())
+    observe_held_close_liveness(bot, now=1_815)
+    assert not bot._held_close_stalls
 
     assert observe_plan({})
     observe_held_close_liveness(bot, now=1_820)
