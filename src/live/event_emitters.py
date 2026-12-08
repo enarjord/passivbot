@@ -4199,11 +4199,7 @@ def plan_ema_unavailable_emission(
                 "debug_emitted_at": current_now if flat_debug_sig else None,
                 "published_unavailable_symbols": published_flat_unavail_tuple,
             }
-    elif (
-        prev_candidate_sig
-        or prev_outstanding_syms
-        or prev_published_unavail_tuple
-    ):
+    elif prev_candidate_sig or prev_outstanding_syms:
         retained_sig = tuple(
             sorted(
                 entry for entry in prev_candidate_sig if entry[1] in retained_unresolved
@@ -4263,6 +4259,26 @@ def plan_ema_unavailable_emission(
                 "debug_emitted_at": current_now if flat_debug_sig else None,
                 "published_unavailable_symbols": (),
             }
+    elif prev_published_unavail_tuple and not flat_unavailable_syms:
+        flat_item = EmaUnavailableEmissionItem(
+            optional_ema_drops=flat_optional_drops,
+            candidate_ema_unavailable_details={},
+            ema_unavailable_reasons=flat_unavailable_reasons,
+            is_flat_candidate=True,
+            transition="retired",
+            suppressed_cycles=0,
+        )
+        next_state = {
+            "candidate_sig": (),
+            "candidate_symbols": (),
+            "outstanding_symbols": (),
+            "recovered_symbols": (),
+            "last_emitted_at": None,
+            "suppressed_cycles": 0,
+            "debug_sig": flat_debug_sig,
+            "debug_emitted_at": current_now if flat_debug_sig else None,
+            "published_unavailable_symbols": (),
+        }
     else:
         flat_item, flat_suppressed, next_state = _plan_flat_debug(
             kept_candidate_sig=(),

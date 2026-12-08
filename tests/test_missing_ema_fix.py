@@ -4243,6 +4243,7 @@ def test_flat_candidate_ema_unavailable_unchanged_warning_ignores_never_fetched_
     )
     assert dbg2.emit is False
     assert dbg2.suppressed is True
+    debug_bot._flat_candidate_ema_unavailable_state = dbg2.next_state
 
     dbg3 = event_emitters.plan_ema_unavailable_emission(
         debug_bot,
@@ -7168,6 +7169,13 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert ema10_1[0].level == "debug"
     assert ema10_1[0].data["unavailable"]["sample"] == [eth]
 
+    # Cycle 1b: Second unchanged DEBUG-only warmup skip (suppressed) must NOT add ETH to warning recovery!
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot10, [eth], bot10.PB_modes)
+    assert pipe10.flush(timeout=2.0) is True
+    assert len([e for e in struct10.events if e.event_type == EventTypes.EMA_UNAVAILABLE]) == 1
+    assert bot10._flat_candidate_ema_unavailable_state["outstanding_symbols"] == ()
+
     # Cycle 2: ETH stays unselected and evaluates healthy while resting-order BTC fails 1h EMA.
     # First reject flat retirement -> checkpoint preserves ETH until admitted!
     stale_10.clear()
@@ -7216,7 +7224,11 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     ]
     assert len(retired_10) == 1
     assert retired_10[0].level == "debug"
+    assert not any(ev.data.get("transition") == "cleared" for ev in ema10_done)
     smoke10, perf10 = replay("mon_r20_10", "bot_r20_10", ema10_done)
     assert smoke10["latest_unavailable_total"] == 1
+    assert "recovered_total" not in smoke10
+    assert perf10.get("recovered") is None
+    assert "recovered_events" not in perf10
     assert perf10["latest"]["data"]["scope"] == "managed"
     assert perf10["latest"]["data"]["unavailable"] == [btc]
