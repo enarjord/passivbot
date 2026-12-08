@@ -33,6 +33,16 @@ def event_segment_sibling(path: Path) -> Path | None:
     return None
 
 
+def resolve_event_segment_file(path: Path) -> Path | None:
+    """Return path if it is an existing file, or its plain/gzip rotated sibling after handoff."""
+    if path.is_file():
+        return path
+    sibling = event_segment_sibling(path)
+    if sibling is not None and sibling.is_file():
+        return sibling
+    return None
+
+
 def deduplicate_event_segments(paths: Iterable[Path]) -> list[Path]:
     """Collapse plain/gzip rotated sibling pairs into one logical segment, preferring .gz."""
     chosen: dict[tuple[Path, str], Path] = {}

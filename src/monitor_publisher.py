@@ -665,7 +665,10 @@ class MonitorPublisher:
         )
 
     def _record_standalone_compression_backpressure(
-        self, summary: dict[str, Any]
+        self,
+        summary: dict[str, Any],
+        *,
+        allow_retention: bool = True,
     ) -> None:
         if getattr(self._emitting_compression_backpressure, "active", False):
             return
@@ -699,6 +702,7 @@ class MonitorPublisher:
                 payload,
                 consume_pending_retention_timing=False,
                 allow_rotation=False,
+                allow_retention=allow_retention,
             )
         except Exception as exc:
             logging.warning(
@@ -899,7 +903,10 @@ class MonitorPublisher:
                 else:
                     self._compression_cond.notify()
         if standalone_summary is not None:
-            self._record_standalone_compression_backpressure(standalone_summary)
+            self._record_standalone_compression_backpressure(
+                standalone_summary,
+                allow_retention=False,
+            )
         elif wake_callbacks:
             for callback in wake_callbacks:
                 try:
@@ -932,6 +939,13 @@ class MonitorPublisher:
         path.unlink()
         return True
 
+    def _is_compression_temp_path(self, path: Path) -> bool:
+        return (
+            path.parent == self.root
+            and path.name.startswith(".compression-")
+            and path.suffix == ".tmp"
+        )
+
     def _retention_inventory(
         self,
         *,
@@ -941,25 +955,28 @@ class MonitorPublisher:
     ) -> tuple[int, list[tuple[Path, int, float]]]:
         """Return total retained bytes and direct rotated-file deletion candidates."""
 
-        protected = {
+        base_protected = {
             self.manifest_path,
             self.state_latest_path,
             self.current_events_path,
         }
         with self._lock:
-            protected.update(self._current_history_paths.values())
+            base_protected.update(self._current_history_paths.values())
         with self._compression_lock:
             compressing_paths = set(self._compressing_paths)
             active_temp_paths = set(self._compression_temp_paths)
-        protected.update(compressing_paths)
         candidate_dirs = {self.events_dir, self.history_dir, self.checkpoints_dir}
         compression_temp_cutoff = time.time() - 60 * 60
         total_bytes = 0
         pending_compression_bytes = 0
+        seen_inodes: dict[tuple[int, int], int] = {}
         candidates: list[tuple[Path, int, float]] = []
         pending_dirs = deque([self.root])
         while pending_dirs:
             directory = pending_dirs.popleft()
+            if directory in candidate_dirs:
+                with self._compression_lock:
+                    compressing_paths = set(self._compressing_paths)
             entries = None
             for _attempt in range(2):
                 try:
@@ -986,28 +1003,53 @@ class MonitorPublisher:
                         continue
                     if not stat.S_ISREG(file_stat.st_mode):
                         continue
-                    if (
-                        directory == self.root
-                        and path.name.startswith(".compression-")
-                        and path.suffix == ".tmp"
-                    ):
+                    is_symlink = entry.is_symlink()
+                    if self._is_compression_temp_path(path):
                         if (
                             file_stat.st_mtime < compression_temp_cutoff
-                            and not entry.is_symlink()
+                            and not is_symlink
                         ):
                             try:
                                 if self._unlink_retention_candidate(path):
                                     continue
                             except FileNotFoundError:
                                 continue
-                        if path in active_temp_paths:
+                        is_active_temp = path in active_temp_paths
+                        if not is_active_temp:
+                            with self._compression_lock:
+                                is_active_temp = path in self._compression_temp_paths
+                        if is_active_temp or not path.exists():
                             continue
-                    total_bytes += file_stat.st_size
-                    if path in compressing_paths:
+                    inode_key = (
+                        (file_stat.st_dev, file_stat.st_ino)
+                        if file_stat.st_ino and not is_symlink
+                        else None
+                    )
+                    prev_size = seen_inodes.get(inode_key) if inode_key is not None else None
+                    if prev_size is None:
+                        if inode_key is not None:
+                            seen_inodes[inode_key] = file_stat.st_size
+                        total_bytes += file_stat.st_size
+                    elif file_stat.st_size > prev_size:
+                        total_bytes += file_stat.st_size - prev_size
+                        seen_inodes[inode_key] = file_stat.st_size
+                    is_compressing = path in compressing_paths
+                    if (
+                        not is_compressing
+                        and path.parent in candidate_dirs
+                        and path not in base_protected
+                        and not path.name.endswith((".gz", ".current.ndjson"))
+                    ):
+                        with self._compression_lock:
+                            is_compressing = path in self._compressing_paths
+                        if is_compressing:
+                            compressing_paths.add(path)
+                    if is_compressing:
                         pending_compression_bytes += file_stat.st_size
                     if (
                         path.parent in candidate_dirs
-                        and path not in protected
+                        and not is_compressing
+                        and path not in base_protected
                         and not path.name.endswith(".current.ndjson")
                     ):
                         candidates.append((path, file_stat.st_size, file_stat.st_mtime))
@@ -1662,6 +1704,7 @@ class MonitorPublisher:
         ts: Optional[int] = None,
         symbol: Optional[str] = None,
         pside: Optional[str] = None,
+        allow_rotation: bool = True,
     ) -> Optional[dict]:
         result, _timing = self._record_event_timed(
             kind,
@@ -1671,6 +1714,7 @@ class MonitorPublisher:
             symbol=symbol,
             pside=pside,
             consume_pending_retention_timing=False,
+            allow_rotation=allow_rotation,
         )
         return result
 
@@ -1685,6 +1729,7 @@ class MonitorPublisher:
         pside: Optional[str] = None,
         consume_pending_retention_timing: bool = True,
         allow_rotation: bool = True,
+        allow_retention: bool = True,
     ) -> tuple[Optional[dict], dict[str, int]]:
         timing = _empty_monitor_event_phase_timing()
         lock_wait_started_ns = time.monotonic_ns()
@@ -1764,7 +1809,7 @@ class MonitorPublisher:
             rotation_started_ns = time.monotonic_ns()
             self._compress_rotated(rotated)
             timing["rotation_ns"] += time.monotonic_ns() - rotation_started_ns
-        if envelope is not None:
+        if envelope is not None and allow_retention:
             maintenance_started_ns = time.monotonic_ns()
             retention_started_ns: int | None = None
             retention_thread_cpu_started_ns: int | None = None
@@ -2011,7 +2056,10 @@ class MonitorPublisher:
                     skipped_total=int(self._compression_skipped_total),
                 )
         if standalone_summary is not None:
-            self._record_standalone_compression_backpressure(standalone_summary)
+            self._record_standalone_compression_backpressure(
+                standalone_summary,
+                allow_retention=False,
+            )
 
         with self._compression_lock:
             self._compression_closed = True

@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from live.event_bus import EventTypes, LIVE_EVENT_ID_KEYS, LIVE_EVENT_MONITOR_PAYLOAD_KEY
-from live.event_file_rows import deduplicate_event_segments, event_file_rows
+from live.event_file_rows import (
+    deduplicate_event_segments,
+    event_file_rows,
+    event_segment_sibling,
+    resolve_event_segment_file,
+)
 from live.problem_events import is_hard_problem_event, is_problem_event
 
 EVENT_ID_KEYS = LIVE_EVENT_ID_KEYS
@@ -149,6 +154,16 @@ def _discover_event_files(
             opaque_bot_id_full_scan=opaque_bot_full_scan,
         )
     if not path.exists():
+        resolved_single = resolve_event_segment_file(path)
+        if resolved_single is not None:
+            files = [resolved_single] if _is_event_segment(resolved_single) else []
+            return EventFileDiscovery(
+                files=files,
+                candidate_files=1,
+                event_segments=len(files),
+                bot_path_pruning_applied=False,
+                opaque_bot_id_full_scan=opaque_bot_full_scan,
+            )
         raise FileNotFoundError(str(path))
     if not path.is_dir():
         return EventFileDiscovery(
@@ -159,15 +174,16 @@ def _discover_event_files(
     candidate_files = 0
     discovered_segments: list[Path] = []
     for candidate in path.rglob("*.ndjson*"):
-        if not candidate.is_file():
+        resolved = resolve_event_segment_file(candidate)
+        if resolved is None:
             continue
         candidate_files += 1
         if not (
-            candidate.parent.name == "events"
-            and _is_event_segment(candidate)
+            resolved.parent.name == "events"
+            and _is_event_segment(resolved)
         ):
             continue
-        discovered_segments.append(candidate)
+        discovered_segments.append(resolved)
     logical_segments = deduplicate_event_segments(discovered_segments)
     files: list[Path] = []
     event_segments = len(logical_segments)
@@ -201,6 +217,14 @@ def _discover_event_files(
 def _file_mtime_ms(path: Path) -> int | None:
     try:
         return int(path.stat().st_mtime * 1000)
+    except FileNotFoundError:
+        sibling = event_segment_sibling(path)
+        if sibling is None:
+            return None
+        try:
+            return int(sibling.stat().st_mtime * 1000)
+        except OSError:
+            return None
     except OSError:
         return None
 

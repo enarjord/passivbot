@@ -1549,7 +1549,12 @@ class MonitorEventSink:
             )
         return result
 
-    def _write_with_timing(self, event: LiveEvent) -> tuple[Any, dict[str, int]]:
+    def _write_with_timing(
+        self,
+        event: LiveEvent,
+        *,
+        allow_rotation: bool = True,
+    ) -> tuple[Any, dict[str, int]]:
         timing = _empty_monitor_phase_timing()
         prepare_started_ns = time.monotonic_ns()
         try:
@@ -1558,6 +1563,14 @@ class MonitorEventSink:
             raise _MonitorEventPrepareError(exc, timing) from exc
         finally:
             timing["prepare_ns"] = max(0, time.monotonic_ns() - prepare_started_ns)
+
+        call_kwargs: dict[str, Any] = {
+            "ts": event.ts_ms,
+            "symbol": event.symbol,
+            "pside": event.pside,
+        }
+        if not allow_rotation:
+            call_kwargs["allow_rotation"] = False
 
         if self.publisher_phase_timing:
             record_event_timed = getattr(self.publisher, "_record_event_timed", None)
@@ -1569,9 +1582,7 @@ class MonitorEventSink:
                 kind,
                 tags,
                 payload,
-                ts=event.ts_ms,
-                symbol=event.symbol,
-                pside=event.pside,
+                **call_kwargs,
             )
             for key in _MONITOR_PUBLISHER_PHASE_TIMING_KEYS:
                 timing[key] = max(0, int(publisher_timing.get(key, 0)))
@@ -1581,9 +1592,7 @@ class MonitorEventSink:
             kind,
             tags,
             payload,
-            ts=event.ts_ms,
-            symbol=event.symbol,
-            pside=event.pside,
+            **call_kwargs,
         )
         return result, timing
 
@@ -5610,13 +5619,22 @@ class LiveEventPipeline:
                 with self._state_lock:
                     self.sink_error_counters["console"] += 1
         if reason_code != "monitor_sink_failed":
+            disable_rotation = (
+                reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+            )
             for sink in self.monitor_sinks:
                 sink_started_ns = (
                     time.monotonic_ns() if sink_write_timing is not None else 0
                 )
                 try:
                     if isinstance(sink, MonitorEventSink):
-                        result, phase_timing = sink._write_with_timing(degraded)
+                        if disable_rotation:
+                            result, phase_timing = sink._write_with_timing(
+                                degraded,
+                                allow_rotation=False,
+                            )
+                        else:
+                            result, phase_timing = sink._write_with_timing(degraded)
                         if sink_write_timing is not None:
                             sink_write_timing.record_monitor_phase_timing(phase_timing)
                         if result is None:

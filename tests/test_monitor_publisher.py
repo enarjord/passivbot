@@ -3165,3 +3165,170 @@ def test_monitor_close_returns_promptly_when_deferred_retention_unlink_stalls(
         release_unlink.set()
         if worker_ref is not None:
             worker_ref.join(timeout=3.0)
+
+
+def test_monitor_retention_inventory_avoids_double_counting_temp_moved_to_archive_mid_scan(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        retain_days=7.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    older_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    older_archive.write_bytes(b"O" * 2_000)
+    os.utime(older_archive, (now_ms / 1000.0, now_ms / 1000.0))
+
+    temp_file = publisher.root / ".compression-late-race.tmp"
+    temp_file.write_bytes(b"G" * 3_000)
+    os.utime(temp_file, (now_ms / 1000.0, now_ms / 1000.0))
+    published_gz = publisher.events_dir / "2026-01-01T01-00-00.ndjson.gz"
+
+    # Settled inventory size counts the moved inode once; double-counting temp + gz
+    # would exceed max_total_bytes by ~2,900 bytes and evict older_archive.
+    settled_expected, _ = publisher._retention_inventory()
+    publisher.max_total_bytes = settled_expected + 100
+
+    moved = {"done": False}
+    original_scandir = monitor_publisher_module.os.scandir
+
+    def moving_scandir(directory):
+        if Path(directory) == publisher.events_dir and not moved["done"]:
+            moved["done"] = True
+            os.replace(temp_file, published_gz)
+        return original_scandir(directory)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", moving_scandir)
+    publisher._prune_retention(now_ms=now_ms, force=True)
+
+    assert moved["done"] is True
+    assert not temp_file.exists()
+    assert published_gz.exists()
+    assert older_archive.exists()
+
+    # Also verify a compression temp registered live after inventory starts is excluded.
+    late_active_temp = publisher.root / ".compression-live-active.tmp"
+    late_active_temp.write_bytes(b"A" * 2_500)
+    os.utime(late_active_temp, (now_ms / 1000.0, now_ms / 1000.0))
+    registered = {"done": False}
+
+    def register_late_temp_scandir(directory):
+        if Path(directory) == publisher.root and not registered["done"]:
+            registered["done"] = True
+            with publisher._compression_lock:
+                publisher._compression_temp_paths.add(late_active_temp)
+        return original_scandir(directory)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", register_late_temp_scandir)
+    try:
+        total_with_late_active, _ = publisher._retention_inventory()
+        assert registered["done"] is True
+        assert total_with_late_active == settled_expected
+    finally:
+        with publisher._compression_lock:
+            publisher._compression_temp_paths.discard(late_active_temp)
+        late_active_temp.unlink(missing_ok=True)
+    publisher.close(timeout=5.0)
+
+
+def test_monitor_close_flushes_standalone_backpressure_without_running_retention(
+    tmp_path, monkeypatch
+):
+    from live.event_bus import EventTypes, LIVE_EVENT_MONITOR_PAYLOAD_KEY, ReasonCodes
+
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        retain_days=1.0,
+        max_total_bytes=10_000_000,
+        compress_rotated_segments=True,
+    )
+    publisher._compression_queue_max_size = 1
+    # Rate-limit mid-run standalone emission so skips remain pending until close().
+    publisher._compression_backpressure_next_emit_monotonic = time.monotonic() + 3_600.0
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+    paused_once = {"done": False}
+
+    def blocked_first_gzip(path: Path):
+        if not paused_once["done"]:
+            paused_once["done"] = True
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_first_gzip)
+
+    try:
+        for idx in range(4):
+            assert (
+                publisher.record_event(
+                    "close.bp",
+                    ("test",),
+                    {"idx": idx, "blob": "x" * 128},
+                    ts=1_700_000_000_000 + idx * 1_000,
+                )
+                is not None
+            )
+            if idx == 1:
+                assert compression_started.wait(2.0)
+    finally:
+        release_compression.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    assert publisher.has_unreported_compression_backpressure() is True
+
+    # Place an age-expired archive and mark retention due; stall unlink if retention runs.
+    expired_archive = publisher.events_dir / "2020-01-01T00-00-00.ndjson.gz"
+    expired_archive.write_bytes(b"expired")
+    os.utime(expired_archive, (1.0, 1.0))
+    publisher.last_retention_ms = 0
+
+    unlink_called = threading.Event()
+    release_unlink = threading.Event()
+    original_path_unlink = Path.unlink
+
+    def stalled_expired_unlink(self_path: Path, missing_ok: bool = False):
+        if self_path == expired_archive:
+            unlink_called.set()
+            assert release_unlink.wait(5.0)
+        return original_path_unlink(self_path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stalled_expired_unlink)
+    try:
+        started_close = time.monotonic()
+        publisher.close(timeout=0.02)
+        elapsed = time.monotonic() - started_close
+    finally:
+        release_unlink.set()
+
+    assert elapsed < 0.25
+    assert not unlink_called.is_set()
+    assert expired_archive.exists()
+
+    rows = [
+        json.loads(line)
+        for line in publisher.current_events_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    degraded_rows = [
+        row
+        for row in rows
+        if row.get("kind") == EventTypes.SINK_DEGRADED
+        and row.get("payload", {})
+        .get(LIVE_EVENT_MONITOR_PAYLOAD_KEY, {})
+        .get("reason_code")
+        == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
+    ]
+    assert len(degraded_rows) == 1
+    assert (
+        degraded_rows[0]["payload"][LIVE_EVENT_MONITOR_PAYLOAD_KEY]["data"][
+            "skipped_count"
+        ]
+        >= 1
+    )

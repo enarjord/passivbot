@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from live.event_bus import LIVE_EVENT_MONITOR_PAYLOAD_KEY
-from live.event_file_rows import event_segment_logical_key, event_segment_sibling
+from live.event_file_rows import (
+    event_segment_logical_key,
+    event_segment_sibling,
+    resolve_event_segment_file,
+)
 
 
 SCHEMA_VERSION = 1
@@ -71,23 +75,33 @@ class ScanBudget:
 
     def read_bytes(self, path: Path) -> bytes:
         resolved = path.resolve()
-        if resolved not in self._seen:
-            if self.files_scanned >= self.max_files:
-                raise AttributionScanLimitError(
-                    f"scan exceeds max_files={self.max_files}; narrow the input roots"
-                )
-            self._seen.add(resolved)
-            self.files_scanned += 1
+        is_new = resolved not in self._seen
+        if is_new and self.files_scanned >= self.max_files:
+            raise AttributionScanLimitError(
+                f"scan exceeds max_files={self.max_files}; narrow the input roots"
+            )
         size = path.stat().st_size
         if size > self.max_bytes_per_file:
+            if is_new:
+                self._seen.add(resolved)
+                self.files_scanned += 1
             raise AttributionScanLimitError(
                 f"file exceeds max_bytes_per_file={self.max_bytes_per_file}: {path}"
             )
         if path.suffix == ".gz":
             with gzip.open(path, "rb") as handle:
+                if is_new:
+                    self._seen.add(resolved)
+                    self.files_scanned += 1
+                    is_new = False
                 data = handle.read(self.max_bytes_per_file + 1)
         else:
-            data = path.read_bytes()
+            with path.open("rb") as handle:
+                if is_new:
+                    self._seen.add(resolved)
+                    self.files_scanned += 1
+                    is_new = False
+                data = handle.read(self.max_bytes_per_file + 1)
         charged_bytes = max(size, len(data))
         if self.bytes_scanned + charged_bytes > self.max_total_bytes:
             raise AttributionScanLimitError(
@@ -110,19 +124,37 @@ class ScanBudget:
             )
 
 
-def _iter_files(roots: Sequence[Path], predicate) -> Iterable[tuple[Path, Path]]:
+def _iter_files(
+    roots: Sequence[Path],
+    predicate,
+    *,
+    allow_event_segment_sibling: bool = False,
+) -> Iterable[tuple[Path, Path]]:
     seen: set[Path] = set()
     for root in roots:
         root = Path(root).expanduser()
-        candidates = [root] if root.is_file() else sorted(root.rglob("*")) if root.exists() else []
+        if root.is_file():
+            candidates = [root]
+        elif root.exists():
+            candidates = sorted(root.rglob("*"))
+        elif allow_event_segment_sibling:
+            sibling = resolve_event_segment_file(root)
+            candidates = [sibling] if sibling is not None else []
+        else:
+            candidates = []
         for path in candidates:
-            if not path.is_file() or not predicate(path):
+            active_path = (
+                resolve_event_segment_file(path)
+                if allow_event_segment_sibling
+                else (path if path.is_file() else None)
+            )
+            if active_path is None or not predicate(active_path):
                 continue
-            resolved = path.resolve()
+            resolved = active_path.resolve()
             if resolved in seen:
                 continue
             seen.add(resolved)
-            yield root, path
+            yield root, active_path
 
 
 def _scope_from_path(root: Path, path: Path) -> tuple[str, str]:
@@ -418,6 +450,7 @@ def _collect_monitor(
         lambda item: item.name == "manifest.json"
         or item.name.endswith(".ndjson")
         or item.name.endswith(".ndjson.gz"),
+        allow_event_segment_sibling=True,
     ):
         key = event_segment_logical_key(path)
         existing = chosen_entries.get(key)
