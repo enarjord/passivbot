@@ -133,8 +133,14 @@ account confirmation, start new preparation from the confirming cohort.
 After protection it can consume one ready preparation, including work that completed during
 the same pass. It verifies that the just-refreshed account cohort survived protection
 and that the prepared positions, open orders, sizing balance, required fill facts,
-universe and modes still match. Rust sees the current exact raw balance. It remains
-pinned through connector admission.
+universe and modes still match. Rust sees the current exact raw balance. Ordinary
+plan freeze and connector admission require unchanged snapped balance and tolerate
+sub-tolerance raw-balance jitter (below 0.1%, capped by
+`live.account.balance_hysteresis_snap_fraction`, with no threshold or sign crossing) only for
+independent ordinary writes (entries, cancels, and non-loss-spending or zero-loss closes);
+loss-spending creates, unstuck creates, TWEL auto-reduce creates (`close_auto_reduce_twel_*`),
+and protective waves require exact raw-balance equality
+with the bound plan and allocation until a fresh Rust plan confirms eligibility.
 
 Select the complete quote cohort at the canonical fetch age and retain its factual
 acquisition timestamps. Preparation and quote retries leave planner surface publication

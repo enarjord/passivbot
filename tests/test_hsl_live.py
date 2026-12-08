@@ -477,7 +477,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
         assert any(not order["reduce_only"] for order in creates)
         if raw_balance_drift:
             raw, strategy = bot.get_raw_balance(), bot.get_hysteresis_snapped_balance()
-            bot.cca.balance_total += 0.001
+            bot.cca.balance_total += 0.5
             assert await bot.refresh_protective_authoritative_state(
                 require_balance=True
             )
@@ -488,7 +488,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
             await bot.execute_order_plan_to_exchange(cancels, creates)
         else:
             # Exercise the production owner, with every subsequent confirming
-            # account read changing raw balance inside the same sizing band.
+            # account read changing raw balance materially inside the same sizing band.
             async def ready():
                 return plan
 
@@ -497,7 +497,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
             refresh = bot.refresh_protective_authoritative_state
 
             async def drifting_refresh(**kwargs):
-                bot.cca.balance_total += 0.001
+                bot.cca.balance_total += 0.5
                 return await refresh(**kwargs)
 
             monkeypatch.setattr(
@@ -599,7 +599,7 @@ async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
             if case == "refresh_failed":
                 return False
             if case == "balance_changed":
-                bot.cca.balance_total += 0.001
+                bot.cca.balance_total += 0.5
             updated = await refresh(**kwargs)
             if case == "position_changed":
                 bot.positions[bot.active_symbols[0]]["long"]["size"] = 1.0
@@ -2987,7 +2987,7 @@ async def test_raw_balance_ticks_keep_unchanged_reduce_only_closes(monkeypatch):
 
     bot.execute_order_plan_to_exchange = execute
     entry = dict(closes[0], side="buy", reduce_only=False)
-    for balance in (999.999, 1000.001, 999.998):
+    for balance in (998.0, 1002.0, 997.0):
         bot.get_raw_balance = lambda: balance
         plan = ([], [*closes, entry], SimpleNamespace(exchange="test", user=""), wave)
         assert (
@@ -3208,3 +3208,780 @@ async def test_starved_late_calculation_reuses_strategy_for_unchanged_close(
     assert result[:2] == ([], [closes[1]])
     assert result[3].close_only
     assert events[0][1]["reason_code"] == "account_facts_changed_during_preparation"
+
+
+@pytest.mark.asyncio
+async def test_gateio_multi_currency_balance_jitter_does_not_starve_ordinary_planning(
+    monkeypatch,
+):
+    """Routine sub-tolerance multi-currency rounding jitter preserves ordinary plans."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from exchanges.gateio import GateIOBot
+
+    instance, base_wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot.balance_hysteresis_snap_fraction = 0.01
+
+    gate = GateIOBot.__new__(GateIOBot)
+    gate.exchange = "gateio"
+    gate.quote = "USDT"
+    gate.uid = "existing"
+    gate.cca = SimpleNamespace(uid="existing")
+    gate.ccp = None
+    gate.log_once = lambda msg: None
+
+    def gate_balance(available, initial_margin, order_margin, unrealised_pnl):
+        return gate._get_balance(
+            {
+                "USDT": {"total": 0.0},
+                "info": [
+                    {
+                        "user": 16770081,
+                        "currency": "USDT",
+                        "margin_mode_name": "multi_currency",
+                        "cross_available": str(available),
+                        "cross_initial_margin": str(initial_margin),
+                        "cross_order_margin": str(order_margin),
+                        "cross_unrealised_pnl": str(unrealised_pnl),
+                    }
+                ],
+            }
+        )
+
+    initial_raw = gate_balance("724.95615", "12.5", "3.25", "1.5")
+    snapped = initial_raw
+    bot.get_raw_balance = lambda: initial_raw
+    bot.get_hysteresis_snapped_balance = lambda: snapped
+    bot._current_planning_snapshot = SimpleNamespace(exchange="gateio", user="test")
+    entry = dict(closes[0], side="buy", reduce_only=False)
+    cancel = dict(closes[1], id="resting-1", side="buy", reduce_only=False)
+
+    writes = []
+
+    async def execute(cancels, creates):
+        for order in cancels:
+            assert instance.admit(order, "cancel")
+        for order in creates:
+            assert instance.admit(order, "create")
+        writes.append((len(cancels), len(creates)))
+
+    bot.execute_order_plan_to_exchange = execute
+
+    # Simulate repeated ~0.01%-0.05% mark-to-market rounding jitter across 4 cycles.
+    jitter_payloads = [
+        ("725.03", "12.5", "3.25", "1.5"),      # +0.010%
+        ("724.75", "12.5", "3.25", "1.5"),      # -0.028%
+        ("725.32", "12.5", "3.25", "1.5"),      # +0.049%
+        ("724.62", "12.5", "3.25", "1.5"),      # -0.045%
+    ]
+    for payload in jitter_payloads:
+        bot.get_raw_balance = lambda: initial_raw
+        account = instance.account_facts()
+        wave = replace(
+            base_wave,
+            balance=initial_raw,
+            snapped_balance=snapped,
+            ordinary_receipts=instance.ordinary_receipts(),
+        )
+        bot._hsl_planning_wave = wave
+        instance.capture = lambda *args, _w=wave, **kwargs: replace(
+            _w, ordinary_receipts=None
+        )
+        jittered = gate_balance(*payload)
+        assert jittered != initial_raw
+        assert abs(jittered - initial_raw) / initial_raw < 0.001
+        bot.get_raw_balance = lambda _b=jittered: _b
+
+        frozen = instance._freeze_ordinary_plan(account, [cancel], [*closes, entry])
+        assert frozen is not None
+        assert not frozen[3].close_only
+        instance.bind(frozen[3], frozen[0], frozen[1], ordinary=True)
+        assert (
+            await instance._service_ordinary(frozen, {"ordinary_execute": 0}, now=now)
+            is None
+        )
+
+    assert writes == [(1, 3)] * len(jitter_payloads)
+    assert instance._ordinary_deferral_count == 0
+    assert events == []
+
+    # A material raw-balance shift (>= 0.1%) still invalidates even if snapped is unchanged.
+    bot.get_raw_balance = lambda: initial_raw
+    account = instance.account_facts()
+    wave = replace(
+        base_wave,
+        balance=initial_raw,
+        snapped_balance=snapped,
+        ordinary_receipts=instance.ordinary_receipts(),
+    )
+    bot._hsl_planning_wave = wave
+    material = initial_raw * 1.0015
+    bot.get_raw_balance = lambda: material
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+    # Entry-only plan cannot degrade to close-only and defers as raw_balance_changed.
+    defers = []
+    bot._log_staged_execution_defer = lambda details, **_: defers.append(details)
+    assert instance._freeze_ordinary_plan(account, [], [entry]) is None
+    assert defers[-1]["defer_reason"] == "raw_balance_changed"
+
+
+def test_ordinary_raw_balance_invalidation_boundaries(monkeypatch):
+    """Snapped changes, threshold crossings, zero hysteresis, and protective waves stay strict."""
+    from dataclasses import replace
+
+    instance, wave, _, _, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot.balance_hysteresis_snap_fraction = 0.01
+
+    # Sub-tolerance raw tick (< 0.1%) is accepted when snapped balance is unchanged.
+    bot.get_raw_balance = lambda: 1000.5
+    assert instance._account_facts_mismatch_reason(wave) is None
+
+    # Snapped balance change invalidates immediately even for a tiny raw tick.
+    bot.get_raw_balance = lambda: 1000.01
+    bot.get_hysteresis_snapped_balance = lambda: 1010.0
+    assert instance._account_facts_mismatch_reason(wave) == "account_facts_changed"
+    bot.get_hysteresis_snapped_balance = lambda: 1000
+
+    # Disabling hysteresis (snap fraction == 0) restores exact raw-balance matching.
+    bot.balance_hysteresis_snap_fraction = 0.0
+    bot.get_raw_balance = lambda: 1000.01
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+
+    # A smaller snap fraction caps the raw-balance tolerance.
+    bot.balance_hysteresis_snap_fraction = 0.0004
+    bot.get_raw_balance = lambda: 1000.3
+    assert instance._account_facts_mismatch_reason(wave) is None
+    bot.get_raw_balance = lambda: 1000.5
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+    bot.balance_hysteresis_snap_fraction = 0.01
+
+    # Crossing balance_threshold invalidates even for a sub-tolerance tick.
+    bot.balance_threshold = 999.9
+    bot.get_raw_balance = lambda: 999.8
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+    bot.balance_threshold = 0.0
+
+    # Non-finite or zero/sign-crossing balance always invalidates.
+    for bad in (float("nan"), float("inf"), 0.0, -0.01):
+        bot.get_raw_balance = lambda _b=bad: _b
+        assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+
+    # Protective waves (ordinary=False, no ordinary_receipts) stay exact.
+    protective = replace(wave, ordinary=False, ordinary_receipts=None, snapped_balance=None)
+    bot.get_raw_balance = lambda: 1000.001
+    assert instance._account_facts_mismatch_reason(protective) == "raw_balance_changed"
+
+
+@pytest.mark.asyncio
+async def test_sub_tolerance_raw_balance_decrease_rejects_loss_spending_close_but_admits_independent_ordinary_writes(
+    monkeypatch,
+):
+    """A -0.09% raw-balance decrease rejects stale loss-spending closes while preserving independent writes."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import passivbot_rust as native
+    from passivbot import Passivbot
+    from live import executor, realized_close_admission as admission
+    from rust_utils import verify_loaded_runtime_extension
+
+    if getattr(native, "__is_stub__", False):
+        pytest.skip("requires the real Rust close projector")
+    verify_loaded_runtime_extension()
+
+    assert native.calc_loss_gate_headroom_v9(1000.0, True, 0.001, 1.0005) > 0.0
+    assert native.calc_loss_gate_headroom_v9(999.1, True, 0.001, 1.0005) == 0.0
+
+    instance, base_wave, closes, now, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot._hsl_live = instance
+    bot.balance_hysteresis_snap_fraction = 0.01
+    bot._loss_gate_enabled = lambda: True
+    bot._create_failure_guard = SimpleNamespace()
+    bot._pnls_manager = SimpleNamespace(get_events=lambda **_: [])
+    bot._realized_loss_memory_diagnostics = {"now": now}
+    bot._canonical_open_order_reduce_only = hsl_live.reconciler.extract_order_reduce_only
+    bot._get_exchange_fee_fractions = lambda _: (0.0002, 0.0005)
+    bot.price_steps = {"A": 0.1, "B": 0.1}
+    bot.live_value = lambda key: {
+        "time_in_force": "post_only",
+        "order_match_tolerance_fraction": 0.01,
+    }[key]
+    bot._limit_orders_are_post_only = Passivbot._limit_orders_are_post_only.__get__(bot)
+    bot._create_order_is_post_only = Passivbot._create_order_is_post_only.__get__(bot)
+    bot.get_raw_balance = lambda: 1000.0
+    bot.get_hysteresis_snapped_balance = lambda: 1000.0
+    bot._current_planning_snapshot = SimpleNamespace(
+        exchange="test",
+        user="",
+        symbols=("A", "B"),
+        invalid_details=lambda *, now_ms: [],
+    )
+    bot.cca = SimpleNamespace()
+    bot.open_orders = {}
+    bot.did_create_order = lambda res: isinstance(res, dict) and bool(res.get("id"))
+    bot.did_cancel_order = lambda res, _o: isinstance(res, dict) and bool(res.get("id"))
+    bot._cancel_result_requires_full_authoritative_confirmation = lambda _r: False
+    bot._is_market_execution_order = lambda _o: False
+    bot._request_authoritative_confirmation = lambda _s: None
+
+    tp_close = dict(closes[0], symbol="A", price=105.0, custom_id="tp-a")
+    lossy_close = dict(closes[1], symbol="B", price=99.0, qty=0.5, custom_id="lossy-b")
+    zero_loss_close = dict(
+        closes[0], symbol="A", price=100.0, qty=0.2, custom_id="zero-a"
+    )
+    entry = dict(closes[0], symbol="A", side="buy", reduce_only=False, custom_id="entry-a")
+    cancel = dict(closes[1], symbol="B", id="resting-1", side="buy", reduce_only=False)
+
+    exchange = {
+        "qty_step": 0.1,
+        "price_step": 0.1,
+        "min_qty": 0.1,
+        "min_cost": 0.0,
+        "c_mult": 1.0,
+        "maker_fee_fraction": 0.0,
+        "taker_fee_fraction": 0.0,
+    }
+    admission.bind(
+        bot,
+        {
+            "global": {
+                "loss_gate_enabled": True,
+                "loss_gate_max_drawdown_fraction": 0.001,
+                "realized_pnl_drawdown": 1.0005,
+                "limit_orders_post_only": True,
+                "auto_unstuck_allowed": True,
+            },
+            "balance_raw": 1000.0,
+            "symbols": [
+                {
+                    "symbol": sym,
+                    "symbol_idx": idx,
+                    "exchange": exchange,
+                    "order_book": {"bid": 99.0, "ask": 101.0},
+                    "long": {"position": {"size": 2.0, "price": 100.0}},
+                    "short": {"position": {"size": 0.0, "price": 0.0}},
+                }
+                for idx, sym in enumerate(("A", "B"))
+            ],
+        },
+        [
+            {
+                "outcome": "admitted",
+                "symbol_idx": 1,
+                "pside": "long",
+                "order_type": lossy_close["pb_order_type"],
+                "final_qty": -lossy_close["qty"],
+                "price": lossy_close["price"],
+                "execution_type": "limit",
+                "estimated_loss": 0.0004,
+            },
+            {
+                "outcome": "admitted",
+                "symbol_idx": 0,
+                "pside": "long",
+                "order_type": zero_loss_close["pb_order_type"],
+                "final_qty": -zero_loss_close["qty"],
+                "price": zero_loss_close["price"],
+                "execution_type": "limit",
+                "estimated_loss": 0.0,
+            },
+        ],
+        bot._current_planning_snapshot,
+    )
+
+    wave = replace(
+        base_wave,
+        balance=1000.0,
+        snapped_balance=1000.0,
+        fill_write_facts=instance._fill_write_facts(),
+        ordinary_receipts=instance.ordinary_receipts(),
+    )
+    bot._hsl_planning_wave = wave
+    instance.capture = lambda *args, **kwargs: replace(wave, ordinary_receipts=None)
+    account = instance.account_facts()
+    instance.bind(
+        wave, [cancel], [lossy_close, tp_close, zero_loss_close, entry], ordinary=True
+    )
+
+    # Exact bound raw balance admits both the loss-spending close and independent writes.
+    assert instance.admit(lossy_close, "create")
+    assert admission.permits(bot, lossy_close)
+    assert instance.admit(entry, "create")
+    assert instance.admit(tp_close, "create")
+    assert instance.admit(zero_loss_close, "create")
+    assert instance.admit(cancel, "cancel")
+
+    # Sub-tolerance raw-balance decrease (1000 -> 999.1, -0.09%) drops native headroom to 0.
+    bot.get_raw_balance = lambda: 999.1
+    assert instance._account_facts_mismatch_reason(wave) is None
+
+    # Both connector guards reject the stale loss-spending close.
+    assert not instance.admit(lossy_close, "create")
+    assert not admission.permits(bot, lossy_close)
+
+    # Independent non-loss-spending ordinary writes remain admitted.
+    assert instance.admit(entry, "create")
+    assert admission.permits(bot, entry)
+    assert instance.admit(tp_close, "create")
+    assert admission.permits(bot, tp_close)
+    assert instance.admit(zero_loss_close, "create")
+    assert admission.permits(bot, zero_loss_close)
+    assert instance.admit(cancel, "cancel")
+
+    # Verify the full connector_write guard path blocks lossy_close and submits entry.
+    sent = []
+
+    @hsl_live.connector_write("create")
+    async def submit_create(_bot, order):
+        sent.append(order["custom_id"])
+        return {"id": f"ex-{order['custom_id']}", "symbol": order["symbol"]}
+
+    assert isinstance(
+        await submit_create(bot, lossy_close), executor.DeferredOrderCreation
+    )
+    assert sent == []
+    res = await submit_create(bot, entry)
+    assert res["id"] == "ex-entry-a"
+    assert sent == ["entry-a"]
+
+    # A loss-spending-only plan defers cleanly as raw_balance_changed at freeze/service.
+    defers = []
+    bot._log_staged_execution_defer = lambda details, **_: defers.append(details)
+    bot._hsl_planning_wave = replace(wave, ordinary_receipts=instance.ordinary_receipts())
+    assert instance._freeze_ordinary_plan(account, [], [lossy_close]) is None
+    assert defers[-1]["defer_reason"] == "raw_balance_changed"
+    assert (
+        await instance._service_ordinary(
+            ([], [lossy_close], bot._current_planning_snapshot, wave),
+            {"ordinary_execute": 0},
+            now=now,
+        )
+        == "raw_balance_changed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sub_tolerance_raw_balance_decrease_rejects_standalone_unstuck_with_loss_gate_disabled(
+    monkeypatch,
+):
+    """Standalone unstuck (loss gate disabled) requires exact raw balance on a -0.09% tick."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from passivbot import Passivbot
+    from live import executor, realized_close_admission as admission
+
+    instance, base_wave, closes, now, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot._hsl_live = instance
+    bot.balance_hysteresis_snap_fraction = 0.01
+    bot._loss_gate_enabled = lambda: False
+    bot._create_failure_guard = SimpleNamespace()
+    bot._pnls_manager = SimpleNamespace(get_events=lambda **_: [])
+    bot._realized_loss_memory_diagnostics = {"now": now}
+    bot._canonical_open_order_reduce_only = hsl_live.reconciler.extract_order_reduce_only
+    bot.live_value = lambda key: {
+        "time_in_force": "post_only",
+        "order_match_tolerance_fraction": 0.01,
+    }[key]
+    bot._limit_orders_are_post_only = Passivbot._limit_orders_are_post_only.__get__(bot)
+    bot._create_order_is_post_only = Passivbot._create_order_is_post_only.__get__(bot)
+    bot.get_raw_balance = lambda: 1000.0
+    bot.get_hysteresis_snapped_balance = lambda: 1000.0
+    bot._current_planning_snapshot = SimpleNamespace(
+        exchange="test",
+        user="",
+        symbols=("A", "B"),
+        invalid_details=lambda *, now_ms: [],
+    )
+    bot.cca = SimpleNamespace()
+    bot.open_orders = {}
+    bot.did_create_order = lambda res: isinstance(res, dict) and bool(res.get("id"))
+    bot._cancel_result_requires_full_authoritative_confirmation = lambda _r: False
+    bot._is_market_execution_order = lambda _o: False
+    bot._request_authoritative_confirmation = lambda _s: None
+
+    unstuck_close = dict(
+        closes[0],
+        symbol="A",
+        price=99.0,
+        qty=0.5,
+        pb_order_type="close_unstuck_long",
+        custom_id="unstuck-a",
+    )
+    ordinary_close = dict(closes[1], symbol="B", price=105.0, custom_id="tp-b")
+    entry = dict(closes[1], symbol="B", side="buy", reduce_only=False, custom_id="entry-b")
+    cancel = dict(closes[1], symbol="B", id="resting-2", side="buy", reduce_only=False)
+
+    exchange = {
+        "qty_step": 0.1,
+        "price_step": 0.1,
+        "min_qty": 0.1,
+        "min_cost": 0.0,
+        "c_mult": 1.0,
+        "maker_fee_fraction": 0.0,
+        "taker_fee_fraction": 0.0,
+    }
+
+    def bind_unstuck(balance_raw):
+        admission.bind(
+            bot,
+            {
+                "global": {
+                    "loss_gate_enabled": False,
+                    "loss_gate_max_drawdown_fraction": None,
+                    "realized_pnl_drawdown": 0.0,
+                    "limit_orders_post_only": True,
+                    "auto_unstuck_allowed": True,
+                },
+                "balance_raw": balance_raw,
+                "symbols": [
+                    {
+                        "symbol": "A",
+                        "symbol_idx": 0,
+                        "exchange": exchange,
+                        "order_book": {"bid": 99.0, "ask": 101.0},
+                        "long": {"position": {"size": 2.0, "price": 100.0}},
+                        "short": {"position": {"size": 0.0, "price": 0.0}},
+                    }
+                ],
+            },
+            [
+                {
+                    "outcome": "admitted",
+                    "symbol_idx": 0,
+                    "pside": "long",
+                    "order_type": "close_unstuck_long",
+                    "final_qty": -unstuck_close["qty"],
+                    "price": unstuck_close["price"],
+                    "execution_type": "limit",
+                    "estimated_loss": 0.5,
+                }
+            ],
+            bot._current_planning_snapshot,
+        )
+
+    bind_unstuck(1000.0)
+    wave = replace(
+        base_wave,
+        balance=1000.0,
+        snapped_balance=1000.0,
+        fill_write_facts=instance._fill_write_facts(),
+        ordinary_receipts=instance.ordinary_receipts(),
+    )
+    bot._hsl_planning_wave = wave
+    instance.capture = lambda *args, **kwargs: replace(wave, ordinary_receipts=None)
+    account = instance.account_facts()
+    instance.bind(wave, [cancel], [unstuck_close, ordinary_close, entry], ordinary=True)
+
+    assert instance.admit(unstuck_close, "create")
+    assert admission.permits(bot, unstuck_close)
+
+    # Sub-tolerance decrease (1000 -> 999.1, -0.09%) rejects stale unstuck on both guards.
+    bot.get_raw_balance = lambda: 999.1
+    assert instance._account_facts_mismatch_reason(wave) is None
+    assert not instance.admit(unstuck_close, "create")
+    assert not admission.permits(bot, unstuck_close)
+
+    # Independent ordinary writes on the same wave remain admitted.
+    assert instance.admit(ordinary_close, "create")
+    assert admission.permits(bot, ordinary_close)
+    assert instance.admit(entry, "create")
+    assert admission.permits(bot, entry)
+    assert instance.admit(cancel, "cancel")
+
+    sent = []
+
+    @hsl_live.connector_write("create")
+    async def submit_create(_bot, order):
+        sent.append(order["custom_id"])
+        return {"id": f"ex-{order['custom_id']}", "symbol": order["symbol"]}
+
+    assert isinstance(
+        await submit_create(bot, unstuck_close), executor.DeferredOrderCreation
+    )
+    assert sent == []
+    res = await submit_create(bot, ordinary_close)
+    assert res["id"] == "ex-tp-b"
+    assert sent == ["tp-b"]
+
+    # Standalone unstuck-only plan defers cleanly as raw_balance_changed.
+    defers = []
+    bot._log_staged_execution_defer = lambda details, **_: defers.append(details)
+    bot._hsl_planning_wave = replace(wave, ordinary_receipts=instance.ordinary_receipts())
+    assert instance._freeze_ordinary_plan(account, [], [unstuck_close]) is None
+    assert defers[-1]["defer_reason"] == "raw_balance_changed"
+    assert (
+        await instance._service_ordinary(
+            ([], [unstuck_close], bot._current_planning_snapshot, wave),
+            {"ordinary_execute": 0},
+            now=now,
+        )
+        == "raw_balance_changed"
+    )
+
+    # A fresh Rust plan bound at 999.1 restores admission.
+    bind_unstuck(999.1)
+    fresh_wave = replace(
+        wave,
+        balance=999.1,
+        ordinary_receipts=instance.ordinary_receipts(),
+    )
+    instance.bind(fresh_wave, [], [unstuck_close], ordinary=True)
+    assert instance.admit(unstuck_close, "create")
+    assert admission.permits(bot, unstuck_close)
+    res = await submit_create(bot, unstuck_close)
+    assert res["id"] == "ex-unstuck-a"
+    assert sent == ["tp-b", "unstuck-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drift_stage", ["before_freeze", "before_service", "during_execute"]
+)
+@pytest.mark.parametrize(
+    "exact_kind",
+    [
+        "unstuck_loss_gate_off",
+        "loss_spending_loss_gate_on",
+        "twel_long_loss_gate_off",
+        "twel_short_loss_gate_off",
+    ],
+)
+async def test_mixed_plan_filters_stale_exact_raw_balance_creates_before_batch_capacity(
+    monkeypatch, drift_stage, exact_kind
+):
+    """A stale unstuck, TWEL auto-reduce, or loss-spending create must not steal batch_capacity from independent entries."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from passivbot import Passivbot
+    from live import executor, realized_close_admission as admission
+    from live.create_failure_guard import CreateFailureGuard
+    from test_hsl_ordinary_scope_waves import ScopeWaveBot
+
+    instance, base_wave, closes, now, _ = _ordinary_churn_fixture(monkeypatch)
+    loss_gate_enabled = exact_kind == "loss_spending_loss_gate_on"
+    bot = ScopeWaveBot()
+    vars(bot).update(vars(instance.bot))
+    bot._hsl_live = instance
+    instance.bot = bot
+    bot.balance_hysteresis_snap_fraction = 0.01
+    bot.balance_threshold = 0.0
+    bot.tif = "post_only"
+    bot.live_value = lambda key: {
+        "execution_delay_seconds": 0.1,
+        "max_n_creations_per_batch": 1,
+        "max_n_cancellations_per_batch": 1,
+        "time_in_force": "post_only",
+        "order_match_tolerance_fraction": 0.01,
+    }[key]
+    bot._loss_gate_enabled = lambda: loss_gate_enabled
+    bot._create_failure_guard = CreateFailureGuard()
+    bot._pnls_manager = SimpleNamespace(get_events=lambda **_: [])
+    bot._realized_loss_memory_diagnostics = {"now": now}
+    bot._canonical_open_order_reduce_only = hsl_live.reconciler.extract_order_reduce_only
+    bot._health_orders_placed = bot._health_orders_cancelled = 0
+    bot._resolve_pb_order_type = lambda order: order["pb_order_type"]
+    bot._emit_execution_connector_call_started_event = lambda **_: None
+    bot._monitor_record_event = lambda *_, **__: None
+    bot._monitor_order_payload = lambda *_, **__: {}
+    bot.log_order_action = bot._log_order_action_summary = lambda *_, **__: None
+    bot._log_market_execution_notice = lambda *_, **__: None
+    bot.add_to_recent_order_executions = bot.add_to_recent_order_cancellations = (
+        lambda _: None
+    )
+    bot.add_new_order = lambda order, **_: bot.created.append(order["custom_id"])
+    bot.remove_order = lambda order, **_: bot.cancelled.append(order["id"])
+    bot.emitted_order_custom_ids = {}
+    bot.get_exchange_time = lambda: now
+    bot._request_authoritative_confirmation = lambda _s: None
+    bot._cancel_result_requires_full_authoritative_confirmation = lambda _r: False
+    bot._is_market_execution_order = lambda _o: False
+    bot.did_create_order = lambda res: isinstance(res, dict) and bool(res.get("id"))
+    bot.open_orders = {}
+    is_twel = exact_kind in {"twel_long_loss_gate_off", "twel_short_loss_gate_off"}
+    planned_raw_balance = 999.1 if is_twel else 1000.0
+    drifted_raw_balance = 1000.0 if is_twel else 999.1
+    close_pside = "short" if exact_kind == "twel_short_loss_gate_off" else "long"
+    close_side = "buy" if close_pside == "short" else "sell"
+    bot.positions = {
+        "A": {
+            "long": {
+                "size": 2.0 if close_pside == "long" else 0.0,
+                "price": 100.0 if close_pside == "long" else 0.0,
+            },
+            "short": {
+                "size": -2.0 if close_pside == "short" else 0.0,
+                "price": 100.0 if close_pside == "short" else 0.0,
+            },
+        },
+        "B": {"long": {"size": 0.0, "price": 0.0}, "short": {"size": 0.0, "price": 0.0}},
+    }
+    bot.get_raw_balance = lambda: planned_raw_balance
+    bot.get_hysteresis_snapped_balance = lambda: 1000.0
+    bot._current_planning_snapshot = SimpleNamespace(
+        exchange="test",
+        user="",
+        symbols=("A", "B"),
+        account_invalidation_generation=0,
+        invalid_details=lambda *, now_ms: [],
+    )
+
+    async def fail_write(failures):
+        assert not failures
+
+    bot._handle_order_write_failures = fail_write
+    bot.restart_bot_on_too_many_errors = lambda: pytest.fail("unexpected write failure")
+    monkeypatch.setattr(Passivbot, "_emit_execution_order_event", lambda *_, **__: None)
+    monkeypatch.setattr(Passivbot, "_record_emitted_order_custom_id", lambda *_, **__: None)
+    monkeypatch.setattr(
+        Passivbot, "_record_order_churn_allowance_attempts", lambda *_, **__: None
+    )
+
+    exact_order_type = {
+        "unstuck_loss_gate_off": "close_unstuck_long",
+        "loss_spending_loss_gate_on": "close_grid_long",
+        "twel_long_loss_gate_off": "close_auto_reduce_twel_long",
+        "twel_short_loss_gate_off": "close_auto_reduce_twel_short",
+    }[exact_kind]
+    stale_close = dict(
+        closes[0],
+        symbol="A",
+        side=close_side,
+        position_side=close_pside,
+        price=99.0 if close_pside == "long" else 101.0,
+        qty=0.5,
+        reduce_only=True,
+        pb_order_type=exact_order_type,
+        id="exact-a",
+        custom_id="exact-a",
+        type="limit",
+    )
+    independent_entry = dict(
+        closes[1],
+        symbol="B",
+        side="buy",
+        position_side="long",
+        price=99.0,
+        qty=0.5,
+        reduce_only=False,
+        pb_order_type="entry_initial_normal_long",
+        id="entry-b",
+        custom_id="entry-b",
+        type="limit",
+    )
+
+    exchange = {
+        "qty_step": 0.1,
+        "price_step": 0.1,
+        "min_qty": 0.1,
+        "min_cost": 0.0,
+        "c_mult": 1.0,
+        "maker_fee_fraction": 0.0,
+        "taker_fee_fraction": 0.0,
+    }
+    admission.bind(
+        bot,
+        {
+            "global": {
+                "loss_gate_enabled": loss_gate_enabled,
+                "loss_gate_max_drawdown_fraction": 0.05 if loss_gate_enabled else None,
+                "realized_pnl_drawdown": 0.0,
+                "limit_orders_post_only": True,
+                "auto_unstuck_allowed": not loss_gate_enabled,
+            },
+            "balance_raw": planned_raw_balance,
+            "symbols": [
+                {
+                    "symbol": "A",
+                    "symbol_idx": 0,
+                    "exchange": exchange,
+                    "order_book": {"bid": 99.0, "ask": 101.0},
+                    "long": {"position": bot.positions["A"]["long"]},
+                    "short": {"position": bot.positions["A"]["short"]},
+                }
+            ],
+        },
+        [
+            {
+                "outcome": "admitted",
+                "symbol_idx": 0,
+                "pside": close_pside,
+                "order_type": exact_order_type,
+                "final_qty": -stale_close["qty"] if close_pside == "long" else stale_close["qty"],
+                "price": stale_close["price"],
+                "execution_type": "limit",
+                "estimated_loss": 0.5,
+            }
+        ],
+        bot._current_planning_snapshot,
+    )
+
+    wave = replace(
+        base_wave,
+        positions=hsl_live.runtime.observe_positions(bot).payload,
+        open_orders=hsl_live.runtime.observe_open_orders(bot),
+        balance=planned_raw_balance,
+        snapped_balance=1000.0,
+        fill_write_facts=instance._fill_write_facts(),
+        ordinary_receipts=instance.ordinary_receipts(),
+    )
+    bot._hsl_planning_wave = wave
+    instance.capture = lambda *args, **kwargs: replace(wave, ordinary_receipts=None)
+    account = instance.account_facts()
+    creates = [stale_close, independent_entry]
+    instance.bind(wave, [], creates, ordinary=True)
+
+    sent = []
+
+    async def fetch(url, method):
+        cid, symbol = url.split("|", 1)
+        sent.append(cid)
+        return {"id": f"ex-{cid}", "symbol": symbol, "filled": 0, "status": "open"}
+
+    async def create_order(*, symbol, params, **_):
+        return await bot.cca.fetch(f"{params['clientOrderId']}|{symbol}", method="POST")
+
+    bot.cca = SimpleNamespace(fetch=fetch, create_order=create_order)
+
+    if drift_stage == "during_execute":
+        async def drift_during_market_filter(_bot, orders, *, planning_snapshot=None):
+            bot.get_raw_balance = lambda: drifted_raw_balance
+            return list(orders)
+
+        monkeypatch.setattr(
+            Passivbot,
+            "_filter_fresh_market_snapshot_creations",
+            drift_during_market_filter,
+        )
+    else:
+        async def passthrough_market_filter(_bot, orders, *, planning_snapshot=None):
+            return list(orders)
+
+        monkeypatch.setattr(
+            Passivbot,
+            "_filter_fresh_market_snapshot_creations",
+            passthrough_market_filter,
+        )
+
+    if drift_stage == "before_freeze":
+        bot.get_raw_balance = lambda: drifted_raw_balance
+
+    frozen = instance._freeze_ordinary_plan(account, [], creates)
+    assert frozen is not None
+    if drift_stage == "before_freeze":
+        assert [order["custom_id"] for order in frozen[1]] == ["entry-b"]
+        assert ("A", close_pside) in frozen[3].omitted_close_scopes
+    else:
+        assert [order["custom_id"] for order in frozen[1]] == ["exact-a", "entry-b"]
+
+    if drift_stage == "before_service":
+        bot.get_raw_balance = lambda: drifted_raw_balance
+
+    result = await instance._service_ordinary(frozen, {"ordinary_execute": 0}, now=now)
+    assert result is None
+    assert sent == ["entry-b"]
+    assert bot.created == ["entry-b"]
+    assert bot.execution_scheduled is True
+    assert bot._held_close_deferrals[("A", close_pside)][1] == "raw_balance_changed"

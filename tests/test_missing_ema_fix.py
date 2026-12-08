@@ -3588,7 +3588,7 @@ async def test_live_bundle_loads_rms_only_for_possible_consumers(
     bot.is_approved = lambda pside, sym: approved
     consumes_adverse = adverse and approved
     bot.is_forager_mode = lambda pside=None: ranking and pside in (None, side)
-    bot.get_exchange_time = lambda: 21 * 60000
+    bot.get_exchange_time = lambda: 21 * 60000 + 30000
     original_bot_value, original_bp = bot.bot_value, bot.bp
 
     def bot_value(pside, key):

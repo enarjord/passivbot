@@ -3433,10 +3433,26 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
         unavailable_windows = _data_int(data, "unavailable_windows") or 0
         recovered_windows = _data_int(data, "recovered_windows") or 0
         dropped_windows = _data_int(data, "dropped_windows") or 0
+        pending_unavailable_windows = _data_int(data, "pending_unavailable_windows") or 0
         if transition == "unavailable" or (unavailable_windows > 0 and recovered_windows == 0):
             return (
                 f"[ema] RMS directionality best-effort windows now unavailable | "
                 f"unavailable={unavailable_windows or cleared} sample={symbol}"
+            )
+        if transition == "partial_cleared" or pending_unavailable_windows > 0:
+            parts = []
+            if recovered_windows:
+                parts.append(f"recovered={recovered_windows}")
+            if dropped_windows:
+                parts.append(f"dropped={dropped_windows}")
+            if not parts:
+                parts.append(f"cleared={cleared}")
+            if pending_unavailable_windows:
+                parts.append(f"pending_unavailable={pending_unavailable_windows}")
+            parts.append(f"sample={symbol}")
+            return (
+                "[ema] RMS directionality best-effort windows partially cleared | "
+                + " ".join(parts)
             )
         if transition == "dropped":
             return (
@@ -3854,6 +3870,8 @@ def format_console_event(event: LiveEvent) -> str:
         cause = (
             "realized-loss budget degraded"
             if event.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+            else "realized-PnL unavailable (unstuck)"
+            if event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED
             else "close unavailable"
         )
         return (
@@ -3967,6 +3985,7 @@ def hsl_observation_can_be_superseded(data: Mapping) -> bool:
     """Recognize expiry without a concurrent account, candle, or scope warning."""
     counts = data.get("counts")
     sources = data.get("candle_sources")
+    raw_pending = data.get("raw_pending_scope_count", 0)
     return (
         data.get("observation_status") == "stale"
         and data.get("stale_reasons") == ["input_expired"]
@@ -3977,6 +3996,8 @@ def hsl_observation_can_be_superseded(data: Mapping) -> bool:
         and counts["red"] == 0
         and type(counts.get("unavailable")) is int
         and counts["unavailable"] == 0
+        and type(raw_pending) is int
+        and raw_pending == 0
         and isinstance(sources, Mapping)
         and type(sources.get("failure_count")) is int
         and sources["failure_count"] == 0
@@ -4030,8 +4051,10 @@ class ConsoleSummarySink:
         state = _hsl_console_state(event)
         if (
             state is not None
-            and event.level == "warning"
-            and event.status == "degraded"
+            and (
+                (event.level == "debug" and event.status == "succeeded")
+                or (event.level == "warning" and event.status == "degraded")
+            )
             and event.data.get("console_replaced_observation") is True
             and hsl_observation_can_be_superseded(event.data)
         ):
