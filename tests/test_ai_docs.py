@@ -63,16 +63,36 @@ def test_trading_contract_boundaries_remain_explicit():
     assert "blocking the live bot from emitting orders because of overly strict completeness gates is worse" in error_contract
     assert "unless a documented account-critical surface is missing" in error_contract
     assert (
+        "or a documented gate protects shared account-level safety or accounting state"
+        in error_contract
+    )
+    assert (
         "Waits for recoverable readiness or confirmation must carry both a finite bound "
         "and a defined outcome on expiry" in error_contract
     )
-    assert "Documented fail-closed holds on persistent invalid exchange state" in error_contract
+    assert (
+        "Documented fail-closed holds on persistent invalid exchange state or durable "
+        "write-proof obligations" in error_contract
+    )
+    assert (
+        "persist through observable recovery and escalation until trustworthy "
+        "reconciliation resolves them" in error_contract
+    )
     pr_review = " ".join((AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8").split())
     assert (
         "Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk "
-        "against `docs/ai/error_contract.md`" in pr_review
+        "against [Liveness Versus Input Perfection](../error_contract.md#liveness-versus-input-perfection)"
+        in pr_review
+    )
+    assert (
+        "unless a documented account-critical surface is missing or a documented gate "
+        "protects shared account-level safety or accounting state" in pr_review
     )
     assert "carry both a finite bound and a defined outcome on expiry" in pr_review
+    assert (
+        "persist through observable recovery and escalation until trustworthy "
+        "reconciliation resolves them" in pr_review
+    )
     assert (
         "Evaluate the fix direction in preference order: deleting unnecessary code, "
         "simplifying architecture to remove a class of bugs, adding a general cross-venue "
