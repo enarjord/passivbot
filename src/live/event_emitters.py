@@ -4206,15 +4206,20 @@ def plan_ema_unavailable_emission(
         )
 
     emissions_list: list[EmaUnavailableEmissionItem] = []
-    non_flat_has_unavailability = bool(
-        non_flat_item is not None
-        and (
-            non_flat_item.candidate_ema_unavailable_details
-            or non_flat_item.ema_unavailable_reasons
-        )
-    )
+    non_flat_syms: set[str] = set()
+    if non_flat_item is not None:
+        for items in non_flat_item.candidate_ema_unavailable_details.values():
+            for sym, *_rest in items:
+                non_flat_syms.add(sym)
+        for syms in non_flat_item.ema_unavailable_reasons.values():
+            non_flat_syms.update(syms)
+    non_flat_has_unavailability = bool(non_flat_syms)
+    prev_flat_syms = set(prev_candidate_syms) | set(prev_outstanding_syms)
+    flat_promotes_to_managed = bool(prev_flat_syms & non_flat_syms)
     if non_flat_has_unavailability:
-        if flat_item is not None and flat_item.transition == "retired":
+        if flat_item is not None and (
+            flat_item.transition == "retired" or flat_promotes_to_managed
+        ):
             emissions_list.append(non_flat_item)
             emissions_list.append(flat_item)
         else:

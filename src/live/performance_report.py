@@ -3479,27 +3479,8 @@ class _ForagerEmaReadinessAccumulator:
                 latest_by_scope = state.setdefault("ema_latest_by_scope", {})
                 prev_scope = latest_by_scope.get(scope)
                 if prev_scope is None or scope_pos >= prev_scope[0]:
-                    latest_by_scope[scope] = (scope_pos, is_recovery, is_retired)
-            latest_by_scope = state.get("ema_latest_by_scope") or {}
-            newest_scoped_pos = max(
-                (
-                    entry[0]
-                    for sc, entry in latest_by_scope.items()
-                    if sc in {"flat_candidates", "managed"}
-                ),
-                default=None,
-            )
-            has_active_degraded_scope = any(
-                not rec and not ret
-                for sc, (pos, rec, ret) in latest_by_scope.items()
-                if not (
-                    sc == "default"
-                    and newest_scoped_pos is not None
-                    and newest_scoped_pos >= pos
-                )
-            )
-            if not (is_retired and has_active_degraded_scope):
-                state["latest_ema_unavailable"] = record
+                    latest_by_scope[scope] = (scope_pos, is_recovery, is_retired, record)
+            state["latest_ema_unavailable"] = record
         elif event_type == "ema.fallback_used":
             state["ema_fallback_events"] = int(state["ema_fallback_events"]) + 1
             for field in _EMA_FALLBACK_NUMERIC_FIELDS:
@@ -3589,20 +3570,28 @@ class _ForagerEmaReadinessAccumulator:
                     ),
                     default=None,
                 )
-                active_scope_entries = [
-                    (is_rec, is_ret)
-                    for sc, (pos, is_rec, is_ret) in latest_by_scope.items()
+                active_scope_items = [
+                    (pos, is_rec, is_ret, rec_obj)
+                    for sc, (pos, is_rec, is_ret, rec_obj) in latest_by_scope.items()
                     if not (
                         sc == "default"
                         and newest_scoped_pos is not None
                         and newest_scoped_pos >= pos
                     )
                 ]
+                active_degraded_items = [
+                    (pos, rec_obj)
+                    for pos, is_rec, is_ret, rec_obj in active_scope_items
+                    if not is_rec and not is_ret
+                ]
+                if active_degraded_items:
+                    latest_ema = max(active_degraded_items, key=lambda item: item[0])[1]
                 latest_ema_recovered = bool(
-                    active_scope_entries
-                    and any(is_rec for is_rec, _is_ret in active_scope_entries)
+                    active_scope_items
+                    and any(is_rec for _pos, is_rec, _is_ret, _rec in active_scope_items)
                     and all(
-                        is_rec or is_ret for is_rec, is_ret in active_scope_entries
+                        is_rec or is_ret
+                        for _pos, is_rec, is_ret, _rec in active_scope_items
                     )
                 )
                 ema_unavailable = {

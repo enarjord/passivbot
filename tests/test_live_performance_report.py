@@ -3471,6 +3471,86 @@ def test_live_performance_report_tracks_ema_recovery_per_scope(tmp_path):
     assert ema_after["recovered"] is True
 
 
+def test_live_performance_report_selects_active_scope_latest_when_newer_scope_retires(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                exchange="kucoin",
+                user="kucoin_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["BTC/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["BTC/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                exchange="kucoin",
+                user="kucoin_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "managed",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=3,
+                ts=3000,
+                exchange="kucoin",
+                user="kucoin_01",
+                component="ema.bundle",
+                status="skipped",
+                level="debug",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "managed",
+                    "transition": "retired",
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                },
+            ),
+        ],
+    )
+    report = build_live_performance_report(tmp_path / "monitor")
+    ema = report["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema.get("recovered") is None
+    assert ema["latest"]["data"]["scope"] == "flat_candidates"
+    assert ema["latest"]["data"]["candidate_unavailable"] == ["BTC/USDT:USDT"]
+
+
 def test_live_performance_report_forager_ema_readiness_whitelists_values(tmp_path):
     events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     _write_ndjson(
