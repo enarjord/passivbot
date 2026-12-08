@@ -299,6 +299,274 @@ class TestGetRealizedMemories:
         ledger.stamp("fills", now_ms=0)
         assert bot._get_realized_loss_memory()["drawdown"] == 10.0
 
+    def test_transient_fills_unconfirmed_grace_escalates_and_resets_on_recovery(self, monkeypatch, caplog):
+        import logging
+        from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+
+        now = [100.0]
+        monkeypatch.setattr("passivbot.time.monotonic", lambda: now[0])
+        bot = _make_bot_with_events([_make_fill_event(-10.0)])
+        structured = ListEventSink()
+        console_logger = logging.getLogger("test.fill_risk_grace")
+        pipeline = LiveEventPipeline(
+            structured_sinks=[structured],
+            console_sink=ConsoleSummarySink(console_logger),
+        )
+        bot._live_event_pipeline = pipeline
+        bot._authoritative_pending_confirmations = {"fills": 2}
+
+        try:
+            with caplog.at_level(logging.INFO, logger="test.fill_risk_grace"):
+                # Initial transient observation stays at debug (durable event, no INFO/WARNING console).
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert [(e.event_type, e.level, e.reason_code) for e in structured.events] == [
+                    ("risk.input.status", "debug", "fills_unconfirmed")
+                ]
+                assert caplog.records == []
+
+                # Still inside 30s grace: throttled, no escalation yet.
+                now[0] = 129.9
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert len(structured.events) == 1
+                assert caplog.records == []
+
+                # At 30s grace boundary: escalates immediately to warning despite 60s repeat throttle.
+                now[0] = 130.0
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert [(e.level, e.reason_code) for e in structured.events] == [
+                    ("debug", "fills_unconfirmed"),
+                    ("warning", "fills_unconfirmed"),
+                ]
+                assert len(caplog.records) == 1
+                assert caplog.records[0].levelno == logging.WARNING
+
+                # Inside 60s warning repeat throttle: no duplicate warning.
+                now[0] = 160.0
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert len(structured.events) == 2
+
+                # Recovery clears grace timer and throttle state.
+                ledger = bot._ensure_freshness_ledger()
+                ledger.begin_epoch()
+                ledger.stamp("fills", now_ms=0)
+                now[0] = 165.0
+                assert bot._get_realized_loss_memory()["drawdown"] == 10.0
+
+                # Subsequent post-write unconfirmed window gets a fresh grace period.
+                bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
+                now[0] = 170.0
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert structured.events[-1].level == "debug"
+                assert len(caplog.records) == 1
+
+                now[0] = 195.0
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert len(caplog.records) == 1
+
+                now[0] = 200.0
+                assert bot._get_realized_loss_memory() is None
+                assert pipeline.flush(timeout=2.0) is True
+                assert structured.events[-1].level == "warning"
+                assert len(caplog.records) == 2
+        finally:
+            pipeline.close()
+
+    def test_entry_cooldown_unconfirmed_grace_and_non_transient_immediate_warning(self, monkeypatch):
+        now = [50.0]
+        monkeypatch.setattr("passivbot.time.monotonic", lambda: now[0])
+        bot = _make_bot_with_events([])
+        events = []
+        bot._emit_live_event = lambda kind, **fields: events.append((kind, fields))
+        monkeypatch.setattr(Passivbot, "_entry_cooldown_horizon", lambda _, side, symbol: 10.0)
+        bot._authoritative_pending_confirmations = {"fills": 2}
+
+        modes = {"long": {"BTC/USDT:USDT": "normal"}, "short": {"BTC/USDT:USDT": "normal"}}
+        bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT"], modes, 60_000)
+        assert modes["long"]["BTC/USDT:USDT"] == "tp_only"
+        assert [(k, f["level"], f["reason_code"]) for k, f in events] == [
+            ("risk.input.status", "debug", "fills_unconfirmed")
+        ]
+
+        # Changing affected_count within grace does not reset the grace deadline.
+        now[0] = 60.0
+        modes2 = {
+            "long": {"BTC/USDT:USDT": "normal", "ETH/USDT:USDT": "normal"},
+            "short": {"BTC/USDT:USDT": "normal", "ETH/USDT:USDT": "normal"},
+        }
+        bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT", "ETH/USDT:USDT"], modes2, 60_000)
+        assert events[-1][1]["level"] == "debug"
+
+        # Elapsed >= 30s from first seen (50.0 -> 80.0) escalates to warning.
+        now[0] = 80.0
+        modes3 = {
+            "long": {"BTC/USDT:USDT": "normal", "ETH/USDT:USDT": "normal"},
+            "short": {"BTC/USDT:USDT": "normal", "ETH/USDT:USDT": "normal"},
+        }
+        bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT", "ETH/USDT:USDT"], modes3, 60_000)
+        assert events[-1][1]["level"] == "warning"
+
+        # Clearing resets the timer for entry_cooldown.
+        ledger = bot._ensure_freshness_ledger()
+        ledger.begin_epoch()
+        ledger.stamp("fills", now_ms=60_000)
+        bot._assert_pnl_history_coverage_for_risk = lambda **kwargs: None
+        now[0] = 85.0
+        modes4 = {"long": {"BTC/USDT:USDT": "normal"}, "short": {"BTC/USDT:USDT": "normal"}}
+        bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT"], modes4, 60_000)
+        assert modes4["long"]["BTC/USDT:USDT"] == "normal"
+
+        bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
+        now[0] = 90.0
+        bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT"], modes4, 60_000)
+        assert events[-1][1]["level"] == "debug"
+
+        # Non-transient reasons still warn immediately without grace.
+        events.clear()
+        for reason in (
+            "missing_fill_manager",
+            "pending_realized_pnl",
+            "degraded_realized_pnl",
+            "fill_history_coverage_unavailable",
+        ):
+            bot._clear_fill_risk_degradation("realized_loss_memory")
+            bot._report_fill_risk_degradation("realized_loss_memory", reason)
+        assert [(f["reason_code"], f["level"]) for _, f in events] == [
+            ("missing_fill_manager", "warning"),
+            ("pending_realized_pnl", "warning"),
+            ("degraded_realized_pnl", "warning"),
+            ("fill_history_coverage_unavailable", "warning"),
+        ]
+
+    def test_entry_cooldown_confirmed_coverage_gap_warns_immediately(self, monkeypatch, caplog):
+        from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+
+        now = [100.0]
+        monkeypatch.setattr("passivbot.time.monotonic", lambda: now[0])
+        now_ms = 60 * 60_000
+        start_ms = now_ms - 10 * 60_000
+        cache = _RiskCache(
+            covered_start_ms=start_ms,
+            history_scope="window",
+            oldest_event_ts=start_ms,
+            known_gaps=[
+                {
+                    "start_ts": start_ms + 60_000,
+                    "end_ts": start_ms + 120_000,
+                    "retry_count": 3,
+                    "reason": "fetch_failed",
+                    "confidence": 0.0,
+                }
+            ],
+        )
+        bot = _make_bot_with_events(
+            [_make_fill_event(10.0, timestamp=start_ms + 180_000)],
+            cache=cache,
+        )
+        monkeypatch.setattr(Passivbot, "_entry_cooldown_horizon", lambda _, side, symbol: 10.0)
+        structured = ListEventSink()
+        console_logger = logging.getLogger("test.entry_cooldown_confirmed_gap")
+        pipeline = LiveEventPipeline(
+            structured_sinks=[structured],
+            console_sink=ConsoleSummarySink(console_logger),
+        )
+        bot._live_event_pipeline = pipeline
+
+        try:
+            with caplog.at_level(logging.INFO, logger="test.entry_cooldown_confirmed_gap"):
+                modes = {"long": {"BTC/USDT:USDT": "normal"}, "short": {"BTC/USDT:USDT": "normal"}}
+                bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT"], modes, now_ms)
+                assert pipeline.flush(timeout=2.0) is True
+                assert modes["long"]["BTC/USDT:USDT"] == "tp_only"
+                assert modes["short"]["BTC/USDT:USDT"] == "tp_only"
+                assert [
+                    (e.event_type, e.level, e.reason_code, e.data["consumer"])
+                    for e in structured.events
+                ] == [
+                    (
+                        "risk.input.status",
+                        "warning",
+                        "fill_history_coverage_unavailable",
+                        "entry_cooldown",
+                    )
+                ]
+                assert len(caplog.records) == 1
+                assert caplog.records[0].levelno == logging.WARNING
+        finally:
+            pipeline.close()
+
+    def test_entry_cooldown_unconfirmed_to_confirmed_coverage_gap_escalates_immediately(
+        self, monkeypatch, caplog
+    ):
+        from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+
+        now = [50.0]
+        monkeypatch.setattr("passivbot.time.monotonic", lambda: now[0])
+        now_ms = 60 * 60_000
+        start_ms = now_ms - 10 * 60_000
+        cache = _RiskCache(
+            covered_start_ms=start_ms,
+            history_scope="window",
+            oldest_event_ts=start_ms,
+            known_gaps=[
+                {
+                    "start_ts": start_ms + 60_000,
+                    "end_ts": start_ms + 120_000,
+                    "retry_count": 3,
+                    "reason": "fetch_failed",
+                    "confidence": 0.0,
+                }
+            ],
+        )
+        bot = _make_bot_with_events(
+            [_make_fill_event(10.0, timestamp=start_ms + 180_000)],
+            cache=cache,
+        )
+        monkeypatch.setattr(Passivbot, "_entry_cooldown_horizon", lambda _, side, symbol: 10.0)
+        structured = ListEventSink()
+        console_logger = logging.getLogger("test.entry_cooldown_unconfirmed_to_gap")
+        pipeline = LiveEventPipeline(
+            structured_sinks=[structured],
+            console_sink=ConsoleSummarySink(console_logger),
+        )
+        bot._live_event_pipeline = pipeline
+        bot._authoritative_pending_confirmations = {"fills": 2}
+
+        try:
+            with caplog.at_level(logging.INFO, logger="test.entry_cooldown_unconfirmed_to_gap"):
+                # While fills confirmation is pending, stays at debug inside grace.
+                modes1 = {"long": {"BTC/USDT:USDT": "normal"}, "short": {"BTC/USDT:USDT": "normal"}}
+                bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT"], modes1, now_ms)
+                assert pipeline.flush(timeout=2.0) is True
+                assert modes1["long"]["BTC/USDT:USDT"] == "tp_only"
+                assert [(e.level, e.reason_code) for e in structured.events] == [
+                    ("debug", "fills_unconfirmed")
+                ]
+                assert caplog.records == []
+
+                # Fills confirm only 5s later (still well inside 30s grace), revealing the proven gap.
+                ledger = bot._ensure_freshness_ledger()
+                ledger.begin_epoch()
+                ledger.stamp("fills", now_ms=now_ms)
+                now[0] = 55.0
+                modes2 = {"long": {"BTC/USDT:USDT": "normal"}, "short": {"BTC/USDT:USDT": "normal"}}
+                bot._restrict_uncovered_entry_cooldowns(["BTC/USDT:USDT"], modes2, now_ms)
+                assert pipeline.flush(timeout=2.0) is True
+                assert modes2["long"]["BTC/USDT:USDT"] == "tp_only"
+                assert [(e.level, e.reason_code) for e in structured.events] == [
+                    ("debug", "fills_unconfirmed"),
+                    ("warning", "fill_history_coverage_unavailable"),
+                ]
+                assert len(caplog.records) == 1
+                assert caplog.records[0].levelno == logging.WARNING
+        finally:
+            pipeline.close()
+
     def test_missing_manager_disables_realized_risk(self):
         bot = _make_bot_with_events([])
         bot._pnls_manager = None
