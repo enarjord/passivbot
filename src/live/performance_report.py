@@ -3484,6 +3484,9 @@ class _ForagerEmaReadinessAccumulator:
                     )
                 )
             )
+            ema_seq = int(self._bot_event_order.get(bot, 0)) + 1
+            self._bot_event_order[bot] = ema_seq
+            ema_pos = (int(ts) if ts is not None else -1, ema_seq)
             if not is_optional_only:
                 scope = data.get("scope")
                 if not (
@@ -3496,14 +3499,14 @@ class _ForagerEmaReadinessAccumulator:
                         and transition in _EMA_UNAVAILABLE_TRANSITIONS
                         else "default"
                     )
-                scope_seq = int(self._bot_event_order.get(bot, 0)) + 1
-                self._bot_event_order[bot] = scope_seq
-                scope_pos = (int(ts) if ts is not None else -1, scope_seq)
                 latest_by_scope = state.setdefault("ema_latest_by_scope", {})
                 prev_scope = latest_by_scope.get(scope)
-                if prev_scope is None or scope_pos >= prev_scope[0]:
-                    latest_by_scope[scope] = (scope_pos, is_recovery, is_retired, record)
-            state["latest_ema_unavailable"] = record
+                if prev_scope is None or ema_pos >= prev_scope[0]:
+                    latest_by_scope[scope] = (ema_pos, is_recovery, is_retired, record)
+            prev_latest_ema_pos = state.get("latest_ema_unavailable_pos")
+            if prev_latest_ema_pos is None or ema_pos >= prev_latest_ema_pos:
+                state["latest_ema_unavailable_pos"] = ema_pos
+                state["latest_ema_unavailable"] = record
         elif event_type == "ema.fallback_used":
             state["ema_fallback_events"] = int(state["ema_fallback_events"]) + 1
             for field in _EMA_FALLBACK_NUMERIC_FIELDS:
@@ -3583,9 +3586,15 @@ class _ForagerEmaReadinessAccumulator:
             if int(state.get("ema_unavailable_events") or 0) or int(
                 state.get("ema_recovered_events") or 0
             ):
-                latest_ema = state.get("latest_ema_unavailable")
-                raw_latest_by_scope = state.get("ema_latest_by_scope") or {}
                 start_pos = self._latest_bot_start_pos.get(bot)
+                latest_ema_pos = state.get("latest_ema_unavailable_pos")
+                latest_ema = (
+                    state.get("latest_ema_unavailable")
+                    if start_pos is None
+                    or (latest_ema_pos is not None and latest_ema_pos >= start_pos)
+                    else None
+                )
+                raw_latest_by_scope = state.get("ema_latest_by_scope") or {}
                 latest_by_scope = (
                     {
                         sc: entry

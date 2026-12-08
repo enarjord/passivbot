@@ -7280,6 +7280,19 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
         reason_code="bot_started",
         data={"exchange": "bybit", "user": "bot_restart"},
     )
+    # Ending right at bot.started (healthy restart with no post-start EMA event):
+    # historical counts stay 1, active smoke totals are 0, and perf omits stale pre-start `latest`!
+    smoke_r_start, perf_r_start = replay(
+        "mon_r22_start",
+        "bot_restart",
+        run1_events + [bot_started_ev],
+    )
+    assert smoke_r_start["total"] == 1
+    assert smoke_r_start["latest_candidate_unavailable_total"] == 0
+    assert smoke_r_start["latest_unavailable_total"] == 0
+    assert perf_r_start["events"] == 1
+    assert "latest" not in perf_r_start
+
     smoke_r_mid, perf_r_mid = replay(
         "mon_r22_mid",
         "bot_restart",
