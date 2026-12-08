@@ -297,7 +297,7 @@ are consolidated with their old/new lists and counts recorded in the report.
 
 Only `cagr_fraction_strategy_equity_ew` retains exponential recency weighting. Its
 native fallback half-life is 180 days. In a v9 config, explicit `null` selects that fallback
-and omission defaults to 360 days. Explicit numeric half-lives must be finite and positive,
+and omission defaults to 900 days. Explicit numeric half-lives must be finite and positive,
 including fractional days below one.
 One resolved value applies across the campaign; scenarios cannot override it.
 

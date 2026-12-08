@@ -10,6 +10,18 @@ from live.hsl_candles import Sources
 from test_hsl_runtime import NOW, SYMBOL, bot as make_bot, quotes
 
 
+@pytest.fixture
+def receipt_clock(monkeypatch):
+    import passivbot
+    import utils
+
+    # Import the bot before freezing utils so its clock alias is restored too.
+    clock = [NOW]
+    monkeypatch.setattr(utils, "utc_ms", lambda: clock[0])
+    monkeypatch.setattr(passivbot, "utc_ms", lambda: clock[0])
+    return clock
+
+
 def planning_bot(*, empty):
     bot = make_bot()
     bot.get_exchange_time = lambda: NOW
@@ -97,11 +109,8 @@ async def test_ordinary_consumption_accepts_equal_acquisitions(empty, stage, cha
 @pytest.mark.parametrize("stage", ["completed", "protection"])
 @pytest.mark.parametrize("change", ["source", "fill", "quote", "unchanged"])
 async def test_completed_ordinary_plan_rechecks_receipts_after_protection(
-    monkeypatch, empty, stage, change
+    receipt_clock, empty, stage, change
 ):
-    import utils
-
-    monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
     bot, instance = planning_bot(empty=empty)
     plan = await instance._ordinary_plan()
 
@@ -138,11 +147,8 @@ async def test_completed_ordinary_plan_rechecks_receipts_after_protection(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["unchanged", "fill", "source"])
 async def test_ordinary_plan_finishing_during_protection_is_serviced_in_same_cycle(
-    monkeypatch, change
+    receipt_clock, change
 ):
-    import utils
-
-    monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
     bot, instance = planning_bot(empty=False)
     plan = await instance._ordinary_plan()
     release = asyncio.Event()
@@ -198,11 +204,8 @@ async def test_ordinary_plan_finishing_during_protection_is_serviced_in_same_cyc
 
 @pytest.mark.asyncio
 async def test_tail_handoff_propagates_completed_input_failure_before_ordinary_write(
-    monkeypatch,
+    receipt_clock,
 ):
-    import utils
-
-    monkeypatch.setattr(utils, "utc_ms", lambda: NOW)
     bot, instance = planning_bot(empty=False)
     plan = await instance._ordinary_plan()
 
@@ -265,11 +268,8 @@ async def test_tail_handoff_propagates_completed_input_failure_before_ordinary_w
         "input_failure",
     ],
 )
-async def test_expired_ready_plan_can_use_one_normal_account_refresh(monkeypatch, change):
-    import utils
-
-    clock = [NOW]
-    monkeypatch.setattr(utils, "utc_ms", lambda: clock[0])
+async def test_expired_ready_plan_can_use_one_normal_account_refresh(receipt_clock, change):
+    clock = receipt_clock
     bot, instance = planning_bot(empty=False)
     bot.balance_raw = bot.get_raw_balance()
     bot.get_raw_balance = lambda: bot.balance_raw

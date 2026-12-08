@@ -659,6 +659,33 @@ def test_live_event_data_budget_revalidates_mutated_data_at_every_output_boundar
     assert pipeline.close(timeout=2.0) is True
 
 
+def test_unchanged_canonical_event_data_is_serialized_for_size_only_once(monkeypatch):
+    sizes = []
+    measure = live_event_bus_module._live_event_json_size
+
+    def count_size(data):
+        sizes.append(data)
+        return measure(data)
+
+    monkeypatch.setattr(live_event_bus_module, "_live_event_json_size", count_size)
+    event = LiveEvent(EventTypes.CYCLE_COMPLETED, data={"nested": [{"value": 2}]})
+    pipeline = LiveEventPipeline(context=LiveEventContext(bot_id="bot_a"), start=False)
+    emitted = pipeline.emit(event)
+    structured = emitted.to_dict()["data"]
+    _, _, monitor = emitted.to_monitor_event()
+    assert len(sizes) == 1
+    assert structured == monitor["_live_event"]["data"] == event.data
+    monitor["nested"][0]["value"] = 3
+    event.data["nested"][0]["value"] = 7
+    assert emitted.data == {"nested": [{"value": 2}]}
+    assert structured == emitted.data
+
+    # Equal Python values can have a different JSON representation.
+    emitted.data["nested"][0]["value"] = 2.0
+    assert type(emitted.to_dict()["data"]["nested"][0]["value"]) is float
+    assert len(sizes) == 2
+
+
 def test_live_event_data_budget_visible_metadata_cannot_erase_or_forge_counters():
     limited = LiveEvent(
         EventTypes.CYCLE_COMPLETED,
@@ -1004,11 +1031,17 @@ def test_pipeline_queue_overflow_is_observable_without_raising():
     assert first.event_type == EventTypes.DATA_PACKET_UPDATED
     assert second.event_type == EventTypes.DATA_PACKET_UPDATED
     assert pipeline.drop_counters[EventTypes.DATA_PACKET_UPDATED] == 1
+    assert not pipeline.degraded_events
+    pipeline.start()
+    assert pipeline.flush()
     assert pipeline.degraded_events[-1].event_type == EventTypes.SINK_DEGRADED
     assert pipeline.degraded_events[-1].reason_code == "queue_full"
     assert pipeline.degraded_events[-1].data == {
-        "dropped_event_type": EventTypes.DATA_PACKET_UPDATED
+        "dropped_event_type": EventTypes.DATA_PACKET_UPDATED,
+        "dropped_count": 1,
+        "dropped_event_types": [{"event_type": EventTypes.DATA_PACKET_UPDATED, "count": 1}],
     }
+    assert pipeline.close()
 
 
 def test_bounded_diagnostic_event_type_preserves_only_registered_labels():
@@ -1060,12 +1093,14 @@ def test_pipeline_health_snapshot_reports_queue_and_degraded_counters():
     assert snapshot["event_drop_counts"] == {EventTypes.DATA_PACKET_UPDATED: 1}
     assert snapshot["event_sink_error_total"] == 0
     assert snapshot["event_sink_error_counts"] == {}
-    assert snapshot["event_degraded_count"] == 1
+    assert snapshot["event_degraded_count"] == 0
     assert snapshot["event_pipeline_stopping"] is False
     assert snapshot["event_pipeline_worker_alive"] is False
 
-    pipeline._queue.get_nowait()
-    pipeline._queue.task_done()
+    pipeline.start()
+    assert pipeline.flush()
+    assert pipeline.health_snapshot()["event_degraded_count"] == 1
+    assert pipeline.close()
 
 
 def test_pipeline_health_snapshot_tracks_and_consumes_queue_timing(monkeypatch):
@@ -1650,8 +1685,28 @@ def test_pipeline_restore_merges_newly_processed_timing(monkeypatch):
     assert restored["event_monitor_sink_service_ms_max"] == 12
 
 
-def test_pipeline_queue_overflow_is_logged_and_monitor_visible(caplog):
-    monitor = ListEventSink()
+@pytest.mark.parametrize("flush_on_close", [True, False])
+def test_pipeline_queue_overflow_is_coalesced_by_monitor_worker(monkeypatch, caplog, flush_on_close):
+    monkeypatch.setattr(
+        live_event_bus_module, "_QUEUE_DROP_REPORT_INTERVAL_SECONDS", 60 if flush_on_close else 0.1
+    )
+    entering_sink = threading.Event()
+    allow_write = threading.Event()
+    final_report = threading.Event()
+    publisher_calls = []
+    caller_thread = threading.get_ident()
+
+    class Publisher:
+        def record_event(self, kind, tags, payload, **kwargs):
+            if payload.get("block"):
+                entering_sink.set()
+                assert allow_write.wait(2)
+            publisher_calls.append((threading.get_ident(), kind, payload))
+            if kind == EventTypes.SINK_DEGRADED and payload["dropped_count"] == 1:
+                final_report.set()
+            return True
+
+    monitor = MonitorEventSink(Publisher())
     pipeline = LiveEventPipeline(
         queue_maxsize=1,
         start=False,
@@ -1665,18 +1720,35 @@ def test_pipeline_queue_overflow_is_logged_and_monitor_visible(caplog):
 
     with caplog.at_level(logging.WARNING):
         assert pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED)) is not None
-        assert (
-            pipeline.emit(
+        for _ in range(3):
+            assert pipeline.emit(
                 LiveEvent(EventTypes.DATA_PACKET_UPDATED),
                 require_enqueue=True,
-            )
-            is None
-        )
+            ) is None
+        assert not publisher_calls
+        assert not pipeline.degraded_events
+        pipeline.start()
+        try:
+            assert pipeline.flush()
+            assert pipeline.degraded_events[-1].data["dropped_count"] == 3
+            pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED, data={"block": True}))
+            assert entering_sink.wait(2)
+            pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED))
+            assert pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED), require_enqueue=True) is None
+        finally:
+            allow_write.set()
+        assert pipeline.flush()
+        if flush_on_close:
+            assert len(pipeline.degraded_events) == 1
+        else:
+            assert final_report.wait(2)
+        assert pipeline.close()
 
-    assert pipeline.drop_counters[EventTypes.DATA_PACKET_UPDATED] == 1
-    assert monitor.events[-1].event_type == EventTypes.SINK_DEGRADED
-    assert monitor.events[-1].reason_code == "queue_full"
-    assert any("live event queue full" in record.message for record in caplog.records)
+    assert pipeline.drop_counters[EventTypes.DATA_PACKET_UPDATED] == 4
+    summaries = [payload for _, kind, payload in publisher_calls if kind == EventTypes.SINK_DEGRADED]
+    assert [payload["dropped_count"] for payload in summaries] == [3, 1]
+    assert all(thread != caller_thread for thread, _, _ in publisher_calls)
+    assert sum("live event queue full" in record.message for record in caplog.records) == 2
 
 
 def test_sink_failure_degrades_observability_without_raising(monkeypatch, caplog):
@@ -1805,10 +1877,14 @@ def test_drop_diagnostics_bound_hostile_event_types(caplog, pipeline_closing):
         if pipeline_closing:
             pipeline._stop.set()
         else:
-            assert pipeline.emit(LiveEvent(hostile_event_type)) is not None
+            assert pipeline.emit(LiveEvent(EventTypes.DATA_PACKET_UPDATED)) is not None
         assert (
             pipeline.emit(LiveEvent(hostile_event_type), require_enqueue=True) is None
         )
+        if not pipeline_closing:
+            pipeline.start()
+            assert pipeline.flush()
+            assert pipeline.close()
 
     expected_reason = (
         ReasonCodes.SINK_PIPELINE_CLOSING if pipeline_closing else ReasonCodes.QUEUE_FULL
@@ -1816,7 +1892,7 @@ def test_drop_diagnostics_bound_hostile_event_types(caplog, pipeline_closing):
     assert pipeline.drop_counters == {"unknown_event": 1}
     assert pipeline.health_snapshot()["event_drop_counts"] == {"unknown_event": 1}
     assert pipeline.degraded_events[-1].reason_code == expected_reason
-    assert pipeline.degraded_events[-1].data == {"dropped_event_type": "unknown_event"}
+    assert pipeline.degraded_events[-1].data["dropped_event_type"] == "unknown_event"
     assert monitor.events[-1] == pipeline.degraded_events[-1]
     emitted_diagnostics = "\n".join(
         [repr(pipeline.degraded_events), repr(monitor.events)]

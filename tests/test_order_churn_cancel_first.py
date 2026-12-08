@@ -137,6 +137,7 @@ def execution_shell(monkeypatch):
         ("capped", ["close-1", "close-2"], ["close-1", "close-2"]),
         ("ambiguous", ["close-1"], []),
         ("contradictory_ack", ["close-1", "close-2"], ["close-1"]),
+        ("fill_bearing_ack", ["close-1", "close-2"], ["close-1"]),
         ("invalidated_in_limiter", ["close-1"], ["close-1"]),
         ("position_fill_settling", ["close-1"], ["close-1"]),
         ("queued_past_deadline", ["close-1"], ["close-1"]),
@@ -357,12 +358,16 @@ async def test_bitunix_ordinary_cancel_wave(
             return result
 
         client.cancel_order = cancel_twice
-    if scenario == "response_count_mismatch":
+    if scenario in {"response_count_mismatch", "fill_bearing_ack"}:
         execute_cancellations = bot.execute_cancellations
 
         async def invalidate_response(orders):
             result = await execute_cancellations(orders)
-            return [] if orders[0]["id"] == "close-2" else result
+            if orders[0]["id"] == "close-2":
+                if scenario == "response_count_mismatch":
+                    return []
+                result[0]["filled"] = 0.1
+            return result
 
         bot.execute_cancellations = invalidate_response
 
@@ -391,7 +396,10 @@ async def test_bitunix_ordinary_cancel_wave(
         assert bot.created == creates
         assert admissions == [False]
         expected = {"open_orders"}
-        if scenario in {"ambiguous", "contradictory_ack", "response_count_mismatch", "denied_submitted_retry"}:
+        if scenario in {
+            "ambiguous", "contradictory_ack", "fill_bearing_ack",
+            "response_count_mismatch", "denied_submitted_retry",
+        }:
             expected = {"balance", "positions", "open_orders", "fills"}
         assert bot.confirmations == [expected]
     if scenario == "response_count_mismatch":
@@ -1051,6 +1059,58 @@ async def test_uncovered_close_precedes_unrelated_cancel(execution_shell, exchan
     await executor.execute_order_plan(bot, [stale], [entry, close])
     assert bot.cancelled == []
     assert bot.created == [close]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["hyperliquid", "binance"])
+async def test_profitable_uncovered_close_retains_close_first_and_batch_priority_with_loss_gate(
+    execution_shell, exchange
+):
+    from fractions import Fraction
+
+    bot, ledger = _hyperliquid_capacity_bot(cap=1)
+    bot.exchange = exchange
+    bot._loss_gate_enabled = lambda: True
+    entry = dict(_order("entry"), symbol="ETH/USDT:USDT")
+    profitable_close = _limit_close("profitable-close")
+    lossy_close = dict(_limit_close("lossy-close"), symbol="SOL/USDT:USDT", price=95.0)
+    bot.positions[lossy_close["symbol"]] = {"long": {"size": 2.0}}
+    stale_entry = dict(_order("stale-entry"), symbol="LTC/USDT:USDT")
+    bot.fetched_open_orders = [stale_entry]
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    bot._realized_close_allocation = SimpleNamespace(
+        snapshot=snapshot,
+        headroom=Fraction(10),
+        losses={
+            realized_close_admission._order_key(profitable_close): Fraction(0),
+            realized_close_admission._order_key(lossy_close): Fraction(5),
+        },
+        priority={
+            realized_close_admission._order_key(lossy_close): 0,
+            realized_close_admission._order_key(profitable_close): 1,
+        },
+    )
+
+    # Profitable uncovered close takes close-first priority ahead of unrelated entry cancels.
+    await executor.execute_order_plan(bot, [stale_entry], [entry, profitable_close])
+    assert bot.cancelled == []
+    assert bot.created == [profitable_close]
+
+    # Loss-spending uncovered close does NOT bypass cancels via close-first priority.
+    bot.cancelled.clear()
+    bot.created.clear()
+    await executor.execute_order_plan(bot, [stale_entry], [entry, lossy_close])
+    assert bot.cancelled == [stale_entry]
+    assert bot.created == [lossy_close]
+
+    # With no cancels, profitable uncovered close beats entries and is not starved on Hyperliquid/Binance.
+    bot.cancelled.clear()
+    bot.created.clear()
+    bot._realized_close_allocation.priority = {
+        realized_close_admission._order_key(profitable_close): 1,
+    }
+    await executor.execute_order_plan(bot, [], [entry, profitable_close])
+    assert bot.created == [profitable_close]
 
 
 @pytest.mark.asyncio

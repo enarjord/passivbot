@@ -4370,10 +4370,8 @@ class TestResultRecorder:
         bounds = extract_bounds_tuple_list_from_config(config)
         individual = Candidate(config_to_individual(config, bounds, sig_digits=6))
         scoring_keys = config["optimize"]["scoring"]
-        objectives = {
-            item["metric"] if isinstance(item, dict) else item: 0.5
-            for item in scoring_keys
-        }
+        from config.scoring import extract_objective_specs, objective_keys
+        objectives = {key: 0.5 for key in objective_keys(extract_objective_specs(scoring_keys))}
 
         individual.evaluation_metrics = {
             "definition_version": 2,
@@ -4425,10 +4423,8 @@ class TestResultRecorder:
         bounds = extract_bounds_tuple_list_from_config(template)
         vector = config_to_individual(template, bounds, sig_digits=6)
         scoring_keys = template["optimize"]["scoring"]
-        objectives = {
-            item["metric"] if isinstance(item, dict) else item: 0.5
-            for item in scoring_keys
-        }
+        from config.scoring import extract_objective_specs, objective_keys
+        objectives = {key: 0.5 for key in objective_keys(extract_objective_specs(scoring_keys))}
 
         entry = build_pymoo_record_entry(
             vector=vector,

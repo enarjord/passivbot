@@ -110,6 +110,15 @@ confirmation, reconciliation, and retry scheduling unchanged.
 - `strategy.close_availability` records a held side entering, changing or leaving degraded close
   handling, including the native branch status, threshold fallback and entry-suppression flags.
   `rust_orchestrator.returned` includes the close-availability row count and up to 12 rows per plan.
+- `strategy.held_entry_availability` records an entry-eligible held side whose Rust entry branch
+  reported `strategy_input_unavailable` (for example missing side-consumed current RMS
+  directionality for an adverse entry cooldown) and planned no entry, excluding sides that did not
+  request entries (such as `tp_only`, `manual`, `panic`, or disabled sides) and close-only
+  `strategy_orders` failures already owned by `strategy.close_availability`. It warns on entry or a
+  changed set of unavailable side-consumed current RMS spans, repeats at most every 15 minutes, and
+  emits info when entries resume, are disabled, remain suppressed by close availability
+  (`close_suppressed`), or the position closes, with the suppressed duration. Observation never
+  changes the plan.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
   It includes held quantity, total remaining quantity, order count and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
@@ -150,6 +159,11 @@ only bounded exception types. They exclude exception text, untrusted exception c
 and traceback data; this diagnostic redaction does not change churn availability, malformed-order
 guardrails, planned orders, or exchange-action gating.
 
+`order.malformed_open_orders` reports the number of affected symbols and malformed rows or
+containers, whether the account scope is unavailable, up to eight symbol/count entries, and
+bounded exception types. The console projects the same warning. An unchanged warning repeats at
+most once per minute.
+
 On Hyperliquid, `execution.create_deferred` with reason `batch_capacity` includes
 `data.uncovered_close_priority` when the capacity cutoff defers at least one ordinary
 reduce-only limit close. `proof.reason` reports the first account proof blocker, confirmed
@@ -173,8 +187,13 @@ complete-price sorting, reconciliation, planning, and trading behavior remain un
 ## Rust Orchestrator Returned Events
 
 Failed `rust_orchestrator.returned` events retain their existing timing, input hash, cycle and
-remote-call correlation, error level/status/tags, and one bounded exception type used for both
-`reason_code` and `data.error_type`. They omit exception text, URLs, credentials, and unsafe class
+remote-call correlation, status/tags, and one bounded exception type used for both
+`reason_code` and `data.error_type`. They emit at `error` level by default; a first transient
+live `MissingEmaError` deferral emits at `warning` level with bounded `data.missing_ema_symbol`
+and `data.action="defer_ordinary_plan"`, while an escalated repeat emits at `error` level with
+`data.action="escalate"`. Error-level `rust_orchestrator.returned` events bypass the 60s console
+and text throttle, and `rust_orchestrator.returned` throttling keys by `(level, action)` so debug
+returns do not suppress warning deferrals. They omit exception text, URLs, credentials, and unsafe class
 metadata. This diagnostic redaction does not change Rust orchestration, event ordering or
 isolation, caller propagation, connector calls, or trading behavior.
 
@@ -289,6 +308,10 @@ withheld before submission. It carries the scoped symbol in `data.symbols`, `dat
 and `data.retry_remaining_seconds` measured from the process-local monotonic deadline when the
 batch filter or connector withheld the attempt. Routine skips retain DEBUG console visibility.
 A realized-close admission deferral warns at most once per 15 minutes.
+`risk.realized_close_recovery` reports the evidence reason, the number of pending submissions,
+and the affected symbol when available. `risk.realized_close_reservation_expired` identifies the
+released symbol and side, reservation age, clean refresh count, and whether expiry followed
+`clean_refreshes` or `hard_ttl`.
 
 `execution.create_health` reports degradation after five unacknowledged create outcomes,
 recovery on acceptance, or the fatal stop decision. Its bounded fields distinguish total

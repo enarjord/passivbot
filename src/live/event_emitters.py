@@ -6,6 +6,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping
+from time import monotonic
 from typing import Any
 
 from live.event_bus import (
@@ -20,7 +21,12 @@ from live.event_bus import (
     utc_ms,
     format_console_event,
 )
-from live.balance_composition import balance_composition_signature, public_balance_composition
+from live.balance_composition import (
+    balance_composition_signature,
+    balance_delta_is_material,
+    balance_observation_changed,
+    public_balance_composition,
+)
 from live.diagnostic_safety import (
     bounded_exception_type as _bounded_exception_type,
     bounded_exchange_error_context as _bounded_exchange_error_context,
@@ -1038,15 +1044,16 @@ def emit_live_cycle_completed(
     ordinary_prepare_elapsed_ms: int | None = None,
     ordinary_pending_age_ms: int | None = None,
     ordinary_admission: dict[str, Any] | None = None,
+    ordinary_stall: dict[str, Any] | None = None,
 ) -> None:
-    if not cycle_id:
+    if not cycle_id and ordinary_stall is None:
         return
     now_ms = int(utc_ms())
     bot._console_last_cycle_completed_ms = now_ms
     elapsed_ms = max(0, now_ms - int(loop_start_ms))
-    bot._emit_live_event(
+    event = bot._emit_live_event(
         EventTypes.CYCLE_COMPLETED,
-        level="debug",
+        level="warning" if ordinary_stall is not None else "debug",
         component="execution_loop",
         tags=(EventTags.CYCLE, EventTags.EXECUTION),
         cycle_id=cycle_id,
@@ -1072,6 +1079,11 @@ def emit_live_cycle_completed(
                 else {}
             ),
             **(
+                {"ordinary_stalled": bool(getattr(bot, "_console_ordinary_stalled", False))}
+                if ordinary_executed is not None or ordinary_stall is not None else {}
+            ),
+            **({"ordinary_stall": ordinary_stall} if ordinary_stall is not None else {}),
+            **(
                 {"ordinary_admission": ordinary_admission}
                 if ordinary_admission is not None
                 else {}
@@ -1080,6 +1092,12 @@ def emit_live_cycle_completed(
             "orders_changed": bool(getattr(bot, "execution_scheduled", False)),
         },
     )
+    if ordinary_stall is not None:
+        pipeline = getattr(bot, "_live_event_pipeline", None)
+        delivered = getattr(pipeline, "was_delivered_to_console", None)
+        if not (callable(delivered) and delivered(event)):
+            diagnostic = LiveEvent(EventTypes.CYCLE_COMPLETED, data={"ordinary_stall": ordinary_stall})
+            logging.warning("%s", format_console_event(diagnostic))
     if (
         execution_owner == "ordinary"
         and getattr(bot, "_live_event_current_cycle_id", None) == cycle_id
@@ -2200,6 +2218,7 @@ _EMA_DIAGNOSTIC_REASON_CODES = frozenset(
         "missing_volume+missing_log_range",
         "never_fetched_cache_only",
         "non_finite_value",
+        "position_opened_after_preparation",
         "projected_metric_missing",
         "projected_metric_non_finite",
         "required_missing",
@@ -2582,6 +2601,8 @@ def _emit_rust_orchestrator_returned_event_unchecked(
     output_order_sample: dict[str, Any] | None = None,
     orders: Any = None,
     idx_to_symbol: dict[int, str] | None = None,
+    missing_ema_symbol: str | None = None,
+    missing_ema_action: str | None = None,
 ) -> None:
     event_status = str(status or "succeeded").lower()
     failed = event_status == "failed" or error is not None
@@ -2599,6 +2620,12 @@ def _emit_rust_orchestrator_returned_event_unchecked(
         tags.append("error")
         reason_code = error_type
         data["error_type"] = error_type
+        if missing_ema_symbol is not None:
+            data["missing_ema_symbol"] = _safe_ema_symbol(missing_ema_symbol)
+        if missing_ema_action is not None:
+            data["action"] = str(missing_ema_action)[:48]
+            if missing_ema_action == "defer_ordinary_plan":
+                level = "warning"
     else:
         if output_hash is not None:
             raw_hash = str(output_hash)
@@ -3785,6 +3812,7 @@ def _emit_ema_unavailable_event_unchecked(
     ) = None,
     candidate_ema_unavailable_details: dict[str, list[tuple]] | None = None,
     ema_unavailable_reasons: dict[str, list[str]] | None = None,
+    action: str | None = None,
 ) -> bool:
     optional_count = sum(len(items) for items in (optional_ema_drops or {}).values())
     candidate_symbols = {
@@ -3835,6 +3863,8 @@ def _emit_ema_unavailable_event_unchecked(
         "unavailable": _ema_symbol_sample(unavailable_symbols),
         "unavailable_reasons": _reason_symbol_summary(ema_unavailable_reasons),
     }
+    if isinstance(action, str) and action:
+        data["action"] = action[:48]
     if live_event_debug_profile_enabled(bot, "ema"):
         data["debug_profile"] = "ema"
         data["debug"] = _ema_unavailable_debug_summary(
@@ -4016,6 +4046,59 @@ def emit_close_liveness_alarm(
     )
 
 
+def emit_malformed_open_orders(bot, counts, error_types, *, account_wide):
+    if not counts:
+        bot._malformed_open_orders_diagnostic = None
+        return
+    data = {
+        "symbol_count": len(counts) - account_wide,
+        "order_count": sum(counts.values()),
+        "account_wide": account_wide,
+        "symbols": [
+            {"symbol": _safe_ema_symbol(symbol), "count": counts[symbol]}
+            for symbol in sorted(counts)[:8]
+        ],
+        "error_types": sorted(error_types),
+    }
+    now = monotonic()
+    previous = getattr(bot, "_malformed_open_orders_diagnostic", None)
+    if previous is not None and data == previous[0] and now - previous[1] < 60.0:
+        return
+    bot._malformed_open_orders_diagnostic = data, now
+    fields = dict(
+        level="warning",
+        component="order.reconciliation",
+        tags=(EventTags.ORDER, EventTags.EXECUTION),
+        status="deferred",
+        reason_code=ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT,
+        cycle_id=current_live_event_cycle_id(bot),
+        data=data,
+    )
+    event_type = EventTypes.MALFORMED_OPEN_ORDERS
+    emitted = _safe_emit(bot, event_type, **fields)
+    if emitted is None or not (
+        getattr(bot, "live_event_console_enabled", False)
+        and getattr(getattr(bot, "_live_event_pipeline", None), "console_sink", None) is not None
+    ):
+        logging.warning(format_console_event(LiveEvent(event_type, **fields)))
+
+
+def emit_realized_close_recovery(bot, reason, pending_count, *, message, symbol=None):
+    fields = dict(
+        level="warning",
+        component="risk",
+        tags=(EventTags.RISK, EventTags.ORDER),
+        status="deferred",
+        reason_code=reason,
+        symbol=_safe_ema_symbol(symbol) if symbol is not None else None,
+        message=f"{message} | pending={pending_count}",
+        data={"pending_count": pending_count},
+    )
+    event_type = EventTypes.REALIZED_CLOSE_RECOVERY
+    if _safe_emit(bot, event_type, **fields) is None:
+        logging.warning(format_console_event(LiveEvent(event_type, **fields)))
+
+
 def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):
     _safe_emit(
         bot, EventTypes.CLOSE_AVAILABILITY,
@@ -4026,11 +4109,30 @@ def emit_close_availability(bot, symbol, pside, status, degraded, suppressed):
     )
 
 
-def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty):
+def emit_held_entry_availability(
+    bot, symbol, pside, *, status, transition, rms_spans, suppressed_seconds
+):
+    _safe_emit(
+        bot, EventTypes.HELD_ENTRY_AVAILABILITY,
+        level="warning" if status == "suppressed" else "info",
+        component="order.planning", tags=(EventTags.ENTRY, EventTags.UNAVAILABLE),
+        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        reason_code=ReasonCodes.STRATEGY_INPUT_UNAVAILABLE,
+        data={
+            "status": status,
+            "transition": transition,
+            "rms_current_unavailable_spans": [float(span) for span in rms_spans[:4]],
+            "suppressed_seconds": float(suppressed_seconds),
+        },
+    )
+
+
+def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
     _safe_emit(
         bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
         component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
         cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        reason_code=reason_code,
         data={
             "order_count": len(orders), "position_qty": position_qty,
             "remaining_qty": sum(order["qty"] for order in orders),
@@ -5283,7 +5385,7 @@ def publish_committed_balance_observation(bot: Any) -> None:
         composition = getattr(bot, "_balance_composition", None)
         signature = (raw, snapped, balance_composition_signature(composition))
         previous = getattr(bot, "_balance_observation_signature", None)
-        if signature == previous:
+        if previous is not None and not balance_observation_changed(previous, signature):
             return
         initial = previous is None
         valuation = balance_equity_observation(bot, balance_raw=raw, now_ms=int(utc_ms()))
@@ -5352,7 +5454,9 @@ def emit_balance_changed_event(
         composition = public_balance_composition(balance_composition)
         if composition is not None:
             data["balance_composition"] = composition
-        if console_fallback and (initial_snapshot or snapped_delta != 0.0):
+        if console_fallback and (
+            initial_snapshot or balance_delta_is_material(previous_balance_snapped, balance_snapped)
+        ):
             try:
                 logging.info(format_console_event(LiveEvent(EventTypes.BALANCE_CHANGED, data=data)))
                 published = True

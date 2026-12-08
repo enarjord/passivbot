@@ -145,6 +145,9 @@ def test_scoring_and_limit_scenario_null_remains_distinct_from_omission():
 
 def test_adjacent_reducer_nulls_are_omitted_and_scenario_override_null_is_rejected():
     source = get_template_config()
+    # Keep scoring metrics distinct so clearing reducer on index 0 tests null omission,
+    # not repeated-metric explicit-basis validation.
+    source["optimize"]["scoring"] = [source["optimize"]["scoring"][0], source["optimize"]["scoring"][2]]
     source["optimize"]["scoring"][0]["reducer"] = None
     source["optimize"]["limits"][0]["reducer"] = None
     registry = get_field_registry()

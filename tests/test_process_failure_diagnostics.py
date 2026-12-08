@@ -574,3 +574,239 @@ def test_last_failure_span_restarts_when_signature_changes(caplog, monkeypatch):
         pb._log_restart_budget_exhausted([1, 2, 3], 2, state)
     assert "last_failure error_type=ValueError" in caplog.text
     assert "failure_span_s=30" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_restart_releases_retired_bot_before_constructing_replacement(
+    monkeypatch, tmp_path
+):
+    import asyncio
+    import atexit
+    import gc
+    import weakref
+    from unittest.mock import AsyncMock
+
+    from candlestick_manager import CandlestickManager
+
+    config = pb.get_template_config()
+    config["live"]["account"] = {**config["live"].get("account", {}), "user": "offline_test"}
+    monkeypatch.setattr(pb.sys, "argv", ["passivbot"])
+    monkeypatch.setattr(pb, "configure_logging", lambda **kw: None)
+    monkeypatch.setattr(pb, "load_input_config", lambda *a, **kw: (config, None, None))
+    monkeypatch.setattr(pb, "prepare_config", lambda *a, **kw: config)
+    monkeypatch.setattr(
+        pb, "resolve_live_log_file_settings", lambda *a, **kw: {"log_file": None}
+    )
+    monkeypatch.setattr(pb, "configure_custom_endpoint_loader", lambda *a, **kw: None)
+    monkeypatch.setattr(pb, "load_user_info", lambda *a: {"exchange": "fake"})
+    monkeypatch.setattr(pb, "load_markets", AsyncMock())
+    monkeypatch.setattr(pb, "parse_overrides", lambda config, **kw: config)
+    monkeypatch.setattr(pb, "compile_runtime_config", lambda config, **kw: config)
+    monkeypatch.setattr(pb, "bot", None, raising=False)
+    monkeypatch.setattr(pb.signal, "signal", lambda sig, handler: pb.signal.SIG_DFL)
+
+    class Owner:
+        """Live owners keep a back-reference to their bot and in-flight input tasks."""
+
+        def __init__(self, bot):
+            self.bot = bot
+            self._ordinary = None
+            self.cancel_calls = 0
+
+        def pending_tasks(self):
+            return [self._ordinary] if self._ordinary is not None and not self._ordinary.done() else []
+
+        def cancel_inputs(self):
+            self.cancel_calls += 1
+            if self._ordinary is not None:
+                self._ordinary.cancel()
+
+    retired = []
+    observed = {}
+    cancel_counts = []
+    cooldown_release = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(_seconds):
+        # Release a late-unwinding task during cooldown so post-cooldown GC must collect it.
+        cooldown_release.set()
+        await real_sleep(0)
+        await real_sleep(0)
+
+    monkeypatch.setattr(pb.asyncio, "sleep", fake_sleep)
+
+    def first_bot():
+        bot = pb.Passivbot.__new__(pb.Passivbot)
+        bot.config = config
+        bot.stop_signal_received = False
+        bot._log_silence_watchdog_stage = "execution_loop"
+        owner = Owner(bot)
+        bot._hsl_live = owner
+        bot.cm = CandlestickManager(
+            exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches")
+        )
+        bot.cm._now_ms_callback = bot._shutdown_requested
+
+        async def pending_owner_work():
+            try:
+                await asyncio.Future()
+            finally:
+                _ = bot.stop_signal_received
+
+        async def late_cooldown_task():
+            await cooldown_release.wait()
+            _ = bot.stop_signal_received
+
+        async def start_bot():
+            # The real startup installs a loop-wide handler that outlives the bot.
+            pb.Passivbot._install_asyncio_runtime_exception_handler(bot)
+            owner._ordinary = asyncio.create_task(pending_owner_work())
+            bot._late_task = asyncio.create_task(late_cooldown_task())
+            await real_sleep(0)
+            raise RuntimeError("restart requested")
+
+        orig_cleanup = bot.cleanup_for_restart
+
+        async def wrapped_cleanup():
+            await orig_cleanup()
+            cancel_counts.append(owner.cancel_calls)
+
+        bot.cleanup_for_restart = wrapped_cleanup
+        bot.start_bot = start_bot
+        return bot
+
+    def setup(_config):
+        if not retired:
+            bot = first_bot()
+            retired.append((weakref.ref(bot), weakref.ref(bot.cm)))
+            return bot
+        bot_ref, cm_ref = retired[0]
+        observed.update(
+            global_bot=pb.bot, bot_alive=bot_ref() is not None, cm_alive=cm_ref() is not None
+        )
+        return SimpleNamespace(
+            config=config,
+            stop_signal_received=False,
+            start_bot=AsyncMock(side_effect=pb.FatalBotException("stop")),
+            cleanup_for_restart=AsyncMock(),
+            _log_silence_watchdog_stage="execution_loop",
+        )
+
+    monkeypatch.setattr(pb, "setup_bot", setup)
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    gc_was_enabled = gc.isenabled()
+    # Only the restart path may reclaim the retired bot's reference cycles.
+    gc.disable()
+    try:
+        with pytest.raises(SystemExit):
+            await pb._run_live({"stage": "cli", "incident_id": "process-test"})
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+        loop.set_exception_handler(previous_handler)
+        if retired and retired[0][1]() is not None:
+            atexit.unregister(retired[0][1]()._cleanup_on_exit)
+
+    assert cancel_counts == [1]
+    assert observed == {"global_bot": None, "bot_alive": False, "cm_alive": False}
+
+
+@pytest.mark.asyncio
+async def test_restart_cleanup_emits_structured_event_on_candle_archive_close_failure(
+    tmp_path, caplog
+):
+    from unittest.mock import AsyncMock
+
+    from candlestick_manager import CandlestickManager
+    from live.event_bus import ConsoleSummarySink, EventTypes, ListEventSink, LiveEventPipeline
+
+    structured = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=ConsoleSummarySink()
+    )
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.config = pb.get_template_config()
+    bot.stop_signal_received = False
+    bot._live_event_pipeline = pipeline
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    try:
+        with caplog.at_level(logging.WARNING):
+            await bot.cleanup_for_restart()
+            assert pipeline.flush()
+    finally:
+        pipeline.close()
+
+    shutdown_events = [
+        e for e in structured.events if e.event_type == EventTypes.BOT_SHUTDOWN_STAGE
+    ]
+    [ev] = [e for e in shutdown_events if e.reason_code == "candle_archive_close_failed"]
+    assert ev.data["error_type"] == "RuntimeError"
+    assert ev.data["action"] == "continue_cleanup"
+    assert "elapsed_s" in ev.data
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
+
+    # With monitoring enabled and structured console disabled, both structured
+    # event and operator warning are emitted.
+    caplog.clear()
+    structured_only = ListEventSink()
+    pipeline_no_console = LiveEventPipeline(
+        structured_sinks=[structured_only], console_sink=None
+    )
+    bot._live_event_pipeline = pipeline_no_console
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches_nc")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    try:
+        with caplog.at_level(logging.WARNING):
+            await bot.cleanup_for_restart()
+            assert pipeline_no_console.flush()
+    finally:
+        pipeline_no_console.close()
+    assert any(e.reason_code == "candle_archive_close_failed" for e in structured_only.events)
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
+
+    # When a configured console sink raises, the delivery receipt is False and
+    # the operator fallback warning still fires.
+    caplog.clear()
+    structured_raising = ListEventSink()
+
+    class _RaisingConsoleSink:
+        def write(self, _event):
+            raise RuntimeError("console sink boom")
+
+    pipeline_raising = LiveEventPipeline(
+        structured_sinks=[structured_raising], console_sink=_RaisingConsoleSink()
+    )
+    bot._live_event_pipeline = pipeline_raising
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches_rc")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    try:
+        with caplog.at_level(logging.WARNING):
+            await bot.cleanup_for_restart()
+            assert pipeline_raising.flush()
+    finally:
+        pipeline_raising.close()
+    assert any(e.reason_code == "candle_archive_close_failed" for e in structured_raising.events)
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text
+
+    # When the pipeline rejects/omits the event, fallback console warning still fires.
+    caplog.clear()
+    bot._live_event_pipeline = None
+    bot.cm = CandlestickManager(
+        exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches2")
+    )
+    bot.cm.aclose = AsyncMock(side_effect=RuntimeError("archive close boom"))
+    with caplog.at_level(logging.WARNING):
+        await bot.cleanup_for_restart()
+    assert "error_type=RuntimeError" in caplog.text
+    assert "action=continue_cleanup" in caplog.text

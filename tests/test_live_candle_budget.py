@@ -6859,7 +6859,7 @@ async def test_ema_bundle_mixed_forager_and_fixed_side_empty_pb_modes_keeps_fora
 async def test_ema_bundle_warm_ram_cache_zero_fetch_cap_yields_finite_emas_and_rms(
     tmp_path, monkeypatch
 ):
-    """Warm primed RAM cache with max_ohlcv_fetches_per_minute=0 and historical clock yields finite EMAs and RMS while excluding an incomplete RMS candidate."""
+    """Warm primed RAM cache with max_ohlcv_fetches_per_minute=0 and historical clock yields finite EMAs and RMS, replaying an over-bridged RMS candidate best-effort."""
     import numpy as np
     import passivbot as pb_mod
     from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
@@ -6977,9 +6977,13 @@ async def test_ema_bundle_warm_ram_cache_zero_fetch_cap_yields_finite_emas_and_r
             assert m1_close[sym] and all(math.isfinite(v) for v in m1_close[sym].values())
             assert 1.0 in bot._orchestrator_forager_signed_rms_directionality[sym]
             assert math.isfinite(bot._orchestrator_forager_signed_rms_directionality[sym][1.0])
-        assert bot._orchestrator_forager_signed_rms_directionality[missing] == {}
-        assert bot._orchestrator_rms_directionality_unavailable[missing]["forager"] == [1.0]
-        assert bot._forager_rank_feature_unavailable_by_side["long"] == {missing}
+        # Over-budget bridging keeps only the clean suffix after the newest bridged minute.
+        assert math.isfinite(bot._orchestrator_forager_signed_rms_directionality[missing][1.0])
+        assert missing not in bot._orchestrator_rms_directionality_unavailable
+        quality = cm.rms_input_quality(missing, "forager", 1.0)
+        assert quality["bridged_minutes"] == 0
+        assert 2 <= quality["lookback_minutes"] < quality["ideal_lookback_minutes"] == 21
+        assert bot._forager_rank_feature_unavailable_by_side["long"] == set()
     finally:
         cm.close()
 

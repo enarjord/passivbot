@@ -194,12 +194,14 @@ def test_bounds_redaction_and_projection_failure_isolation(monkeypatch):
     assert section["scope_count"] == 400
     assert len(section["scopes"]) == ordinary.ROW_LIMIT
     assert section["omitted_scopes"] == 400 - ordinary.ROW_LIMIT
+    assert bot._monitor_active_symbols == set(mapping.values())
     assert section["mode_counts"]["manual"] == 200
     assert section["scopes"][0]["symbol"] == "BTC"  # Held scopes precede flat sampling.
     bad = deepcopy(diagnostics)
     bad["symbol_states"][0]["long"]["effective_mode"] = "https://private.invalid/?secret=credential"
     monkeypatch.setattr(ordinary.logging, "debug", lambda *a, **k: (_ for _ in ()).throw(OSError("sink")))
     ordinary.observe_plan(bot, bad, mapping, now_ms=1100)
+    assert not bot._monitor_active_symbols
     assert ordinary.snapshot(bot, now_ms=1200)["observation_status"] == "diagnostic_unavailable"
     assert "credential" not in json.dumps(ordinary.snapshot(bot, now_ms=1200))
     assert ordinary._reason("https://private.invalid/?secret=credential") == "unavailable"
@@ -628,17 +630,19 @@ async def test_cycle_completion_records_ordinary_path_separately_from_zero_timin
             await asyncio.gather(owner._ordinary, return_exceptions=True)
 
 
-def test_ordinary_progress_alert_requires_continued_cycles_and_reports_recovery(caplog):
+def test_ordinary_progress_keeps_wait_across_outer_cycle_gap_and_reports_recovery(caplog):
+    from live.event_emitters import emit_live_cycle_completed
     from live.planning_gates import log_staged_execution_defer
 
     caplog.set_level("INFO")
-    bot = SimpleNamespace(_format_staged_execution_defer_message=lambda details: "defer")
+    bot = SimpleNamespace(
+        _format_staged_execution_defer_message=lambda details: "defer",
+        _emit_live_event=lambda kind, **fields: None,
+    )
     assert ordinary_progress_payload(bot, 1000) == {}
     observe_ordinary_outer_cycle(bot, 1000, accepted=False)
     # Elapsed wall time alone is not evidence that cycles are still advancing.
-    observe_ordinary_outer_cycle(bot, 501_000, accepted=False)
-    observe_ordinary_outer_cycle(bot, 701_000, accepted=False)
-    assert not ordinary_progress_payload(bot, 801_000)["ordinary_progress"]["stalled"]
+    assert not ordinary_progress_payload(bot, 501_000)["ordinary_progress"]["stalled"]
     log_staged_execution_defer(bot, {
         "context": "rust order calculation",
         "defer_reason": "captured_planning_snapshot_unavailable",
@@ -650,13 +654,16 @@ def test_ordinary_progress_alert_requires_continued_cycles_and_reports_recovery(
         "defer_reason": "current_account_inputs_unavailable",
         "missing": ["balance"],
     })
-    observe_ordinary_outer_cycle(bot, 801_000, accepted=False)
+    stall = observe_ordinary_outer_cycle(bot, 801_000, accepted=False)
+    emit_live_cycle_completed(
+        bot, cycle_id="cy_1", loop_start_ms=801_000, timings_ms={}, ordinary_stall=stall,
+    )
     observe_ordinary_outer_cycle(bot, 811_000, accepted=False)
     progress = ordinary_progress_payload(bot, 811_300)
     assert progress["ordinary_progress"] == {
         "last_accepted_age_ms": None,
         "last_outer_cycle_age_ms": 300,
-        "without_acceptance_ms": 310_000,
+        "without_acceptance_ms": 810_000,
         "stalled": True,
         "last_defer": {
             "phase": "rust_order_calculation",
@@ -667,7 +674,7 @@ def test_ordinary_progress_alert_requires_continued_cycles_and_reports_recovery(
     assert caplog.text.count("ordinary planning stalled") == 1
     assert "missing=market_snapshot" in caplog.text
     assert "secret" not in caplog.text
-    assert "ordinary_progress=stalled/310.0s" in format_periodic_health_summary(progress)
+    assert "ordinary_progress=stalled/810.0s" in format_periodic_health_summary(progress)
     observe_ordinary_acceptance(bot, 812_000)
     observe_ordinary_acceptance(bot, 813_000)
     assert caplog.text.count("ordinary planning recovered") == 1

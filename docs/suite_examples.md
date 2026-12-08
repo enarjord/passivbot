@@ -8,7 +8,11 @@ Suite mode is **off by default** in both:
 - `configs/examples/default_trailing_martingale_long.json`
 
 That is intentional. A fresh user should start with a single backtest or optimize run, then enable
-suite mode when they specifically want multi-scenario evaluation.
+suite mode when they specifically want multi-scenario evaluation. The shipped starter template
+includes seven ready-to-use suite scenarios (`base`, three disjoint coin partitions `subset_1`–`subset_3`,
+`bear_2022`, `twel_stress`, and `cost_stress_2x`). When running GPU suite optimization against that
+template, you can also enable screening on the stress windows via
+`--suite --optimize.gpu.screening.scenarios bear_2022,twel_stress`.
 
 ## When To Use Suite Mode
 
