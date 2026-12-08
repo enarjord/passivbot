@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from live import forager_health
 from monitor_tui import _render_forager_panel
 from passivbot import Passivbot
@@ -223,3 +225,249 @@ def test_entry_stall_suppressed_by_orchestrator_input_twel_saturation(monkeypatc
         and fields["reason_code"] != ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
         for kind, fields in emitted
     )
+
+
+@pytest.mark.parametrize("twel_enforcer_enabled", [False, True])
+def test_effective_twel_entry_cap_threshold_below_one_parity_with_rust(
+    monkeypatch, twel_enforcer_enabled
+):
+    import passivbot_rust as pbr
+    from live.event_bus import EventTypes, ReasonCodes
+    from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
+
+    if getattr(pbr, "__is_stub__", False):
+        pytest.fail("requires real passivbot_rust extension; stub detected")
+
+    long_bp = {
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": -0.01,
+        "entry_grid_threshold_base": 0.02,
+        "entry_grid_reentry_qty_multiplier": 10.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "wallet_exposure_limit_ratio": 0.5,
+        "risk_we_excess_allowance_fraction": 0.25,
+        "risk_twel_enforcer_enabled": twel_enforcer_enabled,
+        "risk_twel_enforcer_threshold_ratio": 0.9,
+        "n_positions": 2,
+    }
+    global_bp = bot_params_pair(long_overrides=long_bp)
+    held_sym = make_symbol(
+        0,
+        bid=100.0,
+        ask=100.0,
+        long_mode="tp_only",
+        long_pos_size=9.8,
+        long_pos_price=100.0,
+        long_bp=long_bp,
+    )
+    flat_sym_1 = make_symbol(
+        1,
+        bid=100.0,
+        ask=100.0,
+        long_bp=long_bp,
+    )
+    flat_sym_2 = make_symbol(
+        2,
+        bid=100.0,
+        ask=100.0,
+        long_bp=long_bp,
+    )
+    orchestrator_input = make_input(
+        balance=1_000.0,
+        global_bp=global_bp,
+        symbols=[held_sym, flat_sym_1, flat_sym_2],
+    )
+
+    out = compute(pbr, orchestrator_input)
+    # Rust rejects flat candidates because effective TWEL entry cap is 0.9 < 0.98.
+    assert not any(
+        o["symbol_idx"] in (1, 2) and o["order_type"].startswith("entry_")
+        for o in out["orders"]
+    )
+    assert out["diagnostics"]["forager_selections"]
+    assert forager_health.effective_twel_entry_cap(1.0, 0.9) == pytest.approx(0.9)
+    assert forager_health.effective_twel_entry_cap(1.0, 1.2) == pytest.approx(1.0)
+    assert forager_health.effective_twel_entry_cap(1.0, 0.0) == pytest.approx(1.0)
+    assert forager_health.twel_saturated_from_orchestrator_input(orchestrator_input)["long"] is True
+
+    emitted = []
+    clock_ns = [0]
+    monkeypatch.setattr("passivbot.time.monotonic_ns", lambda: clock_ns[0])
+    bot = SimpleNamespace(
+        config={
+            "logging": {"forager_no_entries_warning_minutes": 1.0},
+            "bot": {
+                "long": {
+                    "risk": {
+                        "total_wallet_exposure_limit_ratio": 1.0,
+                        "total_exposure_enforcer": {
+                            "enabled": twel_enforcer_enabled,
+                            "threshold_ratio": 0.9,
+                        },
+                    }
+                }
+            },
+        },
+        balance=1_000.0,
+        c_mults={"BTC/USDT:USDT": 1.0, "ETH/USDT:USDT": 1.0, "SOL/USDT:USDT": 1.0},
+        positions={"BTC/USDT:USDT": {"long": {"size": 9.8, "price": 100.0}}},
+        open_orders={},
+        is_forager_mode=lambda pside: True,
+        approved_coins_minus_ignored_coins={
+            "long": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"]
+        },
+        _emit_live_event=lambda kind, **fields: emitted.append((kind, fields)),
+        _log_forager_selection_console=lambda *args, **kwargs: None,
+    )
+    idx_to_symbol = {0: "BTC/USDT:USDT", 1: "ETH/USDT:USDT", 2: "SOL/USDT:USDT"}
+    for ms in (0, 60_000, 120_000):
+        clock_ns[0] = ms * 1_000_000
+        Passivbot._log_forager_selection_diagnostics(
+            bot, out, idx_to_symbol, orchestrator_input=orchestrator_input
+        )
+    assert emitted
+    assert all(
+        kind == EventTypes.FORAGER_SELECTION
+        and fields["level"] == "info"
+        and fields["reason_code"] != ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
+        for kind, fields in emitted
+    )
+
+    # Fallback path (direct observe without orchestrator_input) also honors effective cap.
+    assert forager_health._twel_saturated(bot, "long", {"twel_ratio": 0.95}) is True
+    assert forager_health._twel_saturated(bot, "long", {"twel_ratio": 0.85}) is False
+    selection = {
+        "excluded_candidates": [],
+        "forager_mode": True,
+        "slots_to_fill": 1,
+        "candidate_count": 2,
+        "eligible_count": 2,
+        "selected_symbol_indices": [1],
+        "deferral_reason": None,
+    }
+    bot._forager_health_state = {}
+    for now_ms in (0, 60_000, 120_000):
+        state = forager_health.observe(bot, {"long": selection}, now_ms=now_ms)["long"]
+        assert not state["stall_warning"]
+        assert state["stall_ms"] == 0
+
+    # Dropping exposure below 0.90 reopens headroom and starts a fresh stall timer.
+    bot.positions["BTC/USDT:USDT"]["long"]["size"] = 8.5
+    for now_ms in (120_001, 180_000, 180_001):
+        state = forager_health.observe(bot, {"long": selection}, now_ms=now_ms)["long"]
+        assert state["stall_warning_due"] == (now_ms == 180_001)
+
+
+def test_two_sided_effective_twel_cap_suppresses_saturated_side_while_alerting_headroom_side(
+    monkeypatch,
+):
+    import passivbot_rust as pbr
+    from live.event_bus import EventTypes, ReasonCodes
+    from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
+
+    if getattr(pbr, "__is_stub__", False):
+        pytest.fail("requires real passivbot_rust extension; stub detected")
+
+    side_bp = {
+        "entry_initial_qty_fraction": 0.1,
+        "entry_initial_ema_distance_fraction": -0.01,
+        "entry_grid_threshold_base": 0.02,
+        "entry_grid_reentry_qty_multiplier": 10.0,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "wallet_exposure_limit_ratio": 0.5,
+        "risk_we_excess_allowance_fraction": 0.25,
+        "risk_twel_enforcer_enabled": False,
+        "risk_twel_enforcer_threshold_ratio": 0.9,
+        "n_positions": 2,
+    }
+    global_bp = bot_params_pair(long_overrides=side_bp, short_overrides=side_bp)
+    held_sym = make_symbol(
+        0,
+        bid=100.0,
+        ask=100.0,
+        long_mode="tp_only",
+        long_pos_size=9.8,
+        long_pos_price=100.0,
+        long_bp=side_bp,
+        short_mode="tp_only",
+        short_pos_size=-5.0,
+        short_pos_price=100.0,
+        short_bp=side_bp,
+    )
+    flat_sym_1 = make_symbol(
+        1,
+        bid=100.0,
+        ask=100.0,
+        long_bp=side_bp,
+        short_bp=side_bp,
+    )
+    flat_sym_2 = make_symbol(
+        2,
+        bid=100.0,
+        ask=100.0,
+        long_bp=side_bp,
+        short_bp=side_bp,
+    )
+    orchestrator_input = make_input(
+        balance=1_000.0,
+        global_bp=global_bp,
+        symbols=[held_sym, flat_sym_1, flat_sym_2],
+    )
+
+    out = compute(pbr, orchestrator_input)
+    # Parity check with Rust: long flat candidates are blocked (TWE 0.98 >= cap 0.9),
+    # while short flat candidate still has headroom (TWE 0.50 < cap 0.9) and gets an entry.
+    assert not any(
+        o["symbol_idx"] in (1, 2)
+        and o["pside"] == "long"
+        and o["order_type"].startswith("entry_")
+        for o in out["orders"]
+    )
+    assert any(
+        o["symbol_idx"] in (1, 2)
+        and o["pside"] == "short"
+        and o["order_type"].startswith("entry_")
+        for o in out["orders"]
+    )
+    assert {s["pside"] for s in out["diagnostics"]["forager_selections"]} == {"long", "short"}
+    assert forager_health.twel_saturated_from_orchestrator_input(orchestrator_input) == {
+        "long": True,
+        "short": False,
+    }
+
+    emitted = []
+    clock_ns = [0]
+    monkeypatch.setattr("passivbot.time.monotonic_ns", lambda: clock_ns[0])
+    bot = SimpleNamespace(
+        config={"logging": {"forager_no_entries_warning_minutes": 1.0}},
+        positions={
+            "BTC/USDT:USDT": {
+                "long": {"size": 9.8, "price": 100.0},
+                "short": {"size": -5.0, "price": 100.0},
+            }
+        },
+        open_orders={},
+        is_forager_mode=lambda pside: True,
+        approved_coins_minus_ignored_coins={
+            "long": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
+            "short": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
+        },
+        _emit_live_event=lambda kind, **fields: emitted.append((kind, fields)),
+        _log_forager_selection_console=lambda *args, **kwargs: None,
+    )
+    idx_to_symbol = {0: "BTC/USDT:USDT", 1: "ETH/USDT:USDT", 2: "SOL/USDT:USDT"}
+    for ms in (0, 60_000):
+        clock_ns[0] = ms * 1_000_000
+        Passivbot._log_forager_selection_diagnostics(
+            bot, out, idx_to_symbol, orchestrator_input=orchestrator_input
+        )
+
+    stall_warnings = [
+        fields
+        for kind, fields in emitted
+        if kind == EventTypes.FORAGER_SELECTION
+        and fields["reason_code"] == ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
+    ]
+    assert len(stall_warnings) == 1
+    assert stall_warnings[0]["pside"] == "short"
+    assert stall_warnings[0]["level"] == "warning"

@@ -205,9 +205,11 @@ The event warns when a symbol is excluded for the same reason across ten consecu
 It also warns when a side with free slots and candidates has neither a working initial
 entry nor a newly opened position for `logging.forager_no_entries_warning_minutes`. This includes
 sides whose candidates are all excluded. Startup deferral, active cooldown on every selected
-candidate, and saturated TWEL headroom (`twel_ratio >= 1.0` or zero remaining TWEL headroom) reset
-the stall timer. The monitor snapshot exposes an active entry stall. These observations do not
-affect order permissions.
+candidate, and saturated effective TWEL entry headroom (exposure at or above the per-side native
+`gate_entries_by_twel` cap `min(raw_twel, raw_twel * threshold_ratio)` when
+`risk_twel_enforcer_threshold_ratio > 0`, including when the TWEL reducer is disabled, or zero
+effective cap) reset the stall timer. The monitor snapshot exposes an active entry stall. These
+observations do not affect order permissions.
 
 Completed normal live plans emit `entry.initial_eligibility` to structured and monitor sinks. The
 producer observes the existing Rust plan, reconciliation, and local pre-connector filters; it does

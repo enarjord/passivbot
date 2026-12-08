@@ -12420,9 +12420,7 @@ class Passivbot:
         minimum = self._staged_planner_surface_min_epochs({"fills"})["fills"]
         return ledger.surface_epoch("fills") >= minimum
 
-    _FILL_RISK_TRANSIENT_REASONS = frozenset(
-        {"fills_unconfirmed", "fill_history_unconfirmed_or_uncovered"}
-    )
+    _FILL_RISK_TRANSIENT_REASONS = frozenset({"fills_unconfirmed"})
     _FILL_RISK_WARNING_GRACE_SECONDS = 30.0
 
     def _clear_fill_risk_degradation(self, consumer):
@@ -12471,20 +12469,24 @@ class Passivbot:
             data={"consumer": consumer, **data},
         )
 
-    def _cooldown_history_ready(self, start_ms, now_ms):
+    def _cooldown_history_unavailable_reason(self, start_ms, now_ms) -> str | None:
         if not self._fills_confirmed_for_risk():
-            return False
+            return "fills_unconfirmed"
         try:
             self._assert_pnl_history_coverage_for_risk(
                 context="entry cooldown", start_ms=start_ms, end_ms=now_ms
             )
-        except FillHistoryCoverageUnavailable:
-            return False
-        return True
+        except FillHistoryCoverageUnavailable as exc:
+            return exc.reason_code
+        return None
+
+    def _cooldown_history_ready(self, start_ms, now_ms):
+        return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
+        reasons = set()
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12498,15 +12500,19 @@ class Passivbot:
                     continue
                 if minutes not in readiness:
                     start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_ready(start, now_ms)
-                if not readiness[minutes]:
+                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[minutes]
+                if reason is not None:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
+                    reasons.add(reason)
         if blocked:
+            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(reasons)[0]
             self._report_fill_risk_degradation(
-                "entry_cooldown", "fill_history_unconfirmed_or_uncovered",
+                "entry_cooldown", reason,
                 affected_count=len(blocked), affected=blocked[:8],
             )
         else:

@@ -16,8 +16,40 @@ def _finite_number(value) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
+def effective_twel_entry_cap(
+    raw_twel: float,
+    enforcer_threshold_ratio: float | None = None,
+) -> float:
+    """Match Rust's per-side effective TWEL entry cap in orchestrator.rs."""
+    raw = max(float(raw_twel), 0.0)
+    threshold = _finite_number(enforcer_threshold_ratio)
+    if threshold is not None and threshold > 0.0:
+        return min(raw, raw * threshold)
+    return raw
+
+
+def _bot_twel_enforcer_threshold(bot, pside: str) -> float | None:
+    bot_value = getattr(bot, "bot_value", None)
+    if callable(bot_value):
+        try:
+            threshold = _finite_number(
+                bot_value(pside, "risk_twel_enforcer_threshold_ratio")
+            )
+            if threshold is not None:
+                return threshold
+        except (KeyError, TypeError, ValueError):
+            pass
+    return _finite_number(
+        get_optional_config_value(
+            getattr(bot, "config", {}),
+            f"bot.{pside}.risk.total_exposure_enforcer.threshold_ratio",
+            None,
+        )
+    )
+
+
 def twel_saturated_from_orchestrator_input(orchestrator_input: dict | None) -> dict[str, bool]:
-    """Compute per-side TWEL headroom saturation from one orchestrator input cohort."""
+    """Compute per-side effective TWEL entry-cap saturation from one orchestrator input cohort."""
     if not isinstance(orchestrator_input, dict):
         return {}
     balance = _finite_number(orchestrator_input.get("balance"))
@@ -28,10 +60,14 @@ def twel_saturated_from_orchestrator_input(orchestrator_input: dict | None) -> d
         side_bp = global_bp.get(pside)
         if not isinstance(side_bp, dict):
             continue
-        twel = _finite_number(side_bp.get("total_wallet_exposure_limit_ratio"))
-        if twel is None:
+        raw_twel = _finite_number(side_bp.get("total_wallet_exposure_limit_ratio"))
+        if raw_twel is None:
             continue
-        if twel <= 0.0:
+        entry_cap = effective_twel_entry_cap(
+            raw_twel,
+            side_bp.get("risk_twel_enforcer_threshold_ratio"),
+        )
+        if entry_cap <= 0.0:
             result[pside] = True
             continue
         if balance is None or balance <= 0.0:
@@ -51,7 +87,7 @@ def twel_saturated_from_orchestrator_input(orchestrator_input: dict | None) -> d
             exposure = abs(size) * price * c_mult / balance
             if math.isfinite(exposure):
                 current_twe += exposure
-        result[pside] = current_twe >= twel - TWEL_SATURATION_EPS
+        result[pside] = current_twe >= entry_cap - TWEL_SATURATION_EPS
     return result
 
 
@@ -59,28 +95,35 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
     explicit = selection.get("twel_saturated")
     if isinstance(explicit, bool):
         return explicit
+    threshold = _bot_twel_enforcer_threshold(bot, pside)
     twel_ratio = _finite_number(selection.get("twel_ratio"))
     if twel_ratio is not None:
-        return twel_ratio >= 1.0 - TWEL_SATURATION_EPS
+        cap_ratio = (
+            min(1.0, threshold)
+            if threshold is not None and threshold > 0.0
+            else 1.0
+        )
+        return twel_ratio >= cap_ratio - TWEL_SATURATION_EPS
 
-    twel = None
+    raw_twel = None
     bot_value = getattr(bot, "bot_value", None)
     if callable(bot_value):
         try:
-            twel = _finite_number(bot_value(pside, "total_wallet_exposure_limit_ratio"))
+            raw_twel = _finite_number(bot_value(pside, "total_wallet_exposure_limit_ratio"))
         except (KeyError, TypeError, ValueError):
-            twel = None
-    if twel is None:
-        twel = _finite_number(
+            raw_twel = None
+    if raw_twel is None:
+        raw_twel = _finite_number(
             get_optional_config_value(
                 getattr(bot, "config", {}),
                 f"bot.{pside}.risk.total_wallet_exposure_limit_ratio",
                 None,
             )
         )
-    if twel is None:
+    if raw_twel is None:
         return False
-    if twel <= 0.0:
+    entry_cap = effective_twel_entry_cap(raw_twel, threshold)
+    if entry_cap <= 0.0:
         return True
 
     get_balance = getattr(bot, "get_hysteresis_snapped_balance", None)
@@ -114,7 +157,7 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
         exposure = abs(size) * price * c_mult / balance
         if math.isfinite(exposure):
             current_twe += exposure
-    return current_twe >= twel - TWEL_SATURATION_EPS
+    return current_twe >= entry_cap - TWEL_SATURATION_EPS
 
 
 def observe(
