@@ -477,7 +477,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
         assert any(not order["reduce_only"] for order in creates)
         if raw_balance_drift:
             raw, strategy = bot.get_raw_balance(), bot.get_hysteresis_snapped_balance()
-            bot.cca.balance_total += 0.001
+            bot.cca.balance_total += 0.5
             assert await bot.refresh_protective_authoritative_state(
                 require_balance=True
             )
@@ -488,7 +488,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
             await bot.execute_order_plan_to_exchange(cancels, creates)
         else:
             # Exercise the production owner, with every subsequent confirming
-            # account read changing raw balance inside the same sizing band.
+            # account read changing raw balance materially inside the same sizing band.
             async def ready():
                 return plan
 
@@ -497,7 +497,7 @@ async def test_hsl_green_can_plan_entries_without_hsl_history(
             refresh = bot.refresh_protective_authoritative_state
 
             async def drifting_refresh(**kwargs):
-                bot.cca.balance_total += 0.001
+                bot.cca.balance_total += 0.5
                 return await refresh(**kwargs)
 
             monkeypatch.setattr(
@@ -599,7 +599,7 @@ async def test_disabled_hsl_ordinary_plan_handoff(tmp_path, monkeypatch, case):
             if case == "refresh_failed":
                 return False
             if case == "balance_changed":
-                bot.cca.balance_total += 0.001
+                bot.cca.balance_total += 0.5
             updated = await refresh(**kwargs)
             if case == "position_changed":
                 bot.positions[bot.active_symbols[0]]["long"]["size"] = 1.0
@@ -2987,7 +2987,7 @@ async def test_raw_balance_ticks_keep_unchanged_reduce_only_closes(monkeypatch):
 
     bot.execute_order_plan_to_exchange = execute
     entry = dict(closes[0], side="buy", reduce_only=False)
-    for balance in (999.999, 1000.001, 999.998):
+    for balance in (998.0, 1002.0, 997.0):
         bot.get_raw_balance = lambda: balance
         plan = ([], [*closes, entry], SimpleNamespace(exchange="test", user=""), wave)
         assert (
@@ -3208,3 +3208,167 @@ async def test_starved_late_calculation_reuses_strategy_for_unchanged_close(
     assert result[:2] == ([], [closes[1]])
     assert result[3].close_only
     assert events[0][1]["reason_code"] == "account_facts_changed_during_preparation"
+
+
+@pytest.mark.asyncio
+async def test_gateio_multi_currency_balance_jitter_does_not_starve_ordinary_planning(
+    monkeypatch,
+):
+    """Routine sub-tolerance multi-currency rounding jitter preserves ordinary plans."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from exchanges.gateio import GateIOBot
+
+    instance, base_wave, closes, now, events = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot.balance_hysteresis_snap_fraction = 0.01
+
+    gate = GateIOBot.__new__(GateIOBot)
+    gate.exchange = "gateio"
+    gate.quote = "USDT"
+    gate.uid = "existing"
+    gate.cca = SimpleNamespace(uid="existing")
+    gate.ccp = None
+    gate.log_once = lambda msg: None
+
+    def gate_balance(available, initial_margin, order_margin, unrealised_pnl):
+        return gate._get_balance(
+            {
+                "USDT": {"total": 0.0},
+                "info": [
+                    {
+                        "user": 16770081,
+                        "currency": "USDT",
+                        "margin_mode_name": "multi_currency",
+                        "cross_available": str(available),
+                        "cross_initial_margin": str(initial_margin),
+                        "cross_order_margin": str(order_margin),
+                        "cross_unrealised_pnl": str(unrealised_pnl),
+                    }
+                ],
+            }
+        )
+
+    initial_raw = gate_balance("724.95615", "12.5", "3.25", "1.5")
+    snapped = initial_raw
+    bot.get_raw_balance = lambda: initial_raw
+    bot.get_hysteresis_snapped_balance = lambda: snapped
+    bot._current_planning_snapshot = SimpleNamespace(exchange="gateio", user="test")
+    entry = dict(closes[0], side="buy", reduce_only=False)
+    cancel = dict(closes[1], id="resting-1", side="buy", reduce_only=False)
+
+    writes = []
+
+    async def execute(cancels, creates):
+        for order in cancels:
+            assert instance.admit(order, "cancel")
+        for order in creates:
+            assert instance.admit(order, "create")
+        writes.append((len(cancels), len(creates)))
+
+    bot.execute_order_plan_to_exchange = execute
+
+    # Simulate repeated ~0.01%-0.05% mark-to-market rounding jitter across 4 cycles.
+    jitter_payloads = [
+        ("725.03", "12.5", "3.25", "1.5"),      # +0.010%
+        ("724.75", "12.5", "3.25", "1.5"),      # -0.028%
+        ("725.32", "12.5", "3.25", "1.5"),      # +0.049%
+        ("724.62", "12.5", "3.25", "1.5"),      # -0.045%
+    ]
+    for payload in jitter_payloads:
+        bot.get_raw_balance = lambda: initial_raw
+        account = instance.account_facts()
+        wave = replace(
+            base_wave,
+            balance=initial_raw,
+            snapped_balance=snapped,
+            ordinary_receipts=instance.ordinary_receipts(),
+        )
+        bot._hsl_planning_wave = wave
+        instance.capture = lambda *args, _w=wave, **kwargs: replace(
+            _w, ordinary_receipts=None
+        )
+        jittered = gate_balance(*payload)
+        assert jittered != initial_raw
+        assert abs(jittered - initial_raw) / initial_raw < 0.001
+        bot.get_raw_balance = lambda _b=jittered: _b
+
+        frozen = instance._freeze_ordinary_plan(account, [cancel], [*closes, entry])
+        assert frozen is not None
+        assert not frozen[3].close_only
+        instance.bind(frozen[3], frozen[0], frozen[1], ordinary=True)
+        assert (
+            await instance._service_ordinary(frozen, {"ordinary_execute": 0}, now=now)
+            is None
+        )
+
+    assert writes == [(1, 3)] * len(jitter_payloads)
+    assert instance._ordinary_deferral_count == 0
+    assert events == []
+
+    # A material raw-balance shift (>= 0.1%) still invalidates even if snapped is unchanged.
+    bot.get_raw_balance = lambda: initial_raw
+    account = instance.account_facts()
+    wave = replace(
+        base_wave,
+        balance=initial_raw,
+        snapped_balance=snapped,
+        ordinary_receipts=instance.ordinary_receipts(),
+    )
+    bot._hsl_planning_wave = wave
+    material = initial_raw * 1.0015
+    bot.get_raw_balance = lambda: material
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+    # Entry-only plan cannot degrade to close-only and defers as raw_balance_changed.
+    defers = []
+    bot._log_staged_execution_defer = lambda details, **_: defers.append(details)
+    assert instance._freeze_ordinary_plan(account, [], [entry]) is None
+    assert defers[-1]["defer_reason"] == "raw_balance_changed"
+
+
+def test_ordinary_raw_balance_invalidation_boundaries(monkeypatch):
+    """Snapped changes, threshold crossings, zero hysteresis, and protective waves stay strict."""
+    from dataclasses import replace
+
+    instance, wave, _, _, _ = _ordinary_churn_fixture(monkeypatch)
+    bot = instance.bot
+    bot.balance_hysteresis_snap_fraction = 0.01
+
+    # Sub-tolerance raw tick (< 0.1%) is accepted when snapped balance is unchanged.
+    bot.get_raw_balance = lambda: 1000.5
+    assert instance._account_facts_mismatch_reason(wave) is None
+
+    # Snapped balance change invalidates immediately even for a tiny raw tick.
+    bot.get_raw_balance = lambda: 1000.01
+    bot.get_hysteresis_snapped_balance = lambda: 1010.0
+    assert instance._account_facts_mismatch_reason(wave) == "account_facts_changed"
+    bot.get_hysteresis_snapped_balance = lambda: 1000
+
+    # Disabling hysteresis (snap fraction == 0) restores exact raw-balance matching.
+    bot.balance_hysteresis_snap_fraction = 0.0
+    bot.get_raw_balance = lambda: 1000.01
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+
+    # A smaller snap fraction caps the raw-balance tolerance.
+    bot.balance_hysteresis_snap_fraction = 0.0004
+    bot.get_raw_balance = lambda: 1000.3
+    assert instance._account_facts_mismatch_reason(wave) is None
+    bot.get_raw_balance = lambda: 1000.5
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+    bot.balance_hysteresis_snap_fraction = 0.01
+
+    # Crossing balance_threshold invalidates even for a sub-tolerance tick.
+    bot.balance_threshold = 999.9
+    bot.get_raw_balance = lambda: 999.8
+    assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+    bot.balance_threshold = 0.0
+
+    # Non-finite or zero/sign-crossing balance always invalidates.
+    for bad in (float("nan"), float("inf"), 0.0, -0.01):
+        bot.get_raw_balance = lambda _b=bad: _b
+        assert instance._account_facts_mismatch_reason(wave) == "raw_balance_changed"
+
+    # Protective waves (ordinary=False, no ordinary_receipts) stay exact.
+    protective = replace(wave, ordinary=False, ordinary_receipts=None, snapped_balance=None)
+    bot.get_raw_balance = lambda: 1000.001
+    assert instance._account_facts_mismatch_reason(protective) == "raw_balance_changed"

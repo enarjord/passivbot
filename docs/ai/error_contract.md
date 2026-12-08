@@ -154,14 +154,18 @@ successful pass. Idle passes and repeated preparation deferrals preserve the
 execution-delay cadence, and exchange retry backoff takes precedence.
 
 An ordinary plan uses the current HSL decision for each planned symbol. Replacement of a fill or
-candle receipt alone does not invalidate an unchanged decision. An ordinary reduce-only limit close
-can survive a raw balance tick when snapped balance, its position and orders, and applicable loss
-budget remain valid. After three churn deferrals or 30 seconds, retain only eligible independent
-closes from the deferred Rust plan. Drop entries and cancels. Recheck account freshness, scoped
-position and order facts, HSL permission, and the quote at the connector boundary. An unavailable
-HSL scope can admit native take-profit intent and cancellation of entries with current inputs when
-manual mode is absent. Fill-dependent entries and loss-spending closes require current fill facts
-at submission.
+candle receipt alone does not invalidate an unchanged decision. Sub-tolerance raw-balance jitter
+(below 0.1%, capped by `live.account.balance_hysteresis_snap_fraction`) does not invalidate an
+ordinary plan when snapped balance, positions, open orders, low-balance threshold state, and
+applicable permissions remain unchanged; any snapped-balance change invalidates as
+`account_facts_changed`, and a material raw-balance change invalidates as `raw_balance_changed`.
+An ordinary reduce-only limit close can survive a material raw balance tick when snapped balance,
+its position and orders, and applicable loss budget remain valid. After three churn deferrals or
+30 seconds, retain only eligible independent closes from the deferred Rust plan. Drop entries and
+cancels. Recheck account freshness, scoped position and order facts, HSL permission, and the quote
+at the connector boundary. An unavailable HSL scope can admit native take-profit intent and
+cancellation of entries with current inputs when manual mode is absent. Fill-dependent entries and
+loss-spending closes require current fill facts at submission.
 
 An enabled realized-loss gate reserves projected loss across symbols and sides. Native close
 projection supplies the loss of each remaining resting order and unresolved create. Live binding

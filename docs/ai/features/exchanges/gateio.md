@@ -39,14 +39,18 @@ the unique futures-account row whose settle `currency` matches the bot quote
 unrelated first row when currency-matched candidates exist). A singleton row is
 accepted only when `currency` is omitted; an explicit mismatched currency fails
 closed. Derive the strategy
-wallet balance from that same authoritative row as
+wallet balance from that same authoritative row using exact decimal arithmetic as
 `cross_available + cross_order_margin + cross_initial_margin -
 cross_unrealised_pnl`. Require all four finite fields. Removing unrealized PnL
 preserves wallet-balance semantics because Passivbot adds position PnL separately
-when deriving equity. Do not feed `cross_available` alone to Rust, because
-ordinary order reservation would then resize ideal orders and create
-reconciliation churn. Classic accounts continue using CCXT's quote-currency
-total.
+when deriving equity, and decimal arithmetic avoids binary floating-point
+subtraction residue. Because Gate's multi-currency `cross_*` fields still reflect
+live USD-index/mark-to-market rounding jitter (~0.01%–0.05%) with no separate
+static futures wallet total, ordinary planning relies on the shared sub-tolerance
+raw-balance check in [the error contract](../../error_contract.md). Do not feed
+`cross_available` alone to Rust, because ordinary order reservation would then
+resize ideal orders and create reconciliation churn. Classic accounts continue
+using CCXT's quote-currency total.
 
 Balance-change events may publish a bounded Gate composition diagnostic for the
 settle currency: reconstructed wallet amount, available margin

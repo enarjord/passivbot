@@ -42,6 +42,11 @@ if TYPE_CHECKING:
 
 ORDINARY_DEFERRAL_LIMIT = 3
 ORDINARY_DEFERRAL_SECONDS = 30
+# Multi-currency/unified accounts can jitter by ~0.01%-0.05% between reads from
+# collateral mark-to-market rounding with no fills or transfers. Tolerate small
+# sub-threshold raw-balance jitter on ordinary plans while snapped balance,
+# positions, open orders, and low-balance threshold state remain unchanged.
+ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION = 0.001
 _CHURN_REASONS = frozenset(
     {
         "account_facts_changed",
@@ -1219,6 +1224,53 @@ class Owner:
             allowed.append(order)
         return allowed
 
+    def _ordinary_raw_balance_tolerance_fraction(self) -> float:
+        snap = getattr(self.bot, "balance_hysteresis_snap_fraction", None)
+        if snap is None:
+            return ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION
+        if isinstance(snap, bool):
+            return 0.0
+        try:
+            snap_fraction = float(snap)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not isfinite(snap_fraction) or snap_fraction <= 0.0:
+            return 0.0
+        return min(ORDINARY_RAW_BALANCE_TOLERANCE_FRACTION, snap_fraction)
+
+    def _raw_balance_changed(self, wave, *, ordinary=None) -> bool:
+        previous = wave.balance
+        current = self.bot.get_raw_balance()
+        if previous == current:
+            return False
+        is_ordinary = (
+            bool(ordinary)
+            if ordinary is not None
+            else bool(wave.ordinary or wave.ordinary_receipts is not None)
+        )
+        if not is_ordinary:
+            return True
+        if not (isfinite(previous) and isfinite(current)):
+            return True
+        if min(previous, current) <= 0.0 <= max(previous, current):
+            return True
+        raw_threshold = getattr(self.bot, "balance_threshold", None)
+        if raw_threshold is not None:
+            if isinstance(raw_threshold, bool):
+                return True
+            try:
+                threshold = float(raw_threshold)
+            except (TypeError, ValueError, OverflowError):
+                return True
+            if not isfinite(threshold):
+                return True
+            if threshold > 0.0 and (previous < threshold) != (current < threshold):
+                return True
+        tolerance = self._ordinary_raw_balance_tolerance_fraction()
+        if tolerance <= 0.0:
+            return True
+        return abs(current - previous) >= abs(previous) * tolerance
+
     def _account_facts_mismatch_reason(self, wave):
         bot = self.bot
         # A complete plan requires its original account generation and facts.
@@ -1228,7 +1280,12 @@ class Owner:
             or wave.open_orders != runtime.observe_open_orders(bot)
         ):
             return "account_facts_changed"
-        if wave.balance != bot.get_raw_balance():
+        if (
+            wave.snapped_balance is not None
+            and wave.snapped_balance != bot.get_hysteresis_snapped_balance()
+        ):
+            return "account_facts_changed"
+        if self._raw_balance_changed(wave):
             return "raw_balance_changed"
         return None
 
@@ -2395,7 +2452,12 @@ class Owner:
         )
         if reason is None:
             reason = self._ordinary_receipt_mismatch(wave, receipts)
-        if reason is None and wave.balance != bot.get_raw_balance():
+        if reason is None and (
+            wave.snapped_balance is not None
+            and wave.snapped_balance != bot.get_hysteresis_snapped_balance()
+        ):
+            reason = "account_facts_changed"
+        if reason is None and self._raw_balance_changed(wave, ordinary=True):
             reason = "raw_balance_changed"
         wave = replace(wave, required_fills=account[3])
         if reason is not None:
