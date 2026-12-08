@@ -2173,6 +2173,15 @@ def _cached_btc_for_clock(prices, old_timestamps, timestamps):
     return prices[indices]
 
 
+def _cached_arrays_match_run(existing_arrays, hlcvs, btc_usd_prices, timestamps):
+    """Return whether a reused cache holds exactly the arrays this run replays."""
+    if not np.array_equal(existing_arrays["btc_usd_prices"], np.asarray(btc_usd_prices), equal_nan=True):
+        return False
+    if timestamps is not None and not np.array_equal(existing_arrays["timestamps"], np.asarray(timestamps)):
+        return False
+    return np.array_equal(existing_arrays["hlcvs"], np.asarray(hlcvs), equal_nan=True)
+
+
 def _replace_staged_btc_benchmark(cache_dir, config, exchange, cache_hash, coins, hlcvs,
                                   mss, btc_prices, timestamps, warmup_minutes, compressed):
     """Publish fresh candle/fact corrections with an independently verified, clock-aligned benchmark."""
@@ -2282,7 +2291,10 @@ def save_coins_hlcvs_to_cache(
                         )
                         _assert_external_source_unchanged(config, exchange, source_revision)
                         if not upgrades_btc:
-                            return cache_dir if np.array_equal(existing_btc, incoming_btc, equal_nan=True) else None
+                            matches_run = _cached_arrays_match_run(
+                                existing_arrays, hlcvs, incoming_btc, timestamps,
+                            )
+                            return cache_dir if matches_run else None
                         logging.info("[hlcvs] upgrading cached BTC benchmark: %s", cache_dir)
                     finally:
                         release_materialized_payload(existing_arrays.get("hlcvs"))

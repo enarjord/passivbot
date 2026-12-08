@@ -96,6 +96,23 @@ def test_preserved_cache_is_not_recorded_as_current_run_dataset(tmp_path, monkey
     ))).all()
 
 
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("changed", [None, "hlcvs"])
+def test_ordinary_reuse_reports_cache_only_for_identical_replay_arrays(tmp_path, compress, changed):
+    """A retained benchmark-free cache with different candles is not this run's dataset."""
+    config = _config(str(tmp_path / "results"), compress)
+    ts = 1735689600000 + np.arange(3, dtype=np.int64) * 60000
+    candles = np.ones((3, 1, 4))
+    missing = np.full(3, np.nan)
+    mss = {"BTC": {"exchange": "binance", "first_valid_index": 0, "last_valid_index": 2}}
+    directory = bt.save_coins_hlcvs_to_cache(config, ["BTC"], candles, "binance", mss, missing, ts)
+    fresh = candles * 2 if changed == "hlcvs" else candles.copy()
+    saved = bt.save_coins_hlcvs_to_cache(config, ["BTC"], fresh, "binance", deepcopy(mss), missing.copy(), ts)
+    assert saved == (None if changed else directory)
+    hlcvs_name = "hlcvs.npy.gz" if compress else "hlcvs.npy"
+    np.testing.assert_array_equal(load_numpy_artifact(directory / hlcvs_name), candles)
+
+
 @pytest.mark.asyncio
 async def test_borrowed_online_btc_cannot_acquire_coin_only_offline_proof(tmp_path, monkeypatch):
     """Online BTC remains unattested after an offline ETH-only refresh, including explicit overrides."""

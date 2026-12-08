@@ -84,8 +84,8 @@
    bundle; cancellation still propagates. The current USD replay still uses its newly
    prepared arrays; no cached benchmark is substituted into its missing-denomination
    output. Borrowed BTC prices must not inherit the incoming coin-only offline proof;
-   omit that proof from both settings and manifest. If preserved clocks or BTC prices
-   differ from this replay, return no current-run cache reference, including ordinary
+   omit that proof from both settings and manifest. If preserved clocks, candles or BTC
+   prices differ from this replay, return no current-run cache reference, including ordinary
    cache reuse. CLI, suite and optimizer preparation reports preserve that absence as
    null, so dataset.json contains no paths or hashes belonging to another replay. Result data remains usable,
    but dataset-dependent candle replay is unavailable for that uncached run.
