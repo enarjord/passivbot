@@ -3355,6 +3355,64 @@ def test_live_performance_report_forager_ema_readiness_tracks_entered_and_cleare
     assert ema["latest"]["data"]["suppressed_cycles"] == 4
 
 
+def test_live_performance_report_tracks_ema_recovery_per_scope(tmp_path):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        _monitor_row(
+            event_type="ema.unavailable",
+            seq=1,
+            ts=1000,
+            component="ema.bundle",
+            status="degraded",
+            reason_code="required_ema_unavailable",
+            data={
+                "scope": "flat_candidates",
+                "transition": "entered",
+                "candidate_unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                "unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+            },
+        ),
+        _monitor_row(
+            event_type="ema.unavailable",
+            seq=2,
+            ts=1500,
+            component="ema.bundle",
+            status="degraded",
+            reason_code="required_ema_unavailable",
+            data={
+                "scope": "held_post_prep",
+                "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+            },
+        ),
+        _monitor_row(
+            event_type="ema.unavailable",
+            seq=3,
+            ts=2000,
+            component="ema.bundle",
+            status="recovered",
+            reason_code="required_ema_unavailable",
+            data={
+                "scope": "flat_candidates",
+                "transition": "cleared",
+                "cleared": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                "unavailable": {"count": 0, "sample": [], "truncated": 0},
+            },
+        ),
+    ]
+    with (events_dir / "current.ndjson").open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+    report = build_live_performance_report(tmp_path / "monitor")
+    ema = report["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema["events"] == 2
+    assert ema["recovered_events"] == 1
+    assert ema.get("recovered") is None
+
+
 def test_live_performance_report_forager_ema_readiness_whitelists_values(tmp_path):
     events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     _write_ndjson(

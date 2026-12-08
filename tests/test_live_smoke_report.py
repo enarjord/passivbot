@@ -3201,6 +3201,45 @@ def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_h
     assert health_post_prep["latest_candidate_unavailable_total"] == 2
     assert health_post_prep["latest_unavailable_total"] == 2
 
+    # Next cycle: a newer managed preparation supersedes the older held_post_prep warning (no double-count).
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=6,
+                    ts=3000,
+                    status="degraded",
+                    level="warning",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_3"},
+                    data={
+                        "scope": "managed",
+                        "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "candidate_unavailable_groups": [
+                            {
+                                "reason": "flat_active_required_ema_unavailable",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "error_types": ["MissingRequiredEma"],
+                            }
+                        ],
+                        "unavailable_reasons": [
+                            {
+                                "reason": "flat_active_required_ema_unavailable",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                            }
+                        ],
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_superseded = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_superseded = report_superseded["ema_readiness_health"]
+    assert health_superseded["latest_candidate_unavailable_total"] == 1
+    assert health_superseded["latest_unavailable_total"] == 1
+
 
 def test_live_smoke_report_summarizes_forager_feature_health(tmp_path):
     binance_events = tmp_path / "monitor" / "binance" / "binance_01" / "events"
