@@ -128,6 +128,20 @@ def _current_rollover_max_age_ms(now_ms: int, end_ts: int) -> int:
     return ONE_MIN_MS if 0 <= elapsed_ms < CURRENT_ROLLOVER_GRACE_MS else 0
 
 
+def _current_final_max_age_ms(now_ms: int, final_end: int, read_end: int) -> int:
+    """Return the allowed current-scope age at final validation."""
+    # Values were computed for `read_end` (allowing `read_end - ONE_MIN_MS` for
+    # `current` briefly after `:00` while exchanges publish the newly closed 1m
+    # candle). Accept a one-minute lag against `final_end` only when a single
+    # minute boundary was crossed during the read or `now_ms` is still inside
+    # the rollover grace window (never accepting data two minutes old).
+    if final_end - read_end == ONE_MIN_MS:
+        return ONE_MIN_MS
+    if final_end == read_end:
+        return _current_rollover_max_age_ms(now_ms, final_end)
+    return 0
+
+
 def _degradation_kinds(quality):
     kinds = []
     if quality["synthetic_15m_minutes"]:
@@ -216,15 +230,6 @@ def _record_degraded_inputs(
     reminder_due = bool(current) and (
         warned_at is None or now - warned_at >= DEGRADED_REMINDER_SECONDS
     )
-    # Never claim inputs are complete again while another tracked degraded
-    # window is still transiently unavailable inside its debounce window.
-    if not current and held_previous and not lost_availability:
-        bot._rms_degraded_input_state = {
-            "kinds": next_kinds,
-            "pending_unavailable": pending_unavailable,
-            "warned_at": warned_at,
-        }
-        return
     if not (entered or cleared or reminder_due):
         bot._rms_degraded_input_state = {
             "kinds": next_kinds,
@@ -260,6 +265,14 @@ def _record_degraded_inputs(
         level = "warning"
         status = "unavailable"
         cleared_sample_keys = lost_availability
+    elif held_previous:
+        # Preserve immediate reporting of genuine recoveries and scope drops
+        # without claiming all tracked inputs are complete while another
+        # degraded window remains transiently unavailable inside debounce.
+        transition = "partial_cleared"
+        level = "info"
+        status = "degraded"
+        cleared_sample_keys = cleared
     elif recovered:
         transition = "cleared"
         level = "info"
@@ -278,6 +291,7 @@ def _record_degraded_inputs(
         "recovered_windows": len(recovered),
         "unavailable_windows": len(lost_availability),
         "dropped_windows": len(dropped),
+        "pending_unavailable_windows": len(held_previous),
         "kinds": sorted({kind for kinds in current.values() for kind in kinds}),
         "samples": samples,
         "more_windows": max(0, len(current) - len(samples)),
@@ -353,18 +367,50 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
 
     final_now_ms = int(bot.get_exchange_time())
     final_end = final_now_ms // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
-    # Values were computed for `end` (allowing `end - ONE_MIN_MS` for `current`
-    # briefly after `:00` while exchanges publish the newly closed 1m candle).
-    # Accept a one-minute lag against `final_end` only when a single minute
-    # boundary was crossed during the read or `final_now_ms` is still inside the
-    # rollover grace window (never accepting data two minutes old). Forager
-    # scope is always checked strictly against `final_end`.
-    if final_end - end == ONE_MIN_MS:
-        current_final_max_age_ms = ONE_MIN_MS
-    elif final_end == end:
-        current_final_max_age_ms = _current_rollover_max_age_ms(final_now_ms, final_end)
-    else:
-        current_final_max_age_ms = 0
+    # Forager scope is always checked strictly against `final_end`.
+    current_final_max_age_ms = _current_final_max_age_ms(final_now_ms, final_end, end)
+    # If a valid current-scope rollover-grace observation was invalidated
+    # in-flight (for example because that symbol's newly closed candle arrived
+    # while reading later symbols), perform one bounded cache-only re-read so
+    # final validation can consume the fresh local candle without a one-cycle
+    # missing-input flap. Never re-read when grace expired or cache is stale.
+    reread_current = {}
+    for symbol in required:
+        current_values = observations.get(symbol, {}).get("current", {})
+        invalidated_grace_spans = {
+            span
+            for span, observation in current_values.items()
+            if observation[1] < end
+            and 0 <= final_end - observation[1] <= current_final_max_age_ms
+            and bot.cm.cached_rms_ema(symbol, "current", span) != observation
+        }
+        if invalidated_grace_spans:
+            reread_current[symbol] = invalidated_grace_spans
+    if reread_current:
+        for symbol, spans in reread_current.items():
+            try:
+                refreshed = await bot.cm.get_rms_emas(
+                    symbol,
+                    {"current": spans},
+                    end_ts=final_end,
+                    forager_max_age_ms=0,
+                    allow_remote_fetch=False,
+                    current_max_age_ms=current_final_max_age_ms,
+                )
+            except (ccxt.NetworkError, OhlcvFetchError, OSError, TimeoutError) as exc:
+                run_diagnostic_step(
+                    "record RMS candle read failure",
+                    lambda exc=exc, symbol=symbol: _log_read_failure(bot, symbol, exc),
+                )
+            else:
+                current_obs = observations.setdefault(symbol, {}).setdefault("current", {})
+                for span in spans:
+                    current_obs.pop(span, None)
+                current_obs.update(refreshed.get("current", {}))
+            await asyncio.sleep(0)
+        final_now_ms = int(bot.get_exchange_time())
+        final_end = final_now_ms // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
+        current_final_max_age_ms = _current_final_max_age_ms(final_now_ms, final_end, end)
     quality_of = getattr(bot.cm, "rms_input_quality", None)
     degraded = {}
     complete_windows = set()

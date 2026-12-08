@@ -149,8 +149,10 @@ bridged and lookback minutes, the ideal lookback, and bounded coarse-read failur
 unchanged set repeats at most every 15 minutes, recovery to complete exact-1m inputs emits one info
 record (`status=recovered`), sustained loss of availability emits a warning (`status=unavailable`)
 after a 30-second debounce window (so brief `degraded -> unavailable -> degraded` flickers with
-unchanged kinds do not churn warnings, and recovery summaries never claim inputs are complete while
-another tracked degraded window is still debounced), and scope removal emits info
+unchanged kinds do not churn warnings, while genuine recoveries and scope drops emit immediately as
+partial-clear info records with `transition=partial_cleared`, `status=degraded`, and
+`pending_unavailable_windows` without claiming all tracked inputs are complete while another
+degraded window is still debounced), and scope removal emits info
 (`transition=dropped`) without claiming complete inputs. Both levels project to the console and
 text log.
 

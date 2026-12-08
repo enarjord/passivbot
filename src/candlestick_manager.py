@@ -12501,7 +12501,20 @@ class CandlestickManager:
             pending: list[Tuple[str, float]] = []
             for scope, span in requests:
                 result[scope].pop(span, None)
-                window = self._complete_rms_window(series, counts[span], ages[scope], end_ts)
+                if scope == "current" and ages["current"] > 0:
+                    # During rollover grace, prefer any usable score at the
+                    # newest endpoint (including via the resolution ladder)
+                    # before falling back to the preceding closed minute.
+                    window = self._complete_rms_window(series, counts[span], 0, end_ts)
+                    if window is None and self._newest_fresh_rms_run(series, 0) is not None:
+                        pending.append((scope, span))
+                        continue
+                    if window is None:
+                        window = self._complete_rms_window(
+                            series, counts[span], ages["current"], end_ts
+                        )
+                else:
+                    window = self._complete_rms_window(series, counts[span], ages[scope], end_ts)
                 if window is None:
                     pending.append((scope, span))
                     continue
@@ -12559,11 +12572,20 @@ class CandlestickManager:
                 )
             for scope, span in pending:
                 count = counts[span]
-                window = self._complete_rms_window(supplemented, count, ages[scope], end_ts)
-                if window is None:
-                    window = self._best_effort_rms_window(
-                        supplemented, count, ages[scope], end_ts
-                    )
+                scope_ages = (
+                    (0, ages[scope])
+                    if scope == "current" and ages[scope] > 0
+                    else (ages[scope],)
+                )
+                window = None
+                for age_ms in scope_ages:
+                    window = self._complete_rms_window(supplemented, count, age_ms, end_ts)
+                    if window is None:
+                        window = self._best_effort_rms_window(
+                            supplemented, count, age_ms, end_ts
+                        )
+                    if window is not None:
+                        break
                 if window is None:
                     continue
                 self._store_rms_window(

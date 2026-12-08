@@ -274,9 +274,13 @@ full requested range. Missing buckets remain unavailable and required EMA covera
    20-second minute-rollover grace window after `:00` (and single-boundary read straddles) where
    the immediately preceding closed minute `end - 60s` remains acceptable while the newly closed 1m
    candle is in flight, extending the 1m lookback by one minute when active and failing closed once
-   grace expires—and has its own cache namespace, even at the same cutoff. Canonical candle appends
-   and corrections invalidate both namespaces against memo cutoff so a late-arriving candle
-   immediately replaces any rollover-grace memo.
+   grace expires—and has its own cache namespace, even at the same cutoff. During rollover grace,
+   `current` scope always tries the full resolution ladder at the newest endpoint `end` before
+   falling back to `end - 60s`. Canonical candle appends and corrections invalidate both namespaces
+   against memo cutoff so a late-arriving candle immediately replaces any rollover-grace memo, and
+   when a valid grace observation is invalidated in-flight during a multi-symbol read, live RMS
+   collection performs one bounded cache-only re-read for the affected `current` scope before final
+   validation.
    RMS ranking history, coarse 15m/1h supplementation, and the ordinary 1m tail have independent
    scheduling under the candidate fetch budget. Each 1m history attempt uses a single page
    sized to the venue and persists through the canonical store without advancing
