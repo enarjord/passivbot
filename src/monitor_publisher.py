@@ -846,7 +846,11 @@ class MonitorPublisher:
                 elif recheck_now_ms is not None:
                     try:
                         if not self._compression_abort.is_set():
-                            self._prune_retention(now_ms=recheck_now_ms, force=True)
+                            self._prune_retention(
+                                now_ms=recheck_now_ms,
+                                force=True,
+                                check_abort=True,
+                            )
                     finally:
                         with self._compression_lock:
                             self._retention_recheck_active_count = max(
@@ -959,9 +963,17 @@ class MonitorPublisher:
         with self._lock:
             if path in self._current_history_paths.values():
                 return False
+        current_thread = threading.current_thread()
         with self._compression_lock:
             if (
-                path in self._compressing_paths
+                (
+                    self._compression_abort.is_set()
+                    and (
+                        current_thread is self._compression_worker
+                        or current_thread is self._compression_exiting_worker
+                    )
+                )
+                or path in self._compressing_paths
                 or path in self._compression_temp_paths
             ):
                 return False
@@ -982,6 +994,7 @@ class MonitorPublisher:
         on_candidate: Optional[Callable[[], None]] = None,
         on_pending_compression_bytes: Optional[Callable[[int], None]] = None,
         on_scan_torn: Optional[Callable[[bool], None]] = None,
+        check_abort: bool = False,
     ) -> tuple[int, list[tuple[Path, int, float]]]:
         """Return total retained bytes and direct rotated-file deletion candidates."""
 
@@ -1197,7 +1210,11 @@ class MonitorPublisher:
             return None
 
     def _record_pending_retention_timing(
-        self, now_ms: Optional[int], *, force: bool = False
+        self,
+        now_ms: Optional[int],
+        *,
+        force: bool = False,
+        check_abort: bool = False,
     ) -> None:
         timing = {key: 0 for key in _RETENTION_TIMING_KEYS}
         retention_started_ns: int | None = None
@@ -1223,6 +1240,7 @@ class MonitorPublisher:
             self._prune_retention(
                 now_ms=now_ms,
                 force=force,
+                check_abort=check_abort,
                 on_run=on_run,
                 on_phase=on_phase,
                 on_counter=on_counter,
@@ -1279,12 +1297,15 @@ class MonitorPublisher:
         now_ms: Optional[int] = None,
         *,
         force: bool = False,
+        check_abort: bool = False,
         on_run: Optional[Callable[[], None]] = None,
         on_phase: Optional[Callable[[str, int], None]] = None,
         on_counter: Optional[Callable[[str], None]] = None,
     ) -> None:
         if on_run is None and on_phase is None and on_counter is None:
-            self._record_pending_retention_timing(now_ms, force=force)
+            self._record_pending_retention_timing(
+                now_ms, force=force, check_abort=check_abort
+            )
             return
         if not self._retention_lock.acquire(blocking=False):
             if force and now_ms is not None:
@@ -1328,6 +1349,8 @@ class MonitorPublisher:
             try:
                 max_passes = 4
                 for pass_idx in range(max_passes):
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     cutoff_ms = now_ms - int(
                         self.retain_days * 24.0 * 60.0 * 60.0 * 1000.0
                     )
@@ -1350,6 +1373,7 @@ class MonitorPublisher:
                             total_bytes, candidates = self._retention_inventory(
                                 on_pending_compression_bytes=set_pending_bytes,
                                 on_scan_torn=set_scan_torn,
+                                check_abort=check_abort,
                             )
                         else:
                             total_bytes, candidates = self._retention_inventory(
@@ -1357,6 +1381,7 @@ class MonitorPublisher:
                                 on_candidate=lambda: on_counter("inventory_candidates"),
                                 on_pending_compression_bytes=set_pending_bytes,
                                 on_scan_torn=set_scan_torn,
+                                check_abort=check_abort,
                             )
                     finally:
                         if inventory_started_ns is not None:
@@ -1364,6 +1389,8 @@ class MonitorPublisher:
                                 "inventory",
                                 max(0, time.monotonic_ns() - inventory_started_ns),
                             )
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     age_filter_started_ns = (
                         time.monotonic_ns() if on_phase is not None else None
                     )
@@ -1371,6 +1398,8 @@ class MonitorPublisher:
                         if self.retain_days >= 0.0:
                             survivors = []
                             for path, size, mtime in candidates:
+                                if check_abort and self._compression_abort.is_set():
+                                    break
                                 if int(mtime * 1000.0) < cutoff_ms:
                                     age_unlink_started_ns = (
                                         time.monotonic_ns()
@@ -1407,6 +1436,8 @@ class MonitorPublisher:
                                 max(0, time.monotonic_ns() - age_filter_started_ns),
                             )
 
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     cap_prune_started_ns = (
                         time.monotonic_ns() if on_phase is not None else None
                     )
@@ -1419,6 +1450,8 @@ class MonitorPublisher:
                                 0, total_bytes - pending_compression_bytes
                             )
                             for path, size, _mtime in survivors:
+                                if check_abort and self._compression_abort.is_set():
+                                    break
                                 if effective_bytes <= self.max_total_bytes:
                                     break
                                 cap_unlink_started_ns = (
@@ -1463,6 +1496,8 @@ class MonitorPublisher:
                                 max(0, time.monotonic_ns() - cap_prune_started_ns),
                             )
 
+                    if check_abort and self._compression_abort.is_set():
+                        break
                     recheck_immediately = False
                     with self._compression_lock:
                         compression_settled = (
@@ -2204,44 +2239,72 @@ class MonitorPublisher:
                 allow_retention=False,
             )
 
-        start_error: Optional[Exception] = None
         with self._compression_lock:
             self._compression_closed = True
-            prev_exiting = self._compression_exiting_worker
-            if (
-                self._retention_cap_recheck_pending
-                and not self._compression_abort.is_set()
-                and not self._compressing_paths
-                and not self._compression_queue
-                and self._compression_active_path is None
-                and self._retention_recheck_active_count == 0
-                and not self._retention_lock.locked()
-                and self._compression_worker is None
-            ):
-                start_error = self._ensure_compression_worker_locked()
-            workers: list[threading.Thread] = []
-            for thread in (
-                self._compression_worker,
-                self._compression_exiting_worker,
-                prev_exiting,
-            ):
-                if (
-                    thread is not None
-                    and thread is not current_thread
-                    and thread not in workers
-                ):
-                    workers.append(thread)
             self._compression_cond.notify_all()
+
+        with self._lock:
+            self._write_manifest()
+
+        start_error: Optional[Exception] = None
+        workers: list[threading.Thread] = []
+        timed_out = False
+        with self._compression_lock:
+            while True:
+                for thread in (
+                    self._compression_worker,
+                    self._compression_exiting_worker,
+                ):
+                    if (
+                        thread is not None
+                        and thread is not current_thread
+                        and thread not in workers
+                    ):
+                        workers.append(thread)
+                recheck_pending = (
+                    self._retention_cap_recheck_pending
+                    and not self._compression_abort.is_set()
+                )
+                if (
+                    recheck_pending
+                    and not self._compressing_paths
+                    and not self._compression_queue
+                    and self._compression_active_path is None
+                    and self._retention_recheck_active_count == 0
+                    and not self._retention_lock.locked()
+                    and self._compression_worker is None
+                ):
+                    start_error = self._ensure_compression_worker_locked()
+                    if self._compression_worker is not None and (
+                        self._compression_worker is not current_thread
+                        and self._compression_worker not in workers
+                    ):
+                        workers.append(self._compression_worker)
+                    if start_error is not None:
+                        break
+                has_pending_work = (
+                    bool(self._compression_queue)
+                    or self._compression_active_path is not None
+                    or self._retention_recheck_active_count > 0
+                    or recheck_pending
+                    or (
+                        self._compression_worker is not None
+                        and self._compression_worker is not current_thread
+                    )
+                )
+                if not has_pending_work:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                self._compression_cond.wait(timeout=remaining)
         if start_error is not None:
             logging.error(
                 "[monitor] failed to start background compression worker for retention recheck during close: %s",
                 bounded_exception_type(start_error),
             )
 
-        with self._lock:
-            self._write_manifest()
-
-        timed_out = False
         for worker in workers:
             remaining = max(0.0, deadline - time.monotonic())
             worker.join(timeout=remaining)

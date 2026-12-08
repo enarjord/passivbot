@@ -4380,3 +4380,185 @@ def test_monitor_close_drains_settled_deferred_retention_before_clearing(tmp_pat
     assert publisher._retention_cap_recheck_pending is False
     settled_total, _ = publisher._retention_inventory()
     assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_close_drains_deferred_retention_that_becomes_runnable_mid_close(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    compression_finished = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        try:
+            return original_gzip_file(path)
+        finally:
+            compression_finished.set()
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "close.mid.stage",
+            ("test",),
+            {"hex": os.urandom(1_400).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    recent_older.write_bytes(os.urandom(1_800))
+    os.utime(recent_older, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
+
+    fg_inventory_entered = threading.Event()
+    release_fg_pass = threading.Event()
+    fail_next_inventory = {"armed": False}
+    original_inventory = publisher._retention_inventory
+
+    def failing_fg_inventory(**kwargs):
+        if fail_next_inventory["armed"]:
+            fail_next_inventory["armed"] = False
+            fg_inventory_entered.set()
+            assert release_fg_pass.wait(5.0)
+            raise RuntimeError("simulated transient foreground inventory error")
+        return original_inventory(**kwargs)
+
+    monkeypatch.setattr(publisher, "_retention_inventory", failing_fg_inventory)
+
+    fg_thread: threading.Thread | None = None
+    close_thread: threading.Thread | None = None
+    try:
+        assert (
+            publisher.record_event(
+                "close.mid.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+
+        # Hold _retention_lock while compression finishes and retires, then start close()
+        # BEFORE the foreground pass releases _retention_lock so deferred retention only
+        # becomes runnable mid-close.
+        fail_next_inventory["armed"] = True
+        fg_thread = threading.Thread(
+            target=publisher._prune_retention,
+            kwargs={"now_ms": now_ms + 180_000, "force": True},
+            daemon=True,
+        )
+        fg_thread.start()
+        assert fg_inventory_entered.wait(2.0)
+
+        with publisher._compression_lock:
+            worker = publisher._compression_worker
+        assert worker is not None
+
+        release_compression.set()
+        assert compression_finished.wait(3.0)
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+
+        close_thread = threading.Thread(
+            target=publisher.close,
+            kwargs={"timeout": 5.0},
+            daemon=True,
+        )
+        close_thread.start()
+        time.sleep(0.05)
+        assert close_thread.is_alive()
+
+        release_fg_pass.set()
+        fg_thread.join(timeout=3.0)
+        assert not fg_thread.is_alive()
+        close_thread.join(timeout=5.0)
+        assert not close_thread.is_alive()
+    finally:
+        release_compression.set()
+        release_fg_pass.set()
+        if fg_thread is not None:
+            fg_thread.join(timeout=2.0)
+        if close_thread is not None:
+            close_thread.join(timeout=2.0)
+
+    assert not recent_older.exists()
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_aborted_background_retention_stops_before_deleting_additional_archives(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    first_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    first_archive.write_bytes(os.urandom(1_800))
+    os.utime(first_archive, ((now_ms - 120_000) / 1000.0, (now_ms - 120_000) / 1000.0))
+
+    second_archive = publisher.events_dir / "2026-01-01T00-00-02.ndjson.gz"
+    second_archive.write_bytes(os.urandom(1_800))
+    os.utime(second_archive, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
+
+    # Cap forces both archives to be candidates for deletion during the deferred recheck.
+    publisher.max_total_bytes = publisher.manifest_path.stat().st_size + 500
+
+    unlink_entered = threading.Event()
+    release_unlink = threading.Event()
+    original_path_unlink = Path.unlink
+
+    def stalled_first_unlink(self_path: Path, missing_ok: bool = False):
+        if self_path == first_archive:
+            unlink_entered.set()
+            assert release_unlink.wait(5.0)
+        return original_path_unlink(self_path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stalled_first_unlink)
+    try:
+        with publisher._compression_lock:
+            publisher._retention_cap_recheck_pending = True
+            publisher._retention_cap_recheck_now_ms = now_ms
+            assert publisher._ensure_compression_worker_locked() is None
+            worker = publisher._compression_worker
+        assert worker is not None
+        assert unlink_entered.wait(2.0)
+
+        t0 = time.monotonic()
+        publisher.close(timeout=0.02)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25
+        assert publisher._compression_abort.is_set() is True
+
+        release_unlink.set()
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+    finally:
+        release_unlink.set()
+
+    # The first archive was already inside unlink(), but once abort was signaled the
+    # background retention pass must stop and NOT delete the second archive.
+    assert not first_archive.exists()
+    assert second_archive.exists()
