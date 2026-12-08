@@ -3480,7 +3480,26 @@ class _ForagerEmaReadinessAccumulator:
                 prev_scope = latest_by_scope.get(scope)
                 if prev_scope is None or scope_pos >= prev_scope[0]:
                     latest_by_scope[scope] = (scope_pos, is_recovery, is_retired)
-            state["latest_ema_unavailable"] = record
+            latest_by_scope = state.get("ema_latest_by_scope") or {}
+            newest_scoped_pos = max(
+                (
+                    entry[0]
+                    for sc, entry in latest_by_scope.items()
+                    if sc in {"flat_candidates", "managed"}
+                ),
+                default=None,
+            )
+            has_active_degraded_scope = any(
+                not rec and not ret
+                for sc, (pos, rec, ret) in latest_by_scope.items()
+                if not (
+                    sc == "default"
+                    and newest_scoped_pos is not None
+                    and newest_scoped_pos >= pos
+                )
+            )
+            if not (is_retired and has_active_degraded_scope):
+                state["latest_ema_unavailable"] = record
         elif event_type == "ema.fallback_used":
             state["ema_fallback_events"] = int(state["ema_fallback_events"]) + 1
             for field in _EMA_FALLBACK_NUMERIC_FIELDS:

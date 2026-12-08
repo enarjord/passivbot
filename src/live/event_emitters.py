@@ -4214,10 +4214,14 @@ def plan_ema_unavailable_emission(
         )
     )
     if non_flat_has_unavailability:
-        if flat_item is not None:
-            emissions_list.append(flat_item)
-        if non_flat_item is not None:
+        if flat_item is not None and flat_item.transition == "retired":
             emissions_list.append(non_flat_item)
+            emissions_list.append(flat_item)
+        else:
+            if flat_item is not None:
+                emissions_list.append(flat_item)
+            if non_flat_item is not None:
+                emissions_list.append(non_flat_item)
     else:
         if non_flat_item is not None:
             emissions_list.append(non_flat_item)

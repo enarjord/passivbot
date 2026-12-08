@@ -14998,6 +14998,9 @@ class Passivbot:
         candidate_ema_unavailable_details: dict[
             str, list[tuple[str, str, tuple[str, ...], tuple[float, ...]]]
         ] = {}
+        held_missing_input_details: dict[
+            str, list[tuple[str, str, tuple[str, ...], tuple[float, ...]]]
+        ] = {}
         optional_ema_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
         close_ema_recoveries: dict[str, list[tuple[float, int]]] = {}
         close_ema_fallbacks: dict[str, list[tuple[float, int, int, str, str]]] = {}
@@ -16655,6 +16658,10 @@ class Passivbot:
                         self._orchestrator_allow_missing_strategy_inputs_symbols.add(
                             sym
                         )
+                        error_type, ema_types, spans = candidate_ema_detail(exc)
+                        held_missing_input_details.setdefault(
+                            "required_missing", []
+                        ).append((sym, error_type, ema_types, spans))
                         log_ema_issue(
                             ("strategy_inputs_unavailable", sym),
                             logging.WARNING,
@@ -17018,11 +17025,28 @@ class Passivbot:
             and s not in errored_symbols
             and s not in self._orchestrator_allow_missing_strategy_inputs_symbols
         }
+        if held_missing_input_details:
+            plan_candidate_details = {
+                reason: list(items)
+                for reason, items in candidate_ema_unavailable_details.items()
+            }
+            plan_unavailable_reasons = {
+                reason: list(syms)
+                for reason, syms in ema_unavailable_reasons.items()
+            }
+            for reason, items in held_missing_input_details.items():
+                plan_candidate_details.setdefault(reason, []).extend(items)
+                plan_unavailable_reasons.setdefault(reason, []).extend(
+                    sym for sym, *_rest in items
+                )
+        else:
+            plan_candidate_details = candidate_ema_unavailable_details
+            plan_unavailable_reasons = ema_unavailable_reasons
         ema_unavailable_plan = live_event_emitters.plan_ema_unavailable_emission(
             self,
             optional_ema_drops=alerting_optional_ema_drops,
-            candidate_ema_unavailable_details=candidate_ema_unavailable_details,
-            ema_unavailable_reasons=ema_unavailable_reasons,
+            candidate_ema_unavailable_details=plan_candidate_details,
+            ema_unavailable_reasons=plan_unavailable_reasons,
             flat_candidate_symbols=flat_candidate_symbols,
             managed_symbols=managed_priority_set,
             evaluated_symbols=evaluated_flat_symbols,
@@ -17038,10 +17062,18 @@ class Passivbot:
             Passivbot._ema_unavailable_structured_console_available(self)
         )
         flat_state_committed = True
+        managed_required_rejected = False
         managed_unavail_symbols_in_plan: set[str] = set()
         managed_unavail_symbols_admitted: set[str] = set()
         symbols_set = set(symbols)
         for emission_item in ema_unavailable_plan.emissions:
+            if (
+                emission_item.is_flat_candidate
+                and emission_item.transition == "retired"
+                and managed_required_rejected
+            ):
+                flat_state_committed = False
+                continue
             item_candidate_details = emission_item.candidate_ema_unavailable_details
             item_unavailable_reasons = emission_item.ema_unavailable_reasons
             is_managed_required_unavail = bool(
@@ -17082,7 +17114,7 @@ class Passivbot:
                     and not (sym in flat_candidate_symbols and flat_state_committed)
                     and (
                         sym in self._orchestrator_allow_missing_strategy_inputs_symbols
-                        or sym in self._orchestrator_ema_unavailable_symbols
+                        or sym in ema_unavailable_symbols
                         or (sym not in symbols_set and self.has_position(symbol=sym))
                     )
                 )
@@ -17140,9 +17172,8 @@ class Passivbot:
                     self._managed_ema_unavailable_symbols = set(effective_managed_syms)
                     self._managed_ema_unavailable_published = set(effective_managed_syms)
                 elif structured_pipeline_configured:
-                    self._managed_ema_unavailable_symbols = (
-                        prev_managed_active | effective_managed_syms
-                    )
+                    managed_required_rejected = True
+                    self._managed_ema_unavailable_symbols = set(effective_managed_syms)
                     if getattr(self, "_managed_ema_unavailable_published", None) is None:
                         self._managed_ema_unavailable_published = set()
             if (
