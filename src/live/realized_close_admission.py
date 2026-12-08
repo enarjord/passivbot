@@ -597,9 +597,14 @@ def matches_tracked_unstuck(bot, order):
     if not isinstance(attempts, dict) or not attempts:
         return False
     order_pside = str(order.get("position_side") or "").strip().lower()
+    order_side = str(order.get("side") or "").strip().lower()
     return any(
         attempt.unstuck
         and (not order_pside or attempt.pside == order_pside)
+        and (
+            order_side not in ("buy", "sell")
+            or order_side == ("sell" if attempt.pside == "long" else "buy")
+        )
         and _matches_attempt(attempt, order)
         for attempt in attempts.values()
     )
@@ -782,7 +787,59 @@ def _prune_settled_attempts(bot, attempts, ledger):
             del attempts[key]
 
 
-def _row_remaining_contradicts_zero_fill(row: dict) -> bool:
+_TERMINAL_ZERO_REMAINING_STATUSES = frozenset(
+    {"expired", "canceled", "cancelled", "failed", "rejected"}
+)
+_INCREMENTAL_FILL_FIELDS = frozenset({"fillSz"})
+
+
+def _same_evidence_qty(a: Fraction, b: Fraction) -> bool:
+    if a == b:
+        return True
+    if a == 0 or b == 0:
+        return False
+    return math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=0.0)
+
+
+def _row_raw_fill_contradicts_filled(row: dict, filled: Fraction) -> bool:
+    from live import executor
+
+    for source in (row, row.get("info")):
+        if not isinstance(source, dict):
+            continue
+        for key in executor._WRITE_REPLY_FILL_FIELDS:
+            value = source.get(key)
+            if value in (None, ""):
+                continue
+            if source is not row and key == "filled" and isinstance(value, dict):
+                if filled == 0:
+                    return True
+                value = value.get("totalSz")
+                if value in (None, ""):
+                    return True
+            if isinstance(value, bool):
+                return True
+            try:
+                quantity = Decimal(str(value))
+            except InvalidOperation:
+                return True
+            if not quantity.is_finite() or quantity < 0:
+                return True
+            raw_qty = Fraction(quantity)
+            if key in _INCREMENTAL_FILL_FIELDS:
+                if filled == 0:
+                    if raw_qty != 0:
+                        return True
+                elif raw_qty > filled and not _same_evidence_qty(raw_qty, filled):
+                    return True
+            elif not _same_evidence_qty(raw_qty, filled):
+                return True
+    return False
+
+
+def _row_remaining_contradicts_filled(
+    row: dict, filled: Fraction, *, status: str
+) -> bool:
     remaining, amount = row.get("remaining"), row.get("amount")
     if remaining in (None, "") or amount in (None, ""):
         return False
@@ -797,12 +854,22 @@ def _row_remaining_contradicts_zero_fill(row: dict) -> bool:
         not (rem_dec.is_finite() and amt_dec.is_finite())
         or amt_dec <= 0
         or rem_dec < 0
+        or rem_dec > amt_dec
     ):
         return True
-    # Canceled/expired rows report either remaining == 0 or remaining == amount.
-    return rem_dec != 0 and not math.isclose(
-        float(rem_dec), float(amt_dec), rel_tol=1e-9, abs_tol=1e-12
-    )
+    amt_frac = Fraction(amt_dec)
+    derived_filled = amt_frac - Fraction(rem_dec)
+    if _same_evidence_qty(derived_filled, filled):
+        return False
+    # Canceled/expired/rejected rows may report remaining == 0 (e.g. Bybit leavesQty=0).
+    if rem_dec == 0 and status in _TERMINAL_ZERO_REMAINING_STATUSES:
+        return not (filled <= amt_frac or _same_evidence_qty(filled, amt_frac))
+    return True
+
+
+def _row_remaining_contradicts_zero_fill(row: dict) -> bool:
+    status = str(row.get("status") or "").strip().lower() or "canceled"
+    return _row_remaining_contradicts_filled(row, Fraction(0), status=status)
 
 
 def _cancel_reply_has_clean_zero_fill(bot, response: dict) -> bool:
@@ -818,7 +885,8 @@ def _cancel_reply_has_clean_zero_fill(bot, response: dict) -> bool:
 def _terminal_quantity(bot, attempt, row):
     if not _matches_attempt(attempt, row):
         return None
-    if str(row.get("status") or "").lower() not in (
+    status = str(row.get("status") or "").strip().lower()
+    if status not in (
         "closed", "filled", "expired", "canceled", "cancelled", "failed", "rejected",
     ):
         return None
@@ -834,15 +902,13 @@ def _terminal_quantity(bot, attempt, row):
     if type(filled) not in (int, float) or not math.isfinite(filled):
         return None
     filled = Fraction(str(filled))
-    if filled == 0:
-        from live import executor
-
-        if (
-            executor.write_reply_reports_fill_or_conflict(row)
-            or _row_remaining_contradicts_zero_fill(row)
-        ):
-            return None
-    return filled if 0 <= filled <= attempt.qty else None
+    if not (0 <= filled <= attempt.qty):
+        return None
+    if _row_raw_fill_contradicts_filled(row, filled) or _row_remaining_contradicts_filled(
+        row, filled, status=status
+    ):
+        return None
+    return filled
 
 
 def _expire_unresolved(bot, attempts, now):

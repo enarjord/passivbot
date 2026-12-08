@@ -1560,3 +1560,152 @@ async def test_contradictory_cancel_reply_defers_terminal_qty_to_lookup_and_unbl
     await admission.recover(bot)
     assert not admission._attempts(bot)
     assert admission.permits(bot, next_unstuck)
+
+
+@pytest.mark.parametrize("gate_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_positive_terminal_lookup_conflict_rejects_row_and_keeps_recovery_available(
+    native, gate_enabled
+):
+    bot, fills = _bot()
+    bot._loss_gate_enabled = lambda: gate_enabled
+    confirmations = []
+    bot._request_authoritative_confirmation = (
+        lambda surfaces, *, min_epoch=None: confirmations.append((set(surfaces), min_epoch))
+    )
+    bot._trailing_fill_refresh_started_generation = 3
+
+    initial = _close("A", pside="long", identifier="unstuck-a", qty=1.0, order_type="unstuck")
+    next_unstuck = _close("B", pside="short", identifier="unstuck-b", qty=1.0, order_type="unstuck")
+    _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
+    assert admission.permits(bot, initial)
+    admission.submitted(bot, initial)
+    admission.result(bot, initial, response={"id": "u-1", "status": "open"})
+    (attempt,) = admission._attempts(bot).values()
+
+    base_row = {
+        "id": "u-1",
+        "symbol": "A",
+        "side": "sell",
+        "reduceOnly": True,
+        "status": "canceled",
+    }
+    # Contradictory positive cumulative raw fill or remaining/amount must be rejected.
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "info": {"cumExecQty": "0.5"}}
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "info": {"cumExecQty": "0"}}
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "amount": 1.0, "remaining": 0.5}
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot,
+            attempt,
+            {**base_row, "status": "closed", "filled": 0.25, "amount": 1.0, "remaining": 0.0},
+        )
+        is None
+    )
+    assert (
+        admission._terminal_quantity(
+            bot, attempt, {**base_row, "filled": 0.25, "info": {"fillSz": "0.5"}}
+        )
+        is None
+    )
+    # Consistent positive rows (including Bybit leavesQty=0 on canceled and OKX last fill <= accFillSz) pass.
+    assert admission._terminal_quantity(
+        bot,
+        attempt,
+        {
+            **base_row,
+            "filled": 0.25,
+            "amount": 1.0,
+            "remaining": 0.0,
+            "info": {"cumExecQty": "0.25"},
+        },
+    ) == Fraction("0.25")
+    assert admission._terminal_quantity(
+        bot,
+        attempt,
+        {
+            **base_row,
+            "filled": 0.5,
+            "amount": 1.0,
+            "remaining": 0.5,
+            "info": {"accFillSz": "0.5", "fillSz": "0.25"},
+        },
+    ) == Fraction("0.5")
+
+    # End-to-end recovery: first lookup returns conflicting filled=0.25 vs cumExecQty="0.5";
+    # recover() rejects it so terminal_fill_qty stays None and lookup recovery remains active.
+    bot.open_orders = {}
+    lookup_responses = [
+        {**base_row, "filled": 0.25, "info": {"cumExecQty": "0.5"}},
+        {
+            **base_row,
+            "filled": 0.5,
+            "amount": 1.0,
+            "remaining": 0.5,
+            "info": {"cumExecQty": "0.5"},
+        },
+    ]
+    lookup_calls = []
+
+    async def fetch_order(order_id, symbol):
+        lookup_calls.append((order_id, symbol))
+        return lookup_responses.pop(0)
+
+    bot.realized_close_lookup_routes = (
+        lambda symbol, exchange_id, client_id, **_: [(fetch_order, (exchange_id, symbol), False)]
+    )
+    _bind(bot, [next_unstuck], cap=0.01, enabled=gate_enabled)
+    assert not admission.permits(bot, next_unstuck)
+
+    await admission.recover(bot)
+    assert lookup_calls == [("u-1", "A")]
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+    assert not admission.permits(bot, next_unstuck)
+
+    # Next lookup resolves the consistent 0.5 fill and requests confirmation.
+    bot._create_failure_guard.next_realized_close_lookup = 0.0
+    attempt.next_lookup = 0.0
+    await admission.recover(bot)
+    assert lookup_calls == [("u-1", "A"), ("u-1", "A")]
+    assert attempt.terminal_fill_qty == Fraction("0.5")
+    assert len(confirmations) == 1
+    assert confirmations[0][0] == set(ACCOUNT_SURFACES)
+    assert not admission.permits(bot, next_unstuck)
+
+    # Once authoritative refresh confirms the 0.5 fill, attempt prunes and next unstuck is admitted.
+    fills.append(
+        SimpleNamespace(
+            symbol="A",
+            position_side="long",
+            client_order_id="",
+            id="fill-u1-pos",
+            qty=-0.5,
+            timestamp=1_002,
+            raw=[{"data": {"order": "u-1"}}],
+        )
+    )
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    for surface in ACCOUNT_SURFACES:
+        ledger.stamp(surface, now_ms=1_005)
+    bot._hsl_fill_capture_interval = (1_004, 1_005)
+    bot._trailing_fill_refresh_generation = 4
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, next_unstuck)

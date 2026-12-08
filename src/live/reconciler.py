@@ -4001,6 +4001,10 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             for symbol, symbol_orders in actual_orders.items()
             if unscoped_malformed or symbol in malformed_actual_symbols
             for order in symbol_orders
+        ) or _malformed_open_orders_have_identifiable_unstuck(
+            bot,
+            malformed_actual_symbols,
+            unscoped_malformed=unscoped_malformed,
         )
     for symbol, symbol_orders in actual_orders.items():
         ideal_list = (
@@ -4439,12 +4443,31 @@ def reconcile_symbol_orders(
     classified_actual: list[dict] = []
     for order in actual_orders:
         tracked_pb_type = _resolve_tracked_unstuck_pb_order_type(bot, order)
+        if tracked_pb_type is None and _is_bot_owned_unstuck_close(bot, order):
+            pb_type = _order_pb_type(order)
+            if pb_type.startswith("close_unstuck_") and not str(
+                order.get("pb_order_type") or ""
+            ).strip():
+                tracked_pb_type = pb_type
         if tracked_pb_type is not None:
             classified = {**order, "pb_order_type": tracked_pb_type}
             original_by_classified_id[id(classified)] = order
             classified_actual.append(classified)
         else:
             classified_actual.append(order)
+    original_ideal_by_classified_id: dict[int, dict] = {}
+    classified_ideal: list[dict] = []
+    for order in ideal_orders:
+        if (
+            isinstance(order, dict)
+            and not str(order.get("pb_order_type") or "").strip()
+            and _order_pb_type(order).startswith("close_unstuck_")
+        ):
+            classified = {**order, "pb_order_type": _order_pb_type(order)}
+            original_ideal_by_classified_id[id(classified)] = order
+            classified_ideal.append(classified)
+        else:
+            classified_ideal.append(order)
     if close_unavailable_psides:
         # A legacy connector normally matches on price, size and direction.
         # Its inferred direction alone cannot satisfy an independent risk close.
@@ -4457,11 +4480,11 @@ def reconcile_symbol_orders(
         matchable = [
             order for order in classified_actual if id(order) not in ineligible_ids
         ]
-        to_cancel, to_create = filter_orders(matchable, ideal_orders, keys)
+        to_cancel, to_create = filter_orders(matchable, classified_ideal, keys)
         cancel_ids = ineligible_ids | {id(order) for order in to_cancel}
         to_cancel = [order for order in classified_actual if id(order) in cancel_ids]
     else:
-        to_cancel, to_create = filter_orders(classified_actual, ideal_orders, keys)
+        to_cancel, to_create = filter_orders(classified_actual, classified_ideal, keys)
     if (
         close_unavailable_psides
         or degraded_loss_gate_blocked_closes
@@ -4529,6 +4552,13 @@ def reconcile_symbol_orders(
     if original_by_classified_id:
         to_cancel = [
             original_by_classified_id.get(id(order), order) for order in to_cancel
+        ]
+    if original_ideal_by_classified_id:
+        to_create = [
+            original_ideal_by_classified_id.get(id(order), order) for order in to_create
+        ]
+        raw_create = [
+            original_ideal_by_classified_id.get(id(order), order) for order in raw_create
         ]
     if return_unfiltered_create:
         return to_cancel, to_create, raw_create
@@ -4936,6 +4966,88 @@ def _is_bot_owned_unstuck_close(
     from live import realized_close_admission
 
     return realized_close_admission.matches_tracked_unstuck(bot, order)
+
+
+def _is_identifiable_raw_unstuck_order(
+    bot, order: dict, *, bucket_symbol: Optional[str] = None
+) -> bool:
+    """Identify bot-owned unstuck rows even when snapshot validation dropped them."""
+    if not isinstance(order, dict):
+        return False
+    raw_pside = order.get("position_side")
+    pside = str(raw_pside).strip().lower() if raw_pside is not None else ""
+    if pside not in ("long", "short"):
+        pside = ""
+    raw_side = order.get("side")
+    side = str(raw_side).strip().lower() if raw_side is not None else ""
+    if side not in ("buy", "sell"):
+        side = ""
+    if pside and side and side != ("sell" if pside == "long" else "buy"):
+        return False
+    close_only_resolver = getattr(bot, "_canonical_open_order_reduce_only", None)
+    try:
+        reduce_only = (
+            close_only_resolver(order)
+            if callable(close_only_resolver)
+            else extract_order_reduce_only(order)
+        )
+    except (KeyError, TypeError, ValueError):
+        reduce_only = extract_order_reduce_only(order)
+    if reduce_only is False:
+        return False
+    custom_id = extract_order_custom_id(order)
+    pb_type = ""
+    if custom_id and _pb_attr("custom_id_has_explicit_passivbot_marker")(custom_id):
+        pb_type = str(_pb_attr("custom_id_to_snake")(custom_id)).strip().lower()
+    else:
+        raw_pb_type = str(order.get("pb_order_type") or "").strip().lower()
+        if raw_pb_type and raw_pb_type != "unknown":
+            pb_type = raw_pb_type
+    if pb_type:
+        if not pb_type.startswith("close_unstuck_"):
+            return False
+        pb_pside = pb_type.rsplit("_", 1)[-1]
+        if pb_pside in ("long", "short"):
+            if pside and pside != pb_pside:
+                return False
+            if side and side != ("sell" if pb_pside == "long" else "buy"):
+                return False
+        return True
+    raw_symbol = order.get("symbol")
+    candidate = order
+    if (
+        (not isinstance(raw_symbol, str) or not raw_symbol.strip())
+        and isinstance(bucket_symbol, str)
+        and bucket_symbol.strip()
+    ):
+        candidate = {**order, "symbol": bucket_symbol}
+    from live import realized_close_admission
+
+    return realized_close_admission.matches_tracked_unstuck(bot, candidate)
+
+
+def _malformed_open_orders_have_identifiable_unstuck(
+    bot,
+    malformed_actual_symbols: set[str],
+    *,
+    unscoped_malformed: bool,
+) -> bool:
+    raw_open_orders = getattr(bot, "open_orders", None)
+    if not isinstance(raw_open_orders, dict):
+        return False
+    for bucket_symbol, raw_orders in raw_open_orders.items():
+        if not unscoped_malformed and bucket_symbol not in malformed_actual_symbols:
+            continue
+        if not isinstance(raw_orders, list):
+            continue
+        for order in raw_orders:
+            if _is_identifiable_raw_unstuck_order(
+                bot,
+                order,
+                bucket_symbol=bucket_symbol if isinstance(bucket_symbol, str) else None,
+            ):
+                return True
+    return False
 
 
 def preserve_degraded_unstuck_resting_closes(
