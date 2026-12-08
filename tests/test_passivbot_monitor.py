@@ -8104,6 +8104,43 @@ def test_loss_gate_block_does_not_hide_unavailable_inputs_or_independent_deferra
     assert fields["data"]["blocking_reason"] == expected_reason
 
 
+def test_loss_gate_reopening_does_not_reset_unrelated_deferral_stall_timer():
+    from passivbot_monitor import observe_held_close_liveness, observe_planned_close_availability
+
+    symbol = "BTC/USDT:USDT"
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol: {"long": {"size": 2}}},
+        fetched_open_orders=[],
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    pair = {"symbol_idx": 0, "pside": "long"}
+    blocked_out = {
+        "orders": [],
+        "diagnostics": {
+            "close_availability": [{**pair, "status": "evaluated_no_orders"}],
+            "loss_gate_blocks": [pair],
+        },
+    }
+    eligible_out = {
+        "orders": [{"symbol_idx": 0, "pside": "long", "order_type": "close_grid_long"}],
+        "diagnostics": {
+            "close_availability": [{**pair, "status": "evaluated_with_orders"}],
+            "loss_gate_blocks": [],
+        },
+    }
+    observe_planned_close_availability(bot, blocked_out, {0: symbol}, realized_loss_budget_degraded=False)
+    bot._held_close_deferrals = {(symbol, "long"): (0, "staged_inputs_unavailable")}
+    observe_held_close_liveness(bot, now=0)
+    # Gate reopens at t=500 with an eligible close plan but still no resting close.
+    observe_planned_close_availability(bot, eligible_out, {0: symbol}, realized_loss_budget_degraded=False)
+    observe_held_close_liveness(bot, now=601)
+    [(kind, fields)] = events
+    assert kind == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert fields["data"]["stalled_seconds"] >= 600.0
+
+
 @pytest.mark.parametrize(
     "mode_setup,should_alarm",
     [

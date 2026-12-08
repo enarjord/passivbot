@@ -686,18 +686,14 @@ def observe_planned_close_availability(
             current[pair] = ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
             policy_blocked.add(pair)
 
-    previous = getattr(bot, "_monitor_close_availability", {})
     bot._monitor_close_availability = current
-    previously_blocked = {
-        pair for pair, status in previous.items() if status == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
-    }
     if policy_blocked:
         # A fresh plan supersedes older planning deferrals for these closes.
         # An active malformed open-order snapshot remains independently actionable.
         clear_close_deferrals(bot, policy_blocked, before=monotonic())
     stalls = getattr(bot, "_held_close_stalls", {})
     deferrals = getattr(bot, "_held_close_deferrals", {})
-    for pair in policy_blocked | previously_blocked:
+    for pair in policy_blocked:
         if deferrals.get(pair, (None, None))[1] != ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT:
             stalls.pop(pair, None)
 
