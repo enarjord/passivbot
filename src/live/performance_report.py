@@ -2812,8 +2812,6 @@ class _CacheWarmupAccumulator:
         self.bots: dict[str, dict[str, Any]] = {}
         self.event_types: Counter[str] = Counter()
         self.total_events = 0
-        self._bot_event_order: dict[str, int] = {}
-        self._latest_bot_start_pos: dict[str, tuple[int, int]] = {}
 
     def add(self, *, row: dict[str, Any], live_event: dict[str, Any]) -> None:
         event_type = str(live_event.get("event_type") or row.get("kind") or "")
@@ -3264,7 +3262,7 @@ class _ForagerEmaReadinessAccumulator:
         self.event_types: Counter[str] = Counter()
         self.total_events = 0
         self._bot_event_order: dict[str, int] = {}
-        self._latest_bot_start_pos: dict[str, tuple[int, int]] = {}
+        self._latest_bot_start_pos: dict[str, tuple[int, int, int, str, int, int]] = {}
 
     def _bot_state(self, bot: str) -> dict[str, Any]:
         state = self.bots.get(bot)
@@ -3336,20 +3334,44 @@ class _ForagerEmaReadinessAccumulator:
             "sample": [symbol for symbol, _count in counter.most_common(limit)],
         }
 
-    @staticmethod
-    def _latest_changed(state: dict[str, Any], ts: int | None) -> bool:
-        if ts is None or state.get("latest_ts") is None:
-            return True
-        return int(ts) >= int(state["latest_ts"])
+    def _event_pos(
+        self,
+        bot: str,
+        row: dict[str, Any],
+        ts: int | None,
+    ) -> tuple[int, int, int, str, int, int]:
+        order_seq = int(self._bot_event_order.get(bot, 0)) + 1
+        self._bot_event_order[bot] = order_seq
+        source_path_text = str(row.get(_PERFORMANCE_REPORT_SOURCE_PATH_KEY) or "")
+        source_path = Path(source_path_text) if source_path_text else None
+        line_no = row.get(_PERFORMANCE_REPORT_SOURCE_LINE_KEY)
+        try:
+            normalized_line_no = int(line_no) if line_no is not None else -1
+        except (TypeError, ValueError):
+            normalized_line_no = -1
+        ts_val, seq_val, _path_str, line_val = _sort_event_position_key(
+            ts=ts,
+            seq=row.get("seq"),
+            path=source_path_text,
+            line_no=normalized_line_no,
+        )
+        return (
+            ts_val,
+            seq_val,
+            1
+            if (source_path is not None and source_path.name == "current.ndjson")
+            else 0,
+            source_path.name if source_path is not None else "",
+            line_val,
+            order_seq,
+        )
 
     def add(self, *, row: dict[str, Any], live_event: dict[str, Any]) -> None:
         event_type = str(live_event.get("event_type") or row.get("kind") or "")
         if event_type == "bot.started":
             bot = _bot_key(row, live_event)
             ts = _record_ts(row)
-            order_seq = int(self._bot_event_order.get(bot, 0)) + 1
-            self._bot_event_order[bot] = order_seq
-            start_pos = (int(ts) if ts is not None else -1, order_seq)
+            start_pos = self._event_pos(bot, row, ts)
             prev_start = self._latest_bot_start_pos.get(bot)
             if prev_start is None or start_pos > prev_start:
                 self._latest_bot_start_pos[bot] = start_pos
@@ -3375,6 +3397,7 @@ class _ForagerEmaReadinessAccumulator:
         if pside is not None:
             state["psides"][str(pside)] += 1
         ts = _record_ts(row)
+        event_pos = self._event_pos(bot, row, ts)
         record = {
             key: value
             for key, value in {
@@ -3484,9 +3507,6 @@ class _ForagerEmaReadinessAccumulator:
                     )
                 )
             )
-            ema_seq = int(self._bot_event_order.get(bot, 0)) + 1
-            self._bot_event_order[bot] = ema_seq
-            ema_pos = (int(ts) if ts is not None else -1, ema_seq)
             if not is_optional_only:
                 scope = data.get("scope")
                 if not (
@@ -3501,11 +3521,11 @@ class _ForagerEmaReadinessAccumulator:
                     )
                 latest_by_scope = state.setdefault("ema_latest_by_scope", {})
                 prev_scope = latest_by_scope.get(scope)
-                if prev_scope is None or ema_pos >= prev_scope[0]:
-                    latest_by_scope[scope] = (ema_pos, is_recovery, is_retired, record)
+                if prev_scope is None or event_pos >= prev_scope[0]:
+                    latest_by_scope[scope] = (event_pos, is_recovery, is_retired, record)
             prev_latest_ema_pos = state.get("latest_ema_unavailable_pos")
-            if prev_latest_ema_pos is None or ema_pos >= prev_latest_ema_pos:
-                state["latest_ema_unavailable_pos"] = ema_pos
+            if prev_latest_ema_pos is None or event_pos >= prev_latest_ema_pos:
+                state["latest_ema_unavailable_pos"] = event_pos
                 state["latest_ema_unavailable"] = record
         elif event_type == "ema.fallback_used":
             state["ema_fallback_events"] = int(state["ema_fallback_events"]) + 1
@@ -3521,7 +3541,9 @@ class _ForagerEmaReadinessAccumulator:
                 self._add_counter(state["fallback_symbols"], data.get(key))
             state["latest_ema_fallback"] = record
 
-        if self._latest_changed(state, ts):
+        prev_latest_pos = state.get("latest_pos")
+        if prev_latest_pos is None or event_pos >= prev_latest_pos:
+            state["latest_pos"] = event_pos
             if ts is not None:
                 state["latest_ts"] = int(ts)
             state["latest"] = record
