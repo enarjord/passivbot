@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from exchanges.ccxt_bot import CCXTBot
+from exchanges.gateio import GateIOBot
 from live import executor, hsl_live, hsl_runtime, realized_close_admission
+from live.create_failure_guard import CreateFailureGuard
 from live.event_bus import EventTypes
 from live.market_snapshot import MarketSnapshot
 from passivbot import Passivbot
@@ -94,13 +96,25 @@ def scope_bot(monkeypatch, execution_shell):
         "clean", "ambiguous", "rejected", "fill", "raw_fill", "wrong_symbol", "duplicate_reply",
         "invalidated", "expired_quote", "expired_account", "deadline", "new_hsl",
         "new_hsl_unrelated", "risk", "panic", "loss", "one_way", "gtc_sparse",
-        "slow_wire", "bitunix",
+        "slow_wire", "bitunix", "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id",
+        "malformed_bucket", "raw_error", "gateio_canceled", "gateio_canceled_fill",
+        "gateio_canceled_nan_fill", "gateio_canceled_remaining_fill",
+        "singleton_list_fill", "client_mismatch", "echo_conflict", "echo_client_conflict",
     ],
 )
 async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenario):
+    create_reply_scenarios = {
+        "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id", "raw_error",
+        "gateio_canceled", "gateio_canceled_fill", "gateio_canceled_nan_fill",
+        "gateio_canceled_remaining_fill", "singleton_list_fill",
+        "client_mismatch", "echo_conflict", "echo_client_conflict",
+    }
+    if action == "cancel" and scenario in create_reply_scenarios:
+        pytest.skip("create reply identity scenario")
     bot, owner, events = scope_bot
+    guard = bot._create_failure_guard = CreateFailureGuard()
     orders = [
-        dict(_order(name), symbol=symbol, position_side=side, id=name)
+        dict(_order(name), symbol=symbol, position_side=side, id=name, custom_id=name)
         for name, symbol, side in (
             ("first", SYMBOL, "long"),
             ("same-scope", SYMBOL, "long"),
@@ -123,14 +137,30 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         monkeypatch.setattr(realized_close_admission, "spends_headroom", lambda *_, **__: True)
     elif scenario == "one_way":
         bot.hedge_mode = False
-    elif scenario == "gtc_sparse":
+    elif scenario in {"gtc_sparse", "id_only"}:
         bot.tif = "gtc"
     elif scenario == "bitunix":
         bot.exchange = "bitunix"
+    elif scenario in {
+        "gateio_canceled",
+        "gateio_canceled_fill",
+        "gateio_canceled_nan_fill",
+        "gateio_canceled_remaining_fill",
+    }:
+        # Gate.io accepts any reply with a non-rejected status.
+        bot.did_create_order = GateIOBot.did_create_order.__get__(bot)
 
     bot.open_orders = {}
     for order in cancels:
         bot.open_orders.setdefault(order["symbol"], []).append(order.copy())
+    if scenario == "malformed_bucket":
+        # Reconciliation scopes a malformed bucket to its own symbol.
+        bot.open_orders["CCC/USDT:USDT"] = 1
+    if scenario == "resting_id":
+        # An order already resting before the wave cannot acknowledge a new create.
+        bot.open_orders[SYMBOL] = [
+            dict(_order("resting"), symbol=SYMBOL, position_side="short", id="other-side")
+        ]
     observation = hsl_live.Wave(
         NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
         hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
@@ -152,11 +182,53 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
             "id": name, "symbol": symbol, "filled": 0,
             "status": "open" if action == "create" else "canceled",
         }
+        if scenario in {"id_only", "id_only_post_only"}:
+            # Many venues acknowledge a create without fill or amount fields.
+            return {"id": name, "clientOrderId": name}
         if name == "other-side":
             if scenario == "ambiguous":
                 return {}
+            if scenario in {"ws_echo", "echo_row"}:
+                # The private stream, or a concurrent open-order read, can
+                # report the order before its create reply is classified.
+                order = next(order for order in orders if order["id"] == name)
+                echo = dict(
+                    result, clientOrderId=name, amount=order["qty"], remaining=order["qty"],
+                    **{key: order[key] for key in ("side", "position_side", "price")},
+                )
+                assert Passivbot._ws_order_update_is_self_echo(bot, [echo])
+                if scenario == "echo_row":
+                    bot.open_orders.setdefault(symbol, []).append(echo)
+            if scenario == "echo_conflict":
+                # A concurrent open-order read shows this venue ID resting
+                # for a different client order.
+                bot.open_orders.setdefault(symbol, []).append(
+                    dict(result, clientOrderId="foreign")
+                )
+            if scenario == "echo_client_conflict":
+                # A concurrent open-order read shows our client ID resting
+                # under a different venue ID.
+                bot.open_orders.setdefault(symbol, []).append(
+                    dict(result, id="other-venue-id", clientOrderId=name)
+                )
             if scenario == "rejected":
                 result["status"] = "rejected"
+            elif scenario == "raw_error":
+                result.update(clientOrderId=name, info={"status": "error"})
+            elif scenario == "gateio_canceled":
+                result["status"] = "canceled"
+            elif scenario == "gateio_canceled_fill":
+                result.update(status="canceled", filled=0.125)
+            elif scenario == "gateio_canceled_nan_fill":
+                result.update(status="canceled", filled=0, info={"cumExecQty": "NaN"})
+            elif scenario == "gateio_canceled_remaining_fill":
+                del result["filled"]
+                result.update(status="canceled", amount=1.0, remaining=0.875)
+            elif scenario == "singleton_list_fill":
+                result["filled"] = 0.125
+                return [result]
+            elif scenario == "client_mismatch":
+                result["clientOrderId"] = "foreign"
             elif scenario == "fill":
                 result["filled"] = 0.125
             elif scenario == "raw_fill":
@@ -200,17 +272,35 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         fetch=fetch, create_order=create_order, cancel_order=queued,
     )
     snapshot = SimpleNamespace(account_invalidation_generation=0)
+    wave_results = []
+    execute_wave = executor._execute_scope_wave_serially
+
+    async def record_wave(*args):
+        wave_results.extend(await execute_wave(*args))
+        return wave_results
+
+    monkeypatch.setattr(executor, "_execute_scope_wave_serially", record_wave)
     assert await owner._service_ordinary(
         (cancels, creates, snapshot, observation), {"ordinary_execute": 0}, now=NOW
     ) is None
 
-    ambiguous = {"ambiguous", "rejected", "fill", "raw_fill", "wrong_symbol", "duplicate_reply"}
-    if action == "create":
-        ambiguous.add("gtc_sparse")
+    # A reply that names no order, another order, a failure or a terminal state
+    # without a fill cannot acknowledge the submitted create.
+    unidentified = {
+        "ambiguous", "wrong_symbol", "duplicate_reply", "resting_id", "raw_error",
+        "gateio_canceled", "gateio_canceled_nan_fill",
+        "client_mismatch", "echo_conflict", "echo_client_conflict",
+    }
+    ambiguous = unidentified | {
+        "rejected", "fill", "raw_fill", "gateio_canceled_fill",
+        "gateio_canceled_remaining_fill", "singleton_list_fill",
+    }
+    continued = {"clean", "one_way", "id_only_post_only", "ws_echo", "malformed_bucket"}
     expected = ["first"]
-    if scenario in ambiguous | {"clean", "gtc_sparse", "slow_wire"}:
+    stopped = {"gtc_sparse", "slow_wire", "echo_row"}
+    if scenario in (ambiguous | continued | stopped) - {"one_way"}:
         expected.append("other-side")
-    if scenario in {"clean", "one_way"} or (action, scenario) == ("cancel", "gtc_sparse"):
+    if scenario in continued or (action, scenario) == ("cancel", "gtc_sparse"):
         expected.append("other-symbol")
     if (action, scenario) in {("create", "risk"), ("cancel", "loss")}:
         expected = ["other-symbol"]
@@ -222,9 +312,29 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
     else:
         assert bot.confirmations == [FULL if scenario in ambiguous else {"open_orders"}]
     assert hsl_live.active_ordinary_scope_wave(bot) is None
-    if action == "create" and scenario in ambiguous:
-        assert bot.created == ["first"]
-    if scenario in {"clean", "one_way"}:
+    if action == "create" and scenario not in standalone:
+        # An accepted create keeps its exchange reply, even when it stops the
+        # wave or needs full confirmation. Only an unidentified reply is ambiguous.
+        assert [isinstance(result, RuntimeError) for result in wave_results[: len(sent)]] == [
+            scenario in unidentified and name == "other-side" for name in sent
+        ]
+        if scenario in unidentified | {"rejected"}:
+            assert bot.created == ["first"]
+        else:
+            assert bot.created == sent
+        # The failure streak follows the validated reply. An unidentified reply
+        # waits for exact client-ID confirmation instead of clearing the streak,
+        # while an accepted wave reply (including fill-bearing canceled or
+        # singleton-list replies) clears the streak.
+        unconfirmed = unidentified
+        assert guard.failures == (scenario in unconfirmed | {"rejected"})
+        assert list(guard.unconfirmed_ids) == (
+            [(SYMBOL, "other-side")] if scenario in unconfirmed else []
+        )
+        if scenario in {"gtc_sparse", "id_only"}:
+            # A stopped wave still requires exact zero-fill proof for each create.
+            assert len(bot._write_fill_proofs) == len(sent)
+    if scenario in continued:
         assert getattr(bot, "created" if action == "create" else "cancelled") == sent
         assert len(bot._write_fill_proofs) == len(sent)
         if action == "cancel":

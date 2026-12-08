@@ -514,6 +514,8 @@ class OrdinaryScopeWave:
     submitted: list[dict] = field(default_factory=list)
     submitted_scopes: set[tuple[str, str]] = field(default_factory=set)
     acknowledged_creates: set[tuple[str, str]] = field(default_factory=set)
+    existing_orders: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    accepted: list[dict] = field(default_factory=list)
 
     def permits(self, bot, order, action):
         import asyncio
@@ -553,7 +555,72 @@ class OrdinaryScopeWave:
     def submitted_order(self, order):
         return bool(self.submitted) and self.submitted[-1] is order
 
+    def accepted_create(self, bot, order, result):
+        """Return whether a create reply acknowledges exactly this submission.
+
+        Exchanges may omit fill fields from a create reply. That reply still
+        names an accepted order; fill and continuation checks are separate.
+        """
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict) or not bot.did_create_order(result):
+            return False
+        from live.executor import create_reply_reports_failure
+
+        identity = order["symbol"], reconciler.extract_order_exchange_id(result)
+        order_client_id = reconciler.canonical_passivbot_custom_id(
+            reconciler.extract_order_custom_id(order)
+        )
+
+        def _row_conflicts_with_create(row):
+            row_id = reconciler.extract_order_exchange_id(row)
+            if row_id == identity[1]:
+                return reconciler.write_reply_conflicts_with_target(
+                    order, row, check_exchange_id=False
+                )
+            if order_client_id and row_id:
+                row_client_id = reconciler.canonical_passivbot_custom_id(
+                    reconciler.extract_order_custom_id(row)
+                )
+                if row_client_id == order_client_id:
+                    return True
+            return False
+
+        return (
+            bool(identity[1])
+            and result.get("symbol") in (None, order["symbol"])
+            # Orders resting before the wave cannot be this submission. Rows
+            # observed since then may be this order's own echo, but not one
+            # naming a different client order or a different venue ID for our client ID.
+            and identity not in self.existing_orders
+            and identity not in self.acknowledged_creates
+            and not reconciler.write_reply_conflicts_with_target(order, result)
+            and not create_reply_reports_failure(result)
+            and not any(
+                _row_conflicts_with_create(row)
+                for row in _open_order_rows(bot, order["symbol"])
+            )
+        )
+
+    def create_guard_outcome(self, bot, order, result):
+        """Return failure-guard evidence for this wave's create reply.
+
+        A reply this wave cannot accept, and that is not a definitive
+        rejection, becomes ambiguous. The guard counts it as unconfirmed
+        instead of clearing the streak.
+        """
+        from live.executor import UNIDENTIFIED_CREATE_REPLY, definitive_create_rejection
+
+        if self.action != "create" or not self.submitted_order(order):
+            return {"result": result}
+        if self.accepted_create(bot, order, result):
+            return {"result": result, "acknowledged": True}
+        if definitive_create_rejection(bot, result, order=order):
+            return {"result": result}
+        return {"error": RuntimeError(UNIDENTIFIED_CREATE_REPLY)}
+
     def clean_reply(self, bot, order, result):
+        """Return whether a reply proves only an open-order change for this write."""
         from live.executor import (
             OPEN_ORDER_CONFIRMATION_SURFACES,
             write_confirmation_surfaces,
@@ -570,35 +637,36 @@ class OrdinaryScopeWave:
             != OPEN_ORDER_CONFIRMATION_SURFACES
         ):
             return False
-        if self.action == "cancel":
-            return True
-        identity = order["symbol"], reconciler.extract_order_exchange_id(result)
-        return (
-            bool(identity[1])
-            and identity not in self.acknowledged_creates
-            and not any(
-                reconciler.extract_order_exchange_id(resting) == identity[1]
-                for resting in bot.open_orders.get(order["symbol"], ())
-            )
-            and not reconciler.write_reply_conflicts_with_target(order, result)
-            and (
-                reconciler._open_row_zero_fill(bot, result) is True
-                or bot._create_order_is_post_only(order)
-            )
-        )
+        return self.action == "cancel" or self.accepted_create(bot, order, result)
+
+    def accepted_submission(self, order):
+        return any(order is accepted for accepted in self.accepted)
 
     def acknowledge(self, bot, order, result):
-        if not self.submitted_order(order) or not self.clean_reply(bot, order, result):
-            # The connector may return a malformed outer response after a clean
-            # transport reply. Confirm that attempt as uncertain.
-            if self.submitted_order(order):
-                self.confirmations.update(ACCOUNT_SURFACES)
+        """Record one submitted reply and return whether the wave may continue."""
+        if not self.submitted_order(order):
             return False
-        if self.action == "create":
-            self.acknowledged_creates.add(
-                (order["symbol"], reconciler.extract_order_exchange_id(result))
-            )
-        return True
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        clean = self.clean_reply(bot, order, result)
+        if not clean:
+            # A fill-bearing, contradictory or malformed reply needs full
+            # confirmation even when it still names this accepted order.
+            self.confirmations.update(ACCOUNT_SURFACES)
+        if self.action == "cancel":
+            return clean
+        if not self.accepted_create(bot, order, result):
+            return False
+        self.accepted.append(order)
+        self.acknowledged_creates.add(
+            (order["symbol"], reconciler.extract_order_exchange_id(result))
+        )
+        # Without explicit zero-fill proof, only a post-only create proves that
+        # it rested. Its exact-identity fill proof still applies after the wave.
+        return clean and (
+            reconciler._open_row_zero_fill(bot, result) is True
+            or bot._create_order_is_post_only(order)
+        )
 
 
 def bind_ordinary_scope_wave(bot, action, orders, snapshot):
@@ -654,7 +722,32 @@ def bind_ordinary_scope_wave(bot, action, orders, snapshot):
     return OrdinaryScopeWave(
         action, token, snapshot, instance._ordinary_account_cohort(),
         asyncio.get_running_loop().time() + min(interval, account_time_left), scopes,
+        existing_orders=frozenset(
+            (symbol, order_id)
+            for symbol in {order["symbol"] for order in orders}
+            for row in _open_order_rows(bot, symbol)
+            if (order_id := reconciler.extract_order_exchange_id(row))
+        ),
     )
+
+
+def create_guard_outcome(bot, order, result):
+    """Return create-failure-guard evidence for one transport-admitted create reply."""
+    wave = active_ordinary_scope_wave(bot)
+    if isinstance(wave, OrdinaryScopeWave):
+        return wave.create_guard_outcome(bot, order, result)
+    return {"result": result}
+
+
+def _open_order_rows(bot, symbol):
+    """Return the order rows of one open-order bucket, skipping malformed data.
+
+    Reconciliation and admission own the policy for a malformed bucket.
+    """
+    rows = bot.open_orders.get(symbol)
+    if not isinstance(rows, (list, tuple)):
+        return ()
+    return tuple(row for row in rows if isinstance(row, dict))
 
 
 @dataclass

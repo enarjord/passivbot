@@ -41,11 +41,14 @@ class CreateFailureGuard:
     def submitted(self, order):
         self.in_flight.add(id(order))
 
-    def completed(self, bot, order, *, result=None, error=None):
+    def completed(self, bot, order, *, result=None, error=None, acknowledged=False):
         key = id(order)
         if key not in self.in_flight:
             return
         self.in_flight.remove(key)
+        if acknowledged and error is None:
+            self._accepted(bot)
+            return
         status = str(result.get("status") or "").strip().lower() if isinstance(result, dict) else ""
         if (
             error is None
