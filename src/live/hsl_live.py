@@ -1041,7 +1041,16 @@ class Owner:
             return False
         wave = self._waves.get(token)
         now = int(utc_ms())
-        if wave is None or self._account_facts_mismatch_reason(wave) is not None:
+        if (
+            wave is None
+            or self._account_facts_mismatch_reason(wave) is not None
+            or (
+                wave.ordinary
+                and order.get("reduce_only")
+                and not self._exact_raw_balance_matches(wave)
+                and realized_close_admission.requires_exact_raw_balance(self.bot, order)
+            )
+        ):
             return False
         reason = self._account_mismatch_reason(wave, now)
         if reason not in {"current_account_inputs_unavailable", "required_fill_facts_changed"}:
@@ -1219,10 +1228,39 @@ class Owner:
                 or not self._fresh_close_quote(symbol, now)
                 or bot.get_forced_PB_mode(pside, symbol) == "manual"
                 or self._needs_fill_write_facts(order)
+                or (
+                    not self._exact_raw_balance_matches(wave)
+                    and realized_close_admission.requires_exact_raw_balance(bot, order)
+                )
             ):
                 continue
             allowed.append(order)
         return allowed
+
+    def _exact_raw_balance_matches(self, wave) -> bool:
+        previous = wave.balance
+        current = self.bot.get_raw_balance()
+        return (
+            not isinstance(previous, bool)
+            and isinstance(previous, (int, float))
+            and not isinstance(current, bool)
+            and isinstance(current, (int, float))
+            and isfinite(previous)
+            and isfinite(current)
+            and previous == current
+        )
+
+    def _plan_exact_raw_balance_mismatch(self, wave, cancels, creates) -> bool:
+        return (
+            not cancels
+            and bool(creates)
+            and all(order.get("reduce_only") for order in creates)
+            and not self._exact_raw_balance_matches(wave)
+            and all(
+                realized_close_admission.requires_exact_raw_balance(self.bot, order)
+                for order in creates
+            )
+        )
 
     def _ordinary_raw_balance_tolerance_fraction(self) -> float:
         snap = getattr(self.bot, "balance_hysteresis_snap_fraction", None)
@@ -1487,9 +1525,16 @@ class Owner:
                 or not self._scoped_closes(wave, (order,), now)
             ):
                 return False
-        if wave.ordinary and action == "create" and self._needs_fill_write_facts(order):
-            facts = self._fill_write_facts()
-            if not facts[1] or facts != wave.fill_write_facts:
+        if wave.ordinary and action == "create":
+            if self._needs_fill_write_facts(order):
+                facts = self._fill_write_facts()
+                if not facts[1] or facts != wave.fill_write_facts:
+                    return False
+            if (
+                order.get("reduce_only")
+                and not self._exact_raw_balance_matches(wave)
+                and realized_close_admission.requires_exact_raw_balance(self.bot, order)
+            ):
                 return False
         # Capture is side-effect free with respect to diagnostic sinks. Reporting
         # happens after the protective wave, outside the write freshness budget.
@@ -1521,6 +1566,14 @@ class Owner:
         elif (
             self._account_mismatch_reason(wave, now, check_plan_decisions=False)
             is not None
+        ):
+            return False
+        if (
+            wave.ordinary
+            and action == "create"
+            and order.get("reduce_only")
+            and not self._exact_raw_balance_matches(wave)
+            and realized_close_admission.requires_exact_raw_balance(self.bot, order)
         ):
             return False
         scopes = [
@@ -2457,7 +2510,10 @@ class Owner:
             and wave.snapped_balance != bot.get_hysteresis_snapped_balance()
         ):
             reason = "account_facts_changed"
-        if reason is None and self._raw_balance_changed(wave, ordinary=True):
+        if reason is None and (
+            self._raw_balance_changed(wave, ordinary=True)
+            or self._plan_exact_raw_balance_mismatch(wave, cancels, creates)
+        ):
             reason = "raw_balance_changed"
         wave = replace(wave, required_fills=account[3])
         if reason is not None:
@@ -2671,6 +2727,10 @@ class Owner:
         cancels, creates, snapshot, wave = plan
         if not wave.close_only:
             reason = self._account_mismatch_reason(wave, now)
+            if reason is None and self._plan_exact_raw_balance_mismatch(
+                wave, cancels, creates
+            ):
+                reason = "raw_balance_changed"
             if reason is not None:
                 reduced = self._reduce_ordinary_plan(
                     cancels, creates, wave, reason, now

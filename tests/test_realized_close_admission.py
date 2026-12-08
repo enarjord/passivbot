@@ -59,8 +59,10 @@ def _bot(connector_type=None):
         live_value=lambda key: {
             "time_in_force": "post_only", "order_match_tolerance_fraction": 0.01,
         }[key],
+        balance_raw=1000.0,
         get_exchange_time=lambda: 1_000,
     )
+    bot.get_raw_balance = lambda: bot.balance_raw
     bot._limit_orders_are_post_only = MethodType(
         connector_type._limit_orders_are_post_only, bot
     )
@@ -105,6 +107,7 @@ def _bind(
         bot._current_planning_snapshot = SimpleNamespace(
             symbols=tuple(indices), invalid_details=lambda *, now_ms: [],
         )
+    bot.balance_raw = balance
     admission.bind(
         bot,
         {
@@ -965,6 +968,7 @@ def _projection(native, *, pside, qty, price, position, exchange, order_book, en
 
 def _executable_bot(gate_enabled):
     bot, _events = _bot()
+    bot.balance_raw = 1_000_000.0
     bot._loss_gate_enabled = lambda: gate_enabled
     bot._current_planning_snapshot = SimpleNamespace(
         symbols=("A",), invalid_details=lambda *, now_ms: [],
@@ -1294,3 +1298,41 @@ def test_hyperliquid_live_sequence_rounds_non_idempotent_prices_once(
     assert admission.permits(bot, close)
     assert not admission.permits(bot, {**close, "price": twice})
     assert not admission.permits(bot, {**close, "price": native_price})
+
+
+def test_loss_spending_and_unstuck_permits_require_exact_bound_raw_balance(native):
+    bot, _ = _bot()
+    lossy = _close("A", pside="long", identifier="lossy-a", qty=0.5)
+    lossy["loss"] = 0.0004
+    zero_loss = _close("B", pside="long", identifier="zero-b", qty=0.5)
+    zero_loss["loss"] = 0.0
+
+    assert native.calc_loss_gate_headroom_v9(1000.0, True, 0.001, 1.0005) > 0.0
+    assert native.calc_loss_gate_headroom_v9(999.1, True, 0.001, 1.0005) == 0.0
+
+    _bind(bot, [lossy, zero_loss], cap=0.001, enabled=True, balance=1000.0, drawdown=1.0005)
+    assert admission.permits(bot, lossy)
+    assert admission.permits(bot, zero_loss)
+
+    # Sub-tolerance raw-balance decrease (1000 -> 999.1) rejects loss-spending close
+    # while still permitting zero-loss closes.
+    bot.balance_raw = 999.1
+    assert not admission.permits(bot, lossy)
+    assert admission.permits(bot, zero_loss)
+
+    # Standalone unstuck (loss gate disabled) also requires exact bound raw balance,
+    # even when projected loss is zero.
+    bot._loss_gate_enabled = lambda: False
+    unstuck = _close("A", pside="long", identifier="unstuck-a", qty=0.5, order_type="unstuck")
+    unstuck["loss"] = 0.0
+    ordinary = _close("B", pside="long", identifier="ordinary-b", qty=0.5)
+    _bind(bot, [unstuck], cap=None, enabled=False, balance=1000.0, drawdown=0.0)
+    assert admission.permits(bot, unstuck)
+    assert admission.permits(bot, ordinary)
+
+    bot.balance_raw = 999.1
+    assert not admission.permits(bot, unstuck)
+    assert admission.permits(bot, ordinary)
+
+    _bind(bot, [unstuck], cap=None, enabled=False, balance=999.1, drawdown=0.0)
+    assert admission.permits(bot, unstuck)
