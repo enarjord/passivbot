@@ -994,15 +994,15 @@ class MonitorPublisher:
             }
             with self._lock:
                 base_protected.update(self._current_history_paths.values())
-            with self._compression_lock:
-                gen_before = self._compression_generation
-                compressing_paths = set(self._compressing_paths)
-                active_temp_paths = set(self._compression_temp_paths)
+                with self._compression_lock:
+                    gen_before = self._compression_generation
+                    compressing_paths = set(self._compressing_paths)
+                    active_temp_paths = set(self._compression_temp_paths)
             compression_temp_cutoff = time.time() - 60 * 60
             total_bytes = 0
             pending_compression_bytes = 0
             counted_temp_inodes: dict[tuple[int, int], tuple[Path, int]] = {}
-            counted_current_inodes: dict[tuple[int, int], tuple[Path, int]] = {}
+            counted_current_inodes: dict[tuple[int, int], list[tuple[Path, int]]] = {}
             candidates = []
             scan_torn = False
             pending_dirs = deque([self.root])
@@ -1104,32 +1104,50 @@ class MonitorPublisher:
                             else:
                                 total_bytes += file_stat.st_size
                         elif inode_key is not None and inode_key in counted_current_inodes:
-                            curr_path, curr_size = counted_current_inodes[inode_key]
-                            try:
-                                curr_stat = curr_path.stat()
-                                curr_moved = (
-                                    curr_stat.st_dev != file_stat.st_dev
-                                    or curr_stat.st_ino != file_stat.st_ino
-                                )
-                            except FileNotFoundError:
-                                curr_moved = True
-                            except OSError:
-                                curr_moved = False
-                            if curr_moved:
-                                total_bytes += file_stat.st_size - curr_size
-                                counted_current_inodes.pop(inode_key, None)
-                            else:
+                            is_current_name = (
+                                path == self.current_events_path
+                                or path.name.endswith(".current.ndjson")
+                            )
+                            if is_current_name:
                                 total_bytes += file_stat.st_size
+                                counted_current_inodes[inode_key].append(
+                                    (path, file_stat.st_size)
+                                )
+                            else:
+                                moved_index: Optional[int] = None
+                                moved_size = 0
+                                current_entries = counted_current_inodes[inode_key]
+                                for idx, (curr_path, curr_size) in enumerate(current_entries):
+                                    try:
+                                        curr_stat = curr_path.stat()
+                                        curr_moved = (
+                                            curr_stat.st_dev != file_stat.st_dev
+                                            or curr_stat.st_ino != file_stat.st_ino
+                                        )
+                                    except FileNotFoundError:
+                                        curr_moved = True
+                                    except OSError:
+                                        curr_moved = False
+                                    if curr_moved:
+                                        moved_index = idx
+                                        moved_size = curr_size
+                                        break
+                                if moved_index is not None:
+                                    total_bytes += file_stat.st_size - moved_size
+                                    current_entries.pop(moved_index)
+                                    if not current_entries:
+                                        counted_current_inodes.pop(inode_key, None)
+                                else:
+                                    total_bytes += file_stat.st_size
                         else:
                             total_bytes += file_stat.st_size
                             if inode_key is not None and (
                                 path == self.current_events_path
                                 or path.name.endswith(".current.ndjson")
                             ):
-                                counted_current_inodes[inode_key] = (
-                                    path,
-                                    file_stat.st_size,
-                                )
+                                counted_current_inodes[inode_key] = [
+                                    (path, file_stat.st_size)
+                                ]
                         if is_compressing:
                             pending_compression_bytes += file_stat.st_size
                         if (
@@ -1569,6 +1587,7 @@ class MonitorPublisher:
                         if registered:
                             self._compressing_paths.discard(rotated)
                         self._compression_generation += 1
+                        self._compression_cond.notify_all()
                     raise
                 return rotated if registered else None
             except Exception as exc:
@@ -1622,6 +1641,7 @@ class MonitorPublisher:
                         if registered:
                             self._compressing_paths.discard(rotated)
                         self._compression_generation += 1
+                        self._compression_cond.notify_all()
                     raise
                 return rotated if registered else None
             except Exception as exc:

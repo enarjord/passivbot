@@ -3846,3 +3846,230 @@ def test_monitor_rotation_releases_compression_reservation_when_touch_fails(
     publisher._prune_retention(now_ms=now_ms + 240_000, force=True)
     assert not rotated_files[0].exists()
     publisher.close(timeout=5.0)
+
+
+@pytest.mark.parametrize("kind", ["events", "history"])
+def test_monitor_rotation_rollback_wakes_waiting_flush(tmp_path, monkeypatch, kind):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.001,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+    publisher.event_rotation_bytes = 200
+
+    if kind == "events":
+        assert (
+            publisher.record_event("wake.stage", ("test",), {"blob": "X" * 400}, ts=now_ms)
+            is not None
+        )
+        target_current = publisher.current_events_path
+    else:
+        assert (
+            publisher.record_history_entry(
+                "candles",
+                "candle",
+                {"blob": "X" * 400},
+                ts=now_ms,
+                symbol="BTC/USDT:USDT",
+                timeframe="1h",
+            )
+            is not None
+        )
+        target_current = publisher._history_current_path("candles")
+
+    touch_entered = threading.Event()
+    release_touch = threading.Event()
+    original_touch = Path.touch
+
+    def gated_failing_touch(self_path: Path, *args, **kwargs):
+        if self_path == target_current:
+            touch_entered.set()
+            assert release_touch.wait(5.0)
+            raise OSError("simulated ENOSPC on replacement touch")
+        return original_touch(self_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", gated_failing_touch)
+
+    def run_rotate():
+        if kind == "events":
+            return publisher._rotate_events_if_needed(now_ms=now_ms + 120_000)
+        return publisher._rotate_history_if_needed("candles", now_ms=now_ms + 120_000)
+
+    rotate_thread = threading.Thread(target=run_rotate, daemon=True)
+    flush_result: dict[str, Any] = {}
+    try:
+        rotate_thread.start()
+        assert touch_entered.wait(2.0)
+
+        # Arm a pending deferred cap recheck while _compressing_paths holds the in-progress
+        # rotation reservation so flush() blocks waiting on _compression_cond.
+        with publisher._compression_lock:
+            assert len(publisher._compressing_paths) == 1
+            assert publisher._compression_worker is None
+            publisher._retention_cap_recheck_pending = True
+            publisher._retention_cap_recheck_now_ms = now_ms + 120_000
+
+        def run_flush():
+            t0 = time.monotonic()
+            flush_result["ok"] = publisher.flush(timeout=1.0)
+            flush_result["elapsed"] = time.monotonic() - t0
+
+        flush_thread = threading.Thread(target=run_flush, daemon=True)
+        flush_thread.start()
+        time.sleep(0.05)
+        assert flush_thread.is_alive()
+
+        release_touch.set()
+        rotate_thread.join(timeout=3.0)
+        assert not rotate_thread.is_alive()
+        flush_thread.join(timeout=3.0)
+        assert not flush_thread.is_alive()
+    finally:
+        release_touch.set()
+
+    assert flush_result.get("ok") is True
+    assert flush_result.get("elapsed", 9.9) < 0.5
+    with publisher._compression_lock:
+        assert publisher._compressing_paths == set()
+        assert publisher._retention_cap_recheck_pending is False
+    publisher.close(timeout=5.0)
+
+
+def test_monitor_retention_inventory_handles_hard_linked_current_history_rename(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=False,
+    )
+    now_ms = int(time.time() * 1000)
+    publisher.event_rotation_bytes = 2_000
+
+    # Two independent hard-linked *.current.ndjson files sharing one inode.
+    assert (
+        publisher.record_history_entry(
+            "candles_b",
+            "candle",
+            {"blob": "B" * 4_200},
+            ts=now_ms + 1_000,
+            symbol="BTC/USDT:USDT",
+            timeframe="1h",
+        )
+        is not None
+    )
+    curr_b = publisher._history_current_path("candles_b")
+    curr_a = publisher._history_current_path("candles_a")
+    os.link(curr_b, curr_a)
+    publisher.history_segment_started_ms["candles_a"] = now_ms + 1_000
+
+    older_archive = publisher.history_dir / "candles_b.2026-01-01T00-00-01.ndjson"
+    older_archive.write_bytes(b"O" * 2_000)
+    os.utime(older_archive, ((now_ms - 60_000) / 1000.0, (now_ms - 60_000) / 1000.0))
+
+    # Cap fits manifest + current_events + BOTH hard-linked current charges + older_archive
+    # + the small new trigger record, but NOT a third phantom charge for the moved inode.
+    link_size = curr_b.stat().st_size
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + older_archive.stat().st_size + (2 * link_size) + 1_000
+
+    rename_started = threading.Event()
+    release_after_rename = threading.Event()
+    original_replace = monitor_publisher_module.os.replace
+
+    def gated_replace(src, dst):
+        result = original_replace(src, dst)
+        if Path(src) == curr_b and Path(dst).parent == publisher.history_dir:
+            rename_started.set()
+            assert release_after_rename.wait(5.0)
+        return result
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", gated_replace)
+
+    writer_thread: threading.Thread | None = None
+    saw_both = {"done": False}
+    original_scandir = monitor_publisher_module.os.scandir
+
+    class HardLinkRenameScandir:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def __iter__(self):
+            nonlocal writer_thread
+            entries = list(self._inner)
+            entries.sort(key=lambda e: e.name)
+            for entry in entries:
+                yield entry
+                if entry.name == curr_b.name and not saw_both["done"]:
+                    saw_both["done"] = True
+                    writer_thread = threading.Thread(
+                        target=publisher.record_history_entry,
+                        args=("candles_b", "candle", {"trigger": True}),
+                        kwargs={
+                            "ts": now_ms + 120_000,
+                            "symbol": "BTC/USDT:USDT",
+                            "timeframe": "1h",
+                        },
+                        daemon=True,
+                    )
+                    writer_thread.start()
+                    assert rename_started.wait(2.0)
+                    for extra in original_scandir(publisher.history_dir):
+                        if (
+                            extra.name.startswith("candles_b.")
+                            and extra.name.endswith(".ndjson")
+                            and extra.name != curr_b.name
+                            and extra.name != older_archive.name
+                        ):
+                            yield extra
+
+    def racing_scandir(directory):
+        if Path(directory) == publisher.history_dir and not saw_both["done"]:
+            return HardLinkRenameScandir(original_scandir(directory))
+        return original_scandir(directory)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", racing_scandir)
+    try:
+        prune_thread = threading.Thread(
+            target=publisher._prune_retention,
+            kwargs={"now_ms": now_ms + 120_000, "force": True},
+            daemon=True,
+        )
+        prune_thread.start()
+        assert rename_started.wait(2.0)
+        time.sleep(0.05)
+        release_after_rename.set()
+        prune_thread.join(timeout=5.0)
+        assert not prune_thread.is_alive()
+        if writer_thread is not None:
+            writer_thread.join(timeout=5.0)
+            assert not writer_thread.is_alive()
+    finally:
+        release_after_rename.set()
+
+    publisher.close(timeout=5.0)
+
+    assert saw_both["done"] is True
+    assert older_archive.exists()
+    rotated_b = [
+        p
+        for p in publisher.history_dir.glob("candles_b.*.ndjson")
+        if p.name != curr_b.name and p.name != older_archive.name
+    ]
+    assert len(rotated_b) == 1
+    settled_total, _ = publisher._retention_inventory()
+    # Both independent live pathnames (curr_a + rotated_b) remain charged cleanly under cap.
+    assert settled_total >= (2 * link_size) + older_archive.stat().st_size
+    assert settled_total <= publisher.max_total_bytes
