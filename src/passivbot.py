@@ -12459,35 +12459,73 @@ class Passivbot:
         minimum = self._staged_planner_surface_min_epochs({"fills"})["fills"]
         return ledger.surface_epoch("fills") >= minimum
 
+    _FILL_RISK_TRANSIENT_REASONS = frozenset({"fills_unconfirmed"})
+    _FILL_RISK_WARNING_GRACE_SECONDS = 30.0
+
+    def _clear_fill_risk_degradation(self, consumer):
+        first_seen = getattr(self, "_fill_risk_first_seen", None)
+        if first_seen:
+            for key in [k for k in first_seen if k[0] == consumer]:
+                del first_seen[key]
+        reports = getattr(self, "_fill_risk_reports", None)
+        if reports:
+            reports.pop(consumer, None)
+
     def _report_fill_risk_degradation(self, consumer, reason, **data):
-        reports = getattr(self, "_fill_risk_reports", {})
         now = time.monotonic()
+        first_seen = getattr(self, "_fill_risk_first_seen", {})
+        for key in [k for k in first_seen if k[0] == consumer and k[1] != reason]:
+            del first_seen[key]
+        if reason in self._FILL_RISK_TRANSIENT_REASONS:
+            key = (consumer, reason)
+            started = first_seen.get(key)
+            if started is None or now < started:
+                started = first_seen[key] = now
+            self._fill_risk_first_seen = first_seen
+            level = (
+                "warning"
+                if now - started >= self._FILL_RISK_WARNING_GRACE_SECONDS
+                else "debug"
+            )
+        else:
+            level = "warning"
+        reports = getattr(self, "_fill_risk_reports", {})
         last = reports.get(consumer)
-        if last and last[0] == reason and last[1] == data and now - last[2] < 60:
+        if (
+            last
+            and last[0] == reason
+            and last[1] == data
+            and (len(last) < 4 or last[3] == level)
+            and now - last[2] < 60
+        ):
             return
-        reports[consumer] = (reason, data, now)
+        reports[consumer] = (reason, data, now, level)
         self._fill_risk_reports = reports
         self._emit_live_event(
-            EventTypes.RISK_INPUT_STATUS, level="warning", component="risk.fill_history",
+            EventTypes.RISK_INPUT_STATUS, level=level, component="risk.fill_history",
             status="degraded", reason_code=reason,
             message=f"{consumer} restricted by unavailable fill history ({reason})",
             data={"consumer": consumer, **data},
         )
 
-    def _cooldown_history_ready(self, start_ms, now_ms):
+    def _cooldown_history_unavailable_reason(self, start_ms, now_ms) -> str | None:
         if not self._fills_confirmed_for_risk():
-            return False
+            return "fills_unconfirmed"
         try:
             self._assert_pnl_history_coverage_for_risk(
                 context="entry cooldown", start_ms=start_ms, end_ms=now_ms
             )
-        except FillHistoryCoverageUnavailable:
-            return False
-        return True
+        except FillHistoryCoverageUnavailable as exc:
+            return exc.reason_code
+        return None
+
+    def _cooldown_history_ready(self, start_ms, now_ms):
+        return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
+        reasons = set()
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12501,17 +12539,23 @@ class Passivbot:
                     continue
                 if minutes not in readiness:
                     start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_ready(start, now_ms)
-                if not readiness[minutes]:
+                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[minutes]
+                if reason is not None:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
+                    reasons.add(reason)
         if blocked:
+            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(reasons)[0]
             self._report_fill_risk_degradation(
-                "entry_cooldown", "fill_history_unconfirmed_or_uncovered",
+                "entry_cooldown", reason,
                 affected_count=len(blocked), affected=blocked[:8],
             )
+        else:
+            self._clear_fill_risk_degradation("entry_cooldown")
 
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
@@ -12522,6 +12566,7 @@ class Passivbot:
     def _get_realized_loss_memory(self) -> dict | None:
         """Replay the account's canonical net-realized fills from the fixed origin."""
         if not self._orchestrator_uses_realized_pnl():
+            self._clear_fill_risk_degradation("realized_loss_memory")
             self._realized_loss_memory_diagnostics = None
             return None
         now_ms = int(self.get_exchange_time())
@@ -12586,6 +12631,7 @@ class Passivbot:
                 "(attenuation is not an economic error bound)",
                 origin, span, memory["prefix_attenuation"],
             )
+        self._clear_fill_risk_degradation("realized_loss_memory")
         self._realized_loss_memory_diagnostics = memory
         return memory
 
@@ -13140,6 +13186,7 @@ class Passivbot:
         self, out: dict, idx_to_symbol: dict[int, str],
         *,
         active_entry_cooldowns: set[tuple[int, str]] | None = None,
+        orchestrator_input: dict | None = None,
     ) -> None:
         """Emit throttled Rust-owned forager score and hysteresis diagnostics."""
         diagnostics = out.get("diagnostics", {}) if isinstance(out, dict) else {}
@@ -13148,9 +13195,17 @@ class Passivbot:
         if not isinstance(selections, list) or not selections:
             self._forager_health_state = {}
             return
+        twel_saturated = forager_health.twel_saturated_from_orchestrator_input(
+            orchestrator_input
+        )
         health_inputs = {
             selection["pside"]: {
                 **selection,
+                **(
+                    {"twel_saturated": twel_saturated[selection["pside"]]}
+                    if selection["pside"] in twel_saturated
+                    else {}
+                ),
                 "forager_mode": selection["ranking_required"] or (
                     hasattr(self, "approved_coins_minus_ignored_coins")
                     and self.is_forager_mode(selection["pside"])
@@ -18632,7 +18687,11 @@ class Passivbot:
         else:
             Passivbot._log_min_effective_cost_blocks(self, out, idx_to_symbol)
         Passivbot._log_forager_selection_diagnostics(
-            self, out, idx_to_symbol, active_entry_cooldowns=active_entry_cooldowns
+            self,
+            out,
+            idx_to_symbol,
+            active_entry_cooldowns=active_entry_cooldowns,
+            orchestrator_input=input_dict,
         )
         if hasattr(self, "_apply_orchestrator_symbol_states"):
             self._apply_orchestrator_symbol_states(
