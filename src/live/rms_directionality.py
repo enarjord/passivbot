@@ -369,23 +369,25 @@ async def read_required(bot, symbols, cache_only_symbols, forager_age_by_symbol=
     final_end = final_now_ms // ONE_MIN_MS * ONE_MIN_MS - ONE_MIN_MS
     # Forager scope is always checked strictly against `final_end`.
     current_final_max_age_ms = _current_final_max_age_ms(final_now_ms, final_end, end)
-    # If a valid current-scope rollover-grace observation was invalidated
-    # in-flight (for example because that symbol's newly closed candle arrived
-    # while reading later symbols), perform one bounded cache-only re-read so
-    # final validation can consume the fresh local candle without a one-cycle
-    # missing-input flap. Never re-read when grace expired or cache is stale.
+    # If a current-scope rollover-grace observation was invalidated in-flight
+    # (for example because that symbol's newly closed candle arrived while
+    # reading later symbols) and the minute cutoff is still unchanged, perform
+    # one bounded cache-only re-read with `current_final_max_age_ms` (`0` once
+    # grace expires) so final validation can consume an already-stored fresh
+    # candle without a one-cycle missing-input flap and still fail closed if
+    # none is cached.
     reread_current = {}
-    for symbol in required:
-        current_values = observations.get(symbol, {}).get("current", {})
-        invalidated_grace_spans = {
-            span
-            for span, observation in current_values.items()
-            if observation[1] < end
-            and 0 <= final_end - observation[1] <= current_final_max_age_ms
-            and bot.cm.cached_rms_ema(symbol, "current", span) != observation
-        }
-        if invalidated_grace_spans:
-            reread_current[symbol] = invalidated_grace_spans
+    if final_end == end:
+        for symbol in required:
+            current_values = observations.get(symbol, {}).get("current", {})
+            invalidated_grace_spans = {
+                span
+                for span, observation in current_values.items()
+                if observation[1] < end
+                and bot.cm.cached_rms_ema(symbol, "current", span) != observation
+            }
+            if invalidated_grace_spans:
+                reread_current[symbol] = invalidated_grace_spans
     if reread_current:
         for symbol, spans in reread_current.items():
             try:

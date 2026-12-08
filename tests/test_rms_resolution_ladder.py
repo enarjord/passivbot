@@ -2288,9 +2288,9 @@ async def test_current_rms_rollover_grace_rereads_in_flight_invalidated_memo(
             (sym1, {"current": {SPAN}}, False),
         ]
 
-        # Negative check: if rollover grace expires globally before final
-        # validation, an in-flight invalidation must NOT trigger a re-read and
-        # must fail closed instead.
+        # Negative check: if the minute cutoff advances before final validation
+        # (final_end != end), an in-flight invalidation must NOT trigger a
+        # re-read and must fail closed instead.
         recorded_calls.clear()
         manager._ema_cache.clear()
         injected_expired = False
@@ -2302,8 +2302,8 @@ async def test_current_rms_rollover_grace_rereads_in_flight_invalidated_memo(
             if symbol == sym2 and not injected_expired:
                 injected_expired = True
                 manager._invalidate_ema_cache(sym2, timeframe="1m")
-                # Advance clock past grace expiry before final validation.
-                now[0] = rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS + 1_000
+                # Advance clock into the next minute before final validation.
+                now[0] = rollover_end + 2 * ONE_MIN_MS + 1_000
             return res
 
         now[0] = rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS - 1_000
@@ -2315,6 +2315,110 @@ async def test_current_rms_rollover_grace_rereads_in_flight_invalidated_memo(
         assert cur_exp == {sym2: {}}
         assert miss_exp[sym2]["current"] == [SPAN]
         assert recorded_calls == [(sym2, False)]
+    finally:
+        pipeline.close()
+        manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["persisted_fresh_candle", "unpersisted_no_invalidation", "unpersisted_invalidated"],
+)
+async def test_current_rms_rollover_grace_expiry_at_20s_rereads_cached_fresh_candle_or_fails_closed(
+    tmp_path, monkeypatch, case
+):
+    import passivbot_rust as pbr
+
+    sym1 = "BTC/USDT:USDT"
+    sym2 = "ETH/USDT:USDT"
+    rollover_end = END + ONE_MIN_MS
+    start_ts_ms = rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS - 1_000
+    expiry_ts_ms = rollover_end + ONE_MIN_MS + rms_directionality.CURRENT_ROLLOVER_GRACE_MS
+    now = [start_ts_ms]  # :19 inside rollover grace
+
+    manager = CandlestickManager(
+        exchange=None,
+        exchange_name="fixture",
+        cache_dir=str(tmp_path),
+        default_window_candles=60,
+    )
+    manager._now_ms_callback = lambda: now[0]
+    base_rows = _one_minute(range(COUNT))
+    manager._persist_batch(sym1, base_rows, timeframe="1m")
+    manager._persist_batch(sym2, base_rows, timeframe="1m")
+
+    late_sym1 = _one_minute([COUNT]).copy()
+    late_sym1["c"] *= 0.90
+    late_sym1["l"] = np.minimum(late_sym1["l"], late_sym1["c"])
+    expected_sym1_fresh = pbr.calc_signed_rms_directionality(
+        np.concatenate((base_rows[1:], late_sym1))["c"].tolist(), SPAN
+    )
+
+    recorded_calls = []
+    real_get_rms_emas = manager.get_rms_emas
+    transitioned = False
+
+    async def intercept_get_rms_emas(symbol, spans_by_scope, **kwargs):
+        nonlocal transitioned
+        recorded_calls.append(
+            (
+                symbol,
+                {scope: set(spans) for scope, spans in spans_by_scope.items()},
+                kwargs.get("allow_remote_fetch"),
+                kwargs.get("current_max_age_ms"),
+                kwargs.get("end_ts"),
+            )
+        )
+        if symbol == sym2 and not transitioned:
+            transitioned = True
+            if case == "persisted_fresh_candle":
+                # sym1's newly closed candle lands while reading sym2, then
+                # final validation lands exactly at :20.000 (grace expired).
+                manager._persist_batch(sym1, late_sym1, timeframe="1m")
+            elif case == "unpersisted_invalidated":
+                # sym1's grace memo is invalidated without persisting the fresh
+                # rollover_end candle, then final validation lands at :20.000.
+                manager._invalidate_ema_cache(sym1, timeframe="1m")
+            now[0] = expiry_ts_ms
+        return await real_get_rms_emas(symbol, spans_by_scope, **kwargs)
+
+    monkeypatch.setattr(manager, "get_rms_emas", intercept_get_rms_emas)
+    bot, pipeline, _ = _bot(manager, clock=lambda: now[0])
+    try:
+        current, _, missing = await read_required(
+            bot, [sym1, sym2], {sym1, sym2}, {sym1: 0, sym2: 0}
+        )
+        assert pipeline.flush()
+
+        # sym2 never received rollover_end and grace expired at :20.000.
+        assert current[sym2] == {}
+        assert missing[sym2]["current"] == [SPAN]
+
+        if case == "persisted_fresh_candle":
+            assert missing.get(sym1, {}).get("current", []) == []
+            assert current[sym1][SPAN] == pytest.approx(expected_sym1_fresh, rel=1e-12)
+            assert manager.cached_rms_ema(sym1, "current", SPAN)[1] == rollover_end
+            assert recorded_calls == [
+                (sym1, {"current": {SPAN}, "forager": {SPAN}}, False, ONE_MIN_MS, rollover_end),
+                (sym2, {"current": {SPAN}, "forager": {SPAN}}, False, ONE_MIN_MS, rollover_end),
+                (sym1, {"current": {SPAN}}, False, 0, rollover_end),
+            ]
+        elif case == "unpersisted_no_invalidation":
+            assert current[sym1] == {}
+            assert missing[sym1]["current"] == [SPAN]
+            assert recorded_calls == [
+                (sym1, {"current": {SPAN}, "forager": {SPAN}}, False, ONE_MIN_MS, rollover_end),
+                (sym2, {"current": {SPAN}, "forager": {SPAN}}, False, ONE_MIN_MS, rollover_end),
+            ]
+        else:
+            assert current[sym1] == {}
+            assert missing[sym1]["current"] == [SPAN]
+            assert recorded_calls == [
+                (sym1, {"current": {SPAN}, "forager": {SPAN}}, False, ONE_MIN_MS, rollover_end),
+                (sym2, {"current": {SPAN}, "forager": {SPAN}}, False, ONE_MIN_MS, rollover_end),
+                (sym1, {"current": {SPAN}}, False, 0, rollover_end),
+            ]
     finally:
         pipeline.close()
         manager.close()

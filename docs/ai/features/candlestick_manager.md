@@ -278,9 +278,9 @@ full requested range. Missing buckets remain unavailable and required EMA covera
    `current` scope always tries the full resolution ladder at the newest endpoint `end` before
    falling back to `end - 60s`. Canonical candle appends and corrections invalidate both namespaces
    against memo cutoff so a late-arriving candle immediately replaces any rollover-grace memo, and
-   when a valid grace observation is invalidated in-flight during a multi-symbol read, live RMS
-   collection performs one bounded cache-only re-read for the affected `current` scope before final
-   validation.
+   when a grace observation is invalidated in-flight during a multi-symbol read at the same minute
+   cutoff, live RMS collection performs one bounded cache-only re-read for the affected `current`
+   scope under the final age allowance before final validation.
    RMS ranking history, coarse 15m/1h supplementation, and the ordinary 1m tail have independent
    scheduling under the candidate fetch budget. Each 1m history attempt uses a single page
    sized to the venue and persists through the canonical store without advancing
