@@ -3412,13 +3412,43 @@ def test_live_performance_report_tracks_ema_recovery_per_scope(tmp_path):
     assert ema["recovered_events"] == 1
     assert ema.get("recovered") is None
 
-    # Once a healthy next preparation retires held_post_prep, aggregate recovery becomes True.
+    # A managed optional EMA drop records optional-drop history/counters without
+    # creating an unresolved required-readiness scope that blocks aggregate recovery.
     with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
                 _monitor_row(
                     event_type="ema.unavailable",
                     seq=4,
+                    ts=2400,
+                    component="ema.bundle",
+                    level="debug",
+                    status="skipped",
+                    reason_code="optional_ema_dropped",
+                    data={
+                        "scope": "managed",
+                        "optional_drop_count": 1,
+                        "optional_drop_groups": [
+                            {
+                                "ema_type": "m1_volume",
+                                "reason_code": "cache_only_never_fetched",
+                                "error_type": "MissingOptionalEma",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "spans": [60.0],
+                            }
+                        ],
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=5,
                     ts=2500,
                     component="ema.bundle",
                     status="skipped",
@@ -3435,7 +3465,8 @@ def test_live_performance_report_tracks_ema_recovery_per_scope(tmp_path):
         )
     report_after_retire = build_live_performance_report(tmp_path / "monitor")
     ema_after = report_after_retire["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
-    assert ema_after["events"] == 2
+    assert ema_after["events"] == 3
+    assert ema_after["optional_drop_count"] == 1
     assert ema_after["recovered_events"] == 1
     assert ema_after["recovered"] is True
 

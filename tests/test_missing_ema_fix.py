@@ -5075,35 +5075,106 @@ async def test_healthy_preparation_retires_held_post_prep_warning_in_both_report
     assert pipeline.flush(timeout=2.0) is True
     assert len(ema_events()) == 2
 
-    # 2. Cycle 2 with transient queue rejection: neither flat clear nor held_post_prep retire commits.
+    # 2a. Aborted preparation (RMS read raises or is cancelled) must NOT retire held_post_prep.
+    from live import rms_directionality
+
     failing_h1.clear()
+    rms_mode = {"action": "raise"}
+    monkeypatch.setattr(
+        rms_directionality, "scoring_enabled", lambda *_a, **_kw: True
+    )
+    monkeypatch.setattr(
+        rms_directionality, "adverse_enabled", lambda *_a, **_kw: False
+    )
+
+    async def fake_rms_read_required(*_a, **_kw):
+        if rms_mode["action"] == "raise":
+            raise RuntimeError("rms read boom")
+        if rms_mode["action"] == "cancel":
+            raise asyncio.CancelledError()
+        return {}, {}, set()
+
+    monkeypatch.setattr(
+        rms_directionality, "read_required", fake_rms_read_required
+    )
+    bot.approved_coins_minus_ignored_coins = {"long": list(symbols), "short": []}
+    bot.is_pside_enabled = lambda side: side == "long"
+    orig_bot_value = bot.bot_value
+
+    def bot_value_with_rms(pside, key):
+        if key == "rms_directionality_ema_span_minutes":
+            return 60.0
+        return orig_bot_value(pside, key)
+
+    bot.bot_value = bot_value_with_rms
+
+    clock["now"] += 10.0
+    with pytest.raises(RuntimeError, match="rms read boom"):
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+    assert pipeline.flush(timeout=2.0) is True
+    assert bot._held_post_prep_ema_unavailable_active is True
+    assert not any(
+        ev.data.get("scope") == "held_post_prep" and ev.data.get("transition") == "retired"
+        for ev in ema_events()
+    )
+
+    rms_mode["action"] = "cancel"
+    clock["now"] += 10.0
+    with pytest.raises(asyncio.CancelledError):
+        await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+    assert pipeline.flush(timeout=2.0) is True
+    assert bot._held_post_prep_ema_unavailable_active is True
+    assert not any(
+        ev.data.get("scope") == "held_post_prep" and ev.data.get("transition") == "retired"
+        for ev in ema_events()
+    )
+
+    # Restore healthy RMS read and record a managed optional EMA drop before completion.
+    rms_mode["action"] = "ok"
+    emitted_opt = pb_mod.Passivbot._emit_ema_unavailable_event(
+        bot,
+        optional_ema_drops={
+            ("m1_volume", "cache_only_never_fetched", "MissingOptionalEma"): [
+                (held_sym, 60.0)
+            ]
+        },
+        scope="managed",
+    )
+    assert emitted_opt is True
+    assert pipeline.flush(timeout=2.0) is True
+
+    # 2b. Cycle with transient queue rejection: held_post_prep retire does NOT commit.
     reject_queue["enabled"] = True
     clock["now"] += 10.0
     await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
     assert pipeline.flush(timeout=2.0) is True
-    assert len(ema_events()) == 2
     assert bot._held_post_prep_ema_unavailable_active is True
+    assert not any(
+        ev.data.get("scope") == "held_post_prep" and ev.data.get("transition") == "retired"
+        for ev in ema_events()
+    )
 
-    # 3. Cycle 3 healthy with queue open: flat SOL clears AND held_post_prep retires!
+    # 3. Next completed healthy cycle with queue open: held_post_prep retires!
     reject_queue["enabled"] = False
     clock["now"] += 10.0
     await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
     assert pipeline.flush(timeout=2.0) is True
-    events_after_cycle3 = ema_events()
-    assert len(events_after_cycle3) == 4
-    assert events_after_cycle3[2].data["scope"] == "flat_candidates"
-    assert events_after_cycle3[2].data["transition"] == "cleared"
-    assert events_after_cycle3[3].data["scope"] == "held_post_prep"
-    assert events_after_cycle3[3].data["transition"] == "retired"
-    assert events_after_cycle3[3].level == "debug"
-    assert events_after_cycle3[3].status == "skipped"
+    retired_events = [
+        ev
+        for ev in ema_events()
+        if ev.data.get("scope") == "held_post_prep" and ev.data.get("transition") == "retired"
+    ]
+    assert len(retired_events) == 1
+    assert retired_events[0].level == "debug"
+    assert retired_events[0].status == "skipped"
     assert bot._held_post_prep_ema_unavailable_active is False
 
-    # 4. Cycle 4 healthy: no duplicate retirement event.
+    # 4. Subsequent healthy cycle: no duplicate retirement event.
+    count_before = len(ema_events())
     clock["now"] += 10.0
     await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
     assert pipeline.flush(timeout=2.0) is True
-    assert len(ema_events()) == 4
+    assert len(ema_events()) == count_before
     assert pipeline.close(timeout=2.0) is True
 
     # 5. Replay the real emitted records through both smoke and performance reports.
@@ -5126,14 +5197,15 @@ async def test_healthy_preparation_retires_held_post_prep_warning_in_both_report
 
     smoke = build_live_smoke_report(monitor_root, logs_root=None)
     ema_smoke = smoke["ema_readiness_health"]
-    assert ema_smoke["total"] == 2
+    assert ema_smoke["total"] == 3
     assert ema_smoke["latest_candidate_unavailable_total"] == 0
     assert ema_smoke["latest_unavailable_total"] == 0
     assert ema_smoke["recovered_total"] == 1
 
     perf = build_live_performance_report(monitor_root)
     ema_perf = perf["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
-    assert ema_perf["events"] == 2
+    assert ema_perf["events"] == 3
+    assert ema_perf["optional_drop_count"] == 1
     assert ema_perf["recovered_events"] == 1
     assert ema_perf["recovered"] is True
     assert ema_perf["candidate_reasons"]["position_opened_after_preparation"] == 1

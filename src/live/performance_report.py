@@ -3447,24 +3447,39 @@ class _ForagerEmaReadinessAccumulator:
             for item in data.get("optional_drop_groups") or []:
                 if isinstance(item, dict) and item.get("reason") is not None:
                     state["ema_optional_drop_reasons"][str(item["reason"])] += 1
-            scope = data.get("scope")
-            if not (
-                isinstance(scope, str)
-                and scope in {"flat_candidates", "managed", "held_post_prep"}
-            ):
-                scope = (
-                    "flat_candidates"
-                    if isinstance(transition, str)
-                    and transition in _EMA_UNAVAILABLE_TRANSITIONS
-                    else "default"
+            is_optional_only = (
+                not is_recovery
+                and not is_retired
+                and (
+                    str(reason_code or "").lower() == "optional_ema_dropped"
+                    or (
+                        str(status or "").lower() == "skipped"
+                        and not _safe_string_list(candidate_symbols, limit=1)
+                        and not _safe_string_list(unavailable_symbols, limit=1)
+                        and not (data.get("candidate_unavailable_groups") or [])
+                        and not (data.get("unavailable_reasons") or [])
+                    )
                 )
-            scope_seq = int(state.get("ema_scope_order") or 0) + 1
-            state["ema_scope_order"] = scope_seq
-            scope_pos = (int(ts) if ts is not None else -1, scope_seq)
-            latest_by_scope = state.setdefault("ema_latest_by_scope", {})
-            prev_scope = latest_by_scope.get(scope)
-            if prev_scope is None or scope_pos >= prev_scope[0]:
-                latest_by_scope[scope] = (scope_pos, is_recovery, is_retired)
+            )
+            if not is_optional_only:
+                scope = data.get("scope")
+                if not (
+                    isinstance(scope, str)
+                    and scope in {"flat_candidates", "managed", "held_post_prep"}
+                ):
+                    scope = (
+                        "flat_candidates"
+                        if isinstance(transition, str)
+                        and transition in _EMA_UNAVAILABLE_TRANSITIONS
+                        else "default"
+                    )
+                scope_seq = int(state.get("ema_scope_order") or 0) + 1
+                state["ema_scope_order"] = scope_seq
+                scope_pos = (int(ts) if ts is not None else -1, scope_seq)
+                latest_by_scope = state.setdefault("ema_latest_by_scope", {})
+                prev_scope = latest_by_scope.get(scope)
+                if prev_scope is None or scope_pos >= prev_scope[0]:
+                    latest_by_scope[scope] = (scope_pos, is_recovery, is_retired)
             state["latest_ema_unavailable"] = record
         elif event_type == "ema.fallback_used":
             state["ema_fallback_events"] = int(state["ema_fallback_events"]) + 1
