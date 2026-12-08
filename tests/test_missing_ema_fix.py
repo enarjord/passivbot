@@ -7113,3 +7113,30 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert smoke8b["latest_unavailable_total"] == 1
     assert perf8b["latest"]["data"]["scope"] == "flat_candidates"
     assert perf8b["latest"]["data"]["unavailable"] == [btc]
+
+    # --- Case 9: Stale-only ETH is selected (normal PB_modes + active_symbols, no position/order) and evaluates healthy ---
+    failing_9 = {btc}
+    bot9, pipe9, struct9, _cons9 = make_bot("bot_r19_9", failing_9)
+    stale_9 = {eth}
+    now_ms_9 = int(time.time() * 1000)
+    bot9.cm.get_last_refresh_ms = lambda s: None if s in stale_9 else now_ms_9
+    bot9.cm.get_last_final_ts = lambda s, timeframe=None: None if s in stale_9 else now_ms_9
+    bot9._candle_staleness_ms = lambda s, now_ms=None: 999_999_999 if s in stale_9 else 0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot9, [btc, eth], bot9.PB_modes)
+    assert pipe9.flush(timeout=2.0) is True
+
+    # ETH is selected into normal PB_modes and active_symbols (still flat with zero open orders) and evaluates healthy.
+    bot9.PB_modes = {"long": {eth: "normal"}, "short": {}}
+    bot9.active_symbols = [eth]
+    stale_9.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot9, [btc, eth], bot9.PB_modes)
+    assert pipe9.flush(timeout=2.0) is True
+    assert pipe9.close(timeout=2.0) is True
+    ema9 = [e for e in struct9.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert ema9[-1].data["scope"] == "flat_candidates"
+    assert ema9[-1].data["transition"] == "changed"
+    smoke9, perf9 = replay("mon_r19_9", "bot_r19_9", ema9)
+    assert smoke9["latest_unavailable_total"] == 1
+    assert perf9["latest"]["data"]["scope"] == "flat_candidates"
+    assert perf9["latest"]["data"]["unavailable"] == [btc]

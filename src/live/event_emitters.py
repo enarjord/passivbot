@@ -4031,7 +4031,8 @@ def plan_ema_unavailable_emission(
         | set(prev_published_unavail_tuple)
     )
     flat_promotes_to_managed = bool(
-        prev_flat_syms & (non_flat_syms | safe_managed_set | prev_non_flat_syms)
+        (prev_flat_syms & (non_flat_syms | safe_managed_set | prev_non_flat_syms))
+        or (prev_flat_syms - safe_flat_set)
     )
 
     flat_candidate_sym_set = set(flat_candidate_syms)

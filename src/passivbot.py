@@ -17039,13 +17039,16 @@ class Passivbot:
         else:
             plan_candidate_details = candidate_ema_unavailable_details
             plan_unavailable_reasons = ema_unavailable_reasons
+        non_flat_diagnostic_symbols = {
+            s for s in symbols if s not in flat_candidate_symbols
+        }
         ema_unavailable_plan = live_event_emitters.plan_ema_unavailable_emission(
             self,
             optional_ema_drops=alerting_optional_ema_drops,
             candidate_ema_unavailable_details=plan_candidate_details,
             ema_unavailable_reasons=plan_unavailable_reasons,
             flat_candidate_symbols=flat_candidate_symbols,
-            managed_symbols=managed_priority_set,
+            managed_symbols=non_flat_diagnostic_symbols,
             evaluated_symbols=evaluated_flat_symbols,
         )
         structured_pipeline = getattr(self, "_live_event_pipeline", None)
