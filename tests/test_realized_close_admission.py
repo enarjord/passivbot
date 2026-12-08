@@ -534,6 +534,7 @@ def test_allocation_validation_uses_global_market_slippage(native):
         ("duplicate_order", "realized_close_duplicate_exchange_order_id", 2, True),
         ("fill_identity", "realized_close_conflicting_fill_identity", 1, True),
         ("coalesced_fill", "realized_close_ambiguous_fill_identity", 1, True),
+        ("coalesced_without_ack_id", "realized_close_ambiguous_fill_identity", 1, True),
         ("fill_quantity", "realized_close_conflicting_fill_quantity", 1, True),
         ("fill_quantity", "realized_close_conflicting_fill_quantity", 1, False),
     ],
@@ -560,7 +561,10 @@ def test_unresolved_reservation_evidence_defers_with_bounded_warning(
     next_order = _close("B", pside="short", identifier="next", order_type="unstuck")
     _bind(bot, [initial], cap=0.01, enabled=gate_enabled)
     admission.submitted(bot, initial)
-    admission.result(bot, initial, response={"id": "venue-private-id", "status": "open"})
+    response = {"status": "open"}
+    if problem != "coalesced_without_ack_id":
+        response["id"] = "venue-private-id"
+    admission.result(bot, initial, response=response)
     if problem == "duplicate_order":
         duplicate = {**initial, "custom_id": "duplicate"}
         admission.submitted(bot, duplicate)
@@ -569,6 +573,7 @@ def test_unresolved_reservation_evidence_defers_with_bounded_warning(
         order_ids = {
             "fill_identity": ["other"],
             "coalesced_fill": ["venue-private-id", "other"],
+            "coalesced_without_ack_id": ["venue-private-id", "other"],
             "fill_quantity": ["venue-private-id"],
         }[problem]
         fills.append(SimpleNamespace(
@@ -590,6 +595,7 @@ def test_unresolved_reservation_evidence_defers_with_bounded_warning(
     assert diagnostic.status == "deferred"
     assert diagnostic.reason_code == reason
     assert diagnostic.data == {"pending_count": pending_count}
+    assert diagnostic.symbol == (None if problem == "duplicate_order" else "unknown")
     formatted = format_console_event(diagnostic)
     assert reason in formatted
     assert f"pending={pending_count}" in formatted
@@ -637,6 +643,7 @@ def test_exact_terminal_fill_awaits_freshness_without_contradiction_warning(nati
         ("side", "realized_close_conflicting_resting_side"),
         ("execution_type", "realized_close_unknown_resting_execution_type"),
         ("missing_type", "realized_close_unknown_resting_execution_type"),
+        ("bad_price", "realized_close_invalid_resting_order"),
     ],
 )
 def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch, issue, reason):
@@ -651,20 +658,23 @@ def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch,
         return diagnostic
 
     bot._emit_live_event = emit
-    resting = _close("A", pside="long", identifier="venue-private-id")
-    bot.open_orders["A"] = [resting]
+    resting_symbol = "BTC/USDT:USDT"
+    resting = _close(resting_symbol, pside="long", identifier="venue-private-id")
+    bot.open_orders[resting_symbol] = [resting]
     if issue == "reduce_only":
         resting.pop("reduce_only")
     elif issue == "quantity":
         resting.pop("qty")
     elif issue == "client_id":
-        bot.open_orders["A"].append({**resting, "price": 98.9})
+        bot.open_orders[resting_symbol].append({**resting, "price": 98.9})
     elif issue == "side":
         resting["side"] = "buy"
+    elif issue == "bad_price":
+        resting["price"] = float("nan")
     else:
         resting["type"] = "market" if issue == "execution_type" else None
     proposed = _close("B", pside="short", identifier="next")
-    _bind(bot, [proposed], cap=0.01)
+    _bind(bot, [proposed], cap=0.01, symbols=(resting_symbol, "B"))
 
     assert not admission.permits(bot, proposed)
     assert not admission.permits(bot, proposed)
@@ -673,6 +683,7 @@ def test_resting_close_evidence_defers_with_bounded_warning(native, monkeypatch,
     assert diagnostic.event_type == "risk.realized_close_recovery"
     assert diagnostic.level == "warning"
     assert diagnostic.reason_code == reason
+    assert diagnostic.symbol == resting_symbol
     assert diagnostic.data == {"pending_count": 0}
     assert "venue-private-id" not in format_console_event(diagnostic)
 
@@ -826,7 +837,114 @@ async def test_unresolved_reservation_expires_with_distinct_clean_pairs(
     ]
     assert alarm["level"] == "warning"
     assert (alarm["symbol"], alarm["pside"]) == ("A", "long")
-    assert alarm["data"] == {"age_seconds": 601, "clean_refreshes": 3}
+    assert alarm["data"] == {
+        "age_seconds": 601, "clean_refreshes": 3, "expiry": "clean_refreshes"
+    }
+
+
+@pytest.mark.parametrize("pside, side, qty", [("long", "sell", -1.0), ("short", "buy", 1.0)])
+def test_client_id_less_unrelated_activity_preserves_clean_refreshes(pside, side, qty):
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    entry_side = "buy" if side == "sell" else "sell"
+    bot.fetched_open_orders = [{"symbol": "A", "position_side": pside, "side": entry_side}]
+    related = dict(symbol="A", position_side=pside, client_order_id="", side=side, qty=qty)
+    fills = [
+        SimpleNamespace(**related, timestamp=999),
+        SimpleNamespace(**{**related, "side": entry_side, "qty": -qty}, timestamp=1100),
+        SimpleNamespace(**{**related, "qty": -qty}, timestamp=1100),
+        SimpleNamespace(**{**related, "symbol": "B"}, timestamp=1100),
+    ]
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **_: {"ready": True},
+        get_events=lambda **_: fills,
+    )
+    absence = admission.AbsenceEvidence()
+
+    def observe(now):
+        ledger.begin_epoch()
+        ledger.stamp("open_orders", now_ms=now + 1)
+        ledger.stamp("fills", now_ms=now + 1)
+        return absence.observe(
+            bot, fill_interval=(now, now + 1), refresh_after_ms=1100,
+            since_ms=0, symbol="A", pside=pside, client_id="submitted",
+            exchange_id="known", submitted_close_at_ms=1000,
+        )
+
+    assert not observe(1200)
+    assert not observe(1300)
+    assert observe(1400)
+    assert absence.clean_refreshes == 3
+    fills.append(SimpleNamespace(**related, timestamp=1000))
+    assert not observe(1500)
+    assert absence.clean_refreshes == 0
+    fills[-1] = SimpleNamespace(
+        **related, timestamp=999, raw=[{"data": {"order": "known"}}]
+    )
+    assert not observe(1600)
+    assert absence.clean_refreshes == 0
+
+
+@pytest.mark.asyncio
+async def test_unresolved_reservation_hard_ttl_releases_with_unready_fill_coverage(native, monkeypatch):
+    from live.event_bus import EventTypes
+
+    bot, _ = _bot()
+    ledger = bot._ensure_freshness_ledger()
+    bot._authoritative_pending_confirmations = {}
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **_: {"ready": False},
+        get_events=lambda **_: [],
+    )
+    events = []
+    bot._emit_live_event = lambda name, **fields: events.append(LiveEvent(name, **fields))
+    first = _close("A", pside="long", identifier="first", order_type="unstuck")
+    second = _close("B", pside="short", identifier="second", order_type="unstuck")
+    _bind(bot, [first], cap=0.01)
+    admission.submitted(bot, first)
+    admission.result(bot, first, response={"status": "open"})
+    [attempt] = admission._attempts(bot).values()
+    ledger.begin_epoch()
+    for surface in ("open_orders", "fills"):
+        ledger.stamp(surface, now_ms=attempt.completed_ms + 2)
+    bot._hsl_fill_capture_interval = attempt.completed_ms + 1, attempt.completed_ms + 2
+    _bind(bot, [second], cap=0.01)
+    assert not admission.permits(bot, second)
+
+    elapsed = admission.RESERVATION_MAX_AGE_SECONDS - 1
+    monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    attempt.submitted_monotonic = 0
+    await admission.recover(bot)
+    assert attempt.absence.clean_refreshes == 0
+    assert admission._attempts(bot)
+    elapsed += 1
+    await admission.recover(bot)
+    assert not admission._attempts(bot)
+    assert admission.permits(bot, second)
+    [alarm] = [event for event in events if event.event_type == EventTypes.REALIZED_CLOSE_RESERVATION_EXPIRED]
+    assert (alarm.symbol, alarm.pside, alarm.level) == ("A", "long", "warning")
+    assert alarm.data == {"age_seconds": elapsed, "clean_refreshes": 0, "expiry": "hard_ttl"}
+    assert "expiry=hard_ttl" in format_console_event(alarm)
+
+
+@pytest.mark.parametrize("positive_evidence", ["working", "terminal"])
+def test_hard_ttl_preserves_reservations_with_positive_exchange_evidence(positive_evidence):
+    bot, _ = _bot()
+    order = _close("A", pside="long", identifier="first")
+    attempt = admission.SubmittedClose(
+        "A", "long", "first", Fraction(1), Fraction(2), order["price"],
+        "limit", True, False, 1000, "first", submission_complete=True,
+        completed_ms=1100, submitted_monotonic=0,
+    )
+    attempts = {("A", "first"): attempt}
+    if positive_evidence == "working":
+        bot.open_orders = {"A": [order]}
+    else:
+        attempt.terminal_fill_qty = Fraction(1)
+    admission._expire_unresolved(bot, attempts, now=admission.RESERVATION_MAX_AGE_SECONDS)
+    assert attempts == {("A", "first"): attempt}
 
 
 def _projection(native, *, pside, qty, price, position, exchange, order_book, enabled, cap):

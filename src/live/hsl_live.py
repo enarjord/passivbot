@@ -998,7 +998,9 @@ class Owner:
             current_wave = self.capture()
             symbols = wave.plan_symbols
             if symbols is None:
-                symbols = set(self.bot.positions) | set(self.bot.open_orders)
+                symbols = set(self.bot.positions) | {
+                    symbol for symbol, _ in runtime.known_open_order_buckets(self.bot)
+                }
             unchanged = all(
                 wave.permission(symbol, pside) == current_wave.permission(symbol, pside)
                 for symbol in symbols
@@ -1461,7 +1463,7 @@ class Owner:
             for symbol, sides in bot.positions.items()
             if any(position["size"] != 0 for position in sides.values())
         }
-        symbols.update(symbol for symbol, orders in bot.open_orders.items() if orders)
+        symbols.update(runtime.resting_open_order_symbols(bot))
         quotes = await self.acquire_quotes(symbols)
         if self._shutdown_requested():
             return False
@@ -1478,9 +1480,8 @@ class Owner:
 
             green_symbols = [
                 symbol
-                for symbol, orders in bot.open_orders.items()
-                if orders
-                and any(
+                for symbol in runtime.resting_open_order_symbols(bot)
+                if any(
                     wave.permission(symbol, side)[0] == "normal"
                     for side in ("long", "short")
                 )
@@ -1490,9 +1491,11 @@ class Owner:
                 if green_symbols
                 else {}
             )
+            malformed = getattr(bot, "_malformed_actual_order_symbols", ())
             retired = [
                 dict(order, _hsl_retired_panic=True)
                 for symbol, orders in actual.items()
+                if symbol not in malformed and reconciler.UNSCOPED_OPEN_ORDERS not in malformed
                 for order in orders
                 if wave.permission(symbol, order["position_side"])[0] == "normal"
                 and order["pb_order_type"].rsplit("_", 1)[0] == "close_panic"
@@ -2033,10 +2036,7 @@ class Owner:
                 getter = getattr(bot, "_get_last_increase_fill_timestamps", None)
                 return getter(symbols) if getter is not None else {}
 
-            def open_order_symbols():
-                return {symbol for symbol, orders in bot.open_orders.items() if orders}
-
-            initial_open_order_symbols = open_order_symbols()
+            initial_open_order_symbols = runtime.resting_open_order_symbols(bot)
             initial_entry_anchors = entry_anchors()
             initial_anchors = bot._get_last_position_change_anchors()
             strategy = await bot._prepare_orchestrator_inputs(symbols)
@@ -2045,7 +2045,7 @@ class Owner:
             quotes = await self._acquire_ordinary_quotes(symbols)
             if changed := self._ordinary_account_fact_changes(account):
                 universe_current = (
-                    not (open_order_symbols() - initial_open_order_symbols)
+                    not (runtime.resting_open_order_symbols(bot) - initial_open_order_symbols)
                     and symbols == sorted(set(bot.active_symbols))
                     and strategy_minute
                     == bot._completed_candle_health_now_ms() // 60_000
@@ -2144,13 +2144,14 @@ class Owner:
         symbols = set(preparation.strategy.symbols)
         required = symbols
         if hasattr(self.bot, "_get_ordinary_market_snapshots"):
+            resting_symbols = runtime.resting_open_order_symbols(self.bot)
             required = {
                 symbol
                 for symbol in symbols
                 if any(
                     pos["size"] for pos in self.bot.positions.get(symbol, {}).values()
                 )
-                or self.bot.open_orders.get(symbol)
+                or symbol in resting_symbols
             }
         return required <= quotes.keys() <= symbols and all(
             0 < snap.fetched_ms <= now

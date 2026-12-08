@@ -261,6 +261,7 @@ class EventTypes:
     HSL_COOLDOWN_ENDED = "hsl.cooldown_ended"
     CLOSE_AVAILABILITY = "strategy.close_availability"
     RESTING_CLOSE_PRESERVED = "order.resting_close_preserved"
+    MALFORMED_OPEN_ORDERS = "order.malformed_open_orders"
     TRAILING_STATUS = "trailing.status"
     UNSTUCK_STATUS = "unstuck.status"
     UNSTUCK_SELECTION = "unstuck.selection"
@@ -436,6 +437,8 @@ class ReasonCodes:
     REALIZED_CLOSE_DUPLICATE_CLIENT_ORDER_ID = "realized_close_duplicate_client_order_id"
     REALIZED_CLOSE_CONFLICTING_RESTING_SIDE = "realized_close_conflicting_resting_side"
     REALIZED_CLOSE_UNKNOWN_RESTING_EXECUTION_TYPE = "realized_close_unknown_resting_execution_type"
+    REALIZED_CLOSE_INVALID_RESTING_ORDER = "realized_close_invalid_resting_order"
+    MALFORMED_OPEN_ORDER_SNAPSHOT = "malformed_open_order_snapshot"
     TRAILING_STATUS = "trailing_status"
     UNSTUCK_SELECTION = "unstuck_selection"
     UNSTUCK_STATUS = "unstuck_status"
@@ -625,6 +628,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.HSL_COOLDOWN_ENDED,
     EventTypes.CLOSE_AVAILABILITY,
     EventTypes.RESTING_CLOSE_PRESERVED,
+    EventTypes.MALFORMED_OPEN_ORDERS,
     EventTypes.TRAILING_STATUS,
     EventTypes.UNSTUCK_STATUS,
     EventTypes.UNSTUCK_SELECTION,
@@ -1498,6 +1502,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HSL_COOLDOWN_ENDED: EventRoute(console=False, text=False),
     EventTypes.CLOSE_AVAILABILITY: EventRoute(console=True, text=True),
     EventTypes.RESTING_CLOSE_PRESERVED: EventRoute(console=True, text=True),
+    EventTypes.MALFORMED_OPEN_ORDERS: EventRoute(console=True, text=True),
     EventTypes.TRAILING_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_STATUS: EventRoute(console=True, text=True),
     EventTypes.UNSTUCK_SELECTION: EventRoute(console=True, text=True),
@@ -3638,6 +3643,17 @@ def format_hsl_status_console(data: Mapping) -> str:
 
 
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type == EventTypes.MALFORMED_OPEN_ORDERS:
+        data = event.data
+        sample = ",".join(
+            f"{row['symbol']}:{row['count']}" for row in data["symbols"]
+        )
+        scope = "account" if data["account_wide"] else "affected symbols"
+        return (
+            f"[order] malformed open order snapshot; deferring {scope} | "
+            f"affected_symbols={data['symbol_count']} malformed={data['order_count']} "
+            f"symbols={sample} error_type={','.join(data['error_types'])}"
+        )
     if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
         return (
             f"[risk] ordinary planning starved | deferrals={event.data['deferral_count']} "
@@ -3655,6 +3671,7 @@ def format_console_event(event: LiveEvent) -> str:
         return (
             f"[risk] {event.symbol} {event.pside} {hold} expired | "
             f"clean_refreshes={event.data['clean_refreshes']} age={event.data['age_seconds']:.1f}s"
+            + (f" expiry={event.data['expiry']}" if "expiry" in event.data else "")
         )
     if event.event_type == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED:
         return (

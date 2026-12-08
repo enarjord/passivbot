@@ -68,6 +68,17 @@ unacknowledged or ambiguous outcome stops the batch and requires a fresh account
 read, as does completion of a submitted batch. Malformed or incomplete close
 batches are fatal.
 
+When a malformed resting open order belongs to a known symbol, defer reconciliation
+writes only on that symbol. This includes panic on the affected symbol because an
+unidentified resting order may add exposure after the close or reserve close quantity.
+Healthy symbols retain ordinary and protective admission. A malformed account container,
+an order bucket without a trustworthy symbol, or a row without an explicit symbol matching
+its bucket makes the account open-order surface unavailable. Report bounded counts and
+symbols through `order.malformed_open_orders`
+and record close deferral for each affected held side under bot management. The affected
+symbol remains blocked while the defect is present. The held-close watchdog escalates
+an uncovered side after ten minutes.
+
 Ordinary creates and cancels recheck current write admission at guarded
 transport boundaries after connector queueing. A denial before submission
 does not record an attempt or itself request post-write confirmation.
@@ -154,9 +165,18 @@ conservative fee and tick calculation prove the limit profitable. A loss-spendin
 its allocation under the connector write lock. A conflicting replacement waits for cancellation,
 account and fill confirmation, and a new plan. An already satisfied ideal and its working exchange
 order use one reservation. Exact working, terminal or fill evidence can reconcile a reservation.
-Terminal evidence requires subsequent authoritative account and fill confirmation. An unresolved
-reservation with no matching order or fill may expire after 600 seconds and three distinct clean
-open-order and fill refresh pairs. Panic follows its independent admission path.
+Terminal evidence requires subsequent authoritative account and fill confirmation. An ambiguous
+completed submission can expire after 600 seconds and three distinct clean open-order and fill
+refresh pairs. When testing absence, an unidentified fill cannot match a close if it predates
+submission or proves incompatible direction or scope. Exact identity evidence still takes
+precedence. At 1,800 seconds from submission, release a remaining ambiguous reservation even
+when fill coverage cannot prove absence. An exact working order still consumes its reservation
+and known terminal evidence retains its confirmation requirement. Expiry is reported in
+`risk.realized_close_reservation_expired`, including which rule released the reservation.
+Current position, fill readiness and account-wide loss accounting remain required by their
+respective gates. Malformed evidence that prevents accounting for shared headroom or the
+account's unstuck slot defers actions that need it and emits a bounded reason and symbol when
+available. Panic follows its independent admission path.
 
 Bitunix records the exact wire request before placement and rechecks transport admission after
 persisting it. A pending attempt blocks ordinary entries account-wide and ordinary creates in its
@@ -240,8 +260,9 @@ the previous close is known, overlap repair is scheduled, and the gap is within 
 stale tails must not be persisted or treated as verified zero-volume or zero-range history. Within
 the configured active-tail bound, an explicitly supported provisional in-memory projection may use
 flat zero-volume rows for active strategy inputs while authoritative overlap repair continues.
-Every deferral that blocks T0/T1 protection or closes must have a finite deadline and an
-explicit degraded tier, or declare a fatal failure. Trailing anchor confirmation waits at most
+Deferrals that block T0/T1 protection or closes require a finite deadline and an explicit
+degraded tier, or a fatal failure. A structurally invalid open order in a known symbol follows
+the scoped deferral and watchdog contract above. Trailing anchor confirmation waits at most
 15 seconds for a post-snapshot fill refresh and matching position size. At expiry use the
 latest available fill, exchange position or first-observation timestamp and report degradation.
 The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available

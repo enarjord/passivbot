@@ -707,9 +707,16 @@ def observe_close_deferral(bot, reason, orders=None):
 
 
 def clear_close_deferrals(bot, scopes, *, before):
+    from live.event_bus import ReasonCodes
+    from live.reconciler import UNSCOPED_OPEN_ORDERS
+
     deferred = getattr(bot, "_held_close_deferrals", {})
+    malformed = getattr(bot, "_malformed_actual_order_symbols", ())
     for scope in scopes:
-        if scope in deferred and deferred[scope][0] <= before:
+        if scope in deferred and deferred[scope][0] <= before and not (
+            deferred[scope][1] == ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT
+            and (scope[0] in malformed or UNSCOPED_OPEN_ORDERS in malformed)
+        ):
             del deferred[scope]
 
 
@@ -758,10 +765,18 @@ def observe_held_close_liveness(bot, *, now=None):
         "open_orders", 0
     ):
         resting_orders = ()
+    malformed = getattr(bot, "_malformed_actual_order_symbols", ())
     for row in resting_orders:
+        if not isinstance(row, dict):
+            continue
         pair = row.get("symbol"), row.get("position_side")
         if pair not in held or row.get("side") != (
             "sell" if pair[1] == "long" else "buy"
+        ):
+            continue
+        if pair[0] in malformed and not (
+            reconciler.extract_order_exchange_id(row)
+            and _finite_non_negative_float(row.get("price"))
         ):
             continue
         if bot._canonical_open_order_reduce_only(row) is True:

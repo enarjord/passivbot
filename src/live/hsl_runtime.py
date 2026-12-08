@@ -64,6 +64,51 @@ _ORDER_FACT_FIELDS = frozenset((
 ).split())
 
 
+def known_open_order_buckets(bot):
+    open_orders = getattr(bot, "open_orders", None)
+    if isinstance(open_orders, dict):
+        for symbol, orders in open_orders.items():
+            if isinstance(symbol, str) and symbol and symbol == symbol.strip():
+                yield symbol, orders
+
+
+def resting_open_order_symbols(bot):
+    return {
+        symbol for symbol, orders in known_open_order_buckets(bot)
+        if not isinstance(orders, list) or orders
+    }
+
+
+def _encode_open_order_fact(value):
+    def fallback(value, parents):
+        identity = id(value)
+        if identity in parents:
+            return ("reference", identity)
+        if isinstance(value, dict):
+            parents = parents | {identity}
+            entries = sorted(
+                (fallback(key, parents), fallback(item, parents)) for key, item in value.items()
+            )
+            return ("mapping", entries)
+        if isinstance(value, (list, tuple)):
+            parents = parents | {identity}
+            return ("sequence", [fallback(item, parents) for item in value])
+        try:
+            return ("json", json.dumps(value))
+        except (TypeError, ValueError, OverflowError):
+            return ("opaque", identity)
+
+    try:
+        return json.dumps(value, sort_keys=True)
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        # Preserve readable facts around malformed values without calling their
+        # string conversion. Opaque objects are comparable within this process.
+        try:
+            return "fallback:" + repr(fallback(value, set()))
+        except RecursionError:
+            return f"opaque:{id(value)}"
+
+
 def _order_fact(value):
     """Keep JSON's distinctions between scalar types and signed zero."""
     kind = type(value)
@@ -77,8 +122,9 @@ def _order_fact(value):
         return 3, value
     if value is None:
         return 4, None
-    # Keep unusual nested aliases canonical and reject non-finite numbers.
-    return 5, json.dumps(value, sort_keys=True, allow_nan=False)
+    # Non-finite floats and unusual/malformed nested aliases stay comparable
+    # and still reach the reconciler for validation.
+    return 5, _encode_open_order_fact(value)
 
 
 def _order_fact_items(row):
@@ -89,22 +135,33 @@ def _order_fact_items(row):
 
 def observe_open_orders(bot):
     """Compare normalized order facts and the raw aliases used by reconciliation."""
+
     def projection(order):
+        if not isinstance(order, dict):
+            return (1, _encode_open_order_fact(order))
         info = order.get("info")
         return (
+            0,
             _order_fact(order.get("timestamp")),
             _order_fact_items(order),
             isinstance(info, dict) and bool(info),
             _order_fact_items(info) if isinstance(info, dict) else (),
         )
 
-    return tuple(
-        sorted(
-            (symbol, projection(order))
-            for symbol, orders in bot.open_orders.items()
-            for order in orders
-        )
-    )
+    open_orders = getattr(bot, "open_orders", {})
+    if not isinstance(open_orders, dict):
+        return ((None, (2, _encode_open_order_fact({"invalid_container": open_orders}))),)
+
+    facts = []
+    for symbol, orders in open_orders.items():
+        if not isinstance(symbol, str):
+            facts.append((None, (3, _encode_open_order_fact({"invalid_key": (symbol, orders)}))))
+        elif not isinstance(orders, list):
+            facts.append((symbol, (4, _encode_open_order_fact({"invalid_bucket": orders}))))
+        else:
+            # Non-finite values still reach the reconciler for validation.
+            facts.extend((symbol, projection(order)) for order in orders)
+    return tuple(sorted(facts, key=lambda fact: (fact[0] is not None, fact[0] or "", fact[1])))
 
 
 @dataclass(frozen=True)
@@ -466,9 +523,13 @@ def capture(
     # loses a now-flat pair. Capture it so current Rust permission can retire a
     # resting panic without waiting for ordinary planning.
     relevant.update(
-        (symbol, order["position_side"])
-        for symbol, orders in bot.open_orders.items()
+        (symbol, pside)
+        for symbol, orders in known_open_order_buckets(bot)
+        if isinstance(orders, list)
         for order in orders
+        if isinstance(order, dict)
+        and isinstance((pside := order.get("position_side")), str)
+        and pside in {"long", "short"}
     )
     global_reasons = set(tape.reasons)
     if truncated:
