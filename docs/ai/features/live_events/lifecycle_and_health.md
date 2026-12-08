@@ -103,8 +103,13 @@ A preparation task pending for five minutes can establish a stall without a prec
 deferral. Longer gaps between completed outer cycles carry forward the ordinary wait.
 `health.held_position_uncovered_close_stalled` reports a held side without a resting
 reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
-legitimately. Explicit deferrals and unavailable close inputs keep their blocking reasons.
-Otherwise the alarm uses `no_resting_close`.
+legitimately. When the configured realized-loss gate blocks all planned closes for a side,
+the monitor reports `realized_loss_gate_blocked` and clears the uncovered-close timer.
+The risk warning `risk.realized_loss_gate_blocked` remains visible. The watchdog starts a fresh
+interval when a close becomes eligible again. An admitted close, a close deferred by unavailable
+realized-loss memory, or an independent deferral can still trigger the alarm. Explicit deferrals
+and unavailable close inputs keep their blocking reasons. Otherwise the alarm uses
+`no_resting_close`.
 
 An execution-loop or startup failure publishes a bounded `error.bot` record and an equivalent
 operator signature. The stable diagnostic fields are incident id, operation/source, exception
