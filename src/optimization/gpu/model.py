@@ -562,8 +562,34 @@ def native_age_admission_indices(timestamps, backtest_params, coin_count):
     if not np.array_equal(timestamps, decision_times):
         raise ValueError("GPU candle timestamps must match the native decision clock")
     times = decision_times.tolist()
-    result = [tuple(pbr.coin_age_first_eligible_index(times, inception_timestamp_ms(inception), age) for age in ages)
-              for inception in inceptions]
+
+    def first_eligible_index(inception_ms, age):
+        # Rust's monotone scalar predicate decides every probe; this only
+        # replaces its partition_point over an already validated clock.
+        if not times:
+            pbr.coin_age_eligible(0, inception_ms, age)  # validate policy facts
+            return 0
+        lo, hi = 0, len(times)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if pbr.coin_age_eligible(times[mid], inception_ms, age):
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    result = []
+    for coin, inception in enumerate(inceptions):
+        inception_ms = inception_timestamp_ms(inception)
+        pair = []
+        for side, age in enumerate(ages):
+            if coin == side == 0:
+                # One vector call validates the shared clock with Rust's exact
+                # rejection order (age, timestamps, inception, monotonicity).
+                pair.append(pbr.coin_age_first_eligible_index(times, inception_ms, age))
+            else:
+                pair.append(first_eligible_index(inception_ms, age))
+        result.append(tuple(pair))
     for pair in result:
         validate_age_eligible_indices(pair, len(times))
     return result

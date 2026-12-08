@@ -414,3 +414,140 @@ def test_cached_native_packet_rejects_changed_age_or_facts():
     config["bot"]["long"]["universe"]["minimum_coin_age_days"] = 2.5
     with pytest.raises(ValueError, match="cached age admission"):
         prep_backtest_args(config, markets, "binance", backtest_params=cached)
+
+
+def _vector_age_admission_indices(timestamps, params, coin_count):
+    """Previous GPU path: one full native vector scan per coin and side."""
+    import passivbot_rust as pbr
+    from optimization.gpu.model import validate_age_eligible_indices
+
+    interval_ms = int(params["candle_interval_minutes"]) * 60_000
+    times = (int(params["first_timestamp_ms"]) + np.arange(len(timestamps), dtype=np.int64) * interval_ms).tolist()
+    result = [tuple(pbr.coin_age_first_eligible_index(times, inception_timestamp_ms(inception), age)
+                    for age in params["minimum_coin_age_days"])
+              for inception in params.get("inception_timestamps_ms", [None] * coin_count)]
+    for pair in result:
+        validate_age_eligible_indices(pair, len(times))
+    return result
+
+
+def _outcome(fn, *args):
+    try:
+        return ("ok", fn(*args))
+    except Exception as exc:  # parity includes the exact rejection
+        return (type(exc), str(exc))
+
+
+def _gpu_age_params(first, minutes, ages, inceptions):
+    return {"first_timestamp_ms": first, "candle_interval_minutes": minutes,
+            "minimum_coin_age_days": list(ages), "inception_timestamps_ms": list(inceptions)}
+
+
+def _assert_gpu_age_parity(count, first, minutes, ages, inceptions):
+    from optimization.gpu.model import native_age_admission_indices
+    with np.errstate(over="ignore"):
+        times = first + np.arange(count, dtype=np.int64) * (minutes * 60_000)
+    params = _gpu_age_params(first, minutes, ages, inceptions)
+    expected = _outcome(_vector_age_admission_indices, times, deepcopy(params), len(inceptions))
+    actual = _outcome(native_age_admission_indices, times, params, len(inceptions))
+    assert actual == expected
+    return actual
+
+
+HALF_DAY_BARS = DAY // 2 // 60_000
+GPU_AGE_INCEPTIONS = [None, 0, BASE, BASE - 1, BASE + 1, BASE + DAY // 2 - 1, BASE + DAY // 2 + 1,
+                      BASE - 30 * DAY, BASE + 10 * DAY, 1, 2**63 - 1, 2**64 - 1]
+
+
+@pytest.mark.parametrize("ages", [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 1 / 1440), (1 / 3, 2.75),
+                                  (1e-12, 30.0), (5.0, 1e300), (np.float64(0.5), 0.5)])
+@pytest.mark.parametrize("count", [0, 1, 2, 3, HALF_DAY_BARS, HALF_DAY_BARS + 1, HALF_DAY_BARS + 2, 3 * HALF_DAY_BARS + 7])
+def test_gpu_age_binary_search_matches_vector_helper_at_exact_boundaries(count, ages):
+    actual = _assert_gpu_age_parity(count, BASE, 1, ages, GPU_AGE_INCEPTIONS)
+    assert actual[0] == "ok"
+    if count == 0:
+        assert actual[1] == [(0, 0)] * len(GPU_AGE_INCEPTIONS)
+
+
+def test_gpu_age_binary_search_hits_fractional_boundary_and_sentinel():
+    count = HALF_DAY_BARS + 3
+    inceptions = [BASE, BASE - 1, BASE + 1, None, 0, BASE + DAY]
+    status, result = _assert_gpu_age_parity(count, BASE, 1, (0.5, 0.0), inceptions)
+    assert status == "ok"
+    assert result == [(HALF_DAY_BARS, 0), (HALF_DAY_BARS, 0), (HALF_DAY_BARS + 1, 0),
+                      (count, 0), (count, 0), (count, 0)]
+
+
+def test_gpu_age_binary_search_matches_vector_helper_on_random_policies():
+    rng = np.random.default_rng(20261206)
+    for _ in range(60):
+        count = int(rng.integers(0, 4_000))
+        minutes = int(rng.choice([1, 5, 15, 60]))
+        first = BASE + int(rng.integers(-DAY, DAY))
+        span_days = count * minutes / 1440
+        ages = [float(rng.choice([0.0, rng.uniform(0, span_days + 1)])) for _ in range(2)]
+        inceptions = [None if rng.random() < 0.1 else
+                      int(first + rng.uniform(-2 * DAY, (span_days + 1) * DAY)) for _ in range(int(rng.integers(0, 9)))]
+        assert _assert_gpu_age_parity(count, first, minutes, ages, inceptions)[0] == "ok"
+
+
+@pytest.mark.parametrize("count,first,minutes", [
+    (3, -60_000, 1),            # negative timestamps
+    (1, -1, 1),
+    (3, 2**63 - 60_000, 1),     # int64 clock wraps negative
+    (3, BASE, 0),               # constant clock
+    (3, BASE, -1),              # decreasing clock
+    (2, 60_000, -1),
+])
+@pytest.mark.parametrize("ages", [(0.5, 0.0), (0.0, 0.0), (float("nan"), 0.0), (0.0, -1.0)])
+def test_gpu_age_binary_search_rejects_invalid_clocks_exactly_like_vector_helper(count, first, minutes, ages):
+    status, message = _assert_gpu_age_parity(count, first, minutes, ages, [BASE, None])
+    assert status != "ok" and issubclass(status, Exception), message
+
+
+@pytest.mark.parametrize("count", [0, 1, 5])
+@pytest.mark.parametrize("ages", [(float("nan"), 0.0), (0.0, float("nan")), (-1.0, 0.5), (0.5, -0.5),
+                                  (float("inf"), 0.0), (0.0, True), (False, 0.0), ("1", 0.0), (None, 0.0)])
+def test_gpu_age_binary_search_rejects_invalid_ages_even_without_predicate_probes(count, ages):
+    for inceptions in ([BASE], [None, BASE], [BASE, BASE + 1, None]):
+        status, message = _assert_gpu_age_parity(count, BASE, 1, ages, inceptions)
+        assert status != "ok" and issubclass(status, Exception), message
+        assert "minimum_coin_age_days" in message or status is TypeError
+
+
+@pytest.mark.parametrize("count", [0, 1, 5])
+@pytest.mark.parametrize("bad", [True, -1, 1.5, float("nan"), "1", 2**64])
+def test_gpu_age_binary_search_rejects_invalid_inception_on_any_coin(count, bad):
+    for inceptions in ([bad], [BASE, bad], [None, BASE, bad]):
+        status, message = _assert_gpu_age_parity(count, BASE, 1, (0.5, 0.0), inceptions)
+        assert status != "ok" and issubclass(status, Exception), message
+
+
+def test_gpu_age_without_coins_makes_no_native_calls_like_vector_helper():
+    # The vector path never reached Rust for an empty coin set; keep that.
+    assert _assert_gpu_age_parity(3, BASE, 0, (float("nan"), -1.0), []) == ("ok", [])
+
+
+def test_gpu_age_scans_the_shared_clock_once(monkeypatch):
+    import passivbot_rust as pbr
+    from optimization.gpu.model import native_age_admission_indices
+
+    calls = {"vector": 0, "scalar": 0}
+    vector, scalar = pbr.coin_age_first_eligible_index, pbr.coin_age_eligible
+
+    def count_vector(*args):
+        calls["vector"] += 1
+        return vector(*args)
+
+    def count_scalar(*args):
+        calls["scalar"] += 1
+        return scalar(*args)
+
+    monkeypatch.setattr(pbr, "coin_age_first_eligible_index", count_vector)
+    monkeypatch.setattr(pbr, "coin_age_eligible", count_scalar)
+    count = 10_000
+    times = BASE + np.arange(count, dtype=np.int64) * 60_000
+    params = _gpu_age_params(BASE, 1, (2.0, 0.25), [BASE - DAY * i for i in range(16)])
+    native_age_admission_indices(times, params, 16)
+    assert calls["vector"] == 1
+    assert calls["scalar"] <= 31 * (count.bit_length() + 1)

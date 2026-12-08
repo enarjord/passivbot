@@ -18,11 +18,18 @@ Prime existing current files through the last complete row at startup. Read the 
 tail with backward block reads from current files, independently of live poll offsets. Tail newly discovered and
 rotated current files from the beginning. Skip unchanged files using identity, size, and modification
 and change times. Before resuming a live byte offset, verify the opened file's identity and bounded
-content samples at the start and just before the offset. Restart at byte zero when they differ.
+content samples at the start and just before the offset. When a previously tracked current
+segment changes or its cursor becomes invalid, send `resync_required` with reason
+`current_segment_changed` before sending rows from byte zero of the replacement. The monitor root
+is authoritative for any rows in the rotated predecessor.
 
 Presence checks reuse parsed manifests and snapshots until their file identity, modification time,
 or size changes. An aggregate WebSocket stays subscribed to newly discovered bots even if only one
-bot is present at connection time. The relay CLI disables per-request access logs.
+bot is present at connection time. Health and snapshot relay metadata expose
+`last_cycle_age_ms` and `trading_stalled` independently of file-activity presence. Five minutes
+without a completed outer cycle marks trading stalled. Unknown cycle timestamps give null for
+both fields. Legacy snapshots can use the recorded ordinary-progress age when available.
+The relay CLI disables per-request access logs.
 
 Register the bounded live queue before sending snapshots and replay. Buffer new publications during
 those sends and release the subscription on every exit. Replay and queued live delivery may overlap.
@@ -33,9 +40,10 @@ A disconnected client releases its subscription even if no new rows are availabl
 Warn and skip invalid JSON lines. Log relay poll failures and continue because the monitor root on
 disk remains authoritative.
 
-An invalid unterminated final row is an unfinished append. Retain its live byte offset and retry
-after more bytes arrive. Replay also defers that row. Complete JSON without a final newline remains
-readable, including older files. Split UTF-8 characters must not prevent delivery of preceding rows.
+An unterminated final row in a current stream is an unfinished append. Retain its live byte offset
+and retry after more bytes arrive. Startup priming and replay also defer that row until its newline
+arrives, even if the buffered bytes parse as JSON. Split UTF-8 characters do not prevent delivery
+of preceding complete rows.
 
 Poll batches yield between groups of live messages to let subscriber writers drain during
 event and history bursts. A subscriber that still overflows receives the resync-required signal.

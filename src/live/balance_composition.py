@@ -76,7 +76,16 @@ def _finalize_snapshot(
     if invalid_row_count:
         snapshot["invalid_row_count"] = int(invalid_row_count)
     signature_payload = dict(snapshot)
-    signature_payload["asset_balances"] = ordered_assets
+    # Wallet amounts and liabilities are account changes. Margin allocation
+    # and mark-to-market fields accompany an observation without triggering it.
+    signature_payload["asset_balances"] = [
+        {
+            key: format(value, ".10g") if key in {"amount", "liability"} else value
+            for key, value in row.items()
+            if key not in {"free_amount", "used_amount", "usd_value", "unrealized_pnl"}
+        }
+        for row in ordered_assets
+    ]
     snapshot["_signature"] = _signature(signature_payload)
     return snapshot
 
@@ -541,6 +550,24 @@ def balance_composition_signature(value: Any) -> str | None:
         return None
     signature = value.get("_signature")
     return signature if isinstance(signature, str) and len(signature) == 64 else None
+
+
+def balance_delta_is_material(previous: float, current: float) -> bool:
+    if not (math.isfinite(previous) and math.isfinite(current)):
+        return previous != current
+    if previous != current and min(previous, current) <= 0 <= max(previous, current):
+        return True
+    return abs(current - previous) >= max(0.01, abs(previous) * 0.0001)
+
+
+def balance_observation_changed(
+    previous: tuple[float, float, str | None], current: tuple[float, float, str | None],
+) -> bool:
+    return (
+        previous[2] != current[2]
+        or balance_delta_is_material(previous[0], current[0])
+        or balance_delta_is_material(previous[1], current[1])
+    )
 
 
 def format_balance_composition_sample(value: Any) -> str | None:

@@ -118,19 +118,25 @@ class OhlcvStore:
 
     def _ensure_month_unlocked(
         self, exchange: str, timeframe: str, symbol: str, year: int, month: int,
-        *, status: str = "open",
+        *, status: str = "open", replace: bool = False,
     ) -> MonthChunkPaths:
         """Initialize and register a chunk while its write lock is held."""
         paths = self.month_paths(exchange, timeframe, symbol, year, month)
         n_rows = rows_in_month(year, month, timeframe)
-        if not paths.body_path.exists():
+        fresh = not (
+            paths.body_path.exists() or paths.valid_path.exists()
+            or self.catalog.list_chunks(
+                exchange, timeframe, symbol, month_start_ts(year, month), month_end_ts(year, month, timeframe)
+            )
+        )
+        if replace or not paths.body_path.exists():
             body = np.lib.format.open_memmap(
                 paths.body_path, mode="w+", dtype=BACKTEST_OHLCV_DTYPE, shape=(n_rows, 4)
             )
             body[:] = np.nan
             body.flush()
             del body
-        if not paths.valid_path.exists():
+        if replace or not paths.valid_path.exists():
             valid = np.lib.format.open_memmap(
                 paths.valid_path, mode="w+", dtype=np.bool_, shape=(n_rows,)
             )
@@ -149,6 +155,7 @@ class OhlcvStore:
             end_ts=month_end_ts(year, month, timeframe),
             rows=n_rows,
             status=status,
+            checksum=self._compute_chunk_checksum(paths) if fresh else None,
         )
         return paths
 
@@ -253,47 +260,44 @@ class OhlcvStore:
         written_rows = 0
         for (year, month), indices in grouped.items():
             paths = self.month_paths(exchange, timeframe, symbol, year, month)
+            month_start = month_start_ts(year, month)
+            month_end = month_end_ts(year, month, timeframe)
+            max_rows = rows_in_month(year, month, timeframe)
+            idx_arr = np.asarray(indices, dtype=np.int64)
+            offsets = (ts_arr[idx_arr] - month_start) // interval_ms
+            touched = np.zeros(max_rows, dtype=np.bool_)
+            touched[offsets] = True
+            clear_slice = None
+            if clear_start_ms is not None and clear_end_ms is not None:
+                clear_start = max(month_start, clear_start_ms)
+                clear_end = min(month_end, clear_end_ms)
+                if clear_start <= clear_end:
+                    first = month_offset(clear_start, year, month, timeframe)
+                    stop = month_offset(clear_end, year, month, timeframe) + 1
+                    clear_slice = slice(first, stop)
+                    touched[clear_slice] = True
+            replaces_month = not preserve_existing and touched.all()
             with self._chunk_write_lock(paths):
-                if preserve_existing:
-                    existing = self.catalog.list_chunks(
-                        exchange, timeframe, symbol,
-                        month_start_ts(year, month), month_end_ts(year, month, timeframe),
-                    )
-                    for chunk in existing:
-                        self._verify_chunk_checksum_unlocked(chunk, paths)
-                    if not existing and (paths.body_path.exists() or paths.valid_path.exists()):
-                        raise ValueError("uncatalogued current OHLCV chunk; repair the catalog before import")
-                if not preserve_existing or not existing:
-                    self._ensure_month_unlocked(exchange, timeframe, symbol, year, month, status=status)
+                # Check the bytes being carried forward, even after a cached read.
                 self._invalidate_verified_checksum_cache(paths.body_path)
+                existing = self.catalog.list_chunks(exchange, timeframe, symbol, month_start, month_end)
+                has_orphan_files = not existing and (paths.body_path.exists() or paths.valid_path.exists())
+                replace_month = replaces_month or (has_orphan_files and not preserve_existing)
+                if not replace_month:
+                    for chunk in existing:
+                        self._verify_chunk_checksum_unlocked(chunk, paths, use_cache=False)
+                    if has_orphan_files:
+                        raise ValueError("uncatalogued current OHLCV chunk; repair the catalog before import")
+                if replace_month or not existing:
+                    self._ensure_month_unlocked(
+                        exchange, timeframe, symbol, year, month, status=status, replace=replace_month,
+                    )
                 body = np.load(paths.body_path, mmap_mode="r+")
                 valid = np.load(paths.valid_path, mmap_mode="r+")
                 try:
-                    if clear_start_ms is not None and clear_end_ms is not None:
-                        month_start = month_start_ts(year, month)
-                        month_end = month_end_ts(year, month, timeframe)
-                        clear_start = max(month_start, clear_start_ms)
-                        clear_end = min(month_end, clear_end_ms)
-                        if clear_end >= clear_start:
-                            clear_src_start = month_offset(clear_start, year, month, timeframe)
-                            clear_src_end = month_offset(clear_end, year, month, timeframe) + 1
-                            body[clear_src_start:clear_src_end] = np.nan
-                            valid[clear_src_start:clear_src_end] = False
-                    idx_arr = np.asarray(indices, dtype=np.int64)
-                    month_start = month_start_ts(year, month)
-                    offsets = ((ts_arr[idx_arr] - month_start) // interval_ms).astype(
-                        np.int64, copy=False
-                    )
-                    if np.any((ts_arr[idx_arr] - month_start) % interval_ms != 0):
-                        raise ValueError(
-                            f"timestamps are not aligned to {timeframe} "
-                            f"for {year:04d}-{month:02d}"
-                        )
-                    max_rows = rows_in_month(year, month, timeframe)
-                    if np.any(offsets < 0) or np.any(offsets >= max_rows):
-                        raise ValueError(
-                            f"timestamps out of month bounds for {year:04d}-{month:02d}"
-                        )
+                    if clear_slice is not None and not replace_month:
+                        body[clear_slice] = np.nan
+                        valid[clear_slice] = False
                     if preserve_existing:
                         missing = ~np.asarray(valid[offsets], dtype=np.bool_)
                         idx_arr = idx_arr[missing]
@@ -324,9 +328,9 @@ class OhlcvStore:
                     month=month,
                     body_path=str(paths.body_path.resolve()),
                     valid_path=str(paths.valid_path.resolve()),
-                    start_ts=month_start_ts(year, month),
-                    end_ts=month_end_ts(year, month, timeframe),
-                    rows=rows_in_month(year, month, timeframe),
+                    start_ts=month_start,
+                    end_ts=month_end,
+                    rows=max_rows,
                     status=status,
                     checksum=checksum,
                 )
@@ -467,14 +471,16 @@ class OhlcvStore:
             del body
             del valid
 
-    def _verify_chunk_checksum_unlocked(self, chunk: ChunkRecord, paths: MonthChunkPaths) -> None:
+    def _verify_chunk_checksum_unlocked(
+        self, chunk: ChunkRecord, paths: MonthChunkPaths, *, use_cache: bool = True
+    ) -> None:
         if not chunk.checksum:
             raise ValueError(
                 f"OHLCV chunk checksum missing for {chunk.exchange} {chunk.symbol} "
                 f"{chunk.year:04d}-{chunk.month:02d}"
             )
         cache_key = self._checksum_cache_keys_for_paths(paths, str(chunk.checksum))
-        if cache_key in self._verified_checksums:
+        if use_cache and cache_key in self._verified_checksums:
             return
         actual = self._compute_chunk_checksum(paths)
         if actual != chunk.checksum:
@@ -482,7 +488,8 @@ class OhlcvStore:
                 f"OHLCV chunk checksum mismatch for {chunk.exchange} {chunk.symbol} "
                 f"{chunk.year:04d}-{chunk.month:02d}: expected {chunk.checksum} got {actual}"
             )
-        self._verified_checksums.add(cache_key)
+        if use_cache:
+            self._verified_checksums.add(cache_key)
 
     def verify_chunk_checksum(self, chunk: ChunkRecord) -> None:
         paths = MonthChunkPaths(body_path=Path(chunk.body_path), valid_path=Path(chunk.valid_path))

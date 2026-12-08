@@ -88,16 +88,17 @@ confirmed account observation without waiting for retrospective fill history. Co
 account state after the batch. Keep current account and permission checks at submission.
 An acknowledged close may already have reduced the exchange position. The remaining
 bound actions may use the same confirmed observation until a newer account fact,
-invalidation or uncertain response is observed. No ordinary order shares that allowance.
+invalidation or uncertain response is observed. Only the bound protection actions use that allowance.
 Cancel resting entries and same-position orders before market panic creates.
 If an entry cancellation remains unacknowledged, including when the batch
 cap defers it, wait before flattening its risk scope. A still-resting
 same-position reduce-only order also blocks the affected market create.
 Same-position limit replacements still wait for cancellation confirmation.
-The separate ordinary cancellation wave in the live readiness contract requires
-all HSL scopes to be disabled, including coin overrides. A continuation cannot
-enter transport after protection becomes applicable. The execution owner returns
-to its normal refresh and protection path after the wave.
+The [ordinary wave rules](../error_contract.md#live-action-readiness) recheck
+HSL permission before each submission and stop when new protection applies.
+The execution owner returns to its normal refresh and protection path after
+the wave. Bitunix's venue-specific waves require all HSL scopes to be disabled,
+including coin overrides.
 Routine account-change reporting
 runs after protection in one owned background task with one coalesced pending receipt;
 slow or failed diagnostics cannot become a protective prerequisite. Ordinary strategy, auto-unstuck

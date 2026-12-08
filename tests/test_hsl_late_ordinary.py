@@ -108,6 +108,46 @@ async def stop_preparation(owner, *previous):
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_hsl_disabled_preparation_waits_for_post_write_confirmation(owner_handoff):
+    fixture = owner_handoff
+    bot, owner, ledger = fixture.bot, fixture.owner, fixture.ledger
+    bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
+    released = asyncio.Event()
+
+    async def prior_plan():
+        await released.wait()
+        return [], [], object(), owner.capture()
+
+    async def protect(**_):
+        released.set()
+        await asyncio.sleep(0)
+        return False
+
+    async def execute(*_, **__):
+        bot._authoritative_pending_confirmations = {"open_orders": ledger.epoch + 1}
+
+    async def prepare():
+        return None
+
+    owner._service_ordinary = execute
+    owner._ordinary_plan = prepare
+    owner.protect = protect
+    previous = owner._ordinary = asyncio.create_task(prior_plan())
+    try:
+        result = await owner.cycle()
+        assert result["ordinary_executed"]
+        assert owner._awaiting_account_confirmation()
+        assert owner._ordinary is None
+
+        result = await owner.cycle()
+        assert result["ordinary_confirmation_cleared"]
+        assert not owner._awaiting_account_confirmation()
+        assert owner._ordinary is not None
+    finally:
+        await stop_preparation(owner, previous)
+
+
 def expire_prior_account(fixture):
     fixture.ledger.stamp(
         "balance",

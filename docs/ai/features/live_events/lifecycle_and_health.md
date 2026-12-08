@@ -97,6 +97,15 @@ helper apply the same type-only boundary.
 
 ## Execution-Loop Incidents
 
+`cycle.completed` reports `ordinary_stalled` on HSL-owned outer cycles. The first stalled cycle
+also carries `ordinary_stall` with the wait duration, phase, reason, and missing surfaces.
+A preparation task pending for five minutes can establish a stall without a preceding
+deferral. Longer gaps between completed outer cycles carry forward the ordinary wait.
+`health.held_position_uncovered_close_stalled` reports a held side without a resting
+reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
+legitimately. Explicit deferrals and unavailable close inputs keep their blocking reasons.
+Otherwise the alarm uses `no_resting_close`.
+
 An execution-loop or startup failure publishes a bounded `error.bot` record and an equivalent
 operator signature. The stable diagnostic fields are incident id, operation/source, exception
 type, optional bounded status/code and endpoint, stage, innermost origin, action, and cycle. A

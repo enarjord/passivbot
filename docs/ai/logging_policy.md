@@ -288,12 +288,11 @@ restriction count, with one bounded effective-mode/cause example. Strategy close
 do not imply ordinary order permission. Pending confirmation epochs describe current waits;
 historical cancel-first outcomes retain their own age and cannot be displayed as active gates.
 
-The heartbeat also reports `ordinary_accepted_age`. After five minutes of continuing outer cycles
-without an accepted ordinary plan, a pending preparation with no observed defer gets one slow
-preparation warning with its pending age. A stall reports the last observed ordinary deferral when
-available. A later discard can trigger that warning while a replacement preparation is pending.
-Acceptance clears the episode, with one recovery line if a stall was reported. Before a stall is
-declared, a gap of at least five minutes between completions restarts the observation window.
+The heartbeat also reports `ordinary_accepted_age`. The ordinary-planning wait spans completed
+outer cycles, including gaps of five minutes or more. A pending preparation at least five
+minutes old establishes a stall even without an observed defer. The first stalled
+`cycle.completed` event supplies the console warning and includes the last observed deferral
+when available. Acceptance clears the episode, with one recovery line after a reported stall.
 
 An [explicit ordinary discard](features/live_events/lifecycle_and_health.md#planning-snapshot-readiness)
 always submits its bounded structured deferral. Recurring staged readiness diagnostics keep the
