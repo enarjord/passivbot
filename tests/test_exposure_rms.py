@@ -35,6 +35,10 @@ def fixture_inputs(strategy="trailing_martingale", sides="both", scenario="ordin
     # Different contract multipliers make a missing conversion visible.
     for coin, multiplier in zip(("COIN00", "COIN01", "COIN02"), (1.0, 2.0, 0.5)):
         markets[coin]["c_mult"] = multiplier
+    if strategy == "trailing_martingale":
+        # Pin fixture entry sizing so marked-vs-entry RMS separation does not depend on starter defaults.
+        for side in ("long", "short"):
+            config["bot"][side]["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 0.05
     if scenario == "budgets":
         for side in ("long", "short"):
             config["bot"][side]["risk"]["we_excess_allowance_fraction"] = 0.5

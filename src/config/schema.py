@@ -103,15 +103,6 @@ def _build_template_config():
                         "end_date": "2023-06-01",
                     },
                     {
-                        "label": "twel_stress",
-                        "start_date": "2022-01-01",
-                        "end_date": "2024-06-01",
-                        "overrides": {
-                            "bot.global.risk.total_wallet_exposure_limit_ratio": 2.0,
-                            "bot.global.risk.max_positions": 8,
-                        },
-                    },
-                    {
                         "label": "cost_stress_2x",
                         "overrides": {
                             "backtest.limit_order_fill_buffer_fraction": 0.001,
@@ -375,6 +366,18 @@ def get_template_config():
 def get_starter_config():
     """Return the runnable authored profile for commands without a config path."""
     result = get_template_config()
+    result["backtest"]["scenarios"].insert(
+        5,
+        {
+            "label": "twel_stress",
+            "start_date": "2022-01-01",
+            "end_date": "2024-06-01",
+            "overrides": {
+                "bot.global.risk.total_wallet_exposure_limit_ratio": 2.0,
+                "bot.global.risk.max_positions": 8,
+            },
+        },
+    )
     result["bot"]["long"]["enabled"] = True
     result["bot"]["short"]["enabled"] = False
     result["bot"]["global"]["universe"]["approved_coins"] = [

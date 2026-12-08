@@ -55,7 +55,7 @@ Scope, consumers, domains, override permissions, display order, units/denominato
 | `backtest.organillo_csv` | string \| null | `null` | — | —; backtest, optimize | — | — | — | python |
 | `backtest.organillo_sha256` | string \| null | `null` | — | —; backtest, optimize | — | — | — | python |
 | `backtest.reducer.*` | string | Not declared | — | —; backtest, optimize | — | — | `max`, `mean`, `median`, `min`, `std` | python |
-| `backtest.scenarios` | array | 7 items (see template) | — | —; backtest, optimize | — | — | — | python |
+| `backtest.scenarios` | array | 6 items (see template) | — | —; backtest, optimize | — | — | — | python |
 | `backtest.scenarios.*.coin_sources` | object \| null | Not declared | — | —; backtest, optimize | — | — | — | python |
 | `backtest.scenarios.*.coin_sources.*` | string \| null | Not declared | — | —; backtest, optimize | — | — | — | python |
 | `backtest.scenarios.*.coins` | array \| string \| object \| null | Not declared | — | —; backtest, optimize | — | — | — | python |

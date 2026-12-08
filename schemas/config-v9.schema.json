@@ -119,7 +119,7 @@
                 "number",
                 "null"
               ],
-              "default": 360.0,
+              "default": 900.0,
               "x-passivbot-consumers": [
                 "backtest",
                 "optimize"
@@ -480,10 +480,15 @@
                   ]
                 },
                 {
-                  "label": "cost_stress",
+                  "label": "bear_2022",
+                  "start_date": "2022-01-01",
+                  "end_date": "2023-06-01"
+                },
+                {
+                  "label": "cost_stress_2x",
                   "overrides": {
                     "backtest.limit_order_fill_buffer_fraction": 0.001,
-                    "backtest.maker_fee_override_fraction": 0.0006
+                    "backtest.maker_fee_override_fraction": 0.0008
                   }
                 }
               ],
@@ -754,7 +759,7 @@
                   "properties": {
                     "base_duration_minutes": {
                       "type": "number",
-                      "default": 4.2367604,
+                      "default": 2.6510446,
                       "minimum": 0.0,
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "global",
@@ -811,7 +816,7 @@
                       "properties": {
                         "adverse_directionality": {
                           "type": "number",
-                          "default": 10.345851,
+                          "default": 12.430166,
                           "description": "Additional cooldown minutes per unit modifier.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "minutes",
@@ -831,7 +836,7 @@
                         },
                         "exposure_ratio": {
                           "type": "number",
-                          "default": 14.078595,
+                          "default": 15.471979,
                           "description": "Additional cooldown minutes per unit modifier.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "minutes",
@@ -885,7 +890,7 @@
                     },
                     "log_range_ema_span_minutes": {
                       "type": "number",
-                      "default": 1856.2118,
+                      "default": 2409.4896,
                       "description": "Positive finite span required when this ranking component is active.",
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "global",
@@ -903,7 +908,7 @@
                     },
                     "rms_directionality_ema_span_minutes": {
                       "type": "number",
-                      "default": 2179.8856,
+                      "default": 2048.5569,
                       "minimum": 1.0,
                       "maximum": 100000.0,
                       "x-passivbot-unit": "minutes",
@@ -940,7 +945,7 @@
                       "properties": {
                         "ema_readiness": {
                           "type": "number",
-                          "default": 0.22812909201597234,
+                          "default": 0.2507558664120906,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -960,7 +965,7 @@
                         },
                         "log_range": {
                           "type": "number",
-                          "default": 0.3887780283123959,
+                          "default": 0.37884053117342475,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback. Weights the relative ranking of the one-minute EMA of ln(candle high / candle low).",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -980,7 +985,7 @@
                         },
                         "rms_directionality": {
                           "type": "number",
-                          "default": 0.34923144063945005,
+                          "default": 0.3400807261519631,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -1000,7 +1005,7 @@
                         },
                         "volume": {
                           "type": "number",
-                          "default": 0.033861439032181764,
+                          "default": 0.030322876262521534,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -1023,7 +1028,7 @@
                     },
                     "volume_ema_span_minutes": {
                       "type": "number",
-                      "default": 479.49336,
+                      "default": 575.61706,
                       "description": "Positive finite span required when this ranking component is active.",
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "global",
@@ -1308,7 +1313,7 @@
                       "properties": {
                         "ema_distance_fraction": {
                           "type": "number",
-                          "default": -0.047491595,
+                          "default": -0.031389495,
                           "exclusiveMinimum": -1.0,
                           "x-passivbot-unit": "fraction",
                           "x-passivbot-denominator": "unstuck EMA band reference",
@@ -1339,7 +1344,7 @@
                         },
                         "ema_span_0_minutes": {
                           "type": "number",
-                          "default": 431.30526,
+                          "default": 286.95597,
                           "exclusiveMinimum": 0.0,
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "global",
@@ -1357,7 +1362,7 @@
                         },
                         "ema_span_1_minutes": {
                           "type": "number",
-                          "default": 2460.1193,
+                          "default": 1929.9828,
                           "exclusiveMinimum": 0.0,
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "global",
@@ -1387,7 +1392,7 @@
                         },
                         "exposure_trigger_ratio": {
                           "type": "number",
-                          "default": 0.55261617,
+                          "default": 0.45552533,
                           "description": "Eligibility requires position wallet exposure / effective WEL strictly above this value.",
                           "x-passivbot-unit": "ratio",
                           "x-passivbot-denominator": "effective per-position wallet exposure limit",
@@ -1406,7 +1411,7 @@
                         },
                         "loss_allowance_fraction": {
                           "type": "number",
-                          "default": 0.0037045229,
+                          "default": 0.0044512679,
                           "description": "Multiplies applicable TWEL in the realized-loss allowance formula.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "fraction",
@@ -1429,7 +1434,7 @@
                     },
                     "we_excess_allowance_fraction": {
                       "type": "number",
-                      "default": 0.32776852,
+                      "default": 0.3902516,
                       "minimum": 0.0,
                       "x-passivbot-unit": "fraction",
                       "x-passivbot-denominator": "effective per-position wallet exposure limit",
@@ -1666,7 +1671,7 @@
                           "properties": {
                             "qty_fraction": {
                               "type": "number",
-                              "default": 0.96744324,
+                              "default": 0.82743243,
                               "description": "Close slice uses the budget-derived full position plus any over-budget remainder, rounded and capped by the actual position; static nontrailing full-close mode retains its existing behavior.",
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "budget-derived full-position quantity at position entry price",
@@ -1686,7 +1691,7 @@
                             },
                             "retracement_base": {
                               "type": "number",
-                              "default": 0.0057398883,
+                              "default": 0.0078826483,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "trailing price extremum",
                               "x-passivbot-scope": "global",
@@ -1705,7 +1710,7 @@
                             },
                             "retracement_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.1218344270844009,
+                              "default": 0.11714193,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -1725,7 +1730,7 @@
                             },
                             "retracement_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.3229823379638985,
+                              "default": 0.30853068,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -1745,7 +1750,7 @@
                             },
                             "threshold_base": {
                               "type": "number",
-                              "default": -0.0023059504,
+                              "default": -0.002969413,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "position entry price",
                               "x-passivbot-scope": "global",
@@ -1764,7 +1769,7 @@
                             },
                             "threshold_exposure_ratio_slope": {
                               "type": "number",
-                              "default": -0.00059250011,
+                              "default": -0.00042468541,
                               "description": "Adds a signed exposure term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -1784,7 +1789,7 @@
                             },
                             "threshold_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.48374635,
+                              "default": 0.35403038,
                               "description": "Adds a signed log-range term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -1804,7 +1809,7 @@
                             },
                             "threshold_log_range_1m_slope": {
                               "type": "number",
-                              "default": 4.8845369,
+                              "default": 6.3638757,
                               "description": "Adds a signed log-range term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -1848,7 +1853,7 @@
                             },
                             "ema_span_0_minutes": {
                               "type": "number",
-                              "default": 844.90759,
+                              "default": 753.94095,
                               "x-passivbot-unit": "minutes",
                               "x-passivbot-scope": "global",
                               "x-passivbot-consumers": [
@@ -1866,7 +1871,7 @@
                             },
                             "ema_span_1_minutes": {
                               "type": "number",
-                              "default": 1151.7853,
+                              "default": 1383.6871,
                               "x-passivbot-unit": "minutes",
                               "x-passivbot-scope": "global",
                               "x-passivbot-consumers": [
@@ -1884,7 +1889,7 @@
                             },
                             "initial_ema_distance_fraction": {
                               "type": "number",
-                              "default": 0.0026543044,
+                              "default": 0.0036007123,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "entry EMA band reference price",
                               "x-passivbot-scope": "global",
@@ -1903,7 +1908,7 @@
                             },
                             "initial_qty_fraction": {
                               "type": "number",
-                              "default": 0.0081143155,
+                              "default": 0.0065790849,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "raw balance times effective per-position wallet exposure limit, converted at entry price",
                               "x-passivbot-scope": "global",
@@ -1922,7 +1927,7 @@
                             },
                             "reentry_qty_multiplier": {
                               "type": "number",
-                              "default": 1.0673422,
+                              "default": 1.1435702,
                               "description": "Scales the additional re-entry quantity before initial/minimum sizing floors and exposure caps; one adds the current position quantity, before those safeguards.",
                               "x-passivbot-unit": "multiplier",
                               "x-passivbot-denominator": "absolute current position quantity",
@@ -1942,7 +1947,7 @@
                             },
                             "retracement_base": {
                               "type": "number",
-                              "default": 0.00087551751,
+                              "default": 0.00065935141,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "trailing price extremum",
                               "x-passivbot-scope": "global",
@@ -1961,7 +1966,7 @@
                             },
                             "retracement_exposure_ratio_slope": {
                               "type": "number",
-                              "default": 0.0002836474400303439,
+                              "default": 0.00028970623,
                               "description": "Adds an exposure term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -1981,7 +1986,7 @@
                             },
                             "retracement_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.02035813112097933,
+                              "default": 0.019317319,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -2001,7 +2006,7 @@
                             },
                             "retracement_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.02946443426939985,
+                              "default": 0.036469199,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -2021,7 +2026,7 @@
                             },
                             "threshold_base": {
                               "type": "number",
-                              "default": 0.037889696,
+                              "default": 0.035553915,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "position entry price",
                               "x-passivbot-scope": "global",
@@ -2040,7 +2045,7 @@
                             },
                             "threshold_exposure_ratio_slope": {
                               "type": "number",
-                              "default": 0.0805112239511424,
+                              "default": 0.08413395,
                               "description": "Adds an exposure term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -2060,7 +2065,7 @@
                             },
                             "threshold_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.1975915932724448,
+                              "default": 0.21031652,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -2080,7 +2085,7 @@
                             },
                             "threshold_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.688059336430752,
+                              "default": 0.50293557,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -2103,7 +2108,7 @@
                         },
                         "log_range_ema_span_1h_candles": {
                           "type": "number",
-                          "default": 954.84237,
+                          "default": 1231.9444,
                           "description": "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon.",
                           "x-passivbot-unit": "one-hour candles",
                           "x-passivbot-scope": "global",
@@ -2122,7 +2127,7 @@
                         },
                         "log_range_ema_span_minutes": {
                           "type": "number",
-                          "default": 543.84367,
+                          "default": 332.33425,
                           "description": "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon.",
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "global",
@@ -2261,7 +2266,7 @@
                   "properties": {
                     "base_duration_minutes": {
                       "type": "number",
-                      "default": 4.2367604,
+                      "default": 2.6510446,
                       "minimum": 0.0,
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "long",
@@ -2321,7 +2326,7 @@
                       "properties": {
                         "adverse_directionality": {
                           "type": "number",
-                          "default": 10.345851,
+                          "default": 12.430166,
                           "description": "Additional cooldown minutes per unit modifier.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "minutes",
@@ -2342,7 +2347,7 @@
                         },
                         "exposure_ratio": {
                           "type": "number",
-                          "default": 14.078595,
+                          "default": 15.471979,
                           "description": "Additional cooldown minutes per unit modifier.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "minutes",
@@ -2397,7 +2402,7 @@
                     },
                     "log_range_ema_span_minutes": {
                       "type": "number",
-                      "default": 1856.2118,
+                      "default": 2409.4896,
                       "description": "Positive finite span required when this ranking component is active.",
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "long",
@@ -2416,7 +2421,7 @@
                     },
                     "rms_directionality_ema_span_minutes": {
                       "type": "number",
-                      "default": 2179.8856,
+                      "default": 2048.5569,
                       "minimum": 1.0,
                       "maximum": 100000.0,
                       "x-passivbot-unit": "minutes",
@@ -2454,7 +2459,7 @@
                       "properties": {
                         "ema_readiness": {
                           "type": "number",
-                          "default": 0.22812909201597234,
+                          "default": 0.2507558664120906,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -2475,7 +2480,7 @@
                         },
                         "log_range": {
                           "type": "number",
-                          "default": 0.3887780283123959,
+                          "default": 0.37884053117342475,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback. Weights the relative ranking of the one-minute EMA of ln(candle high / candle low).",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -2496,7 +2501,7 @@
                         },
                         "rms_directionality": {
                           "type": "number",
-                          "default": 0.34923144063945005,
+                          "default": 0.3400807261519631,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -2517,7 +2522,7 @@
                         },
                         "volume": {
                           "type": "number",
-                          "default": 0.033861439032181764,
+                          "default": 0.030322876262521534,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -2541,7 +2546,7 @@
                     },
                     "volume_ema_span_minutes": {
                       "type": "number",
-                      "default": 479.49336,
+                      "default": 575.61706,
                       "description": "Positive finite span required when this ranking component is active.",
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "long",
@@ -2835,7 +2840,7 @@
                       "properties": {
                         "ema_distance_fraction": {
                           "type": "number",
-                          "default": -0.047491595,
+                          "default": -0.031389495,
                           "exclusiveMinimum": -1.0,
                           "x-passivbot-unit": "fraction",
                           "x-passivbot-denominator": "unstuck EMA band reference",
@@ -2867,7 +2872,7 @@
                         },
                         "ema_span_0_minutes": {
                           "type": "number",
-                          "default": 431.30526,
+                          "default": 286.95597,
                           "exclusiveMinimum": 0.0,
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "long",
@@ -2886,7 +2891,7 @@
                         },
                         "ema_span_1_minutes": {
                           "type": "number",
-                          "default": 2460.1193,
+                          "default": 1929.9828,
                           "exclusiveMinimum": 0.0,
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "long",
@@ -2917,7 +2922,7 @@
                         },
                         "exposure_trigger_ratio": {
                           "type": "number",
-                          "default": 0.55261617,
+                          "default": 0.45552533,
                           "description": "Eligibility requires position wallet exposure / effective WEL strictly above this value.",
                           "x-passivbot-unit": "ratio",
                           "x-passivbot-denominator": "effective per-position wallet exposure limit",
@@ -2937,7 +2942,7 @@
                         },
                         "loss_allowance_fraction": {
                           "type": "number",
-                          "default": 0.0037045229,
+                          "default": 0.0044512679,
                           "description": "Multiplies applicable TWEL in the realized-loss allowance formula.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "fraction",
@@ -2961,7 +2966,7 @@
                     },
                     "we_excess_allowance_fraction": {
                       "type": "number",
-                      "default": 0.32776852,
+                      "default": 0.3902516,
                       "minimum": 0.0,
                       "x-passivbot-unit": "fraction",
                       "x-passivbot-denominator": "effective per-position wallet exposure limit",
@@ -3209,7 +3214,7 @@
                           "properties": {
                             "qty_fraction": {
                               "type": "number",
-                              "default": 0.96744324,
+                              "default": 0.82743243,
                               "description": "Close slice uses the budget-derived full position plus any over-budget remainder, rounded and capped by the actual position; static nontrailing full-close mode retains its existing behavior.",
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "budget-derived full-position quantity at position entry price",
@@ -3230,7 +3235,7 @@
                             },
                             "retracement_base": {
                               "type": "number",
-                              "default": 0.0057398883,
+                              "default": 0.0078826483,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "trailing price extremum",
                               "x-passivbot-scope": "long",
@@ -3250,7 +3255,7 @@
                             },
                             "retracement_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.1218344270844009,
+                              "default": 0.11714193,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3271,7 +3276,7 @@
                             },
                             "retracement_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.3229823379638985,
+                              "default": 0.30853068,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3292,7 +3297,7 @@
                             },
                             "threshold_base": {
                               "type": "number",
-                              "default": -0.0023059504,
+                              "default": -0.002969413,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "position entry price",
                               "x-passivbot-scope": "long",
@@ -3312,7 +3317,7 @@
                             },
                             "threshold_exposure_ratio_slope": {
                               "type": "number",
-                              "default": -0.00059250011,
+                              "default": -0.00042468541,
                               "description": "Adds a signed exposure term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -3333,7 +3338,7 @@
                             },
                             "threshold_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.48374635,
+                              "default": 0.35403038,
                               "description": "Adds a signed log-range term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3354,7 +3359,7 @@
                             },
                             "threshold_log_range_1m_slope": {
                               "type": "number",
-                              "default": 4.8845369,
+                              "default": 6.3638757,
                               "description": "Adds a signed log-range term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3399,7 +3404,7 @@
                             },
                             "ema_span_0_minutes": {
                               "type": "number",
-                              "default": 844.90759,
+                              "default": 753.94095,
                               "x-passivbot-unit": "minutes",
                               "x-passivbot-scope": "long",
                               "x-passivbot-consumers": [
@@ -3418,7 +3423,7 @@
                             },
                             "ema_span_1_minutes": {
                               "type": "number",
-                              "default": 1151.7853,
+                              "default": 1383.6871,
                               "x-passivbot-unit": "minutes",
                               "x-passivbot-scope": "long",
                               "x-passivbot-consumers": [
@@ -3437,7 +3442,7 @@
                             },
                             "initial_ema_distance_fraction": {
                               "type": "number",
-                              "default": 0.0026543044,
+                              "default": 0.0036007123,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "entry EMA band reference price",
                               "x-passivbot-scope": "long",
@@ -3457,7 +3462,7 @@
                             },
                             "initial_qty_fraction": {
                               "type": "number",
-                              "default": 0.0081143155,
+                              "default": 0.0065790849,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "raw balance times effective per-position wallet exposure limit, converted at entry price",
                               "x-passivbot-scope": "long",
@@ -3477,7 +3482,7 @@
                             },
                             "reentry_qty_multiplier": {
                               "type": "number",
-                              "default": 1.0673422,
+                              "default": 1.1435702,
                               "description": "Scales the additional re-entry quantity before initial/minimum sizing floors and exposure caps; one adds the current position quantity, before those safeguards.",
                               "x-passivbot-unit": "multiplier",
                               "x-passivbot-denominator": "absolute current position quantity",
@@ -3498,7 +3503,7 @@
                             },
                             "retracement_base": {
                               "type": "number",
-                              "default": 0.00087551751,
+                              "default": 0.00065935141,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "trailing price extremum",
                               "x-passivbot-scope": "long",
@@ -3518,7 +3523,7 @@
                             },
                             "retracement_exposure_ratio_slope": {
                               "type": "number",
-                              "default": 0.0002836474400303439,
+                              "default": 0.00028970623,
                               "description": "Adds an exposure term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -3539,7 +3544,7 @@
                             },
                             "retracement_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.02035813112097933,
+                              "default": 0.019317319,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3560,7 +3565,7 @@
                             },
                             "retracement_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.02946443426939985,
+                              "default": 0.036469199,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3581,7 +3586,7 @@
                             },
                             "threshold_base": {
                               "type": "number",
-                              "default": 0.037889696,
+                              "default": 0.035553915,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "position entry price",
                               "x-passivbot-scope": "long",
@@ -3601,7 +3606,7 @@
                             },
                             "threshold_exposure_ratio_slope": {
                               "type": "number",
-                              "default": 0.0805112239511424,
+                              "default": 0.08413395,
                               "description": "Adds an exposure term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -3622,7 +3627,7 @@
                             },
                             "threshold_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.1975915932724448,
+                              "default": 0.21031652,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3643,7 +3648,7 @@
                             },
                             "threshold_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.688059336430752,
+                              "default": 0.50293557,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -3667,7 +3672,7 @@
                         },
                         "log_range_ema_span_1h_candles": {
                           "type": "number",
-                          "default": 954.84237,
+                          "default": 1231.9444,
                           "description": "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon.",
                           "x-passivbot-unit": "one-hour candles",
                           "x-passivbot-scope": "long",
@@ -3687,7 +3692,7 @@
                         },
                         "log_range_ema_span_minutes": {
                           "type": "number",
-                          "default": 543.84367,
+                          "default": 332.33425,
                           "description": "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon.",
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "long",
@@ -4058,7 +4063,7 @@
                         },
                         "memory_ema_span_minutes": {
                           "type": "number",
-                          "default": 85511.137,
+                          "default": 97179.612,
                           "description": "Floating-point EMA span; native f32 decay representability is validated at load time.",
                           "minimum": 1.0,
                           "x-passivbot-unit": "minutes",
@@ -4158,7 +4163,7 @@
                   "properties": {
                     "base_duration_minutes": {
                       "type": "number",
-                      "default": 4.2367604,
+                      "default": 2.6510446,
                       "minimum": 0.0,
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "short",
@@ -4215,7 +4220,7 @@
                       "properties": {
                         "adverse_directionality": {
                           "type": "number",
-                          "default": 10.345851,
+                          "default": 12.430166,
                           "description": "Additional cooldown minutes per unit modifier.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "minutes",
@@ -4232,7 +4237,7 @@
                         },
                         "exposure_ratio": {
                           "type": "number",
-                          "default": 14.078595,
+                          "default": 15.471979,
                           "description": "Additional cooldown minutes per unit modifier.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "minutes",
@@ -4283,7 +4288,7 @@
                     },
                     "log_range_ema_span_minutes": {
                       "type": "number",
-                      "default": 1856.2118,
+                      "default": 2409.4896,
                       "description": "Positive finite span required when this ranking component is active.",
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "short",
@@ -4303,7 +4308,7 @@
                     },
                     "rms_directionality_ema_span_minutes": {
                       "type": "number",
-                      "default": 2179.8856,
+                      "default": 2048.5569,
                       "minimum": 1.0,
                       "maximum": 100000.0,
                       "x-passivbot-unit": "minutes",
@@ -4337,7 +4342,7 @@
                       "properties": {
                         "ema_readiness": {
                           "type": "number",
-                          "default": 0.22812909201597234,
+                          "default": 0.2507558664120906,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -4359,7 +4364,7 @@
                         },
                         "log_range": {
                           "type": "number",
-                          "default": 0.3887780283123959,
+                          "default": 0.37884053117342475,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback. Weights the relative ranking of the one-minute EMA of ln(candle high / candle low).",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -4381,7 +4386,7 @@
                         },
                         "rms_directionality": {
                           "type": "number",
-                          "default": 0.34923144063945005,
+                          "default": 0.3400807261519631,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -4403,7 +4408,7 @@
                         },
                         "volume": {
                           "type": "number",
-                          "default": 0.033861439032181764,
+                          "default": 0.030322876262521534,
                           "description": "Nonnegative relative ranking weight, normalized by the loader; all-zero vectors use the documented fallback.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "relative weight",
@@ -4428,7 +4433,7 @@
                     },
                     "volume_ema_span_minutes": {
                       "type": "number",
-                      "default": 479.49336,
+                      "default": 575.61706,
                       "description": "Positive finite span required when this ranking component is active.",
                       "x-passivbot-unit": "minutes",
                       "x-passivbot-scope": "short",
@@ -4722,7 +4727,7 @@
                       "properties": {
                         "ema_distance_fraction": {
                           "type": "number",
-                          "default": -0.047491595,
+                          "default": -0.031389495,
                           "exclusiveMaximum": 1.0,
                           "x-passivbot-unit": "fraction",
                           "x-passivbot-denominator": "unstuck EMA band reference",
@@ -4755,7 +4760,7 @@
                         },
                         "ema_span_0_minutes": {
                           "type": "number",
-                          "default": 431.30526,
+                          "default": 286.95597,
                           "exclusiveMinimum": 0.0,
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "short",
@@ -4775,7 +4780,7 @@
                         },
                         "ema_span_1_minutes": {
                           "type": "number",
-                          "default": 2460.1193,
+                          "default": 1929.9828,
                           "exclusiveMinimum": 0.0,
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "short",
@@ -4807,7 +4812,7 @@
                         },
                         "exposure_trigger_ratio": {
                           "type": "number",
-                          "default": 0.55261617,
+                          "default": 0.45552533,
                           "description": "Eligibility requires position wallet exposure / effective WEL strictly above this value.",
                           "x-passivbot-unit": "ratio",
                           "x-passivbot-denominator": "effective per-position wallet exposure limit",
@@ -4828,7 +4833,7 @@
                         },
                         "loss_allowance_fraction": {
                           "type": "number",
-                          "default": 0.0037045229,
+                          "default": 0.0044512679,
                           "description": "Multiplies applicable TWEL in the realized-loss allowance formula.",
                           "minimum": 0.0,
                           "x-passivbot-unit": "fraction",
@@ -4853,7 +4858,7 @@
                     },
                     "we_excess_allowance_fraction": {
                       "type": "number",
-                      "default": 0.32776852,
+                      "default": 0.3902516,
                       "minimum": 0.0,
                       "x-passivbot-unit": "fraction",
                       "x-passivbot-denominator": "effective per-position wallet exposure limit",
@@ -5102,7 +5107,7 @@
                           "properties": {
                             "qty_fraction": {
                               "type": "number",
-                              "default": 0.96744324,
+                              "default": 0.82743243,
                               "description": "Close slice uses the budget-derived full position plus any over-budget remainder, rounded and capped by the actual position; static nontrailing full-close mode retains its existing behavior.",
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "budget-derived full-position quantity at position entry price",
@@ -5124,7 +5129,7 @@
                             },
                             "retracement_base": {
                               "type": "number",
-                              "default": 0.0057398883,
+                              "default": 0.0078826483,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "trailing price extremum",
                               "x-passivbot-scope": "short",
@@ -5145,7 +5150,7 @@
                             },
                             "retracement_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.1218344270844009,
+                              "default": 0.11714193,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5166,7 +5171,7 @@
                             },
                             "retracement_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.3229823379638985,
+                              "default": 0.30853068,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5187,7 +5192,7 @@
                             },
                             "threshold_base": {
                               "type": "number",
-                              "default": -0.0023059504,
+                              "default": -0.002969413,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "position entry price",
                               "x-passivbot-scope": "short",
@@ -5208,7 +5213,7 @@
                             },
                             "threshold_exposure_ratio_slope": {
                               "type": "number",
-                              "default": -0.00059250011,
+                              "default": -0.00042468541,
                               "description": "Adds a signed exposure term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -5230,7 +5235,7 @@
                             },
                             "threshold_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.48374635,
+                              "default": 0.35403038,
                               "description": "Adds a signed log-range term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5252,7 +5257,7 @@
                             },
                             "threshold_log_range_1m_slope": {
                               "type": "number",
-                              "default": 4.8845369,
+                              "default": 6.3638757,
                               "description": "Adds a signed log-range term to the unclamped close threshold.",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5298,7 +5303,7 @@
                             },
                             "ema_span_0_minutes": {
                               "type": "number",
-                              "default": 844.90759,
+                              "default": 753.94095,
                               "x-passivbot-unit": "minutes",
                               "x-passivbot-scope": "short",
                               "x-passivbot-consumers": [
@@ -5318,7 +5323,7 @@
                             },
                             "ema_span_1_minutes": {
                               "type": "number",
-                              "default": 1151.7853,
+                              "default": 1383.6871,
                               "x-passivbot-unit": "minutes",
                               "x-passivbot-scope": "short",
                               "x-passivbot-consumers": [
@@ -5338,7 +5343,7 @@
                             },
                             "initial_ema_distance_fraction": {
                               "type": "number",
-                              "default": 0.0026543044,
+                              "default": 0.0036007123,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "entry EMA band reference price",
                               "x-passivbot-scope": "short",
@@ -5359,7 +5364,7 @@
                             },
                             "initial_qty_fraction": {
                               "type": "number",
-                              "default": 0.0081143155,
+                              "default": 0.0065790849,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "raw balance times effective per-position wallet exposure limit, converted at entry price",
                               "x-passivbot-scope": "short",
@@ -5380,7 +5385,7 @@
                             },
                             "reentry_qty_multiplier": {
                               "type": "number",
-                              "default": 1.0673422,
+                              "default": 1.1435702,
                               "description": "Scales the additional re-entry quantity before initial/minimum sizing floors and exposure caps; one adds the current position quantity, before those safeguards.",
                               "x-passivbot-unit": "multiplier",
                               "x-passivbot-denominator": "absolute current position quantity",
@@ -5402,7 +5407,7 @@
                             },
                             "retracement_base": {
                               "type": "number",
-                              "default": 0.00087551751,
+                              "default": 0.00065935141,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "trailing price extremum",
                               "x-passivbot-scope": "short",
@@ -5423,7 +5428,7 @@
                             },
                             "retracement_exposure_ratio_slope": {
                               "type": "number",
-                              "default": 0.0002836474400303439,
+                              "default": 0.00028970623,
                               "description": "Adds an exposure term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -5444,7 +5449,7 @@
                             },
                             "retracement_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.02035813112097933,
+                              "default": 0.019317319,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5465,7 +5470,7 @@
                             },
                             "retracement_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.02946443426939985,
+                              "default": 0.036469199,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5486,7 +5491,7 @@
                             },
                             "threshold_base": {
                               "type": "number",
-                              "default": 0.037889696,
+                              "default": 0.035553915,
                               "x-passivbot-unit": "fraction",
                               "x-passivbot-denominator": "position entry price",
                               "x-passivbot-scope": "short",
@@ -5507,7 +5512,7 @@
                             },
                             "threshold_exposure_ratio_slope": {
                               "type": "number",
-                              "default": 0.0805112239511424,
+                              "default": 0.08413395,
                               "description": "Adds an exposure term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per exposure ratio",
                               "x-passivbot-denominator": "position wallet exposure divided by effective per-position wallet exposure limit",
@@ -5528,7 +5533,7 @@
                             },
                             "threshold_log_range_1h_slope": {
                               "type": "number",
-                              "default": 0.1975915932724448,
+                              "default": 0.21031652,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5549,7 +5554,7 @@
                             },
                             "threshold_log_range_1m_slope": {
                               "type": "number",
-                              "default": 0.688059336430752,
+                              "default": 0.50293557,
                               "description": "Adds a log-range term to the distance adjustment, max(0, sum of terms).",
                               "x-passivbot-unit": "price fraction per log range",
                               "x-passivbot-denominator": "EMA of ln(candle high / candle low) at the named horizon",
@@ -5573,7 +5578,7 @@
                         },
                         "log_range_ema_span_1h_candles": {
                           "type": "number",
-                          "default": 954.84237,
+                          "default": 1231.9444,
                           "description": "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon.",
                           "x-passivbot-unit": "one-hour candles",
                           "x-passivbot-scope": "short",
@@ -5594,7 +5599,7 @@
                         },
                         "log_range_ema_span_minutes": {
                           "type": "number",
-                          "default": 543.84367,
+                          "default": 332.33425,
                           "description": "Floating-point EMA span for ln(candle high / candle low), using completed candles of the named horizon.",
                           "x-passivbot-unit": "minutes",
                           "x-passivbot-scope": "short",
@@ -6359,7 +6364,7 @@
                     },
                     "survival_fraction": {
                       "type": "number",
-                      "default": 0.1,
+                      "default": 0.2,
                       "x-passivbot-consumers": [
                         "optimize"
                       ]
@@ -6422,14 +6427,28 @@
                   "metric": "drawdown_max_fraction_strategy_equity",
                   "penalize_if": "greater_than",
                   "reducer": "max",
-                  "value": 0.5
+                  "value": 0.75
                 },
                 {
                   "enabled": false,
                   "metric": "peak_recovery_max_days_strategy_equity",
                   "penalize_if": "greater_than",
                   "reducer": "max",
-                  "value": 240
+                  "value": 180.0
+                },
+                {
+                  "enabled": false,
+                  "metric": "position_held_max_days",
+                  "penalize_if": "greater_than",
+                  "reducer": "max",
+                  "value": 80.0
+                },
+                {
+                  "enabled": false,
+                  "metric": "fills_gap_max_days",
+                  "penalize_if": "greater_than",
+                  "reducer": "max",
+                  "value": 4.0
                 }
               ],
               "x-passivbot-consumers": [
@@ -6833,6 +6852,12 @@
                   "scenario": null
                 },
                 {
+                  "goal": "max",
+                  "metric": "cagr_fraction_strategy_equity_ew",
+                  "reducer": "min",
+                  "scenario": null
+                },
+                {
                   "goal": "min",
                   "metric": "ulcer_index_fraction_strategy_equity",
                   "reducer": "max",
@@ -6840,7 +6865,7 @@
                 },
                 {
                   "goal": "min",
-                  "metric": "peak_recovery_max_days_strategy_equity",
+                  "metric": "position_held_time_weighted_mean_hours",
                   "reducer": "max",
                   "scenario": null
                 }
