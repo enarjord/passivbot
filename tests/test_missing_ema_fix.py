@@ -7232,3 +7232,83 @@ async def test_suppressed_flat_promotion_rejection_and_held_action_console_chang
     assert "recovered_events" not in perf10
     assert perf10["latest"]["data"]["scope"] == "managed"
     assert perf10["latest"]["data"]["unavailable"] == [btc]
+
+    # --- Case 11: Bot restart boundary expires pre-restart active EMA scope snapshots ---
+    from live.event_bus import LiveEvent
+
+    # Run 1: ETH fails as an unselected flat candidate -> emits flat_candidates/entered.
+    failing_r1 = {eth}
+    bot_r1, pipe_r1, struct_r1, _cons_r1 = make_bot("bot_restart", failing_r1)
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_r1, [eth], bot_r1.PB_modes)
+    assert pipe_r1.flush(timeout=2.0) is True
+    assert pipe_r1.close(timeout=2.0) is True
+    run1_events = [e for e in struct_r1.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+    assert len(run1_events) == 1
+
+    # Run 2 (fresh bot instance with same monitor identity): emits bot.started, then
+    # discovers a resting order on ETH while 1h EMA still fails (managed), then ETH recovers (managed/retired).
+    failing_r2 = {eth}
+    bot_r2, pipe_r2, struct_r2, _cons_r2 = make_bot("bot_restart", failing_r2)
+    bot_r2.open_orders[eth] = [
+        {
+            "id": "ord_eth_restart",
+            "symbol": eth,
+            "position_side": "long",
+            "side": "buy",
+            "qty": 0.1,
+            "price": 100.0,
+            "reduce_only": False,
+        }
+    ]
+    bot_r2.active_symbols = [eth]
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_r2, [eth], bot_r2.PB_modes)
+    assert pipe_r2.flush(timeout=2.0) is True
+    run2_mid_events = [
+        e for e in struct_r2.events if e.event_type == EventTypes.EMA_UNAVAILABLE
+    ]
+
+    bot_started_ev = LiveEvent(
+        event_type=EventTypes.BOT_STARTED,
+        level="info",
+        source="live",
+        component="lifecycle",
+        tags=("lifecycle",),
+        exchange="bybit",
+        user="bot_restart",
+        status="succeeded",
+        reason_code="bot_started",
+        data={"exchange": "bybit", "user": "bot_restart"},
+    )
+    smoke_r_mid, perf_r_mid = replay(
+        "mon_r22_mid",
+        "bot_restart",
+        run1_events + [bot_started_ev] + run2_mid_events,
+    )
+    # Historical total preserves both runs (2), while active latest counts ONLY ETH once (1)!
+    assert smoke_r_mid["total"] == 2
+    assert smoke_r_mid["latest_candidate_unavailable_total"] == 1
+    assert smoke_r_mid["latest_unavailable_total"] == 1
+    assert perf_r_mid["events"] == 2
+    assert perf_r_mid["latest"]["data"]["scope"] == "managed"
+
+    # Run 2 reevaluates ETH healthy -> managed retires -> smoke drops to 0, perf does NOT show old Run 1 flat warning!
+    failing_r2.clear()
+    clock["now"] += 10.0
+    await pb_mod.Passivbot._load_orchestrator_ema_bundle(bot_r2, [eth], bot_r2.PB_modes)
+    assert pipe_r2.flush(timeout=2.0) is True
+    assert pipe_r2.close(timeout=2.0) is True
+    run2_all_events = [
+        e for e in struct_r2.events if e.event_type == EventTypes.EMA_UNAVAILABLE
+    ]
+    smoke_r_done, perf_r_done = replay(
+        "mon_r22_done",
+        "bot_restart",
+        run1_events + [bot_started_ev] + run2_all_events,
+    )
+    assert smoke_r_done["total"] == 2
+    assert smoke_r_done["latest_candidate_unavailable_total"] == 0
+    assert smoke_r_done["latest_unavailable_total"] == 0
+    assert perf_r_done["events"] == 2
+    assert perf_r_done["latest"]["data"]["scope"] == "managed"
+    assert perf_r_done["latest"]["data"]["transition"] == "retired"

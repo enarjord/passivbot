@@ -2812,6 +2812,8 @@ class _CacheWarmupAccumulator:
         self.bots: dict[str, dict[str, Any]] = {}
         self.event_types: Counter[str] = Counter()
         self.total_events = 0
+        self._bot_event_order: dict[str, int] = {}
+        self._latest_bot_start_pos: dict[str, tuple[int, int]] = {}
 
     def add(self, *, row: dict[str, Any], live_event: dict[str, Any]) -> None:
         event_type = str(live_event.get("event_type") or row.get("kind") or "")
@@ -3261,6 +3263,8 @@ class _ForagerEmaReadinessAccumulator:
         self.bots: dict[str, dict[str, Any]] = {}
         self.event_types: Counter[str] = Counter()
         self.total_events = 0
+        self._bot_event_order: dict[str, int] = {}
+        self._latest_bot_start_pos: dict[str, tuple[int, int]] = {}
 
     def _bot_state(self, bot: str) -> dict[str, Any]:
         state = self.bots.get(bot)
@@ -3340,6 +3344,16 @@ class _ForagerEmaReadinessAccumulator:
 
     def add(self, *, row: dict[str, Any], live_event: dict[str, Any]) -> None:
         event_type = str(live_event.get("event_type") or row.get("kind") or "")
+        if event_type == "bot.started":
+            bot = _bot_key(row, live_event)
+            ts = _record_ts(row)
+            order_seq = int(self._bot_event_order.get(bot, 0)) + 1
+            self._bot_event_order[bot] = order_seq
+            start_pos = (int(ts) if ts is not None else -1, order_seq)
+            prev_start = self._latest_bot_start_pos.get(bot)
+            if prev_start is None or start_pos > prev_start:
+                self._latest_bot_start_pos[bot] = start_pos
+            return
         if event_type not in _FORAGER_EMA_READINESS_EVENT_TYPES:
             return
         data = _bounded_forager_ema_readiness_data(event_type, live_event.get("data"))
@@ -3482,8 +3496,8 @@ class _ForagerEmaReadinessAccumulator:
                         and transition in _EMA_UNAVAILABLE_TRANSITIONS
                         else "default"
                     )
-                scope_seq = int(state.get("ema_scope_order") or 0) + 1
-                state["ema_scope_order"] = scope_seq
+                scope_seq = int(self._bot_event_order.get(bot, 0)) + 1
+                self._bot_event_order[bot] = scope_seq
                 scope_pos = (int(ts) if ts is not None else -1, scope_seq)
                 latest_by_scope = state.setdefault("ema_latest_by_scope", {})
                 prev_scope = latest_by_scope.get(scope)
@@ -3570,7 +3584,17 @@ class _ForagerEmaReadinessAccumulator:
                 state.get("ema_recovered_events") or 0
             ):
                 latest_ema = state.get("latest_ema_unavailable")
-                latest_by_scope = state.get("ema_latest_by_scope") or {}
+                raw_latest_by_scope = state.get("ema_latest_by_scope") or {}
+                start_pos = self._latest_bot_start_pos.get(bot)
+                latest_by_scope = (
+                    {
+                        sc: entry
+                        for sc, entry in raw_latest_by_scope.items()
+                        if entry[0] >= start_pos
+                    }
+                    if start_pos is not None
+                    else raw_latest_by_scope
+                )
                 newest_scoped_pos = max(
                     (
                         entry[0]

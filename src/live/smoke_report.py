@@ -2458,6 +2458,8 @@ def _merge_ema_readiness_group(
 def _summarize_ema_readiness_health(
     groups: dict[tuple[Any, ...], dict[str, Any]],
     event_type_counts: Counter[str],
+    *,
+    latest_start_pos_by_bot: dict[str, tuple[Any, ...]] | None = None,
 ) -> dict[str, Any]:
     ordered = sorted(
         groups.values(),
@@ -2488,8 +2490,20 @@ def _summarize_ema_readiness_health(
             line_no=int(group.get("latest_line") or 0),
         )
 
+    start_positions = latest_start_pos_by_bot or {}
+
+    def _is_current_run_group(group: dict[str, Any]) -> bool:
+        start_pos = start_positions.get(group.get("bot"))
+        if start_pos is None:
+            return True
+        return _group_pos(group) >= start_pos
+
+    current_run_groups = [
+        group for group in groups.values() if _is_current_run_group(group)
+    ]
+
     newest_scoped_by_bot_reason: dict[tuple[Any, Any], tuple[Any, ...]] = {}
-    for group in groups.values():
+    for group in current_run_groups:
         scope = group.get("scope")
         if scope in {"flat_candidates", "managed"}:
             br_key = (group.get("bot"), group.get("reason_code"))
@@ -2500,7 +2514,7 @@ def _summarize_ema_readiness_health(
 
     active_latest_groups = [
         group
-        for group in groups.values()
+        for group in current_run_groups
         if not (
             group.get("scope") is None
             and (group.get("bot"), group.get("reason_code")) in newest_scoped_by_bot_reason
@@ -8286,6 +8300,7 @@ def _scan_events(
     cache_health_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     fill_refresh_health_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     ema_readiness_groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    ema_readiness_latest_start_pos: dict[str, tuple[Any, ...]] = {}
     ema_readiness_event_type_counts: Counter[str] = Counter()
     forager_feature_health_groups: dict[tuple[str, str], dict[str, Any]] = {}
     forager_feature_health_event_type_counts: Counter[str] = Counter()
@@ -8527,6 +8542,16 @@ def _scan_events(
                                 line_no=line_no,
                             ),
                         )
+                    if event_type == EventTypes.BOT_STARTED:
+                        start_pos = _sort_event_position_key(
+                            ts=row.get("ts"),
+                            seq=row.get("seq"),
+                            path=str(path),
+                            line_no=int(line_no),
+                        )
+                        prev_start = ema_readiness_latest_start_pos.get(bot_key)
+                        if prev_start is None or start_pos > prev_start:
+                            ema_readiness_latest_start_pos[bot_key] = start_pos
                     if event_type == EventTypes.EMA_UNAVAILABLE:
                         ema_readiness_event_type_counts[str(event_type)] += 1
                         _merge_ema_readiness_group(
@@ -8881,6 +8906,7 @@ def _scan_events(
         "ema_readiness_health": _summarize_ema_readiness_health(
             ema_readiness_groups,
             ema_readiness_event_type_counts,
+            latest_start_pos_by_bot=ema_readiness_latest_start_pos,
         ),
         "forager_feature_health": _summarize_forager_feature_health(
             forager_feature_health_groups,
