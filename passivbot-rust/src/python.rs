@@ -1530,6 +1530,8 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
         ))
     })?;
     let mut backtest_params = backtest_params_from_dict(backtest_params_dict.as_gil_ref())?;
+    crate::backtest::validate_btc_prices(btc_usd_rust, backtest_params.btc_collateral_target_ratio)
+        .map_err(PyValueError::new_err)?;
 
     let bot_params_py_list_bound = bot_params
         .downcast::<PyList>()

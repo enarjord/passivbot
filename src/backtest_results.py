@@ -106,8 +106,9 @@ def write_equity(directory: Path, frame: pd.DataFrame) -> dict:
         raise ValueError("Equity export is missing native equity quantities")
     arrays = {name: frame[name].to_numpy(dtype=np.float64) for name in frame}
     for name, values in arrays.items():
+        unavailable_btc = name == "btc_total_equity" and np.isnan(values).all()
         if np.isinf(values).any() or (
-            name.endswith("equity") and not np.isfinite(values).all()
+            name.endswith("equity") and not unavailable_btc and not np.isfinite(values).all()
         ):
             raise ValueError(f"Invalid native equity export: {name}")
     write_numeric_archive(
@@ -247,6 +248,7 @@ class ResultStore:
                     or value.dtype != np.dtype("float64")
                     or np.isinf(value).any()
                     or name.endswith("equity")
+                    and not (name == "btc_total_equity" and np.isnan(value).all())
                     and not np.isfinite(value).all()
                 ):
                     raise ValueError(f"Invalid stored equity column: {name}")

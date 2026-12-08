@@ -283,7 +283,7 @@ async def run_backtest_replay(config: Dict[str, Any]) -> Dict[str, Any]:
             await prepare_hlcvs_mss(cfg, exchange)
         )
         cfg["backtest"]["coins"][exchange] = coins
-        cfg["backtest"]["cache_dir"][exchange] = str(cache_dir)
+        cfg["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
         _fills, _equities, analysis, _payload = run_backtest(
             hlcvs, mss, cfg, exchange, btc_usd_prices, timestamps, return_payload=True
         )
@@ -301,7 +301,7 @@ async def run_backtest_replay(config: Dict[str, Any]) -> Dict[str, Any]:
         await prepare_hlcvs_mss(cfg, exchange)
     )
     cfg["backtest"]["coins"][exchange] = coins
-    cfg["backtest"]["cache_dir"][exchange] = str(cache_dir)
+    cfg["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
     _fills, _equities, analysis, _payload = run_backtest(
         hlcvs, mss, cfg, exchange, btc_usd_prices, timestamps, return_payload=True
     )

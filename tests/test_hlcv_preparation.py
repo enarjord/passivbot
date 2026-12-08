@@ -1794,14 +1794,21 @@ class TestPrepareHLCVSCombined:
         assert mss["__meta__"]["candidate_report"][0]["reason"] == "partial_window"
 
     @pytest.mark.asyncio
-    async def test_prepare_hlcvs_combined_uses_v2_local_store_for_coin_and_btc(
-        self, sample_config, monkeypatch, tmp_path
+    @pytest.mark.parametrize("collateral", [0.0, 0.5])
+    @pytest.mark.parametrize("btc_pattern", ["absent", "complete", "prefix", "leading", "trailing", "internal"])
+    @pytest.mark.parametrize("fallback", [False, True])
+    @pytest.mark.parametrize("combined", [True, False])
+    async def test_v2_local_store_with_optional_btc(
+        self, sample_config, monkeypatch, tmp_path, btc_pattern, fallback, combined, collateral
     ):
+        """Only complete BTC candidates are aligned; partial sources fall back offline."""
         monkeypatch.chdir(tmp_path)
-        sample_config["backtest"]["exchanges"] = ["binance"]
+        sample_config["backtest"]["exchanges"] = ["bybit"]
         set_side_universe_sources(sample_config, 'approved_coins', {"long": ["ETH"], "short": []})
         sample_config["backtest"]["start_date"] = "2026-04-01"
-        sample_config["backtest"]["end_date"] = "2026-04-01"
+        sample_config["backtest"]["end_date"] = "2026-04-02"
+        sample_config["backtest"]["offline"] = True
+        sample_config["backtest"]["btc_collateral_target_ratio"] = collateral
         sample_config["backtest"]["cm_progress_log_interval_seconds"] = 0.0
 
         class FakeManager:
@@ -1827,7 +1834,7 @@ class TestPrepareHLCVSCombined:
 
             def get_market_specific_settings(self, coin):
                 return {
-                    "exchange": "binance",
+                    "exchange": self.exchange,
                     "symbol": f"{coin}/USDT:USDT",
                     "qty_step": 0.001,
                     "price_step": 0.1,
@@ -1841,26 +1848,44 @@ class TestPrepareHLCVSCombined:
                 return None
 
         start_ts = month_start_ts(2026, 4)
-        timestamps = np.array([start_ts], dtype=np.int64)
+        timestamps = start_ts + np.arange(1441, dtype=np.int64) * 60000
         catalog = OhlcvCatalog(tmp_path / "caches" / "ohlcvs" / "catalog.sqlite")
         store = OhlcvStore(tmp_path / "caches" / "ohlcvs", catalog)
         store.write_rows(
-            "binance",
+            "bybit",
             "1m",
             "ETH/USDT:USDT",
             timestamps,
-            np.array([[101.0, 99.0, 100.0, 10.0]], dtype=np.float32),
+            np.tile([101.0, 99.0, 100.0, 10.0], (len(timestamps), 1)).astype(np.float32),
         )
-        store.write_rows(
-            "binance",
-            "1m",
-            "BTC/USDT:USDT",
-            timestamps,
-            np.array([[50001.0, 49999.0, 50000.0, 100.0]], dtype=np.float32),
-        )
-
-        async def fake_first_timestamps_unified(coins, exchange=None):
-            return {coin: int(start_ts) for coin in coins}
+        mask = np.ones(len(timestamps), dtype=bool)
+        if btc_pattern == "absent":
+            mask[:] = False
+        elif btc_pattern == "prefix":
+            mask[:720] = False
+        elif btc_pattern == "leading":
+            mask[:30] = False
+        elif btc_pattern == "trailing":
+            mask[-30:] = False
+        elif btc_pattern == "internal":
+            mask[700] = False
+        if mask.any():
+            store.write_rows(
+                "bybit", "1m", "BTC/USDT:USDT", timestamps[mask],
+                np.tile([50001.0, 49999.0, 50000.0, 100.0], (int(mask.sum()), 1)).astype(np.float32),
+            )
+        if btc_pattern == "prefix":
+            catalog.mark_gap(
+                exchange="bybit", timeframe="1m", symbol="BTC/USDT:USDT",
+                start_ts=int(timestamps[0]), end_ts=int(timestamps[719]),
+                reason="pre_inception", persistent=True, retry_count=3,
+                note="verified_source_history_boundary_v2",
+            )
+        if fallback:
+            store.write_rows(
+                "binance", "1m", "BTC/USDT:USDT", timestamps,
+                np.tile([60001.0, 59999.0, 60000.0, 100.0], (len(timestamps), 1)).astype(np.float32),
+            )
 
         monkeypatch.setattr(hp, "HLCVManager", FakeManager)
         monkeypatch.setattr(hp, "compute_backtest_warmup_minutes", lambda cfg: 0)
@@ -1869,15 +1894,29 @@ class TestPrepareHLCVSCombined:
             hp, "get_first_timestamps_unified", AsyncMock(return_value={"ETH": int(start_ts)})
         )
 
-        mss, out_timestamps, hlcvs, btc_usd_prices = await prepare_hlcvs_combined(sample_config)
+        async def prepare():
+            if combined:
+                return await prepare_hlcvs_combined(sample_config)
+            return await hp.try_prepare_hlcvs_v2_local(sample_config, "bybit")
 
+        primary_complete = btc_pattern in {"complete", "internal"}
+        if collateral > 0.0 and not primary_complete and not fallback:
+            with pytest.raises(hp.OfflineDataError, match="BTC benchmark"):
+                await prepare()
+            return
+        mss, out_timestamps, hlcvs, btc_usd_prices = await prepare()
         assert isinstance(hlcvs, np.memmap)
         np.testing.assert_array_equal(out_timestamps, timestamps)
-        np.testing.assert_allclose(hlcvs[:, 0, 2], np.array([100.0]))
-        np.testing.assert_allclose(btc_usd_prices, np.array([50000.0]))
+        np.testing.assert_allclose(hlcvs[:, 0, 2], 100.0)
+        if primary_complete or fallback:
+            np.testing.assert_allclose(btc_usd_prices, 50000.0 if primary_complete else 60000.0)
+            assert len(btc_usd_prices) == len(timestamps)
+        else:
+            assert np.isnan(btc_usd_prices).all()
         assert mss["ETH"]["first_valid_index"] == 0
-        assert mss["ETH"]["last_valid_index"] == 0
-        assert mss["__meta__"]["btc_source_exchange"] == "binanceusdm"
+        assert mss["ETH"]["last_valid_index"] == len(timestamps) - 1
+        expected_source = "bybit" if primary_complete else (("binanceusdm" if combined else "binance") if fallback else None)
+        assert mss["__meta__"]["btc_source_exchange"] == expected_source
 
     @pytest.mark.asyncio
     async def test_prepare_hlcvs_combined_stable_priority_does_not_call_legacy_get_ohlcvs(

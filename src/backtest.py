@@ -145,6 +145,7 @@ from hlcvs_manifest import (
     manifest_has_required_schema,
     save_numpy_artifact_with_hash,
     verify_hlcvs_manifest,
+    verify_hlcvs_btc_artifacts,
     verify_hlcvs_manifest_metadata,
     write_hlcvs_manifest,
 )
@@ -2122,12 +2123,115 @@ def load_coins_hlcvs_from_cache(
         except BaseException:
             release_materialized_payload(hlcvs)
             raise
+        if np.isnan(btc_usd_prices).all() and (
+            config["backtest"].get("btc_collateral_target_ratio", 0.0) > 0.0
+            or not is_offline()
+        ):
+            release_materialized_payload(hlcvs)
+            logging.info(
+                "[hlcvs] refreshing cache without BTC benchmark: exchange=%s btc_funded=%s offline=%s",
+                exchange, config["backtest"].get("btc_collateral_target_ratio", 0.0) > 0.0,
+                is_offline(),
+            )
+            return None
         logging.info(f"{exchange} Loaded hlcvs data from cache {cache_dir}")
         results_path = oj(
             require_config_value(config, "backtest.base_dir"), exchange, ""
         )
         return cache_dir, coins, hlcvs, mss, results_path, btc_usd_prices, timestamps
     return None
+
+
+def _complete_cached_btc_benchmark(cache_dir, cache_hash, exchange, incoming_btc):
+    """Borrow only verified benchmark/clock evidence when the incoming denomination is wholly absent."""
+    incoming = np.asarray(incoming_btc)
+    if incoming.ndim != 1 or incoming.size == 0 or not np.isnan(incoming).all():
+        return None
+    try:
+        evidence = verify_hlcvs_btc_artifacts(
+            cache_dir, expected_cache_hash=cache_hash, expected_exchange=exchange,
+        )
+        _, prices, timestamps = evidence
+        if (prices.ndim == timestamps.ndim == 1 and prices.size > 0
+                and prices.size == timestamps.size and np.isfinite(prices).all()
+                and np.all(prices > 0.0) and np.isfinite(timestamps).all()
+                and np.all(timestamps[1:] > timestamps[:-1])):
+            return evidence
+    except (HlcvsManifestError, OSError, EOFError, TypeError, ValueError) as exc:
+        logging.info("[hlcvs] cannot retain an unverified BTC benchmark in %s: %s", cache_dir, exc)
+    return None
+
+
+def _cached_btc_for_clock(prices, old_timestamps, timestamps):
+    """Reuse factual BTC prices only at exact timestamps; never fill or invent a prefix."""
+    requested = np.asarray(timestamps)
+    if requested.ndim != 1 or requested.size == 0:
+        return None
+    indices = np.searchsorted(old_timestamps, requested)
+    if np.any(indices >= old_timestamps.size) or not np.array_equal(old_timestamps[indices], requested):
+        return None
+    return prices[indices]
+
+
+def _arrays_equal_in_blocks(left, right, *, equal_nan=False):
+    """Compare numeric arrays with bounded scratch space, including strided arrays."""
+    left, right = np.asarray(left), np.asarray(right)
+    if left.shape != right.shape:
+        return False
+    block_size = 65_536
+    for start in range(0, left.size, block_size):
+        raise_if_backtest_cancel_requested("cache identity comparison")
+        if not np.array_equal(
+            left.flat[start:start + block_size], right.flat[start:start + block_size],
+            equal_nan=equal_nan,
+        ):
+            return False
+    return True
+
+
+def _cached_arrays_match_run(existing_arrays, hlcvs, btc_usd_prices, timestamps):
+    """Return whether a reused cache holds exactly the arrays this run replays."""
+    if not _arrays_equal_in_blocks(existing_arrays["btc_usd_prices"], btc_usd_prices, equal_nan=True):
+        return False
+    if timestamps is not None and not _arrays_equal_in_blocks(existing_arrays["timestamps"], timestamps):
+        return False
+    return _arrays_equal_in_blocks(existing_arrays["hlcvs"], hlcvs, equal_nan=True)
+
+
+def _replace_staged_btc_benchmark(cache_dir, config, exchange, cache_hash, coins, hlcvs,
+                                  mss, btc_prices, timestamps, warmup_minutes, compressed):
+    """Publish fresh candle/fact corrections with an independently verified, clock-aligned benchmark."""
+    manifest = load_hlcvs_manifest(cache_dir)
+    hashes = {name: manifest["files"][name]["sha256"] for name in ("hlcvs", "timestamps")}
+    target = cache_dir / ("btc_usd_prices.npy.gz" if compressed else "btc_usd_prices.npy")
+    with (gzip.open(target, "wb", compresslevel=1) if compressed else target.open("wb")) as stream:
+        hashes["btc_usd_prices"] = save_numpy_artifact_with_hash(stream, btc_prices)
+    with (cache_dir / "market_specific_settings.json").open("w") as stream:
+        json.dump(mss, stream)
+    manifest = build_hlcvs_manifest(
+        config=config, exchange=exchange, cache_hash=cache_hash, coins=list(coins),
+        hlcvs=hlcvs, mss=mss, btc_usd_prices=btc_prices, timestamps=timestamps,
+        warmup_minutes=warmup_minutes, compressed=compressed, precomputed_array_hashes=hashes,
+    )
+    offline_snapshot = mss.get("__meta__", {}).get("offline_snapshot")
+    if offline_snapshot is not None:
+        manifest.setdefault("preparation", {})["offline_snapshot"] = offline_snapshot
+    write_hlcvs_manifest(cache_dir, manifest)
+
+
+def _refreshed_retained_cache_facts(previous, incoming):
+    """Keep a retained clock's indexing while applying newer positive facts for matching markets."""
+    updated = deepcopy(previous)
+    for coin, old in previous.items():
+        if coin.startswith("__"):
+            continue
+        new = incoming.get(coin)
+        if (new is None or not _inception_market_identity_matches(old, new)
+                or _current_inception_timestamp(new) is None):
+            continue
+        updated[coin].update({key: value for key, value in new.items()
+                             if key.startswith("asset_inception_") or key == "inception_timestamp_ms"})
+    return updated
 
 
 def save_coins_hlcvs_to_cache(
@@ -2144,6 +2248,7 @@ def save_coins_hlcvs_to_cache(
     inception_fact_coins=None,
     source_revision=None,
 ):
+    """Save reusable inputs, returning None when the retained cache differs from this replay."""
     if source_revision is None:
         source_revision = _external_source_revision(config, exchange)
     else:
@@ -2189,13 +2294,31 @@ def save_coins_hlcvs_to_cache(
                     if previous is not None and incoming is not None and previous != incoming:
                         corrected.append(coin)
                 if not unresolved and not corrected:
-                    verify_hlcvs_manifest(cache_dir, existing_manifest)
-                    _assert_external_source_unchanged(config, exchange, source_revision)
-                    return cache_dir
-                logging.info(
-                    "[hlcvs] refreshing cache inception: unresolved=%s corrected=%s", unresolved, corrected,
-                )
-        except (HlcvsManifestError, OSError, TypeError, ValueError) as exc:
+                    existing_arrays = {}
+                    try:
+                        verify_hlcvs_manifest(cache_dir, existing_manifest, out_arrays=existing_arrays)
+                        existing_btc = existing_arrays["btc_usd_prices"]
+                        incoming_btc = np.asarray(btc_usd_prices)
+                        upgrades_btc = (
+                            np.isnan(existing_btc).all()
+                            and incoming_btc.size > 0
+                            and np.isfinite(incoming_btc).all()
+                            and np.all(incoming_btc > 0.0)
+                        )
+                        _assert_external_source_unchanged(config, exchange, source_revision)
+                        if not upgrades_btc:
+                            matches_run = _cached_arrays_match_run(
+                                existing_arrays, hlcvs, incoming_btc, timestamps,
+                            )
+                            return cache_dir if matches_run else None
+                        logging.info("[hlcvs] upgrading cached BTC benchmark: %s", cache_dir)
+                    finally:
+                        release_materialized_payload(existing_arrays.get("hlcvs"))
+                if unresolved or corrected:
+                    logging.info(
+                        "[hlcvs] refreshing cache inception: unresolved=%s corrected=%s", unresolved, corrected,
+                    )
+        except (HlcvsManifestError, OSError, EOFError, TypeError, ValueError) as exc:
             logging.warning(
                 "[hlcvs] existing cache %s failed validation; overwriting: %s",
                 cache_dir,
@@ -2216,6 +2339,7 @@ def save_coins_hlcvs_to_cache(
         shutil.rmtree(backup_cache_dir)
     tmp_cache_dir.mkdir(parents=True)
     published = False
+    cache_matches_run = True
     try:
         json.dump(coins, open(tmp_cache_dir / "coins.json", "w"))
         json.dump(mss, open(tmp_cache_dir / "market_specific_settings.json", "w"))
@@ -2233,16 +2357,50 @@ def save_coins_hlcvs_to_cache(
             is_compressed=is_compressed,
         )
         raise_if_backtest_cancel_requested("cache publish")
+        retained_facts = None
         with _hlcvs_cache_publish_lock(cache_dir):
+            benchmark = _complete_cached_btc_benchmark(cache_dir, cache_hash, exchange, btc_usd_prices)
             _assert_external_source_unchanged(config, exchange, source_revision)
-            _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir)
-        published = True
+            if benchmark is not None:
+                cache_matches_run = False
+                metadata, previous_btc, previous_clock = benchmark
+                preserved_btc = _cached_btc_for_clock(previous_btc, previous_clock, timestamps)
+                if preserved_btc is not None:
+                    cached_mss = deepcopy(mss)
+                    btc_source = (metadata["market_specific_settings"].get("__meta__") or {}).get("btc_source_exchange")
+                    cached_mss["__meta__"] = {**(cached_mss.get("__meta__") or {}), "btc_source_exchange": btc_source}
+                    # The incoming offline proof covers coin inputs, not the borrowed BTC series.
+                    cached_mss["__meta__"].pop("offline_snapshot", None)
+                    _replace_staged_btc_benchmark(
+                        tmp_cache_dir, config, exchange, cache_hash, coins, hlcvs, cached_mss,
+                        preserved_btc, timestamps, warmup_minutes, is_compressed,
+                    )
+                else:
+                    previous_mss = metadata["market_specific_settings"]
+                    retained_facts = (previous_mss, _refreshed_retained_cache_facts(previous_mss, mss))
+                    logging.info(
+                        "[hlcvs] retaining complete BTC cache: incoming clock exceeds verified benchmark; "
+                        "current USD replay remains uncached: %s", cache_dir,
+                    )
+            if retained_facts is None:
+                raise_if_backtest_cancel_requested("cache publish")
+                _assert_external_source_unchanged(config, exchange, source_revision)
+                _replace_hlcvs_cache_directory(cache_dir, tmp_cache_dir, backup_cache_dir)
+                published = True
+        if retained_facts is not None:
+            try:
+                _publish_refreshed_inception(cache_dir, *retained_facts)
+            except (OSError, HlcvsManifestError, portalocker.exceptions.LockException) as exc:
+                logging.warning(
+                    "[age] unable to publish retained inception metadata | error_type=%s",
+                    type(exc).__name__,
+                )
     finally:
         if not published and tmp_cache_dir.exists():
             shutil.rmtree(tmp_cache_dir, ignore_errors=True)
         if backup_cache_dir.exists() and cache_dir.exists():
             shutil.rmtree(backup_cache_dir, ignore_errors=True)
-    return cache_dir
+    return cache_dir if cache_matches_run else None
 
 
 def _hlcvs_cache_publish_lock(cache_dir):
@@ -2562,6 +2720,12 @@ async def prepare_hlcvs_mss(
     allow_internal_nan_gaps: bool = False,
     inception_fact_coins: frozenset[str] | None = None,
 ):
+    """Return coins, candles, settings, results path, optional cache path, BTC prices and clock.
+
+    The cache path is None when no persisted dataset matches the arrays returned for
+    this run. Consumers must retain that absence rather than reference a retained
+    dataset containing different arrays.
+    """
     if config["backtest"].get("organillo_csv") is not None:
         from organillo import freeze_config
         freeze_config(config)
@@ -3692,7 +3856,7 @@ async def main():
             for ex in exchange_preference:
                 logging.info(f"chose {ex} for {','.join(exchange_preference[ex])}")
             config["backtest"]["coins"][exchange] = coins
-            config["backtest"]["cache_dir"][exchange] = str(cache_dir)
+            config["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
             raise_if_backtest_cancel_requested("backtest execution")
 
             timing_context["stages_seconds"]["preparation"] = time.perf_counter() - preparation_started
@@ -3751,7 +3915,7 @@ async def main():
             )
             try:
                 configs[exchange]["backtest"]["coins"][exchange] = coins
-                configs[exchange]["backtest"]["cache_dir"][exchange] = str(cache_dir)
+                configs[exchange]["backtest"]["cache_dir"][exchange] = str(cache_dir) if cache_dir is not None else None
                 raise_if_backtest_cancel_requested("backtest execution")
                 timing_context["stages_seconds"]["preparation"] = time.perf_counter() - preparation_started
                 stage_started = time.perf_counter()
