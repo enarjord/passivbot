@@ -20406,7 +20406,9 @@ class Passivbot:
             raise
         else:
             if guard is not None:
-                guard.completed(self, order, result=executed)
+                guard.completed(
+                    self, order, **hsl_live.create_guard_outcome(self, order, executed)
+                )
             return executed
         finally:
             if guard is not None:
