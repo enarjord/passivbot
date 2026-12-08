@@ -4897,3 +4897,52 @@ def test_flat_candidate_promoted_to_managed_emits_retired_without_recovery():
         (item.is_flat_candidate, item.transition) for item in p2.emissions
     ] == [(True, "retired"), (False, None)]
     assert p2.cleared_symbols == ()
+
+    # Two failing flat candidates: A recovers, then remaining failing B is promoted -> retired (not cleared).
+    bot2 = StubBot()
+    sym_a, sym_b = "RECA/USDT:USDT", "PROMB/USDT:USDT"
+    s1 = event_emitters.plan_ema_unavailable_emission(
+        bot2,
+        candidate_ema_unavailable_details={
+            "cache_only_fetch_failed": [
+                (sym_a, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+                (sym_b, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={"cache_only_fetch_failed": [sym_a, sym_b]},
+        flat_candidate_symbols={sym_a, sym_b},
+        evaluated_symbols=set(),
+        now=100.0,
+    )
+    bot2._flat_candidate_ema_unavailable_state = s1.next_state
+
+    s2 = event_emitters.plan_ema_unavailable_emission(
+        bot2,
+        candidate_ema_unavailable_details={
+            "cache_only_fetch_failed": [
+                (sym_b, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={"cache_only_fetch_failed": [sym_b]},
+        flat_candidate_symbols={sym_a, sym_b},
+        evaluated_symbols={sym_a},
+        now=130.0,
+    )
+    assert s2.transition == "changed"
+    bot2._flat_candidate_ema_unavailable_state = s2.next_state
+
+    s3 = event_emitters.plan_ema_unavailable_emission(
+        bot2,
+        candidate_ema_unavailable_details={
+            "flat_active_required_ema_unavailable": [
+                (sym_b, "MissingRequiredEma", ("h1_log_range",), (3452.0,)),
+            ]
+        },
+        ema_unavailable_reasons={"flat_active_required_ema_unavailable": [sym_b]},
+        flat_candidate_symbols={sym_a},
+        managed_symbols={sym_b},
+        evaluated_symbols={sym_a},
+        now=160.0,
+    )
+    assert s3.transition == "retired"
+    assert s3.cleared_symbols == ()

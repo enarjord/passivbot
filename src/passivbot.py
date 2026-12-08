@@ -17744,7 +17744,7 @@ class Passivbot:
                     "position_opened_after_preparation": newly_held_symbols
                 },
                 action="scope_consumers_in_rust",
-                scope="managed",
+                scope="held_post_prep",
             )
             if not emitted:
                 Passivbot._log_throttled_missing_ema_warning(

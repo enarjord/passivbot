@@ -4012,6 +4012,7 @@ def plan_ema_unavailable_emission(
     flat_candidate_sym_set = set(flat_candidate_syms)
     retained_unresolved: set[str] = set()
     newly_recovered: set[str] = set()
+    departed_unrecovered: set[str] = set()
     for sym in prev_outstanding_syms:
         if sym in flat_candidate_sym_set:
             continue
@@ -4021,6 +4022,8 @@ def plan_ema_unavailable_emission(
             retained_unresolved.add(sym)
         elif sym in safe_evaluated_flat_set and sym not in all_unavailable_syms:
             newly_recovered.add(sym)
+        else:
+            departed_unrecovered.add(sym)
     next_outstanding_syms = tuple(sorted(retained_unresolved | flat_candidate_sym_set))
     all_recovered = tuple(
         sorted(
@@ -4158,7 +4161,7 @@ def plan_ema_unavailable_emission(
                 kept_emitted_at=prev_emitted_at,
                 kept_suppressed=prev_suppressed,
             )
-        elif all_recovered:
+        elif all_recovered and not departed_unrecovered:
             flat_item = EmaUnavailableEmissionItem(
                 optional_ema_drops=flat_optional_drops,
                 candidate_ema_unavailable_details={},
@@ -4348,7 +4351,11 @@ def _emit_ema_unavailable_event_delivery_unchecked(
     }
     if isinstance(action, str) and action:
         data["action"] = action[:48]
-    if isinstance(scope, str) and scope in {"flat_candidates", "managed"}:
+    if isinstance(scope, str) and scope in {
+        "flat_candidates",
+        "managed",
+        "held_post_prep",
+    }:
         data["scope"] = scope
     if safe_transition is not None:
         data["transition"] = safe_transition

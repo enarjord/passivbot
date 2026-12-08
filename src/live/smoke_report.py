@@ -2331,7 +2331,11 @@ def _ema_readiness_group(
         else None
     )
     raw_scope = payload.get("scope")
-    if isinstance(raw_scope, str) and raw_scope in {"flat_candidates", "managed"}:
+    if isinstance(raw_scope, str) and raw_scope in {
+        "flat_candidates",
+        "managed",
+        "held_post_prep",
+    }:
         scope = raw_scope
     elif isinstance(payload.get("transition"), str) and payload.get("transition") in {
         "entered",

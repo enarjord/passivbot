@@ -3162,6 +3162,45 @@ def test_live_smoke_report_retires_promoted_flat_group_and_supersedes_unscoped_h
     assert health["latest_candidate_unavailable_total"] == 1
     assert health["latest_unavailable_total"] == 1
 
+    # Late held-position post-prep warning has its own scope and does not overwrite managed bundle snapshot.
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=5,
+                    ts=2002,
+                    status="degraded",
+                    level="warning",
+                    reason_code="required_ema_unavailable",
+                    ids={"cycle_id": "cy_2"},
+                    data={
+                        "scope": "held_post_prep",
+                        "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                        "candidate_unavailable_groups": [
+                            {
+                                "reason": "position_opened_after_preparation",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "error_types": ["position_opened_after_preparation"],
+                            }
+                        ],
+                        "unavailable_reasons": [
+                            {
+                                "reason": "position_opened_after_preparation",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                            }
+                        ],
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_post_prep = build_live_smoke_report(tmp_path / "monitor", logs_root=None)
+    health_post_prep = report_post_prep["ema_readiness_health"]
+    assert health_post_prep["latest_candidate_unavailable_total"] == 2
+    assert health_post_prep["latest_unavailable_total"] == 2
+
 
 def test_live_smoke_report_summarizes_forager_feature_health(tmp_path):
     binance_events = tmp_path / "monitor" / "binance" / "binance_01" / "events"

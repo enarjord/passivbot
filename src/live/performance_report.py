@@ -2651,7 +2651,11 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
     if isinstance(transition, str) and transition in _EMA_UNAVAILABLE_TRANSITIONS:
         out["transition"] = transition
     scope = data.get("scope")
-    if isinstance(scope, str) and scope in {"flat_candidates", "managed"}:
+    if isinstance(scope, str) and scope in {
+        "flat_candidates",
+        "managed",
+        "held_post_prep",
+    }:
         out["scope"] = scope
     for key in _EMA_UNAVAILABLE_NUMERIC_FIELDS:
         value = _non_negative_number(data.get(key))
