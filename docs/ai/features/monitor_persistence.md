@@ -154,10 +154,14 @@ The final rename, cancellation check, and compression reservation are synchroniz
 publication and retention. Checkpoints retain the same captured sequence as the latest snapshot.
 
 Rotation creates and timestamps the new current event or history segment before compressing the
-previous segment. The previous inode remains linked until the new file exists. Compression runs outside the
-publisher lock and atomically publishes the finished archive before removing the uncompressed
-segment. Retention skips archives being compressed and inventories files outside the publisher lock.
-Retention removes abandoned compression temporary files after a one-hour grace period.
+previous segment. The previous inode remains linked until the new file exists. Compression runs
+asynchronously on a bounded single-worker background thread outside the publisher lock, deduplicates
+in-flight paths, leaves segments uncompressed if the bounded queue is full or the publisher is
+closed, and atomically publishes the finished archive before removing the uncompressed segment.
+`close()` checkpoints the manifest and drains/joins pending background compression within a bounded
+timeout, aborting remaining compression work and cleaning up temporary files if the timeout expires.
+Retention skips archives queued or actively being compressed and inventories files outside the
+publisher lock. Retention removes abandoned compression temporary files after a one-hour grace period.
 
 Retention protects current files, counts regular files in managed roots, and deletes only direct
 non-current candidates using strict age and oldest-first cap pruning. Races must preserve that

@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -357,6 +358,8 @@ def test_monitor_publisher_creates_current_segment_before_gzip(tmp_path, monkeyp
     monkeypatch.setattr(publisher, "_gzip_file", gzip_after_current_exists)
 
     assert record("two", 2000) is not None
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close()
     (archive,) = archived
     assert json.loads(gzip.decompress(archive.read_bytes()))["kind"] == "one"
     assert json.loads(current.read_bytes())["kind"] == "two"
@@ -1992,3 +1995,390 @@ def test_monitor_event_retention_scans_outside_publisher_lock(tmp_path, monkeypa
     monkeypatch.setattr(publisher, "_retention_inventory", check_inventory)
     assert publisher.record_event("test.event", ("test",)) is not None
     assert scanned == [False]
+
+
+def test_monitor_event_rotation_offloads_gzip_compression_asynchronously(tmp_path, monkeypatch):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        compress_rotated_segments=True,
+    )
+    assert publisher.record_event("one", ("test",), {"blob": "x" * 128}, ts=1_000) is not None
+
+    started = threading.Event()
+    release = threading.Event()
+    worker_threads: list[int] = []
+    original_gzip_file = publisher._gzip_file
+
+    def blocked_gzip(path: Path):
+        worker_threads.append(threading.get_ident())
+        started.set()
+        assert release.wait(5.0), "compression worker was never released"
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_gzip)
+
+    main_thread_id = threading.get_ident()
+    t0 = time.monotonic()
+    event_two, timing = publisher._record_event_timed(
+        "two", ("test",), {"blob": "y" * 32}, ts=2_000
+    )
+    elapsed_s = time.monotonic() - t0
+
+    try:
+        assert event_two is not None
+        assert elapsed_s < 1.0
+        assert timing["rotation_ns"] < 1_000_000_000
+        assert started.wait(2.0), "background compression worker did not start"
+        assert worker_threads == [worker_threads[0]]
+        assert worker_threads[0] != main_thread_id
+        with publisher._lock:
+            in_flight = set(publisher._compressing_paths)
+        assert len(in_flight) == 1
+        (rotated_path,) = tuple(in_flight)
+        assert rotated_path.exists()
+        assert not rotated_path.with_suffix(".ndjson.gz").exists()
+        # Subsequent event publication must not block while gzip is in flight.
+        publisher.event_rotation_bytes = 10_000_000
+        event_three = publisher.record_event("three", ("test",), {"label": "three"}, ts=2_001)
+        assert event_three is not None
+        assert event_three["seq"] == 3
+    finally:
+        release.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close()
+
+    gz_path = rotated_path.with_suffix(".ndjson.gz")
+    assert gz_path.exists()
+    assert not rotated_path.exists()
+    assert json.loads(gzip.decompress(gz_path.read_bytes()))["kind"] == "one"
+    assert publisher._compressing_paths == set()
+    assert publisher._compression_temp_paths == set()
+    assert not list(publisher.root.glob(".compression-*.tmp"))
+    assert publisher._compression_worker is None
+
+
+def test_monitor_async_compression_deduplicates_serializes_and_protects_from_retention(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        compress_rotated_segments=True,
+        retain_days=0.0,
+        max_total_bytes=0,
+    )
+    seg1 = publisher.events_dir / "2026-01-01T00-00-01.ndjson"
+    seg2 = publisher.events_dir / "2026-01-01T00-00-02.ndjson"
+    unrelated = publisher.events_dir / "2026-01-01T00-00-00.ndjson"
+    _write_retention_file(seg1, size=64, mtime_ms=1)
+    _write_retention_file(seg2, size=64, mtime_ms=2)
+    _write_retention_file(unrelated, size=64, mtime_ms=1)
+
+    seg1_started = threading.Event()
+    release_seg1 = threading.Event()
+    active_count = 0
+    max_concurrent = 0
+    compressed_paths: list[Path] = []
+    state_lock = threading.Lock()
+    original_gzip_file = publisher._gzip_file
+
+    def tracked_gzip(path: Path):
+        nonlocal active_count, max_concurrent
+        with state_lock:
+            active_count += 1
+            max_concurrent = max(max_concurrent, active_count)
+            compressed_paths.append(path)
+        try:
+            if path == seg1:
+                seg1_started.set()
+                assert release_seg1.wait(5.0)
+            return original_gzip_file(path)
+        finally:
+            with state_lock:
+                active_count -= 1
+
+    monkeypatch.setattr(publisher, "_gzip_file", tracked_gzip)
+
+    try:
+        publisher._compress_rotated(seg1)
+        assert seg1_started.wait(2.0)
+        # Re-submitting an actively compressing path and a queued path must not double-compress.
+        publisher._compress_rotated(seg1)
+        publisher._compress_rotated(seg2)
+        publisher._compress_rotated(seg2)
+
+        # Retention running during active + queued compression must protect both segments,
+        # while still pruning unrelated expired segments.
+        publisher.last_retention_ms = 0
+        publisher._prune_retention(now_ms=100_000)
+
+        assert seg1.exists()
+        assert seg2.exists()
+        assert not unrelated.exists()
+    finally:
+        release_seg1.set()
+
+    publisher.close(timeout=5.0)
+
+    assert max_concurrent == 1
+    assert compressed_paths == [seg1, seg2]
+    assert seg1.with_suffix(".ndjson.gz").exists()
+    assert seg2.with_suffix(".ndjson.gz").exists()
+    assert not seg1.exists()
+    assert not seg2.exists()
+    assert publisher._compressing_paths == set()
+
+
+def test_monitor_async_compression_queue_bounds_backpressure(tmp_path, monkeypatch, caplog):
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    publisher._compression_queue_max_size = 2
+    segs = [publisher.events_dir / f"2026-01-01T00-00-0{i}.ndjson" for i in range(4)]
+    for seg in segs:
+        seg.write_text('{"kind":"test"}\n', encoding="utf-8")
+
+    started = threading.Event()
+    release = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def blocked_gzip(path: Path):
+        if path == segs[0]:
+            started.set()
+            assert release.wait(5.0)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", blocked_gzip)
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            publisher._compress_rotated(segs[0])
+            assert started.wait(2.0)
+            publisher._compress_rotated(segs[1])
+            publisher._compress_rotated(segs[2])
+            # Queue is now full (2 pending); 4th segment should be left uncompressed without blocking.
+            publisher._compress_rotated(segs[3])
+
+        assert "compression queue full" in caplog.text
+        with publisher._lock:
+            assert segs[3] not in publisher._compressing_paths
+            assert segs[0] in publisher._compressing_paths
+            assert segs[1] in publisher._compressing_paths
+            assert segs[2] in publisher._compressing_paths
+    finally:
+        release.set()
+
+    publisher.close(timeout=5.0)
+
+    for seg in segs[:3]:
+        assert seg.with_suffix(".ndjson.gz").exists()
+        assert not seg.exists()
+    assert segs[3].exists()
+    assert not segs[3].with_suffix(".ndjson.gz").exists()
+    assert publisher._compressing_paths == set()
+
+
+def test_monitor_async_compression_isolates_errors_and_cleans_up_temp_files(
+    tmp_path, monkeypatch, caplog
+):
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    bad_seg = publisher.events_dir / "2026-01-01T00-00-01.ndjson"
+    good_seg = publisher.events_dir / "2026-01-01T00-00-02.ndjson"
+    bad_seg.write_text('{"kind":"bad"}\n', encoding="utf-8")
+    good_seg.write_text('{"kind":"good"}\n', encoding="utf-8")
+
+    original_gzip_file = publisher._gzip_file
+    original_replace = monitor_publisher_module.os.replace
+
+    def fail_replace_for_bad(src, dst):
+        if Path(dst) == bad_seg.with_suffix(".ndjson.gz"):
+            raise OSError("simulated replace failure")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", fail_replace_for_bad)
+    monkeypatch.setattr(publisher, "_gzip_file", original_gzip_file)
+
+    with caplog.at_level(logging.ERROR):
+        publisher._compress_rotated(bad_seg)
+        publisher._compress_rotated(good_seg)
+        publisher.close(timeout=5.0)
+
+    assert "archive compression failed: simulated replace failure" in caplog.text
+    # Failed segment stays intact uncompressed with no partial .gz or .tmp left behind.
+    assert bad_seg.exists()
+    assert not bad_seg.with_suffix(".ndjson.gz").exists()
+    # Subsequent queued segment still succeeded cleanly.
+    assert good_seg.with_suffix(".ndjson.gz").exists()
+    assert not good_seg.exists()
+    assert not list(publisher.root.glob(".compression-*.tmp"))
+    assert publisher._compressing_paths == set()
+    assert publisher._compression_temp_paths == set()
+
+
+def test_monitor_close_drains_and_bounds_slow_compression_with_abort_cleanup(
+    tmp_path, monkeypatch, caplog
+):
+    publisher = _make_publisher(tmp_path, compress_rotated_segments=True)
+    seg1 = publisher.events_dir / "2026-01-01T00-00-01.ndjson"
+    seg2 = publisher.events_dir / "2026-01-01T00-00-02.ndjson"
+    # Make seg1 span multiple compression copy chunks so mid-copy abort is exercised.
+    monkeypatch.setattr(monitor_publisher_module, "_COMPRESSION_COPY_CHUNK_BYTES", 64)
+    seg1.write_bytes(b"a" * 512)
+    seg2.write_bytes(b"b" * 128)
+
+    first_chunk_read = threading.Event()
+    release_chunk = threading.Event()
+    original_gzip_file_open = monitor_publisher_module.gzip.GzipFile
+
+    class PausingGzipFile:
+        def __init__(self, *args, **kwargs):
+            self._inner = original_gzip_file_open(*args, **kwargs)
+            self._writes = 0
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def write(self, data):
+            self._writes += 1
+            if self._writes == 1:
+                first_chunk_read.set()
+                release_chunk.wait(5.0)
+            return self._inner.write(data)
+
+    monkeypatch.setattr(monitor_publisher_module.gzip, "GzipFile", PausingGzipFile)
+
+    worker_ref = None
+    try:
+        publisher._compress_rotated(seg1)
+        assert first_chunk_read.wait(2.0)
+        publisher._compress_rotated(seg2)
+        worker_ref = publisher._compression_worker
+        assert worker_ref is not None
+
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            publisher.close(timeout=0.05)
+        elapsed_s = time.monotonic() - t0
+        assert elapsed_s < 1.0
+        assert "did not finish within" in caplog.text
+        # Unstarted queued segment was dropped from _compressing_paths immediately.
+        with publisher._lock:
+            assert seg2 not in publisher._compressing_paths
+    finally:
+        release_chunk.set()
+
+    if worker_ref is not None:
+        worker_ref.join(timeout=2.0)
+        assert not worker_ref.is_alive()
+
+    # Aborted compression must not publish a partial .gz, must clean up .tmp, and must keep sources.
+    assert seg1.exists()
+    assert seg2.exists()
+    assert not seg1.with_suffix(".ndjson.gz").exists()
+    assert not seg2.with_suffix(".ndjson.gz").exists()
+    assert not list(publisher.root.glob(".compression-*.tmp"))
+    assert publisher._compressing_paths == set()
+    assert publisher._compression_temp_paths == set()
+
+    # Post-close calls must not spawn a new worker thread or retain paths in _compressing_paths.
+    seg3 = publisher.events_dir / "2026-01-01T00-00-03.ndjson"
+    seg3.write_text('{"kind":"after_close"}\n', encoding="utf-8")
+    publisher._compress_rotated(seg3)
+    assert publisher._compression_worker is None
+    assert publisher._compressing_paths == set()
+    assert seg3.exists()
+
+
+def test_monitor_readers_handle_inflight_and_completed_async_compression(
+    tmp_path, monkeypatch
+):
+    from live.event_bus import EventTypes, LiveEvent
+    from live.performance_report import build_live_performance_report
+    from live.smoke_report import build_live_smoke_report
+    from monitor_relay import MonitorRelay
+
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.00001,
+        compress_rotated_segments=True,
+    )
+
+    def record_live_event(event_type: str, ts_ms: int) -> None:
+        live_event = LiveEvent(
+            event_type=event_type,
+            level="info",
+            component="lifecycle",
+            exchange="bybit",
+            user="user01",
+            ts_ms=ts_ms,
+            data={"note": "x" * 64},
+        )
+        kind, tags, payload = live_event.to_monitor_event()
+        assert publisher.record_event(kind, tags, payload, ts=ts_ms) is not None
+
+    record_live_event(EventTypes.BOT_STARTED, 1_700_000_001_000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        # Create a real in-flight temp file under publisher.root while paused to verify
+        # readers ignore temporary compression artifacts and keep reading the rotated .ndjson.
+        probe_temp = publisher.root / ".compression-inflight-probe.tmp"
+        probe_temp.write_bytes(b"partial-gzip-bytes")
+        with publisher._lock:
+            publisher._compression_temp_paths.add(probe_temp)
+        try:
+            compression_started.set()
+            assert release_compression.wait(5.0)
+        finally:
+            probe_temp.unlink(missing_ok=True)
+            with publisher._lock:
+                publisher._compression_temp_paths.discard(probe_temp)
+        return original_gzip_file(path)
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+
+    try:
+        record_live_event(EventTypes.BOT_READY, 1_700_000_002_000)
+        assert compression_started.wait(2.0)
+
+        smoke_inflight = build_live_smoke_report(
+            tmp_path, logs_root=None, include_rotated=True
+        )
+        assert smoke_inflight["monitor"]["live_events"] == 2
+        assert smoke_inflight["monitor"]["error_count"] == 0
+
+        perf_inflight = build_live_performance_report(tmp_path, include_rotated=True)
+        assert perf_inflight["live_events"] == 2
+        assert perf_inflight["error_count"] == 0
+
+        relay = MonitorRelay(monitor_root=str(tmp_path))
+        relay_messages = relay.load_recent_messages(limit=10)
+        assert any(
+            msg.get("type") == "event" and msg.get("kind") == EventTypes.BOT_READY
+            for msg in relay_messages
+        )
+    finally:
+        release_compression.set()
+
+    publisher.close(timeout=5.0)
+
+    gz_files = list(publisher.events_dir.glob("*.ndjson.gz"))
+    assert len(gz_files) == 1
+    assert [p.name for p in publisher.events_dir.glob("*.ndjson")] == ["current.ndjson"]
+
+    smoke_after = build_live_smoke_report(
+        tmp_path, logs_root=None, include_rotated=True
+    )
+    assert smoke_after["monitor"]["live_events"] == 2
+    assert smoke_after["monitor"]["error_count"] == 0
+
+    perf_after = build_live_performance_report(tmp_path, include_rotated=True)
+    assert perf_after["live_events"] == 2
+    assert perf_after["error_count"] == 0

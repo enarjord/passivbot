@@ -6,7 +6,6 @@ import errno
 import json
 import logging
 import os
-import shutil
 import stat
 import threading
 import time
@@ -58,6 +57,9 @@ _EVENT_RECOVERY_CHECKSUM_BYTES = 16
 _EVENT_RECOVERY_MARKER = b',"_recovery":{"checksum":"'
 _EVENT_RECOVERY_SEQ_SEPARATOR = b'","seq":'
 _EVENT_RECOVERY_TRAILER_MAX_BYTES = 160
+_COMPRESSION_QUEUE_MAX_SIZE = 64
+_COMPRESSION_COPY_CHUNK_BYTES = 256 * 1024
+_COMPRESSION_CLOSE_TIMEOUT_SECONDS = 2.0
 _MONITOR_ERROR_CONTEXT_VALUES = {
     "source": frozenset(("start_bot", "run_execution_loop", "update_pnls")),
     "stage": frozenset(
@@ -155,6 +157,10 @@ def _is_disk_full_error(exc: BaseException) -> bool:
     return "No space left on device" in str(exc)
 
 
+class _CompressionAborted(Exception):
+    pass
+
+
 class MonitorPublisher:
     schema_version = 1
 
@@ -221,6 +227,16 @@ class MonitorPublisher:
         self._retention_lock = threading.Lock()
         self._compressing_paths: set[Path] = set()
         self._compression_temp_paths: set[Path] = set()
+        self._compression_lock = threading.Lock()
+        self._compression_cond = threading.Condition(self._compression_lock)
+        self._compression_queue: deque[Path] = deque()
+        self._compression_queued_paths: set[Path] = set()
+        self._compression_active_path: Optional[Path] = None
+        self._compression_worker: Optional[threading.Thread] = None
+        self._compression_exiting_worker: Optional[threading.Thread] = None
+        self._compression_closed = False
+        self._compression_abort = threading.Event()
+        self._compression_queue_max_size = _COMPRESSION_QUEUE_MAX_SIZE
         self._snapshot_write_lock = threading.Lock()
         self._pending_retention_timing = {
             key: 0 for key in _RETENTION_TIMING_KEYS
@@ -544,36 +560,153 @@ class MonitorPublisher:
         dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         return dt.strftime("%Y-%m-%dT%H-%M-%S")
 
-    def _gzip_file(self, path: Path) -> Path:
+    def _gzip_file(self, path: Path) -> Optional[Path]:
         gz_path = path.with_suffix(path.suffix + ".gz")
         temp_path = self.root / f".compression-{uuid.uuid4().hex}.tmp"
         with self._lock:
+            if self._compression_abort.is_set():
+                return None
             self._compression_temp_paths.add(temp_path)
         try:
             with path.open("rb") as src, temp_path.open("xb") as temp:
                 with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
-                    shutil.copyfileobj(src, dst)
+                    while True:
+                        if self._compression_abort.is_set():
+                            raise _CompressionAborted()
+                        chunk = src.read(_COMPRESSION_COPY_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
             with self._lock:
+                if self._compression_abort.is_set():
+                    return None
                 os.replace(temp_path, gz_path)
-                path.unlink()
+                path.unlink(missing_ok=True)
             return gz_path
+        except _CompressionAborted:
+            return None
         finally:
             try:
                 temp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.warning(
+                    "[monitor] failed to clean up compression temp %s: %s",
+                    temp_path,
+                    exc,
+                )
             finally:
                 with self._lock:
                     self._compression_temp_paths.discard(temp_path)
 
-    def _compress_rotated(self, path: Optional[Path]) -> None:
-        if path is None:
+    def _run_compression_task(self, path: Path) -> None:
+        if self._compression_abort.is_set():
+            return
+        gz_path = path.with_suffix(path.suffix + ".gz")
+        if not path.exists() and gz_path.exists():
             return
         try:
             self._gzip_file(path)
+        except _CompressionAborted:
+            return
         except Exception as exc:
-            logging.error("[monitor] archive compression failed: %s", exc)
+            if _is_disk_full_error(exc):
+                with self._lock:
+                    self._log_write_failure("compressing rotated archive", exc)
+            else:
+                logging.error("[monitor] archive compression failed: %s", exc)
+
+    def _compression_worker_loop(self) -> None:
+        current_thread = threading.current_thread()
+        dropped: list[Path] = []
+        try:
+            while True:
+                with self._compression_lock:
+                    if self._compression_abort.is_set():
+                        dropped = list(self._compression_queue)
+                        self._compression_queue.clear()
+                        self._compression_queued_paths.clear()
+                        break
+                    if not self._compression_queue:
+                        if self._compression_worker is current_thread:
+                            self._compression_worker = None
+                            self._compression_exiting_worker = current_thread
+                        self._compression_cond.notify_all()
+                        return
+                    path = self._compression_queue.popleft()
+                    self._compression_queued_paths.discard(path)
+                    self._compression_active_path = path
+                try:
+                    self._run_compression_task(path)
+                finally:
+                    with self._lock:
+                        self._compressing_paths.discard(path)
+                        with self._compression_lock:
+                            if self._compression_active_path == path:
+                                self._compression_active_path = None
+                            self._compression_cond.notify_all()
         finally:
-            with self._lock:
-                self._compressing_paths.discard(path)
+            if dropped:
+                with self._lock:
+                    self._compressing_paths.difference_update(dropped)
+            with self._compression_lock:
+                if self._compression_worker is current_thread:
+                    self._compression_worker = None
+                    self._compression_exiting_worker = current_thread
+                self._compression_cond.notify_all()
+
+    def _compress_rotated(self, path: Optional[Path]) -> None:
+        if path is None:
+            return
+        log_queue_full = False
+        start_error: Optional[Exception] = None
+        queue_size = 0
+        with self._lock:
+            self._compressing_paths.add(path)
+            with self._compression_lock:
+                if self._compression_closed or self._compression_abort.is_set():
+                    self._compressing_paths.discard(path)
+                    return
+                if (
+                    path in self._compression_queued_paths
+                    or path == self._compression_active_path
+                ):
+                    return
+                if len(self._compression_queue) >= self._compression_queue_max_size:
+                    self._compressing_paths.discard(path)
+                    queue_size = len(self._compression_queue)
+                    log_queue_full = True
+                else:
+                    self._compression_queue.append(path)
+                    self._compression_queued_paths.add(path)
+                    if self._compression_worker is None:
+                        worker = threading.Thread(
+                            target=self._compression_worker_loop,
+                            name=f"monitor-compress-{self.exchange}-{self.user}",
+                            daemon=True,
+                        )
+                        try:
+                            worker.start()
+                        except Exception as exc:
+                            self._compression_queue.pop()
+                            self._compression_queued_paths.discard(path)
+                            self._compressing_paths.discard(path)
+                            start_error = exc
+                        else:
+                            self._compression_worker = worker
+                            self._compression_exiting_worker = None
+                    else:
+                        self._compression_cond.notify()
+        if log_queue_full:
+            logging.warning(
+                "[monitor] compression queue full (%d pending); leaving %s uncompressed",
+                queue_size,
+                path.name,
+            )
+        elif start_error is not None:
+            logging.error(
+                "[monitor] failed to start background compression worker: %s",
+                start_error,
+            )
 
     def _unlink_retention_candidate(self, path: Path) -> bool:
         with self._lock:
@@ -1421,6 +1554,67 @@ class MonitorPublisher:
                     self._log_write_failure("writing snapshot", exc)
                 return False
 
-    def close(self) -> None:
+    def flush(self, timeout: float = _COMPRESSION_CLOSE_TIMEOUT_SECONDS) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        current_thread = threading.current_thread()
+        with self._compression_lock:
+            if self._compression_worker is current_thread:
+                return False
+            while self._compression_queue or self._compression_active_path is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._compression_cond.wait(timeout=remaining)
+        with self._lock:
+            if self._manifest_dirty:
+                self._write_manifest()
+        return True
+
+    def close(self, timeout: float = _COMPRESSION_CLOSE_TIMEOUT_SECONDS) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        current_thread = threading.current_thread()
         with self._lock:
             self._write_manifest()
+            with self._compression_lock:
+                self._compression_closed = True
+                workers = [
+                    thread
+                    for thread in (
+                        self._compression_worker,
+                        self._compression_exiting_worker,
+                    )
+                    if thread is not None and thread is not current_thread
+                ]
+                self._compression_cond.notify_all()
+
+        timed_out = False
+        for worker in workers:
+            remaining = max(0.0, deadline - time.monotonic())
+            worker.join(timeout=remaining)
+            if worker.is_alive():
+                timed_out = True
+
+        if timed_out:
+            self._compression_abort.set()
+            with self._lock:
+                with self._compression_lock:
+                    dropped = list(self._compression_queue)
+                    self._compression_queue.clear()
+                    self._compression_queued_paths.clear()
+                    self._compressing_paths.difference_update(dropped)
+                    self._compression_cond.notify_all()
+            logging.warning(
+                "[monitor] background compression did not finish within %.2fs; aborting remaining work",
+                max(0.0, float(timeout)),
+            )
+            grace = min(0.05, max(0.0, float(timeout)))
+            for worker in workers:
+                if worker.is_alive():
+                    worker.join(timeout=grace)
+
+        with self._compression_lock:
+            if (
+                self._compression_exiting_worker is not None
+                and not self._compression_exiting_worker.is_alive()
+            ):
+                self._compression_exiting_worker = None
