@@ -262,7 +262,10 @@ _FORAGER_FEATURE_UNAVAILABLE_NUMERIC_FIELDS = (
     "max_age_ms",
     "fetch_budget",
 )
-_EMA_UNAVAILABLE_NUMERIC_FIELDS = ("optional_drop_count",)
+_EMA_UNAVAILABLE_NUMERIC_FIELDS = ("optional_drop_count", "suppressed_cycles")
+_EMA_UNAVAILABLE_TRANSITIONS = frozenset(
+    ("entered", "changed", "reminder", "cleared", "retired")
+)
 _EMA_FALLBACK_NUMERIC_FIELDS = (
     "close_recovered_count",
     "close_fallback_count",
@@ -2634,16 +2637,32 @@ def _bounded_forager_feature_unavailable_data(data: Any) -> dict[str, Any]:
     return out
 
 
+def _safe_symbol_sample_list(value: Any, *, limit: int = 12) -> list[str]:
+    if isinstance(value, dict):
+        return _safe_string_list(value.get("sample"), limit=limit)
+    return _safe_string_list(value, limit=limit)
+
+
 def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     out: dict[str, Any] = {}
+    transition = data.get("transition")
+    if isinstance(transition, str) and transition in _EMA_UNAVAILABLE_TRANSITIONS:
+        out["transition"] = transition
+    scope = data.get("scope")
+    if isinstance(scope, str) and scope in {
+        "flat_candidates",
+        "managed",
+        "held_post_prep",
+    }:
+        out["scope"] = scope
     for key in _EMA_UNAVAILABLE_NUMERIC_FIELDS:
         value = _non_negative_number(data.get(key))
         if value is not None:
             out[key] = value
-    for key in ("candidate_unavailable", "unavailable"):
-        values = _safe_string_list(data.get(key), limit=12)
+    for key in ("candidate_unavailable", "unavailable", "cleared"):
+        values = _safe_symbol_sample_list(data.get(key), limit=12)
         if values:
             out[key] = values
     candidate_groups = []
@@ -2656,7 +2675,7 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
                 "reason": (
                     str(item.get("reason")) if item.get("reason") is not None else None
                 ),
-                "symbols": _safe_string_list(item.get("symbols"), limit=12),
+                "symbols": _safe_symbol_sample_list(item.get("symbols"), limit=12),
                 "error_types": _safe_string_list(item.get("error_types"), limit=4),
             }
             candidate_groups.append(
@@ -2678,7 +2697,7 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
                 "reason": (
                     str(item.get("reason")) if item.get("reason") is not None else None
                 ),
-                "symbols": _safe_string_list(item.get("symbols"), limit=12),
+                "symbols": _safe_symbol_sample_list(item.get("symbols"), limit=12),
             }
             unavailable_reasons.append(
                 {
@@ -2704,7 +2723,7 @@ def _bounded_ema_unavailable_data(data: Any) -> dict[str, Any]:
                 "reason": (
                     str(item.get("reason")) if item.get("reason") is not None else None
                 ),
-                "symbols": _safe_string_list(item.get("symbols"), limit=12),
+                "symbols": _safe_symbol_sample_list(item.get("symbols"), limit=12),
             }
             optional_groups.append(
                 {
@@ -3242,6 +3261,8 @@ class _ForagerEmaReadinessAccumulator:
         self.bots: dict[str, dict[str, Any]] = {}
         self.event_types: Counter[str] = Counter()
         self.total_events = 0
+        self._bot_event_order: dict[str, int] = {}
+        self._latest_bot_start_pos: dict[str, tuple[int, int, int, str, int, int]] = {}
 
     def _bot_state(self, bot: str) -> dict[str, Any]:
         state = self.bots.get(bot)
@@ -3259,6 +3280,8 @@ class _ForagerEmaReadinessAccumulator:
                 "feature_unavailable_symbols": Counter(),
                 "ema_candidate_symbols": Counter(),
                 "ema_unavailable_symbols": Counter(),
+                "ema_cleared_symbols": Counter(),
+                "ema_transitions": Counter(),
                 "fallback_symbols": Counter(),
                 "selection_events": 0,
                 "selection_candidate_counts": [],
@@ -3275,6 +3298,7 @@ class _ForagerEmaReadinessAccumulator:
                 "feature_unavailable_max_age_ms": [],
                 "feature_unavailable_fetch_budget": [],
                 "ema_unavailable_events": 0,
+                "ema_recovered_events": 0,
                 "ema_optional_drop_count": 0,
                 "ema_candidate_unavailable_count": 0,
                 "ema_unavailable_count": 0,
@@ -3310,14 +3334,48 @@ class _ForagerEmaReadinessAccumulator:
             "sample": [symbol for symbol, _count in counter.most_common(limit)],
         }
 
-    @staticmethod
-    def _latest_changed(state: dict[str, Any], ts: int | None) -> bool:
-        if ts is None or state.get("latest_ts") is None:
-            return True
-        return int(ts) >= int(state["latest_ts"])
+    def _event_pos(
+        self,
+        bot: str,
+        row: dict[str, Any],
+        ts: int | None,
+    ) -> tuple[int, int, int, str, int, int]:
+        order_seq = int(self._bot_event_order.get(bot, 0)) + 1
+        self._bot_event_order[bot] = order_seq
+        source_path_text = str(row.get(_PERFORMANCE_REPORT_SOURCE_PATH_KEY) or "")
+        source_path = Path(source_path_text) if source_path_text else None
+        line_no = row.get(_PERFORMANCE_REPORT_SOURCE_LINE_KEY)
+        try:
+            normalized_line_no = int(line_no) if line_no is not None else -1
+        except (TypeError, ValueError):
+            normalized_line_no = -1
+        ts_val, seq_val, _path_str, line_val = _sort_event_position_key(
+            ts=ts,
+            seq=row.get("seq"),
+            path=source_path_text,
+            line_no=normalized_line_no,
+        )
+        return (
+            ts_val,
+            seq_val,
+            1
+            if (source_path is not None and source_path.name == "current.ndjson")
+            else 0,
+            source_path.name if source_path is not None else "",
+            line_val,
+            order_seq,
+        )
 
     def add(self, *, row: dict[str, Any], live_event: dict[str, Any]) -> None:
         event_type = str(live_event.get("event_type") or row.get("kind") or "")
+        if event_type == "bot.started":
+            bot = _bot_key(row, live_event)
+            ts = _record_ts(row)
+            start_pos = self._event_pos(bot, row, ts)
+            prev_start = self._latest_bot_start_pos.get(bot)
+            if prev_start is None or start_pos > prev_start:
+                self._latest_bot_start_pos[bot] = start_pos
+            return
         if event_type not in _FORAGER_EMA_READINESS_EVENT_TYPES:
             return
         data = _bounded_forager_ema_readiness_data(event_type, live_event.get("data"))
@@ -3339,6 +3397,7 @@ class _ForagerEmaReadinessAccumulator:
         if pside is not None:
             state["psides"][str(pside)] += 1
         ts = _record_ts(row)
+        event_pos = self._event_pos(bot, row, ts)
         record = {
             key: value
             for key, value in {
@@ -3384,7 +3443,29 @@ class _ForagerEmaReadinessAccumulator:
             )
             state["latest_feature_unavailable"] = record
         elif event_type == "ema.unavailable":
-            state["ema_unavailable_events"] = int(state["ema_unavailable_events"]) + 1
+            transition = data.get("transition")
+            if isinstance(transition, str) and transition:
+                state["ema_transitions"][transition] += 1
+            has_current_unavail = bool(
+                _safe_string_list(data.get("candidate_unavailable"), limit=1)
+                or _safe_string_list(data.get("unavailable"), limit=1)
+            )
+            is_recovery = (
+                not has_current_unavail
+                and (str(status or "").lower() == "recovered" or transition == "cleared")
+            )
+            is_retired = (
+                not is_recovery
+                and not has_current_unavail
+                and transition == "retired"
+            )
+            if is_recovery:
+                state["ema_recovered_events"] = int(state["ema_recovered_events"]) + 1
+                self._add_counter(state["ema_cleared_symbols"], data.get("cleared"))
+            elif not is_retired:
+                state["ema_unavailable_events"] = (
+                    int(state["ema_unavailable_events"]) + 1
+                )
             state["ema_optional_drop_count"] = int(
                 state["ema_optional_drop_count"]
             ) + int(_non_negative_number(data.get("optional_drop_count")) or 0)
@@ -3412,7 +3493,40 @@ class _ForagerEmaReadinessAccumulator:
             for item in data.get("optional_drop_groups") or []:
                 if isinstance(item, dict) and item.get("reason") is not None:
                     state["ema_optional_drop_reasons"][str(item["reason"])] += 1
-            state["latest_ema_unavailable"] = record
+            is_optional_only = (
+                not is_recovery
+                and not is_retired
+                and (
+                    str(reason_code or "").lower() == "optional_ema_dropped"
+                    or (
+                        str(status or "").lower() == "skipped"
+                        and not _safe_string_list(candidate_symbols, limit=1)
+                        and not _safe_string_list(unavailable_symbols, limit=1)
+                        and not (data.get("candidate_unavailable_groups") or [])
+                        and not (data.get("unavailable_reasons") or [])
+                    )
+                )
+            )
+            if not is_optional_only:
+                scope = data.get("scope")
+                if not (
+                    isinstance(scope, str)
+                    and scope in {"flat_candidates", "managed", "held_post_prep"}
+                ):
+                    scope = (
+                        "flat_candidates"
+                        if isinstance(transition, str)
+                        and transition in _EMA_UNAVAILABLE_TRANSITIONS
+                        else "default"
+                    )
+                latest_by_scope = state.setdefault("ema_latest_by_scope", {})
+                prev_scope = latest_by_scope.get(scope)
+                if prev_scope is None or event_pos >= prev_scope[0]:
+                    latest_by_scope[scope] = (event_pos, is_recovery, is_retired, record)
+            prev_latest_ema_pos = state.get("latest_ema_unavailable_pos")
+            if prev_latest_ema_pos is None or event_pos >= prev_latest_ema_pos:
+                state["latest_ema_unavailable_pos"] = event_pos
+                state["latest_ema_unavailable"] = record
         elif event_type == "ema.fallback_used":
             state["ema_fallback_events"] = int(state["ema_fallback_events"]) + 1
             for field in _EMA_FALLBACK_NUMERIC_FIELDS:
@@ -3427,7 +3541,9 @@ class _ForagerEmaReadinessAccumulator:
                 self._add_counter(state["fallback_symbols"], data.get(key))
             state["latest_ema_fallback"] = record
 
-        if self._latest_changed(state, ts):
+        prev_latest_pos = state.get("latest_pos")
+        if prev_latest_pos is None or event_pos >= prev_latest_pos:
+            state["latest_pos"] = event_pos
             if ts is not None:
                 state["latest_ts"] = int(ts)
             state["latest"] = record
@@ -3489,7 +3605,59 @@ class _ForagerEmaReadinessAccumulator:
                     "latest": state.get("latest_feature_unavailable"),
                 }
             ema_unavailable = {}
-            if int(state.get("ema_unavailable_events") or 0):
+            if int(state.get("ema_unavailable_events") or 0) or int(
+                state.get("ema_recovered_events") or 0
+            ):
+                start_pos = self._latest_bot_start_pos.get(bot)
+                latest_ema_pos = state.get("latest_ema_unavailable_pos")
+                latest_ema = (
+                    state.get("latest_ema_unavailable")
+                    if start_pos is None
+                    or (latest_ema_pos is not None and latest_ema_pos >= start_pos)
+                    else None
+                )
+                raw_latest_by_scope = state.get("ema_latest_by_scope") or {}
+                latest_by_scope = (
+                    {
+                        sc: entry
+                        for sc, entry in raw_latest_by_scope.items()
+                        if entry[0] >= start_pos
+                    }
+                    if start_pos is not None
+                    else raw_latest_by_scope
+                )
+                newest_scoped_pos = max(
+                    (
+                        entry[0]
+                        for sc, entry in latest_by_scope.items()
+                        if sc in {"flat_candidates", "managed"}
+                    ),
+                    default=None,
+                )
+                active_scope_items = [
+                    (pos, is_rec, is_ret, rec_obj)
+                    for sc, (pos, is_rec, is_ret, rec_obj) in latest_by_scope.items()
+                    if not (
+                        sc == "default"
+                        and newest_scoped_pos is not None
+                        and newest_scoped_pos >= pos
+                    )
+                ]
+                active_degraded_items = [
+                    (pos, rec_obj)
+                    for pos, is_rec, is_ret, rec_obj in active_scope_items
+                    if not is_rec and not is_ret
+                ]
+                if active_degraded_items:
+                    latest_ema = max(active_degraded_items, key=lambda item: item[0])[1]
+                latest_ema_recovered = bool(
+                    active_scope_items
+                    and any(is_rec for _pos, is_rec, _is_ret, _rec in active_scope_items)
+                    and all(
+                        is_rec or is_ret
+                        for _pos, is_rec, is_ret, _rec in active_scope_items
+                    )
+                )
                 ema_unavailable = {
                     "events": int(state.get("ema_unavailable_events") or 0),
                     "optional_drop_count": int(
@@ -3517,8 +3685,18 @@ class _ForagerEmaReadinessAccumulator:
                     "unavailable_symbols": self._symbols_summary(
                         state["ema_unavailable_symbols"]
                     ),
-                    "latest": state.get("latest_ema_unavailable"),
+                    "cleared_symbols": self._symbols_summary(
+                        state["ema_cleared_symbols"]
+                    ),
+                    "transitions": dict(state["ema_transitions"].most_common()),
+                    "latest": latest_ema,
                 }
+                if int(state.get("ema_recovered_events") or 0) > 0:
+                    ema_unavailable["recovered_events"] = int(
+                        state.get("ema_recovered_events") or 0
+                    )
+                if latest_ema_recovered:
+                    ema_unavailable["recovered"] = True
             ema_fallback = {}
             if int(state.get("ema_fallback_events") or 0):
                 ema_fallback = {
@@ -5281,6 +5459,30 @@ def build_live_performance_report(
             user_filters=user_filter_set,
             debug_profile_filters=debug_profile_filter_set,
         ):
+            if (
+                debug_profile_filter_set
+                and str(live_event.get("event_type") or row.get("kind") or "")
+                == "bot.started"
+                and _matches_filters(
+                    row,
+                    live_event,
+                    bot_filters=bot_filter_set,
+                    exchange_filters=exchange_filter_set,
+                    user_filters=user_filter_set,
+                    debug_profile_filters=set(),
+                )
+            ):
+                in_window = True
+                if window_enabled:
+                    record_ts = _record_ts(row)
+                    if (
+                        record_ts is None
+                        or (since_filter is not None and record_ts < since_filter)
+                        or (until_filter is not None and record_ts > until_filter)
+                    ):
+                        in_window = False
+                if in_window:
+                    forager_ema_readiness.add(row=row, live_event=live_event)
             filters["events_skipped"] += 1
             return
         live_events += 1

@@ -3255,6 +3255,515 @@ def test_live_performance_report_forager_ema_readiness_from_existing_events(tmp_
     assert group["latest"]["event_type"] == "ema.fallback_used"
 
 
+def test_live_performance_report_forager_ema_readiness_tracks_entered_and_cleared_recovery(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "transition": "entered",
+                    "optional_drop_count": 0,
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "candidate_unavailable_groups": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                            "error_types": ["MissingRequiredEma"],
+                        }
+                    ],
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable_reasons": [
+                        {
+                            "reason": "cache_only_fetch_failed",
+                            "symbols": {
+                                "count": 1,
+                                "sample": ["NEW1/USDT:USDT"],
+                                "truncated": 0,
+                            },
+                        }
+                    ],
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                component="ema.bundle",
+                status="recovered",
+                reason_code="required_ema_unavailable",
+                data={
+                    "transition": "cleared",
+                    "cleared": {
+                        "count": 1,
+                        "sample": ["NEW1/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "suppressed_cycles": 4,
+                    "optional_drop_count": 0,
+                    "candidate_unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 0,
+                        "sample": [],
+                        "truncated": 0,
+                    },
+                },
+            ),
+        ],
+    )
+
+    report = build_live_performance_report(tmp_path / "monitor")
+    readiness = report["forager_ema_readiness"]
+    group = readiness["groups"][0]
+    ema = group["ema_unavailable"]
+
+    assert ema["events"] == 1
+    assert ema["recovered_events"] == 1
+    assert ema["recovered"] is True
+    assert ema["candidate_symbol_sample_count"] == 1
+    assert ema["unavailable_symbol_sample_count"] == 1
+    assert ema["candidate_symbols"] == {"count": 1, "sample": ["NEW1/USDT:USDT"]}
+    assert ema["cleared_symbols"] == {"count": 1, "sample": ["NEW1/USDT:USDT"]}
+    assert ema["transitions"] == {"entered": 1, "cleared": 1}
+    assert ema["latest"]["status"] == "recovered"
+    assert ema["latest"]["data"]["transition"] == "cleared"
+    assert ema["latest"]["data"]["cleared"] == ["NEW1/USDT:USDT"]
+    assert ema["latest"]["data"]["suppressed_cycles"] == 4
+
+
+def test_live_performance_report_tracks_ema_recovery_per_scope(tmp_path):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        _monitor_row(
+            event_type="ema.unavailable",
+            seq=1,
+            ts=1000,
+            component="ema.bundle",
+            status="degraded",
+            reason_code="required_ema_unavailable",
+            data={
+                "scope": "flat_candidates",
+                "transition": "entered",
+                "candidate_unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                "unavailable": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+            },
+        ),
+        _monitor_row(
+            event_type="ema.unavailable",
+            seq=2,
+            ts=1500,
+            component="ema.bundle",
+            status="degraded",
+            reason_code="required_ema_unavailable",
+            data={
+                "scope": "held_post_prep",
+                "candidate_unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                "unavailable": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+            },
+        ),
+        _monitor_row(
+            event_type="ema.unavailable",
+            seq=3,
+            ts=2000,
+            component="ema.bundle",
+            status="recovered",
+            reason_code="required_ema_unavailable",
+            data={
+                "scope": "flat_candidates",
+                "transition": "cleared",
+                "cleared": {"count": 1, "sample": ["NEW1/USDT:USDT"], "truncated": 0},
+                "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                "unavailable": {"count": 0, "sample": [], "truncated": 0},
+            },
+        ),
+    ]
+    with (events_dir / "current.ndjson").open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+    report = build_live_performance_report(tmp_path / "monitor")
+    ema = report["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema["events"] == 2
+    assert ema["recovered_events"] == 1
+    assert ema.get("recovered") is None
+
+    # A managed optional EMA drop records optional-drop history/counters without
+    # creating an unresolved required-readiness scope that blocks aggregate recovery.
+    with (events_dir / "current.ndjson").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=4,
+                    ts=2400,
+                    component="ema.bundle",
+                    level="debug",
+                    status="skipped",
+                    reason_code="optional_ema_dropped",
+                    data={
+                        "scope": "managed",
+                        "optional_drop_count": 1,
+                        "optional_drop_groups": [
+                            {
+                                "ema_type": "m1_volume",
+                                "reason_code": "cache_only_never_fetched",
+                                "error_type": "MissingOptionalEma",
+                                "symbols": {"count": 1, "sample": ["ETH/USDT:USDT"], "truncated": 0},
+                                "spans": [60.0],
+                            }
+                        ],
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+        fh.write(
+            json.dumps(
+                _monitor_row(
+                    event_type="ema.unavailable",
+                    seq=5,
+                    ts=2500,
+                    component="ema.bundle",
+                    status="skipped",
+                    reason_code="required_ema_unavailable",
+                    data={
+                        "scope": "held_post_prep",
+                        "transition": "retired",
+                        "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                        "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    },
+                )
+            )
+            + "\n"
+        )
+    report_after_retire = build_live_performance_report(tmp_path / "monitor")
+    ema_after = report_after_retire["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_after["events"] == 3
+    assert ema_after["optional_drop_count"] == 1
+    assert ema_after["recovered_events"] == 1
+    assert ema_after["recovered"] is True
+
+
+def test_live_performance_report_selects_active_scope_latest_when_newer_scope_retires(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "kucoin" / "kucoin_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                exchange="kucoin",
+                user="kucoin_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["BTC/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["BTC/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=2000,
+                exchange="kucoin",
+                user="kucoin_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "managed",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            ),
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=3,
+                ts=3000,
+                exchange="kucoin",
+                user="kucoin_01",
+                component="ema.bundle",
+                status="skipped",
+                level="debug",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "managed",
+                    "transition": "retired",
+                    "candidate_unavailable": {"count": 0, "sample": [], "truncated": 0},
+                    "unavailable": {"count": 0, "sample": [], "truncated": 0},
+                },
+            ),
+        ],
+    )
+    report = build_live_performance_report(tmp_path / "monitor")
+    ema = report["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema.get("recovered") is None
+    assert ema["latest"]["data"]["scope"] == "flat_candidates"
+    assert ema["latest"]["data"]["candidate_unavailable"] == ["BTC/USDT:USDT"]
+
+
+def test_live_performance_report_ema_debug_profile_applies_in_window_bot_started_cutoff(
+    tmp_path,
+):
+    events_dir = tmp_path / "monitor" / "bybit" / "bybit_01" / "events"
+    _write_ndjson(
+        events_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                exchange="bybit",
+                user="bybit_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "debug_profile": "ema",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            ),
+            _monitor_row(
+                event_type="bot.started",
+                seq=2,
+                ts=2000,
+                exchange="bybit",
+                user="bybit_01",
+                component="lifecycle",
+                status="succeeded",
+                reason_code="bot_started",
+                data={
+                    "exchange": "bybit",
+                    "user": "bybit_01",
+                    "live_event_debug_profiles": ["ema"],
+                },
+            ),
+        ],
+    )
+
+    # Unfiltered and `--debug-profile ema` ending at startup both omit stale pre-start `latest`.
+    unfiltered = build_live_performance_report(tmp_path / "monitor")
+    ema_unfiltered = unfiltered["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_unfiltered["events"] == 1
+    assert "latest" not in ema_unfiltered
+
+    filtered = build_live_performance_report(
+        tmp_path / "monitor", debug_profile_filters=["ema"]
+    )
+    ema_filtered = filtered["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_filtered["events"] == 1
+    assert "latest" not in ema_filtered
+
+    # An `--until-ms` bound BEFORE startup still shows the historical warning as of that cutoff.
+    before_restart = build_live_performance_report(
+        tmp_path / "monitor", debug_profile_filters=["ema"], until_ms=1500
+    )
+    ema_before = before_restart["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+    assert ema_before["events"] == 1
+    assert ema_before["latest"]["status"] == "degraded"
+    assert ema_before["latest"]["data"]["candidate_unavailable"] == ["ETH/USDT:USDT"]
+
+
+def test_live_performance_report_ema_rotated_same_timestamp_orders_by_seq(tmp_path):
+    restart_dir = tmp_path / "restart_monitor" / "bybit" / "bybit_01" / "events"
+    _write_ndjson(
+        restart_dir / "2026-12-08T00-00-00.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                exchange="bybit",
+                user="bybit_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "debug_profile": "ema",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            )
+        ],
+    )
+    _write_ndjson(
+        restart_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="bot.started",
+                seq=2,
+                ts=1000,
+                exchange="bybit",
+                user="bybit_01",
+                component="lifecycle",
+                status="succeeded",
+                reason_code="bot_started",
+                data={
+                    "exchange": "bybit",
+                    "user": "bybit_01",
+                    "live_event_debug_profiles": ["ema"],
+                },
+            )
+        ],
+    )
+
+    for debug_profiles in (None, ["ema"]):
+        report = build_live_performance_report(
+            tmp_path / "restart_monitor",
+            include_rotated=True,
+            max_event_files_per_bot=2,
+            debug_profile_filters=debug_profiles,
+        )
+        assert report["files_scanned"] == 2
+        ema = report["forager_ema_readiness"]["groups"][0]["ema_unavailable"]
+        assert ema["events"] == 1
+        assert "latest" not in ema
+        assert "recovered" not in ema
+
+    recovery_dir = tmp_path / "recovery_monitor" / "bybit" / "bybit_01" / "events"
+    _write_ndjson(
+        recovery_dir / "2026-12-08T00-00-00.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=1,
+                ts=1000,
+                exchange="bybit",
+                user="bybit_01",
+                component="ema.bundle",
+                status="degraded",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "entered",
+                    "debug_profile": "ema",
+                    "candidate_unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                    "unavailable": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            )
+        ],
+    )
+    _write_ndjson(
+        recovery_dir / "current.ndjson",
+        [
+            _monitor_row(
+                event_type="ema.unavailable",
+                seq=2,
+                ts=1000,
+                exchange="bybit",
+                user="bybit_01",
+                component="ema.bundle",
+                status="recovered",
+                reason_code="required_ema_unavailable",
+                data={
+                    "scope": "flat_candidates",
+                    "transition": "cleared",
+                    "debug_profile": "ema",
+                    "cleared": {
+                        "count": 1,
+                        "sample": ["ETH/USDT:USDT"],
+                        "truncated": 0,
+                    },
+                },
+            )
+        ],
+    )
+
+    for debug_profiles in (None, ["ema"]):
+        report = build_live_performance_report(
+            tmp_path / "recovery_monitor",
+            include_rotated=True,
+            max_event_files_per_bot=2,
+            debug_profile_filters=debug_profiles,
+        )
+        assert report["files_scanned"] == 2
+        group = report["forager_ema_readiness"]["groups"][0]
+        ema = group["ema_unavailable"]
+        assert ema["events"] == 1
+        assert ema["recovered_events"] == 1
+        assert ema["recovered"] is True
+        assert ema["latest"]["status"] == "recovered"
+        assert group["latest"]["status"] == "recovered"
+
+
 def test_live_performance_report_forager_ema_readiness_whitelists_values(tmp_path):
     events_dir = tmp_path / "monitor" / "binance" / "binance_01" / "events"
     _write_ndjson(

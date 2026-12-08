@@ -1773,6 +1773,100 @@ async def test_position_opened_after_preparation_scopes_unprepared_held_inputs(
 
 
 @pytest.mark.asyncio
+async def test_held_post_prep_same_symbol_reentry_after_rejected_retirement(
+    monkeypatch,
+):
+    import queue as queue_mod
+    from live import event_bus
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+
+    clock = {"utc_ms": 1_700_000_000_000}
+    monkeypatch.setattr(event_bus.time, "time", lambda: clock["utc_ms"] / 1000.0)
+
+    bot, symbol, _captured, _events = _flat_prepared_orchestrator_bot(
+        monkeypatch, opened_after_preparation=True
+    )
+    structured = ListEventSink()
+    console = ListEventSink()
+    text = ListEventSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        console_sink=console,
+        text_sink=text,
+    )
+    bot._live_event_pipeline = pipeline
+
+    def ema_events(sink):
+        return [e for e in sink.events if e.event_type == EventTypes.EMA_UNAVAILABLE]
+
+    try:
+        # Cycle 1: position opens after preparation -> enters held_post_prep on both sinks.
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 1
+        assert ema_events(structured)[-1].data["scope"] == "held_post_prep"
+        assert ema_events(structured)[-1].data["transition"] == "entered"
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+
+        # Cycle 2: healthy preparation clears active held_post_prep while queue.Full rejects `retired`.
+        bot._held_post_prep_ema_unavailable_symbols = set()
+        bot._held_post_prep_ema_unavailable_pending_entered = False
+        assert bot._held_post_prep_ema_unavailable_published == {symbol}
+
+        # Cycle 3 (10s later): same symbol reopens after preparation, first rejected by queue.Full.
+        orig_put_nowait = pipeline._queue.put_nowait
+        reject_entered = {"enabled": True}
+
+        def flaky_put(item):
+            ev = getattr(item, "event", item)
+            if (
+                reject_entered["enabled"]
+                and getattr(ev, "event_type", None) == EventTypes.EMA_UNAVAILABLE
+                and (getattr(ev, "data", None) or {}).get("scope") == "held_post_prep"
+                and (getattr(ev, "data", None) or {}).get("transition") == "entered"
+            ):
+                raise queue_mod.Full()
+            return orig_put_nowait(item)
+
+        pipeline._queue.put_nowait = flaky_put
+        clock["utc_ms"] += 10_000
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert bot._held_post_prep_ema_unavailable_pending_entered is True
+        assert len(ema_events(structured)) == 1
+        assert len(ema_events(console)) == 1
+        assert len(ema_events(text)) == 1
+
+        # Cycle 4 (10s later): queue opens -> same symbol re-entry emits `entered` to both sinks!
+        reject_entered["enabled"] = False
+        pipeline._queue.put_nowait = orig_put_nowait
+        clock["utc_ms"] += 10_000
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert bot._held_post_prep_ema_unavailable_pending_entered is False
+        assert len(ema_events(structured)) == 2
+        assert ema_events(structured)[-1].data["scope"] == "held_post_prep"
+        assert ema_events(structured)[-1].data["transition"] == "entered"
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+
+        # Cycle 5 (10s later): unchanged same symbol stays throttled on console & text.
+        clock["utc_ms"] += 10_000
+        bot.positions[symbol]["long"] = {"size": 0.0, "price": 0.0}
+        await bot.calc_ideal_orders_orchestrator()
+        assert pipeline.flush(timeout=2.0) is True
+        assert len(ema_events(structured)) == 3
+        assert "transition" not in ema_events(structured)[-1].data
+        assert len(ema_events(console)) == 2
+        assert len(ema_events(text)) == 2
+    finally:
+        assert pipeline.close(timeout=2.0) is True
+
+
+@pytest.mark.asyncio
 async def test_missing_ema_from_rust_defers_once_then_escalates_persistent_failure(
     monkeypatch, caplog
 ):
