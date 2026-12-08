@@ -8059,6 +8059,52 @@ def test_uncovered_held_close_watchdog_without_explicit_defer(status, should_ala
 
 
 @pytest.mark.parametrize(
+    "status,budget_degraded,defer_reason,expected_reason",
+    [
+        ("close_unavailable", False, None, "close_unavailable"),
+        ("evaluated_with_orders", True, None, ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED),
+        ("evaluated_with_orders", False, "staged_inputs_unavailable", "staged_inputs_unavailable"),
+        ("evaluated_with_orders", False, ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT,
+         ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT),
+    ],
+)
+def test_loss_gate_block_does_not_hide_unavailable_inputs_or_independent_deferrals(
+    status, budget_degraded, defer_reason, expected_reason
+):
+    from passivbot_monitor import observe_held_close_liveness, observe_planned_close_availability
+
+    symbol = "BTC/USDT:USDT"
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol: {"long": {"size": 2}}},
+        fetched_open_orders=[],
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    pair = {"symbol_idx": 0, "pside": "long"}
+    out = {
+        "orders": [],
+        "diagnostics": {
+            "close_availability": [{**pair, "status": status}],
+            "loss_gate_blocks": [pair],
+        },
+    }
+    if defer_reason == ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT:
+        bot._malformed_actual_order_symbols = {symbol}
+        bot._held_close_deferrals = {(symbol, "long"): (0, defer_reason)}
+    observe_planned_close_availability(bot, out, {0: symbol}, realized_loss_budget_degraded=budget_degraded)
+    if defer_reason == "staged_inputs_unavailable":
+        bot._held_close_deferrals = {(symbol, "long"): (0, defer_reason)}
+    observe_held_close_liveness(bot, now=10)
+    if defer_reason == ReasonCodes.MALFORMED_OPEN_ORDER_SNAPSHOT:
+        observe_planned_close_availability(bot, out, {0: symbol}, realized_loss_budget_degraded=False)
+    observe_held_close_liveness(bot, now=611)
+    [(kind, fields)] = events
+    assert kind == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert fields["data"]["blocking_reason"] == expected_reason
+
+
+@pytest.mark.parametrize(
     "mode_setup,should_alarm",
     [
         ({"PB_modes": {"long": {"BTC/USDT:USDT": "manual"}}}, False),

@@ -5563,6 +5563,84 @@ def test_close_availability_reaches_live_reconciler(threshold):
         assert not any(order["pside"] == "long" for order in orders)
 
 
+def test_held_close_watchdog_resets_when_native_loss_gate_blocks_the_only_close():
+    from types import SimpleNamespace
+
+    import passivbot_rust as pbr
+    from live.event_bus import EventTypes, ReasonCodes
+    from passivbot_monitor import (
+        _close_availability,
+        observe_close_deferral,
+        observe_held_close_liveness,
+        observe_planned_close_availability,
+    )
+
+    scope = symbol_name, pside = ("BTC/USDT:USDT", "long")
+    symbols = {0: symbol_name}
+    long_bp = {
+        "wallet_exposure_limit_ratio": 0.1,
+        "risk_wel_enforcer_threshold_ratio": 1.0,
+        "risk_twel_enforcer_enabled": False,
+        "total_wallet_exposure_limit_ratio": 2.0,
+        "n_positions": 1,
+    }
+    events = []
+    bot = SimpleNamespace(
+        positions={symbol_name: {pside: {"size": 6.0}}},
+        fetched_open_orders=[],
+        _emit_live_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+
+    def observe_plan(close_params):
+        sym = make_symbol(
+            0, bid=90.0, ask=90.0, long_pos_size=6.0, long_pos_price=100.0,
+            long_bp=long_bp, long_strategy=adaptive_strategy_params(close=close_params),
+        )
+        inp = make_input(balance=1_000.0, symbols=[sym], global_bp=bot_params_pair(long_overrides=long_bp))
+        inp["global"].update(loss_gate_enabled=True, loss_gate_max_drawdown_fraction=0.0)
+        out, orders = reconciler.parse_and_validate_rust_orchestrator_output(
+            pbr.compute_ideal_orders_json(json.dumps(inp)), symbols, inp
+        )
+        assert [row["order_type"] for row in out["diagnostics"]["loss_gate_blocks"]] == [
+            "close_auto_reduce_wel_long"
+        ]
+        observe_planned_close_availability(bot, out, symbols, realized_loss_budget_degraded=False)
+        return [order for order in orders if order["order_type"].startswith("close_")]
+
+    # A profitable grid close survives even though the same side has a gate block.
+    close, = observe_plan({})
+    assert close["price"] > 100.0
+    observe_held_close_liveness(bot, now=10)
+    assert scope in bot._held_close_stalls
+
+    # While the strategy waits for its trailing trigger, only the reducer is planned.
+    trailing = {"threshold_base": 0.02, "retracement_base": 0.01}
+    observe_close_deferral(bot, "staged_inputs_unavailable")
+    assert observe_plan(trailing) == []
+    assert not bot._held_close_stalls
+    assert _close_availability(bot, *scope)["close_availability_reason"] == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    for now in (611, 1_212, 1_813):
+        observe_held_close_liveness(bot, now=now)
+    assert not events
+
+    # A skip after the gate observation has its own interval. A fresh gate result clears it.
+    observe_close_deferral(bot, "staged_inputs_unavailable")
+    observe_held_close_liveness(bot, now=1_814)
+    assert not events
+    assert observe_plan(trailing) == []
+
+    assert observe_plan({})
+    observe_held_close_liveness(bot, now=1_820)
+    observe_held_close_liveness(bot, now=2_420)
+    assert not events
+    observe_held_close_liveness(bot, now=2_421)
+    [(kind, fields)] = events
+    assert kind == EventTypes.HELD_POSITION_UNCOVERED_CLOSE_STALLED
+    assert fields["level"] == "error"
+    assert fields["reason_code"] == ReasonCodes.NO_RESTING_CLOSE
+    assert fields["data"]["stalled_seconds"] == 601
+
+
 def test_missing_availability_cannot_cancel_held_side_closes():
     import passivbot_rust as pbr
 

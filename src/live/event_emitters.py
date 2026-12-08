@@ -2635,11 +2635,6 @@ def _emit_rust_orchestrator_returned_event_unchecked(
             sorted(diagnostics) if isinstance(diagnostics, dict) else []
         )
         availability = diagnostics.get("close_availability", []) if isinstance(diagnostics, dict) else []
-        if idx_to_symbol is not None:
-            bot._monitor_close_availability = {
-                (idx_to_symbol[row["symbol_idx"]], row["pside"]): row["status"]
-                for row in availability
-            }
         if availability:
             data["close_availability_count"] = len(availability)
             data["close_availability"] = [
