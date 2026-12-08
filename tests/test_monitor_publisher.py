@@ -3332,3 +3332,323 @@ def test_monitor_close_flushes_standalone_backpressure_without_running_retention
         ]
         >= 1
     )
+
+
+def test_monitor_retention_inventory_retries_torn_scan_across_compression_handoff(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    older_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    older_archive.write_bytes(b"O" * 2_000)
+    os.utime(older_archive, (now_ms / 1000.0, now_ms / 1000.0))
+
+    # Stage > 4,000 bytes of highly compressible data in current.ndjson so the next
+    # record_event() rotates it into a ~4,200-byte plain segment that compresses to < 400 bytes.
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "compressible.stage",
+            ("test",),
+            {"blob": "A" * 4_200},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    # Cap fits manifest + older_archive + settled compressed segment + new current.ndjson,
+    # but charging the stale ~4,200-byte plain segment as ordinary retained bytes exceeds it
+    # and would evict older_archive.
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + older_archive.stat().st_size + 1_500
+
+    compression_entered = threading.Event()
+    release_compression = threading.Event()
+    compression_finished = threading.Event()
+    rotated_holder: dict[str, Path | None] = {"path": None}
+    original_gzip_file = publisher._gzip_file
+
+    def gated_gzip(path: Path):
+        rotated_holder["path"] = path
+        compression_entered.set()
+        assert release_compression.wait(5.0)
+        try:
+            return original_gzip_file(path)
+        finally:
+            compression_finished.set()
+
+    monkeypatch.setattr(publisher, "_gzip_file", gated_gzip)
+
+    handoff_triggered = {"done": False}
+    stat_raced = {"done": False}
+    original_scandir = monitor_publisher_module.os.scandir
+
+    class RacingDirEntry:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def stat(self, *args, **kwargs):
+            result = self._inner.stat(*args, **kwargs)
+            rotated_path = rotated_holder["path"]
+            if (
+                rotated_path is not None
+                and Path(self._inner.path) == rotated_path
+                and not stat_raced["done"]
+            ):
+                stat_raced["done"] = True
+                # After statting the plain rotated segment (which was absent from the stale
+                # compressing_paths snapshot), let the real worker publish .gz, unlink the
+                # plain file, and clear _compressing_paths before inventory rechecks the lock.
+                release_compression.set()
+                assert compression_finished.wait(3.0)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with publisher._compression_lock:
+                        if rotated_path not in publisher._compressing_paths:
+                            break
+                    time.sleep(0.002)
+            return result
+
+    class RacingScandirWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def __iter__(self):
+            for entry in self._inner:
+                yield RacingDirEntry(entry)
+
+    def racing_scandir(directory):
+        if Path(directory) == publisher.events_dir and not handoff_triggered["done"]:
+            handoff_triggered["done"] = True
+            # Trigger real rotation + async compression worker AFTER _retention_inventory
+            # captured gen_before and compressing_paths for events_dir.
+            assert (
+                publisher.record_event(
+                    "compressible.rotate",
+                    ("test",),
+                    {"trigger": True},
+                    ts=now_ms + 120_000,
+                )
+                is not None
+            )
+            assert compression_entered.wait(2.0)
+            return RacingScandirWrapper(original_scandir(directory))
+        return original_scandir(directory)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", racing_scandir)
+    try:
+        publisher._prune_retention(now_ms=now_ms + 120_000, force=True)
+    finally:
+        release_compression.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    assert handoff_triggered["done"] is True
+    assert stat_raced["done"] is True
+    assert older_archive.exists()
+    gz_files = sorted(publisher.events_dir.glob("*.ndjson.gz"))
+    assert len(gz_files) == 2
+    assert [
+        p for p in publisher.events_dir.glob("*.ndjson") if p.name != "current.ndjson"
+    ] == []
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_retention_cap_accounting_consistent_with_hard_linked_archives(tmp_path):
+    publisher = _make_publisher(
+        tmp_path,
+        retain_days=7.0,
+        max_total_bytes=100_000,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    protected_nested = publisher.events_dir / "nested"
+    protected_nested.mkdir(parents=True, exist_ok=True)
+
+    oldest_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    oldest_archive.write_bytes(b"H" * 2_000)
+    os.utime(oldest_archive, ((now_ms - 20_000) / 1000.0, (now_ms - 20_000) / 1000.0))
+
+    protected_link = protected_nested / "kept.ndjson.gz"
+    os.link(oldest_archive, protected_link)
+
+    second_archive = publisher.events_dir / "2026-01-01T00-00-02.ndjson.gz"
+    second_archive.write_bytes(b"S" * 1_000)
+    os.utime(second_archive, ((now_ms - 10_000) / 1000.0, (now_ms - 10_000) / 1000.0))
+
+    # Cap equals protected files (manifest + current.ndjson + protected_link 2,000B).
+    # Unlinking oldest_archive alone leaves protected_link + second_archive 1,000 bytes over cap,
+    # so cap pruning must also evict second_archive identically to master.
+    protected_baseline = (
+        publisher.manifest_path.stat().st_size
+        + publisher.current_events_path.stat().st_size
+        + protected_link.stat().st_size
+    )
+    publisher.max_total_bytes = protected_baseline
+
+    publisher._prune_retention(now_ms=now_ms, force=True)
+    publisher.close(timeout=5.0)
+
+    assert not oldest_archive.exists()
+    assert not second_archive.exists()
+    assert protected_link.exists()
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_flush_respects_timeout_when_settled_deferred_retention_unlink_stalls(
+    tmp_path, monkeypatch
+):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    compression_started = threading.Event()
+    release_compression = threading.Event()
+    compression_finished = threading.Event()
+    original_gzip_file = publisher._gzip_file
+
+    def paused_gzip(path: Path):
+        compression_started.set()
+        assert release_compression.wait(5.0)
+        try:
+            return original_gzip_file(path)
+        finally:
+            compression_finished.set()
+
+    monkeypatch.setattr(publisher, "_gzip_file", paused_gzip)
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "entropy.flush.timeout",
+            ("test",),
+            {"hex": os.urandom(1_400).hex()},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    recent_older = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    recent_older.write_bytes(os.urandom(1_800))
+    os.utime(recent_older, (now_ms / 1000.0, now_ms / 1000.0))
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + recent_older.stat().st_size + 600
+
+    fg_inventory_entered = threading.Event()
+    release_fg_pass = threading.Event()
+    fail_next_inventory = {"armed": False}
+    original_inventory = publisher._retention_inventory
+
+    def failing_fg_inventory(**kwargs):
+        if fail_next_inventory["armed"]:
+            fail_next_inventory["armed"] = False
+            fg_inventory_entered.set()
+            assert release_fg_pass.wait(5.0)
+            raise RuntimeError("simulated foreground inventory failure")
+        return original_inventory(**kwargs)
+
+    monkeypatch.setattr(publisher, "_retention_inventory", failing_fg_inventory)
+
+    unlink_entered = threading.Event()
+    release_unlink = threading.Event()
+    original_path_unlink = Path.unlink
+
+    def stalled_unlink(self_path: Path, missing_ok: bool = False):
+        if self_path == recent_older:
+            unlink_entered.set()
+            assert release_unlink.wait(5.0)
+        return original_path_unlink(self_path, missing_ok=missing_ok)
+
+    fg_thread: threading.Thread | None = None
+    try:
+        # Rotate so initial retention arms _retention_cap_recheck_pending while compression pauses.
+        assert (
+            publisher.record_event(
+                "entropy.rotate",
+                ("test",),
+                {"trigger": True},
+                ts=now_ms + 120_000,
+            )
+            is not None
+        )
+        assert compression_started.wait(2.0)
+        assert publisher._retention_cap_recheck_pending is True
+
+        # Start a foreground retention pass that holds _retention_lock while compression
+        # settles, then fails its inventory so _retention_cap_recheck_pending stays armed
+        # after the worker has retired.
+        fail_next_inventory["armed"] = True
+        fg_thread = threading.Thread(
+            target=publisher._prune_retention,
+            kwargs={"now_ms": now_ms + 180_000, "force": True},
+            daemon=True,
+        )
+        fg_thread.start()
+        assert fg_inventory_entered.wait(2.0)
+
+        with publisher._compression_lock:
+            worker = publisher._compression_worker
+        assert worker is not None
+
+        release_compression.set()
+        assert compression_finished.wait(3.0)
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+
+        release_fg_pass.set()
+        fg_thread.join(timeout=3.0)
+        assert not fg_thread.is_alive()
+
+        with publisher._compression_lock:
+            assert publisher._compression_worker is None
+            assert publisher._retention_cap_recheck_pending is True
+        assert recent_older.exists()
+
+        # Stall archive unlink on the settled retry path; flush(timeout=0.02) must offload
+        # the recheck to the background worker and return False promptly within its deadline.
+        monkeypatch.setattr(Path, "unlink", stalled_unlink)
+        started_flush = time.monotonic()
+        flushed = publisher.flush(timeout=0.02)
+        elapsed = time.monotonic() - started_flush
+        assert flushed is False
+        assert elapsed < 0.25
+        assert unlink_entered.wait(2.0)
+    finally:
+        release_compression.set()
+        release_fg_pass.set()
+        release_unlink.set()
+        if fg_thread is not None:
+            fg_thread.join(timeout=2.0)
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    assert not recent_older.exists()
+    assert publisher._retention_cap_recheck_pending is False
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes

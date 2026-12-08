@@ -61,6 +61,7 @@ _COMPRESSION_QUEUE_MAX_SIZE = 64
 _COMPRESSION_COPY_CHUNK_BYTES = 256 * 1024
 _COMPRESSION_CLOSE_TIMEOUT_SECONDS = 2.0
 _COMPRESSION_BACKPRESSURE_REPORT_INTERVAL_SECONDS = 5.0
+_RETENTION_INVENTORY_MAX_RETRIES = 2
 _MONITOR_ERROR_CONTEXT_VALUES = {
     "source": frozenset(("start_bot", "run_execution_loop", "update_pnls")),
     "stage": frozenset(
@@ -237,6 +238,7 @@ class MonitorPublisher:
         self._compression_exiting_worker: Optional[threading.Thread] = None
         self._compression_closed = False
         self._compression_abort = threading.Event()
+        self._compression_generation = 0
         self._compression_queue_max_size = _COMPRESSION_QUEUE_MAX_SIZE
         self._compression_skipped_total = 0
         self._compression_skipped_by_category: dict[str, int] = {}
@@ -725,6 +727,7 @@ class MonitorPublisher:
             if self._compression_abort.is_set():
                 return None
             self._compression_temp_paths.add(temp_path)
+            self._compression_generation += 1
         try:
             with path.open("rb") as src, temp_path.open("xb") as temp:
                 with gzip.GzipFile(filename=path.name, mode="wb", fileobj=temp) as dst:
@@ -754,6 +757,7 @@ class MonitorPublisher:
             finally:
                 with self._compression_lock:
                     self._compression_temp_paths.discard(temp_path)
+                    self._compression_generation += 1
 
     def _run_compression_task(self, path: Path) -> None:
         try:
@@ -772,57 +776,79 @@ class MonitorPublisher:
             else:
                 logging.error("[monitor] archive compression failed: %s", exc)
 
+    def _ensure_compression_worker_locked(self) -> Optional[Exception]:
+        if self._compression_worker is not None:
+            self._compression_cond.notify_all()
+            return None
+        worker = threading.Thread(
+            target=self._compression_worker_loop,
+            name=f"monitor-compress-{self.exchange}-{self.user}",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except Exception as exc:
+            return exc
+        self._compression_worker = worker
+        self._compression_exiting_worker = None
+        return None
+
     def _compression_worker_loop(self) -> None:
         current_thread = threading.current_thread()
         retired = False
         try:
             while True:
+                path: Optional[Path] = None
+                recheck_now_ms: Optional[int] = None
                 with self._compression_lock:
                     if self._compression_abort.is_set():
                         break
-                    if not self._compression_queue:
+                    if self._compression_queue:
+                        path = self._compression_queue.popleft()
+                        self._compression_queued_paths.discard(path)
+                        self._compression_active_path = path
+                        self._compression_generation += 1
+                    elif (
+                        self._retention_cap_recheck_pending
+                        and not self._compressing_paths
+                        and self._compression_active_path is None
+                        and not self._retention_lock.locked()
+                    ):
+                        recheck_now_ms = (
+                            self._now_ms()
+                            if self._retention_cap_recheck_now_ms is None
+                            else self._retention_cap_recheck_now_ms
+                        )
+                        self._retention_cap_recheck_pending = False
+                        self._retention_cap_recheck_now_ms = None
+                        self._retention_recheck_active_count += 1
+                    else:
                         if self._compression_worker is current_thread:
                             self._compression_worker = None
                             self._compression_exiting_worker = current_thread
                         retired = True
                         self._compression_cond.notify_all()
                         return
-                    path = self._compression_queue.popleft()
-                    self._compression_queued_paths.discard(path)
-                    self._compression_active_path = path
-                try:
-                    self._run_compression_task(path)
-                finally:
-                    recheck_now_ms: Optional[int] = None
-                    with self._compression_lock:
-                        self._compressing_paths.discard(path)
-                        if self._compression_active_path == path:
-                            self._compression_active_path = None
-                        if (
-                            not self._compression_abort.is_set()
-                            and not self._compression_queue
-                            and not self._compressing_paths
-                            and self._retention_cap_recheck_pending
-                        ):
-                            recheck_now_ms = (
-                                self._now_ms()
-                                if self._retention_cap_recheck_now_ms is None
-                                else self._retention_cap_recheck_now_ms
+                if path is not None:
+                    try:
+                        self._run_compression_task(path)
+                    finally:
+                        with self._compression_lock:
+                            self._compressing_paths.discard(path)
+                            if self._compression_active_path == path:
+                                self._compression_active_path = None
+                            self._compression_generation += 1
+                            self._compression_cond.notify_all()
+                elif recheck_now_ms is not None:
+                    try:
+                        if not self._compression_abort.is_set():
+                            self._prune_retention(now_ms=recheck_now_ms, force=True)
+                    finally:
+                        with self._compression_lock:
+                            self._retention_recheck_active_count = max(
+                                0, self._retention_recheck_active_count - 1
                             )
-                            self._retention_cap_recheck_pending = False
-                            self._retention_cap_recheck_now_ms = None
-                            self._retention_recheck_active_count += 1
-                        self._compression_cond.notify_all()
-                    if recheck_now_ms is not None:
-                        try:
-                            if not self._compression_abort.is_set():
-                                self._prune_retention(now_ms=recheck_now_ms, force=True)
-                        finally:
-                            with self._compression_lock:
-                                self._retention_recheck_active_count = max(
-                                    0, self._retention_recheck_active_count - 1
-                                )
-                                self._compression_cond.notify_all()
+                            self._compression_cond.notify_all()
         finally:
             with self._compression_lock:
                 if not retired and self._compression_worker is current_thread:
@@ -831,9 +857,11 @@ class MonitorPublisher:
                         self._compression_queue.clear()
                         self._compression_queued_paths.clear()
                         self._compressing_paths.difference_update(dropped)
+                        self._compression_generation += 1
                     if self._compression_active_path is not None:
                         self._compressing_paths.discard(self._compression_active_path)
                         self._compression_active_path = None
+                        self._compression_generation += 1
                     self._compression_worker = None
                     self._compression_exiting_worker = current_thread
                     self._compression_cond.notify_all()
@@ -846,9 +874,14 @@ class MonitorPublisher:
         start_error: Optional[Exception] = None
         with self._compression_lock:
             if self._compression_closed or self._compression_abort.is_set():
-                self._compressing_paths.discard(path)
+                if path in self._compressing_paths:
+                    self._compressing_paths.discard(path)
+                    self._compression_generation += 1
+                    self._compression_cond.notify_all()
                 return
-            self._compressing_paths.add(path)
+            if path not in self._compressing_paths:
+                self._compressing_paths.add(path)
+                self._compression_generation += 1
             if (
                 path in self._compression_queued_paths
                 or path == self._compression_active_path
@@ -856,6 +889,8 @@ class MonitorPublisher:
                 return
             if len(self._compression_queue) >= self._compression_queue_max_size:
                 self._compressing_paths.discard(path)
+                self._compression_generation += 1
+                self._compression_cond.notify_all()
                 was_empty = not self._unreported_compression_skips
                 category = self._compression_segment_category(path)
                 self._compression_skipped_total += 1
@@ -884,24 +919,14 @@ class MonitorPublisher:
             else:
                 self._compression_queue.append(path)
                 self._compression_queued_paths.add(path)
-                if self._compression_worker is None:
-                    worker = threading.Thread(
-                        target=self._compression_worker_loop,
-                        name=f"monitor-compress-{self.exchange}-{self.user}",
-                        daemon=True,
-                    )
-                    try:
-                        worker.start()
-                    except Exception as exc:
-                        self._compression_queue.pop()
-                        self._compression_queued_paths.discard(path)
-                        self._compressing_paths.discard(path)
-                        start_error = exc
-                    else:
-                        self._compression_worker = worker
-                        self._compression_exiting_worker = None
-                else:
-                    self._compression_cond.notify()
+                self._compression_generation += 1
+                start_error = self._ensure_compression_worker_locked()
+                if start_error is not None:
+                    self._compression_queue.pop()
+                    self._compression_queued_paths.discard(path)
+                    self._compressing_paths.discard(path)
+                    self._compression_generation += 1
+                    self._compression_cond.notify_all()
         if standalone_summary is not None:
             self._record_standalone_compression_backpressure(
                 standalone_summary,
@@ -952,112 +977,157 @@ class MonitorPublisher:
         on_entry: Optional[Callable[[], None]] = None,
         on_candidate: Optional[Callable[[], None]] = None,
         on_pending_compression_bytes: Optional[Callable[[int], None]] = None,
+        on_scan_torn: Optional[Callable[[bool], None]] = None,
     ) -> tuple[int, list[tuple[Path, int, float]]]:
         """Return total retained bytes and direct rotated-file deletion candidates."""
 
-        base_protected = {
-            self.manifest_path,
-            self.state_latest_path,
-            self.current_events_path,
-        }
-        with self._lock:
-            base_protected.update(self._current_history_paths.values())
-        with self._compression_lock:
-            compressing_paths = set(self._compressing_paths)
-            active_temp_paths = set(self._compression_temp_paths)
         candidate_dirs = {self.events_dir, self.history_dir, self.checkpoints_dir}
-        compression_temp_cutoff = time.time() - 60 * 60
         total_bytes = 0
         pending_compression_bytes = 0
-        seen_inodes: dict[tuple[int, int], int] = {}
         candidates: list[tuple[Path, int, float]] = []
-        pending_dirs = deque([self.root])
-        while pending_dirs:
-            directory = pending_dirs.popleft()
-            if directory in candidate_dirs:
-                with self._compression_lock:
-                    compressing_paths = set(self._compressing_paths)
-            entries = None
-            for _attempt in range(2):
-                try:
-                    entries = os.scandir(directory)
-                    break
-                except OSError:
-                    continue
-            if entries is None:
-                continue
-            child_dirs: list[Path] = []
-            with entries:
-                for entry in entries:
-                    path = Path(entry.path)
-                    if on_entry is not None:
-                        on_entry()
+        scan_torn = False
+        for _scan_attempt in range(1 + _RETENTION_INVENTORY_MAX_RETRIES):
+            base_protected = {
+                self.manifest_path,
+                self.state_latest_path,
+                self.current_events_path,
+            }
+            with self._lock:
+                base_protected.update(self._current_history_paths.values())
+            with self._compression_lock:
+                gen_before = self._compression_generation
+                compressing_paths = set(self._compressing_paths)
+                active_temp_paths = set(self._compression_temp_paths)
+            compression_temp_cutoff = time.time() - 60 * 60
+            total_bytes = 0
+            pending_compression_bytes = 0
+            counted_temp_inodes: dict[tuple[int, int], tuple[Path, int]] = {}
+            candidates = []
+            scan_torn = False
+            pending_dirs = deque([self.root])
+            while pending_dirs:
+                directory = pending_dirs.popleft()
+                if directory in candidate_dirs:
+                    with self._compression_lock:
+                        compressing_paths = set(self._compressing_paths)
+                entries = None
+                for _attempt in range(2):
                     try:
-                        if entry.is_dir(follow_symlinks=False):
-                            child_dirs.append(path)
+                        entries = os.scandir(directory)
+                        break
                     except OSError:
-                        pass
-                    try:
-                        file_stat = entry.stat()
-                    except FileNotFoundError:
                         continue
-                    if not stat.S_ISREG(file_stat.st_mode):
-                        continue
-                    is_symlink = entry.is_symlink()
-                    if self._is_compression_temp_path(path):
-                        if (
-                            file_stat.st_mtime < compression_temp_cutoff
-                            and not is_symlink
-                        ):
-                            try:
-                                if self._unlink_retention_candidate(path):
-                                    continue
-                            except FileNotFoundError:
-                                continue
-                        is_active_temp = path in active_temp_paths
-                        if not is_active_temp:
-                            with self._compression_lock:
-                                is_active_temp = path in self._compression_temp_paths
-                        if is_active_temp or not path.exists():
+                if entries is None:
+                    continue
+                child_dirs: list[Path] = []
+                with entries:
+                    for entry in entries:
+                        path = Path(entry.path)
+                        if on_entry is not None:
+                            on_entry()
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                child_dirs.append(path)
+                        except OSError:
+                            pass
+                        try:
+                            file_stat = entry.stat()
+                        except FileNotFoundError:
                             continue
-                    inode_key = (
-                        (file_stat.st_dev, file_stat.st_ino)
-                        if file_stat.st_ino and not is_symlink
-                        else None
-                    )
-                    prev_size = seen_inodes.get(inode_key) if inode_key is not None else None
-                    if prev_size is None:
-                        if inode_key is not None:
-                            seen_inodes[inode_key] = file_stat.st_size
-                        total_bytes += file_stat.st_size
-                    elif file_stat.st_size > prev_size:
-                        total_bytes += file_stat.st_size - prev_size
-                        seen_inodes[inode_key] = file_stat.st_size
-                    is_compressing = path in compressing_paths
-                    if (
-                        not is_compressing
-                        and path.parent in candidate_dirs
-                        and path not in base_protected
-                        and not path.name.endswith((".gz", ".current.ndjson"))
-                    ):
-                        with self._compression_lock:
-                            is_compressing = path in self._compressing_paths
+                        if not stat.S_ISREG(file_stat.st_mode):
+                            continue
+                        is_symlink = entry.is_symlink()
+                        is_temp = self._is_compression_temp_path(path)
+                        if is_temp:
+                            if (
+                                file_stat.st_mtime < compression_temp_cutoff
+                                and not is_symlink
+                            ):
+                                try:
+                                    if self._unlink_retention_candidate(path):
+                                        continue
+                                except FileNotFoundError:
+                                    continue
+                            is_active_temp = path in active_temp_paths
+                            if not is_active_temp:
+                                with self._compression_lock:
+                                    is_active_temp = path in self._compression_temp_paths
+                            if is_active_temp or not path.exists():
+                                continue
+                        is_compressing = False
+                        if not is_temp:
+                            is_compressing = path in compressing_paths
+                            if (
+                                not is_compressing
+                                and path.parent in candidate_dirs
+                                and path not in base_protected
+                                and not path.name.endswith((".gz", ".current.ndjson"))
+                            ):
+                                with self._compression_lock:
+                                    is_compressing = path in self._compressing_paths
+                                if is_compressing:
+                                    compressing_paths.add(path)
+                                elif (
+                                    not path.exists()
+                                    and path.with_suffix(path.suffix + ".gz").exists()
+                                ):
+                                    scan_torn = True
+                                    continue
+                        inode_key = (
+                            (file_stat.st_dev, file_stat.st_ino)
+                            if file_stat.st_ino and not is_symlink
+                            else None
+                        )
+                        if is_temp:
+                            total_bytes += file_stat.st_size
+                            if inode_key is not None:
+                                counted_temp_inodes[inode_key] = (
+                                    path,
+                                    file_stat.st_size,
+                                )
+                        elif inode_key is not None and inode_key in counted_temp_inodes:
+                            temp_path, temp_size = counted_temp_inodes[inode_key]
+                            try:
+                                temp_stat = temp_path.stat()
+                                temp_moved = (
+                                    temp_stat.st_dev != file_stat.st_dev
+                                    or temp_stat.st_ino != file_stat.st_ino
+                                )
+                            except FileNotFoundError:
+                                temp_moved = True
+                            except OSError:
+                                temp_moved = False
+                            if temp_moved:
+                                total_bytes += file_stat.st_size - temp_size
+                                counted_temp_inodes.pop(inode_key, None)
+                            else:
+                                total_bytes += file_stat.st_size
+                        else:
+                            total_bytes += file_stat.st_size
                         if is_compressing:
-                            compressing_paths.add(path)
-                    if is_compressing:
-                        pending_compression_bytes += file_stat.st_size
-                    if (
-                        path.parent in candidate_dirs
-                        and not is_compressing
-                        and path not in base_protected
-                        and not path.name.endswith(".current.ndjson")
-                    ):
-                        candidates.append((path, file_stat.st_size, file_stat.st_mtime))
-                        if on_candidate is not None:
-                            on_candidate()
-            pending_dirs.extend(child_dirs)
+                            pending_compression_bytes += file_stat.st_size
+                        if (
+                            path.parent in candidate_dirs
+                            and not is_compressing
+                            and path not in base_protected
+                            and not path.name.endswith(".current.ndjson")
+                        ):
+                            candidates.append(
+                                (path, file_stat.st_size, file_stat.st_mtime)
+                            )
+                            if on_candidate is not None:
+                                on_candidate()
+                pending_dirs.extend(child_dirs)
+            with self._compression_lock:
+                gen_after = self._compression_generation
+            if gen_after != gen_before:
+                scan_torn = True
+            if not scan_torn:
+                break
         if on_pending_compression_bytes is not None:
             on_pending_compression_bytes(pending_compression_bytes)
+        if on_scan_torn is not None:
+            on_scan_torn(scan_torn)
         return total_bytes, sorted(candidates, key=lambda candidate: candidate[2])
 
     def _retention_due(self, now_ms: int) -> bool:
@@ -1214,10 +1284,15 @@ class MonitorPublisher:
                         self.retain_days * 24.0 * 60.0 * 60.0 * 1000.0
                     )
                     pending_compression_bytes = 0
+                    inventory_torn = False
 
                     def set_pending_bytes(value: int) -> None:
                         nonlocal pending_compression_bytes
                         pending_compression_bytes = max(0, int(value))
+
+                    def set_scan_torn(value: bool) -> None:
+                        nonlocal inventory_torn
+                        inventory_torn = bool(value)
 
                     inventory_started_ns = (
                         time.monotonic_ns() if on_phase is not None else None
@@ -1225,13 +1300,15 @@ class MonitorPublisher:
                     try:
                         if on_counter is None:
                             total_bytes, candidates = self._retention_inventory(
-                                on_pending_compression_bytes=set_pending_bytes
+                                on_pending_compression_bytes=set_pending_bytes,
+                                on_scan_torn=set_scan_torn,
                             )
                         else:
                             total_bytes, candidates = self._retention_inventory(
                                 on_entry=lambda: on_counter("inventory_entries_visited"),
                                 on_candidate=lambda: on_counter("inventory_candidates"),
                                 on_pending_compression_bytes=set_pending_bytes,
+                                on_scan_torn=set_scan_torn,
                             )
                     finally:
                         if inventory_started_ns is not None:
@@ -1287,7 +1364,9 @@ class MonitorPublisher:
                     )
                     deferred_cap_eviction = False
                     try:
-                        if total_bytes > self.max_total_bytes:
+                        if inventory_torn:
+                            deferred_cap_eviction = True
+                        elif total_bytes > self.max_total_bytes:
                             effective_bytes = max(
                                 0, total_bytes - pending_compression_bytes
                             )
@@ -1455,6 +1534,7 @@ class MonitorPublisher:
                             or self._compression_abort.is_set()
                         ):
                             self._compressing_paths.add(rotated)
+                            self._compression_generation += 1
                             return rotated
                 return None
             except Exception as exc:
@@ -1499,6 +1579,7 @@ class MonitorPublisher:
                             or self._compression_abort.is_set()
                         ):
                             self._compressing_paths.add(rotated)
+                            self._compression_generation += 1
                             return rotated
                 return None
             except Exception as exc:
@@ -1967,6 +2048,7 @@ class MonitorPublisher:
                                         or self._compression_abort.is_set()
                                     ):
                                         self._compressing_paths.add(final_path)
+                                        self._compression_generation += 1
                                         rotated = final_path
                             self.last_checkpoint_ms = now_ms
 
@@ -1984,53 +2066,46 @@ class MonitorPublisher:
     def flush(self, timeout: float = _COMPRESSION_CLOSE_TIMEOUT_SECONDS) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         current_thread = threading.current_thread()
-        while True:
-            recheck_now_ms: Optional[int] = None
-            with self._compression_lock:
-                if self._compression_worker is current_thread:
-                    return False
-                while (
-                    self._compression_queue
-                    or self._compression_active_path is not None
-                    or self._retention_recheck_active_count > 0
-                    or (
-                        self._retention_cap_recheck_pending
-                        and not self._compression_abort.is_set()
-                        and self._retention_lock.locked()
-                    )
-                ):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        return False
-                    self._compression_cond.wait(timeout=remaining)
-                if (
+        start_error: Optional[Exception] = None
+        with self._compression_lock:
+            if self._compression_worker is current_thread:
+                return False
+            while True:
+                recheck_pending = (
                     self._retention_cap_recheck_pending
                     and not self._compression_abort.is_set()
+                )
+                if (
+                    recheck_pending
+                    and not self._compression_closed
                     and not self._compressing_paths
                     and not self._compression_queue
                     and self._compression_active_path is None
+                    and self._retention_recheck_active_count == 0
+                    and not self._retention_lock.locked()
+                    and self._compression_worker is None
                 ):
-                    recheck_now_ms = (
-                        self._now_ms()
-                        if self._retention_cap_recheck_now_ms is None
-                        else self._retention_cap_recheck_now_ms
-                    )
-            if recheck_now_ms is None:
-                break
-            self._prune_retention(now_ms=recheck_now_ms, force=True)
-            if time.monotonic() >= deadline:
-                with self._compression_lock:
-                    if (
-                        self._compression_queue
-                        or self._compression_active_path is not None
-                        or self._retention_recheck_active_count > 0
-                        or (
-                            self._retention_cap_recheck_pending
-                            and not self._compression_abort.is_set()
-                        )
-                    ):
-                        return False
-                break
+                    start_error = self._ensure_compression_worker_locked()
+                    if start_error is not None:
+                        break
+                has_pending_work = (
+                    bool(self._compression_queue)
+                    or self._compression_active_path is not None
+                    or self._retention_recheck_active_count > 0
+                    or (recheck_pending and not self._compression_closed)
+                )
+                if not has_pending_work:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._compression_cond.wait(timeout=remaining)
+        if start_error is not None:
+            logging.error(
+                "[monitor] failed to start background compression worker for retention recheck: %s",
+                bounded_exception_type(start_error),
+            )
+            return False
         with self._lock:
             if self._manifest_dirty:
                 self._write_manifest()
@@ -2090,6 +2165,7 @@ class MonitorPublisher:
                 self._compression_queue.clear()
                 self._compression_queued_paths.clear()
                 self._compressing_paths.difference_update(dropped)
+                self._compression_generation += 1
                 self._retention_cap_recheck_pending = False
                 self._retention_cap_recheck_now_ms = None
                 self._compression_cond.notify_all()
@@ -2109,6 +2185,7 @@ class MonitorPublisher:
                 self._compression_queued_paths.clear()
                 self._compressing_paths.clear()
                 self._compression_active_path = None
+                self._compression_generation += 1
                 self._retention_cap_recheck_pending = False
                 self._retention_cap_recheck_now_ms = None
                 if (
