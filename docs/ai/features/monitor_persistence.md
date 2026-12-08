@@ -165,9 +165,13 @@ uncompressed and backpressure is recorded in publisher `health_stats()` and emit
 rate-limited `sink.degraded` event with `reason_code=monitor_compression_queue_full` and bounded
 category counts (waking an idle attached `LiveEventPipeline` for direct history/checkpoint writes,
 or emitting directly to the durable event stream with a fallback warning when standalone).
-`close()` checkpoints the manifest, signals shutdown without blocking on stalled compression or
-retention unlink I/O, drains/joins pending compression within a bounded timeout, aborts remaining
-work, and cleans up stranded compression state and temporary files. Retention excludes active
+`flush(timeout=...)` and `close(timeout=...)` bound waiting on asynchronous compression and
+deferred retention maintenance within `timeout` without blocking on stalled compression or
+retention unlink I/O, while keeping synchronous manifest checkpointing (matching the existing
+checkpoint durability contract and internal-restart abandonment path). `close()` flushes pending
+standalone backpressure without inline retention, checkpoints the manifest, drains/joins pending
+compression within `timeout`, aborts remaining work, and cleans up stranded compression state and
+temporary files. Retention excludes active
 compression temp files from retained bytes, protects queued/in-flight archives, prunes age-expired
 segments immediately, schedules post-compression byte-cap rechecks whenever pending compression
 bytes leave total retained bytes above cap (retrying contended rechecks once settled), inventories

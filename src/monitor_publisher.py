@@ -1521,22 +1521,30 @@ class MonitorPublisher:
                 # Preserve the current sequence before the active segment moves.
                 if not self._write_manifest(now_ms=now_ms):
                     return None
-                os.replace(self.current_events_path, rotated)
+                registered = False
+                with self._compression_lock:
+                    if self.compress_rotated_segments and not (
+                        self._compression_closed or self._compression_abort.is_set()
+                    ):
+                        self._compressing_paths.add(rotated)
+                        registered = True
+                    self._compression_generation += 1
+                try:
+                    os.replace(self.current_events_path, rotated)
+                except Exception:
+                    with self._compression_lock:
+                        if registered:
+                            self._compressing_paths.discard(rotated)
+                        self._compression_generation += 1
+                    raise
+                with self._compression_lock:
+                    self._compression_generation += 1
                 # Create the new current file while the old inode is still linked.
                 self.current_events_path.touch()
                 self.current_segment_started_ms = now_ms
                 self._mark_manifest_dirty()
                 self._write_manifest(now_ms=now_ms)
-                if self.compress_rotated_segments:
-                    with self._compression_lock:
-                        if not (
-                            self._compression_closed
-                            or self._compression_abort.is_set()
-                        ):
-                            self._compressing_paths.add(rotated)
-                            self._compression_generation += 1
-                            return rotated
-                return None
+                return rotated if registered else None
             except Exception as exc:
                 logging.error("[monitor] event rotation failed: %s", exc)
                 return None
@@ -1566,22 +1574,30 @@ class MonitorPublisher:
                 rotated = self._rotated_path(
                     self.history_dir, f"{stream}.{self._segment_label(now_ms)}", ".ndjson"
                 )
-                os.replace(current_path, rotated)
+                registered = False
+                with self._compression_lock:
+                    if self.compress_rotated_segments and not (
+                        self._compression_closed or self._compression_abort.is_set()
+                    ):
+                        self._compressing_paths.add(rotated)
+                        registered = True
+                    self._compression_generation += 1
+                try:
+                    os.replace(current_path, rotated)
+                except Exception:
+                    with self._compression_lock:
+                        if registered:
+                            self._compressing_paths.discard(rotated)
+                        self._compression_generation += 1
+                    raise
+                with self._compression_lock:
+                    self._compression_generation += 1
                 # Create the new current file while the old inode is still linked.
                 current_path.touch()
                 self.history_segment_started_ms[stream] = now_ms
                 self._mark_manifest_dirty()
                 self._write_manifest(now_ms=now_ms)
-                if self.compress_rotated_segments:
-                    with self._compression_lock:
-                        if not (
-                            self._compression_closed
-                            or self._compression_abort.is_set()
-                        ):
-                            self._compressing_paths.add(rotated)
-                            self._compression_generation += 1
-                            return rotated
-                return None
+                return rotated if registered else None
             except Exception as exc:
                 logging.error("[monitor] history rotation failed for %s: %s", stream, exc)
                 return None
@@ -2064,6 +2080,7 @@ class MonitorPublisher:
                 return False
 
     def flush(self, timeout: float = _COMPRESSION_CLOSE_TIMEOUT_SECONDS) -> bool:
+        """Drain background compression and deferred retention within ``timeout``, then checkpoint a dirty manifest synchronously."""
         deadline = time.monotonic() + max(0.0, float(timeout))
         current_thread = threading.current_thread()
         start_error: Optional[Exception] = None
@@ -2112,6 +2129,7 @@ class MonitorPublisher:
         return True
 
     def close(self, timeout: float = _COMPRESSION_CLOSE_TIMEOUT_SECONDS) -> None:
+        """Checkpoint the manifest synchronously, then drain/abort background compression and deferred retention within ``timeout``."""
         timeout_s = max(0.0, float(timeout))
         deadline = time.monotonic() + timeout_s
         current_thread = threading.current_thread()

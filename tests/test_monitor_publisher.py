@@ -3652,3 +3652,117 @@ def test_monitor_flush_respects_timeout_when_settled_deferred_retention_unlink_s
     assert publisher._retention_cap_recheck_pending is False
     settled_total, _ = publisher._retention_inventory()
     assert settled_total <= publisher.max_total_bytes
+
+
+def test_monitor_retention_inventory_covers_current_to_rotated_rename(tmp_path, monkeypatch):
+    publisher = _make_publisher(
+        tmp_path,
+        event_rotation_mib=0.004,
+        max_total_bytes=100_000,
+        retain_days=7.0,
+        compress_rotated_segments=True,
+    )
+    now_ms = int(time.time() * 1000)
+
+    older_archive = publisher.events_dir / "2026-01-01T00-00-01.ndjson.gz"
+    older_archive.write_bytes(b"O" * 2_000)
+    os.utime(older_archive, (now_ms / 1000.0, now_ms / 1000.0))
+
+    publisher.event_rotation_bytes = 2_000
+    assert (
+        publisher.record_event(
+            "rename.stage",
+            ("test",),
+            {"blob": "A" * 4_200},
+            ts=now_ms + 1_000,
+        )
+        is not None
+    )
+
+    # Cap fits manifest + older_archive + settled compressed segment + new current.ndjson,
+    # but double-counting current.ndjson and its renamed rotated pathname exceeds it.
+    manifest_size = publisher.manifest_path.stat().st_size
+    publisher.max_total_bytes = manifest_size + older_archive.stat().st_size + 2_500
+
+    rename_started = threading.Event()
+    release_after_rename = threading.Event()
+    original_replace = monitor_publisher_module.os.replace
+
+    def gated_replace(src, dst):
+        result = original_replace(src, dst)
+        if Path(src) == publisher.current_events_path and Path(dst).parent == publisher.events_dir:
+            rename_started.set()
+            assert release_after_rename.wait(5.0)
+        return result
+
+    monkeypatch.setattr(monitor_publisher_module.os, "replace", gated_replace)
+
+    writer_thread: threading.Thread | None = None
+    saw_current = {"done": False}
+    original_scandir = monitor_publisher_module.os.scandir
+
+    class RenameRacingScandir:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def __iter__(self):
+            nonlocal writer_thread
+            entries = list(self._inner)
+            # Ensure current.ndjson is yielded first, then gate a real rotation rename
+            # immediately after current.ndjson is yielded so the rotated pathname appears
+            # in the same directory scan while os.replace() is paused before touch().
+            entries.sort(key=lambda e: (0 if e.name == "current.ndjson" else 1, e.name))
+            for entry in entries:
+                yield entry
+                if entry.name == "current.ndjson" and not saw_current["done"]:
+                    saw_current["done"] = True
+                    writer_thread = threading.Thread(
+                        target=publisher.record_event,
+                        args=("rename.trigger", ("test",), {"trigger": True}),
+                        kwargs={"ts": now_ms + 120_000},
+                        daemon=True,
+                    )
+                    writer_thread.start()
+                    assert rename_started.wait(2.0)
+                    for extra in original_scandir(publisher.events_dir):
+                        if extra.name.endswith(".ndjson") and extra.name != "current.ndjson":
+                            yield extra
+
+    def racing_scandir(directory):
+        if Path(directory) == publisher.events_dir and not saw_current["done"]:
+            return RenameRacingScandir(original_scandir(directory))
+        return original_scandir(directory)
+
+    monkeypatch.setattr(monitor_publisher_module.os, "scandir", racing_scandir)
+    try:
+        prune_thread = threading.Thread(
+            target=publisher._prune_retention,
+            kwargs={"now_ms": now_ms + 120_000, "force": True},
+            daemon=True,
+        )
+        prune_thread.start()
+        assert rename_started.wait(2.0)
+        time.sleep(0.05)
+        release_after_rename.set()
+        prune_thread.join(timeout=5.0)
+        assert not prune_thread.is_alive()
+        if writer_thread is not None:
+            writer_thread.join(timeout=5.0)
+            assert not writer_thread.is_alive()
+    finally:
+        release_after_rename.set()
+
+    assert publisher.flush(timeout=5.0) is True
+    publisher.close(timeout=5.0)
+
+    assert saw_current["done"] is True
+    assert older_archive.exists()
+    settled_total, _ = publisher._retention_inventory()
+    assert settled_total <= publisher.max_total_bytes
