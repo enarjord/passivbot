@@ -822,13 +822,8 @@ async def partition_market_quotes(
                     deadline_cancelled.add(opt_task)
                     _cancel_once(opt_task)
                     pending.discard(opt_task)
-                if pending_priority:
-                    _retire_stalled(pending_optional)
-                    continue
-                _, still_pending = await asyncio.wait(pending_optional, timeout=0.05)
-                if still_pending:
-                    _retire_stalled(still_pending)
-                break
+                _retire_stalled(pending_optional)
+                continue
             if pending_priority and now_mono >= priority_deadline_mono:
                 for ptask in list(pending):
                     deadline_cancelled.add(ptask)
@@ -886,7 +881,13 @@ async def partition_market_quotes(
     if abort_exc is not None or completed_failures:
         # Yield once so newly cancelled unwatched provider-owned fallback tasks
         # process their CancelledError before the caller observes backoff.
-        await asyncio.sleep(0)
+        # Keep this yield inside the cancellation ownership boundary so a parent
+        # cancel here still transfers every completed and unfinished probe task.
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            _retire_stalled(tasks)
+            raise
         unfinished = [t for t in tasks if not t.done()]
         if unfinished:
             _retire_stalled(unfinished)

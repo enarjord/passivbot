@@ -14727,7 +14727,13 @@ class Passivbot:
                 if abort_exc is not None or completed_failures:
                     # Yield once so newly cancelled unwatched provider-owned fallback tasks
                     # process their CancelledError before the caller observes backoff.
-                    await asyncio.sleep(0)
+                    # Keep this yield inside the cancellation ownership boundary so a parent
+                    # cancel here still transfers every completed and unfinished probe task.
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        _retire_stalled_tasks(tasks)
+                        raise
                     unfinished = [t for t in tasks if not t.done()]
                     if unfinished:
                         _retire_stalled_tasks(unfinished)

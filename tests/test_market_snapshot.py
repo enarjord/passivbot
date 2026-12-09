@@ -6607,3 +6607,152 @@ async def test_r25_optional_cutoff_during_priority_and_caller_cancel_during_abor
         with pytest.raises(RateLimitExceeded) as preserved:
             provider2.raise_pending_failure()
         assert getattr(preserved.value, "retry_after_seconds", None) == 42.0
+
+
+@pytest.mark.asyncio
+async def test_r26_post_drain_yield_cancel_and_immediate_optional_retirement(monkeypatch):
+    """R26 regressions: parent cancellation at the post-drain asyncio.sleep(0) yield still transfers completed 42s backoff to provider in both paths, and expired optional probes retire immediately without a 50ms stall or aborting a ready held quote."""
+    import time as _time
+    from ccxt.base.errors import RateLimitExceeded
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import passivbot as pb_mod
+
+    sym_held = "BTC/USDT:USDT"
+    sym_flat = "ETH/USDT:USDT"
+
+    # 1. Parent cancellation specifically at the post-drain `await asyncio.sleep(0)` yield:
+    #    both partition_market_quotes and protective panic MUST transfer completed 42s backoff
+    #    to provider._pending_failures before propagating CancelledError.
+    for mode in ("partition", "protective"):
+        provider = market_snapshot.MarketSnapshotProvider(
+            exchange_name="hyperliquid",
+            fetch_tickers=None,
+        )
+        orig_sleep = asyncio.sleep
+        cancel_target: list[asyncio.Task] = []
+
+        async def _read_completed_42s(group, **_kw):
+            if len(group) > 1:
+                raise market_snapshot.MarketSnapshotUnavailable("cohort failed")
+            if group[0] == sym_held:
+                await orig_sleep(0.01)
+                rl1 = RateLimitExceeded("early 1s")
+                rl1.retry_after_seconds = 1.0
+                raise rl1
+            try:
+                await orig_sleep(5.0)
+            except asyncio.CancelledError:
+                await orig_sleep(0.005)
+                rl42 = RateLimitExceeded("completed 42s before yield")
+                rl42.retry_after_seconds = 42.0
+                raise rl42
+            return {}
+
+        async def _cancelling_sleep(delay, *args, **kwargs):
+            if delay == 0 and cancel_target and asyncio.current_task() is cancel_target[0]:
+                cancel_target[0].cancel()
+            return await orig_sleep(delay, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(asyncio, "sleep", _cancelling_sleep)
+            if mode == "partition":
+                caller = asyncio.create_task(
+                    market_data.partition_market_quotes(
+                        [sym_held, sym_flat],
+                        _read_completed_42s,
+                        max_age_ms=10_000,
+                        on_retired_task=provider._register_retired_connector_task,
+                    )
+                )
+            else:
+                bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+                bot.exchange = "hyperliquid"
+                bot.market_snapshot_provider = provider
+                bot._live_market_snapshot_max_age_ms = lambda: 10_000
+                bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+                bot.positions = {
+                    sym_held: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+                    sym_flat: {"long": {"size": 1.0, "price": 2_000.0}, "short": {"size": 0.0, "price": 0.0}},
+                }
+                bot.open_orders = {}
+                bot._get_orchestrator_market_snapshots = _read_completed_42s
+                caller = asyncio.create_task(
+                    bot.calc_protective_panic_ideal_orders_orchestrator(
+                        target_psides_by_symbol={sym_held: {"long"}, sym_flat: {"long"}}
+                    )
+                )
+            cancel_target.append(caller)
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        with pytest.raises(RateLimitExceeded) as preserved:
+            provider.raise_pending_failure()
+        assert getattr(preserved.value, "retry_after_seconds", None) == 42.0
+
+    # 2. Ready held quote with 65ms remaining TTL + only flat probe pending (cutoff ~32.5ms):
+    #    (a) Cancellation-resistant flat cleanup must NOT add a 50ms stall that expires the held quote.
+    #    (b) Flat probe raising 42s backoff on cutoff cancellation must NOT abort the ready held quote
+    #        (instead retiring to provider so provider surfaces 42s on the next boundary).
+    for flat_behavior in ("slow_cleanup", "backoff_on_cancel"):
+        t0_wall = 1_700_001_000_000
+        t0_mono = _time.monotonic()
+        monkeypatch.setattr(
+            market_data,
+            "_utc_ms",
+            lambda _w=t0_wall, _m=t0_mono: _w + int((_time.monotonic() - _m) * 1000),
+        )
+        provider_opt = market_snapshot.MarketSnapshotProvider(
+            exchange_name="hyperliquid",
+            fetch_tickers=None,
+        )
+        release_flat = asyncio.Event()
+
+        async def _read_opt_expiry(group, _beh=flat_behavior, _rel=release_flat, _w=t0_wall):
+            if len(group) > 1:
+                err = market_snapshot.MarketSnapshotUnavailable("flat missing")
+                err.partial_snapshots = {
+                    sym_held: market_snapshot.MarketSnapshot(
+                        symbol=sym_held,
+                        bid=50_000.0,
+                        ask=50_000.0,
+                        last=50_000.0,
+                        fetched_ms=_w - 9_935,  # 65ms remaining on 10s TTL -> ~32.5ms cutoff
+                        source="live_ws_candle_fallback",
+                    )
+                }
+                raise err
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                if _beh == "slow_cleanup":
+                    while not _rel.is_set():
+                        try:
+                            await _rel.wait()
+                        except asyncio.CancelledError:
+                            continue
+                    raise
+                rl42 = RateLimitExceeded("flat cutoff 42s")
+                rl42.retry_after_seconds = 42.0
+                raise rl42
+            return {}
+
+        started = _time.monotonic()
+        try:
+            snaps = await market_data.partition_market_quotes(
+                [sym_held, sym_flat],
+                _read_opt_expiry,
+                max_age_ms=10_000,
+                priority_symbols={sym_held},
+                partial_value=lambda s: s,
+                on_retired_task=provider_opt._register_retired_connector_task,
+            )
+            elapsed = _time.monotonic() - started
+            assert elapsed < 0.055, f"{flat_behavior}: waited {elapsed:.3f}s past 32.5ms optional cutoff"
+            assert sym_held in snaps and sym_flat not in snaps
+        finally:
+            release_flat.set()
+        if flat_behavior == "backoff_on_cancel":
+            await asyncio.sleep(0.02)
+            with pytest.raises(RateLimitExceeded) as opt_rl:
+                provider_opt.raise_pending_failure()
+            assert getattr(opt_rl.value, "retry_after_seconds", None) == 42.0
