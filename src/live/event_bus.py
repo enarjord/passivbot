@@ -10,6 +10,7 @@ import logging
 import math
 import queue
 import re
+import sys
 import threading
 import time
 from types import MappingProxyType
@@ -4093,7 +4094,7 @@ class ConsoleSummarySink:
         handler: logging.Handler,
         record: logging.LogRecord,
         *,
-        on_error: Callable[[Exception], None] | None = None,
+        on_error: Callable[[logging.Handler, Exception], None] | None = None,
     ) -> tuple[bool, int]:
         """Emit one record to a single handler, returning (delivered, lock_ordered_write_seq)."""
         if record.levelno < handler.level:
@@ -4102,7 +4103,7 @@ class ConsoleSummarySink:
             target_record = ConsoleSummarySink._apply_filter_record(handler, record)
         except Exception as exc:
             if on_error is not None:
-                on_error(exc)
+                on_error(handler, exc)
             return False, 0
         if target_record is None:
             return False, 0
@@ -4112,7 +4113,7 @@ class ConsoleSummarySink:
                 return True, next(_HANDLER_WRITE_SEQ)
             except Exception as exc:
                 if on_error is not None:
-                    on_error(exc)
+                    on_error(handler, exc)
                 return False, 0
         errored = False
         raised_exc: Exception | None = None
@@ -4130,9 +4131,13 @@ class ConsoleSummarySink:
                     pass
 
             def _track_handle_error(rec):
-                nonlocal errored
+                nonlocal errored, raised_exc
                 errored = True
-                _safe_orig_handle_error(rec)
+                active_exc = sys.exc_info()[1]
+                if isinstance(active_exc, Exception) and raised_exc is None:
+                    raised_exc = active_exc
+                if on_error is None:
+                    _safe_orig_handle_error(rec)
 
             handler.handleError = _track_handle_error
             try:
@@ -4151,8 +4156,11 @@ class ConsoleSummarySink:
                     handler.__dict__.pop("handleError", None)
         finally:
             handler.release()
-        if raised_exc is not None and on_error is not None:
-            on_error(raised_exc)
+        if errored and on_error is not None:
+            on_error(
+                handler,
+                raised_exc if raised_exc is not None else RuntimeError("console handler failed"),
+            )
         return (not errored), write_seq
 
     def _attached_handlers(self) -> tuple[logging.Handler, ...]:
@@ -4235,7 +4243,7 @@ class ConsoleSummarySink:
         *,
         target_handlers: Sequence[logging.Handler] | None = None,
         on_handler_done: Callable[[int, bool, int], None] | None = None,
-        on_error: Callable[[Exception], None] | None = None,
+        on_error: Callable[[logging.Handler, Exception], None] | None = None,
     ) -> tuple[str | None, dict[int, int]]:
         key = (event.exchange, event.user, event.bot_id, event.event_type)
         state = _hsl_console_state(event)
@@ -4516,7 +4524,7 @@ class ConsoleSummarySink:
         handlers: Sequence[logging.Handler],
         *,
         on_handler_done: Callable[[int, bool, int], None] | None = None,
-        on_error: Callable[[Exception], None] | None = None,
+        on_error: Callable[[logging.Handler, Exception], None] | None = None,
     ) -> dict[int, int]:
         """Write one event only to the specified handlers and return delivered handler write_seqs."""
         _, delivered_seqs = self._write_impl(
@@ -6094,7 +6102,9 @@ class LiveEventPipeline:
                 event,
                 handlers,
                 on_handler_done=on_handler_done,
-                on_error=lambda exc: self._handle_sink_failure("console", exc),
+                on_error=lambda h, exc: self._handle_sink_failure(
+                    "console", exc, failed_handler=h
+                ),
             )
         except Exception as exc:
             self._handle_sink_failure("console", exc)
@@ -6194,6 +6204,7 @@ class LiveEventPipeline:
         exc: Exception,
         *,
         sink_write_timing: _EventPipelineSinkWriteTiming | None = None,
+        failed_handler: logging.Handler | None = None,
     ) -> None:
         with self._state_lock:
             self.sink_error_counters[name] += 1
@@ -6203,6 +6214,7 @@ class LiveEventPipeline:
             message=f"{name} sink failed: {error_type}",
             data={"sink": name, "error_type": error_type},
             sink_write_timing=sink_write_timing,
+            failed_handler=failed_handler,
         )
 
     def _record_degraded(
@@ -6212,6 +6224,7 @@ class LiveEventPipeline:
         message: str,
         data: Mapping[str, Any] | None = None,
         sink_write_timing: _EventPipelineSinkWriteTiming | None = None,
+        failed_handler: logging.Handler | None = None,
     ) -> None:
         degraded = LiveEvent(
             EventTypes.SINK_DEGRADED,
@@ -6226,10 +6239,26 @@ class LiveEventPipeline:
         ).with_context(self.context)
         with self._state_lock:
             self.degraded_events.append(degraded)
-        logging.warning("[event] %s | reason=%s", message, reason_code)
+        root_handlers = logging.getLogger().handlers
+        if failed_handler is None or failed_handler not in root_handlers:
+            try:
+                logging.warning("[event] %s | reason=%s", message, reason_code)
+            except Exception:
+                pass
         if self.console_sink is not None:
             try:
-                self.console_sink.write(degraded)
+                if failed_handler is not None and isinstance(
+                    self.console_sink, ConsoleSummarySink
+                ):
+                    healthy_handlers = tuple(
+                        h
+                        for h in self.console_sink._attached_handlers()
+                        if h is not failed_handler
+                    )
+                    if healthy_handlers:
+                        self.console_sink.write_to_handlers(degraded, healthy_handlers)
+                else:
+                    self.console_sink.write(degraded)
             except Exception:
                 with self._state_lock:
                     self.sink_error_counters["console"] += 1

@@ -2183,7 +2183,10 @@ def test_resting_close_preserved_independent_console_and_rotating_file_checkpoin
     def _file_lines():
         file_handler.flush()
         text = log_path.read_text(encoding="utf-8")
-        return [line for line in text.splitlines() if line.strip()]
+        return [line for line in text.splitlines() if line.strip() and "console_sink_failed" not in line]
+
+    def _stderr_lines():
+        return [line for line in stderr_stream.lines if "console_sink_failed" not in line]
 
     try:
         # Minute 0: healthy destination records 1 line and arms its 30m throttle;
@@ -2200,10 +2203,10 @@ def test_resting_close_preserved_independent_console_and_rotating_file_checkpoin
         pipeline.emit(ev0)
         assert pipeline.flush(timeout=2.0)
         if failing_target == "file":
-            assert len(stderr_stream.lines) == 1
+            assert len(_stderr_lines()) == 1
             assert len(_file_lines()) == 0
         else:
-            assert len(stderr_stream.lines) == 0
+            assert len(_stderr_lines()) == 0
             assert len(_file_lines()) == 1
 
         # Minute 1: ONLY the previously failing destination writes; the already-delivered
@@ -2220,7 +2223,7 @@ def test_resting_close_preserved_independent_console_and_rotating_file_checkpoin
         )
         pipeline.emit(ev1)
         assert pipeline.flush(timeout=2.0)
-        assert len(stderr_stream.lines) == 1
+        assert len(_stderr_lines()) == 1
         assert len(_file_lines()) == 1
 
         # Minute 2: both destinations are now throttled; structured still captures the event.
@@ -2236,7 +2239,7 @@ def test_resting_close_preserved_independent_console_and_rotating_file_checkpoin
         )
         pipeline.emit(ev2)
         assert pipeline.flush(timeout=2.0)
-        assert len(stderr_stream.lines) == 1
+        assert len(_stderr_lines()) == 1
         assert len(_file_lines()) == 1
         assert len(structured.events) == 3
 
@@ -2253,7 +2256,7 @@ def test_resting_close_preserved_independent_console_and_rotating_file_checkpoin
         )
         pipeline.emit(ev3)
         assert pipeline.flush(timeout=2.0)
-        assert len(stderr_stream.lines) == 2
+        assert len(_stderr_lines()) == 2
         assert len(_file_lines()) == 2
         assert len(structured.events) == 4
     finally:
@@ -2434,7 +2437,11 @@ def test_console_sink_concurrent_throttle_filter_replacement_and_closed_stderr_i
         assert emitted is not None
         assert pipeline2.flush(timeout=2.0)
         h_good.flush()
-        good_lines = [ln for ln in log_path2.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        good_lines = [
+            ln
+            for ln in log_path2.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and "console_sink_failed" not in ln
+        ]
         assert len(good_lines) == 1
         assert len(structured2.events) == 1
     finally:
@@ -2571,7 +2578,9 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             assert hsl_split_pipeline.flush(timeout=2.0)
             h_hsl_file.flush()
             file_lines_1 = [
-                ln for ln in hsl_split_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+                ln
+                for ln in hsl_split_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
             ]
             assert len(hsl_split_stream.lines) == 0
             assert len(file_lines_1) == 1
@@ -2581,7 +2590,9 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             assert hsl_split_pipeline.flush(timeout=2.0)
             h_hsl_file.flush()
             file_lines_2 = [
-                ln for ln in hsl_split_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+                ln
+                for ln in hsl_split_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
             ]
             assert len(hsl_split_stream.lines) == 1
             assert len(file_lines_2) == 1
@@ -2591,7 +2602,9 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             assert hsl_split_pipeline.flush(timeout=2.0)
             h_hsl_file.flush()
             file_lines_3 = [
-                ln for ln in hsl_split_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+                ln
+                for ln in hsl_split_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
             ]
             assert len(hsl_split_stream.lines) == 1
             assert len(file_lines_3) == 1
@@ -2664,7 +2677,11 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             rem_pipeline.emit(ev_hsl_1)
             assert rem_pipeline.flush(timeout=2.0)
             h_rem_file.flush()
-            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
             assert sum(1 for ln in f_lines if ln.startswith("WARNING ")) == 1
             assert sum(1 for ln in f_lines if "prior observations replaced; count=1" in ln) == 1
             assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 0
@@ -2674,7 +2691,11 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             rem_pipeline.emit(ev_hsl_2)
             assert rem_pipeline.flush(timeout=2.0)
             h_rem_file.flush()
-            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
             assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 1
             assert sum(1 for ln in rem_stream.lines if "prior observations replaced; count=1" in ln) == 1
             assert sum(1 for ln in f_lines if ln.startswith("WARNING ")) == 1
@@ -2685,7 +2706,11 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             rem_pipeline.emit(ev_hsl_3)
             assert rem_pipeline.flush(timeout=2.0)
             h_rem_file.flush()
-            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
             f_warns = [ln for ln in f_lines if ln.startswith("WARNING ")]
             assert len(f_warns) == 2
             assert "repeats=" in f_warns[1] and "over=300s" in f_warns[1]
@@ -2710,7 +2735,11 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             rem_pipeline.emit(ev_hsl_3)
             assert rem_pipeline.flush(timeout=2.0)
             h_rem_file.flush()
-            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
             f_warns = [ln for ln in f_lines if ln.startswith("WARNING ")]
             f_replaced = [ln for ln in f_lines if "prior observations replaced;" in ln]
             assert len(f_warns) == 3
@@ -3082,6 +3111,100 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
         assert degraded[0].data.get("error_type") == "FileNotFoundError"
         assert str(reopen_log) not in str(degraded[0].data)
         assert reopen_pipeline.sink_error_counters["console"] >= 1
+
+        # 1i. Production root-logger layout (propagating logger inheriting StreamHandler +
+        #     broken FileHandler / RotatingFileHandler on root, with BOTH logging.raiseExceptions
+        #     True and False, and broken handler ordered BEFORE healthy stream): MUST NOT escape
+        #     emit(), MUST record exactly 1 console_sink_failed degradation per failed write,
+        #     MUST NOT dump raw traceback/path to stderr, and MUST deliver original events to
+        #     healthy stream (with checkpoint suppression), text_sink, and structured_sinks.
+        root_logger = logging.getLogger()
+        for handler_kind in ("file", "rotating"):
+            for raise_exc_flag in (True, False):
+                prev_root_handlers = list(root_logger.handlers)
+                prev_root_level = root_logger.level
+                prev_raise_exc = logging.raiseExceptions
+                root_dir = tmp_path / f"root_{handler_kind}_{raise_exc_flag}"
+                root_dir.mkdir()
+                root_log = root_dir / "live.log"
+                root_stream = _FailOnceStream()
+                root_stream.fail_next = False
+                h_root_stream = logging.StreamHandler(root_stream)
+                if handler_kind == "file":
+                    h_root_file = logging.FileHandler(str(root_log), mode="a", encoding="utf-8")
+                else:
+                    h_root_file = RotatingFileHandler(
+                        str(root_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+                    )
+                h_root_file.close()
+                shutil.rmtree(root_dir)
+                # Put broken handler FIRST on root to prove healthy sibling AFTER it still delivers.
+                root_logger.handlers = [h_root_file, h_root_stream]
+                root_logger.setLevel(logging.INFO)
+                logging.raiseExceptions = raise_exc_flag
+
+                child_logger = logging.getLogger(
+                    f"test.prod_root_inherit.{handler_kind}.{raise_exc_flag}"
+                )
+                child_logger.handlers.clear()
+                child_logger.propagate = True
+                child_logger.setLevel(logging.NOTSET)
+
+                r_structured = _ListSink()
+                r_text = _ListSink()
+                r_pipeline = LiveEventPipeline(
+                    structured_sinks=[r_structured],
+                    console_sink=ConsoleSummarySink(logger=child_logger),
+                    text_sink=r_text,
+                )
+                cap_err = io.StringIO()
+                prev_stderr = sys.stderr
+                try:
+                    sys.stderr = cap_err
+                    for ts in (6_000_000, 6_001_000):
+                        r_pipeline.emit(
+                            LiveEvent(
+                                EventTypes.RESTING_CLOSE_PRESERVED,
+                                ts_ms=ts,
+                                level="info",
+                                symbol="BTC/USDT:USDT",
+                                pside="long",
+                                reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                                data={
+                                    "order_count": 1,
+                                    "position_qty": 1.0,
+                                    "remaining_qty": 1.0,
+                                    "orders_digest": "abcd1234abcd1234",
+                                    "orders": [{"id": "o1", "qty": 1.0, "price": 100.0}],
+                                },
+                            )
+                        )
+                    assert r_pipeline.flush(timeout=2.0)
+                finally:
+                    sys.stderr = prev_stderr
+                    logging.raiseExceptions = prev_raise_exc
+                    root_logger.handlers = prev_root_handlers
+                    root_logger.setLevel(prev_root_level)
+                    assert r_pipeline.close(timeout=2.0)
+
+                assert len(r_structured.events) == 2
+                assert len(r_text.events) == 1
+                primary_stream_lines = [
+                    ln for ln in root_stream.lines if "console_sink_failed" not in ln
+                ]
+                assert len(primary_stream_lines) == 1
+                assert str(root_log) not in cap_err.getvalue()
+                assert "Traceback" not in cap_err.getvalue()
+                deg = [
+                    e
+                    for e in r_pipeline.degraded_events
+                    if e.event_type == EventTypes.SINK_DEGRADED
+                    and e.reason_code == "console_sink_failed"
+                ]
+                # Only 2 failed file writes (one per emit), NEVER duplicated by _record_degraded.
+                assert len(deg) == 2
+                assert all(e.data.get("error_type") == "FileNotFoundError" for e in deg)
+                assert r_pipeline.sink_error_counters["console"] == 2
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
