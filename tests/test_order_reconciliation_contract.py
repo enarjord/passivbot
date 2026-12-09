@@ -2600,6 +2600,170 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             hsl_split_logger.handlers.clear()
             h_hsl_file.close()
             assert hsl_split_pipeline.close(timeout=2.0)
+
+        # 1c. Split-handler HSL with pending superseded expiry + staggered recovery + 5-min reminders:
+        #     each handler consumes its own replacement detail once on delivery, neither repeats stale
+        #     replacement detail on its 5-min reminder, and reminder repeats=... stays on WARNING.
+        from live.console_admission import ConsoleAdmission
+
+        rem_clock = [100.0]
+        rem_log = tmp_path / "hsl_split_rem.log"
+        rem_stream = _FailOnceStream()
+        rem_stream.fail_next = False
+        h_rem_stderr = logging.StreamHandler(rem_stream)
+        h_rem_stderr.setLevel(logging.DEBUG)
+        h_rem_stderr.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        h_rem_stderr.handleError = lambda _r: None
+        h_rem_file = RotatingFileHandler(
+            str(rem_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+        )
+        h_rem_file.setLevel(logging.DEBUG)
+        h_rem_file.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        rem_logger = logging.getLogger("test.hsl_split_replaced_and_reminders")
+        rem_logger.handlers.clear()
+        rem_logger.propagate = False
+        rem_logger.setLevel(logging.DEBUG)
+        rem_logger.addHandler(h_rem_stderr)
+        rem_logger.addHandler(h_rem_file)
+
+        rem_sink = ConsoleSummarySink(
+            logger=rem_logger,
+            admission=ConsoleAdmission(clock=lambda: rem_clock[0]),
+        )
+        rem_pipeline = LiveEventPipeline(
+            structured_sinks=[],
+            console_sink=rem_sink,
+        )
+        ev_hsl_superseded = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=3_999_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data={
+                "engine": "hsl",
+                "pside": "long",
+                "tier": "yellow",
+                "console_state": "a" * 64,
+                "observation_status": "stale",
+                "account_unavailable": [],
+                "stale_reasons": ["input_expired"],
+                "counts": {"green": 2, "red": 0, "inactive": 0, "unavailable": 0, "estimated": 2},
+                "candle_sources": {"failure_count": 0},
+                "console_replaced_observation": True,
+                "age_ms": 9500,
+            },
+        )
+        try:
+            # Record one superseded expiry before staggered recovery.
+            rem_pipeline.emit(ev_hsl_superseded)
+            assert rem_pipeline.flush(timeout=2.0)
+
+            # t=100: Event 1 -> stderr fails, file succeeds (consumes its replacement detail).
+            rem_stream.fail_next = True
+            rem_pipeline.emit(ev_hsl_1)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert sum(1 for ln in f_lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in f_lines if "prior observations replaced; count=1" in ln) == 1
+            assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 0
+
+            # t=110: Event 2 -> stderr recovers (consumes its replacement detail); file suppresses.
+            rem_clock[0] = 110.0
+            rem_pipeline.emit(ev_hsl_2)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in rem_stream.lines if "prior observations replaced; count=1" in ln) == 1
+            assert sum(1 for ln in f_lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in f_lines if "prior observations replaced; count=1" in ln) == 1
+
+            # t=400: file's 5-min reminder -> repeats=... on WARNING, zero stale replacement DEBUG.
+            rem_clock[0] = 400.0
+            rem_pipeline.emit(ev_hsl_3)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            f_warns = [ln for ln in f_lines if ln.startswith("WARNING ")]
+            assert len(f_warns) == 2
+            assert "repeats=" in f_warns[1] and "over=300s" in f_warns[1]
+            assert sum(1 for ln in f_lines if "prior observations replaced;" in ln) == 1
+            assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 1
+
+            # t=410: stderr's 5-min reminder -> repeats=... on WARNING, zero stale replacement DEBUG.
+            rem_clock[0] = 410.0
+            rem_pipeline.emit(ev_hsl_3)
+            assert rem_pipeline.flush(timeout=2.0)
+            s_warns = [ln for ln in rem_stream.lines if ln.startswith("WARNING ")]
+            assert len(s_warns) == 2
+            assert "repeats=" in s_warns[1] and "over=300s" in s_warns[1]
+            assert sum(1 for ln in rem_stream.lines if "prior observations replaced;" in ln) == 1
+
+            # t=500 + t=700: a fresh superseded expiry before file's next reminder MUST keep
+            # repeats=... on WARNING and emit replacement detail cleanly on DEBUG without repeats=.
+            rem_clock[0] = 500.0
+            rem_pipeline.emit(ev_hsl_superseded)
+            assert rem_pipeline.flush(timeout=2.0)
+            rem_clock[0] = 700.0
+            rem_pipeline.emit(ev_hsl_3)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [ln for ln in rem_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            f_warns = [ln for ln in f_lines if ln.startswith("WARNING ")]
+            f_replaced = [ln for ln in f_lines if "prior observations replaced;" in ln]
+            assert len(f_warns) == 3
+            assert "repeats=" in f_warns[2] and "over=300s" in f_warns[2]
+            assert len(f_replaced) == 2
+            assert "repeats=" not in f_replaced[-1]
+        finally:
+            rem_logger.handlers.clear()
+            h_rem_file.close()
+            assert rem_pipeline.close(timeout=2.0)
+
+        # 1d. Edge-triggered logger-level filter MUST run once per shared rendered HSL line
+        #     so both healthy handlers receive the warning.
+        edge_seen: set[str] = set()
+        edge_calls: list[str] = []
+
+        class _EdgeFilter(logging.Filter):
+            def filter(self, record):
+                msg = record.getMessage()
+                edge_calls.append(msg)
+                if msg in edge_seen:
+                    return False
+                edge_seen.add(msg)
+                return True
+
+        edge_stream_1 = _FailOnceStream()
+        edge_stream_1.fail_next = False
+        edge_stream_2 = _FailOnceStream()
+        edge_stream_2.fail_next = False
+        h_edge_1 = logging.StreamHandler(edge_stream_1)
+        h_edge_2 = logging.StreamHandler(edge_stream_2)
+        edge_logger = logging.getLogger("test.hsl_edge_filter_fanout")
+        edge_logger.handlers.clear()
+        edge_logger.filters.clear()
+        edge_logger.propagate = False
+        edge_logger.setLevel(logging.INFO)
+        edge_logger.addFilter(_EdgeFilter())
+        edge_logger.addHandler(h_edge_1)
+        edge_logger.addHandler(h_edge_2)
+        edge_pipeline = LiveEventPipeline(
+            structured_sinks=[],
+            console_sink=ConsoleSummarySink(logger=edge_logger),
+        )
+        try:
+            edge_pipeline.emit(ev_hsl_1)
+            assert edge_pipeline.flush(timeout=2.0)
+            assert len(edge_calls) == 1
+            assert len(edge_stream_1.lines) == 1
+            assert len(edge_stream_2.lines) == 1
+        finally:
+            edge_logger.handlers.clear()
+            edge_logger.filters.clear()
+            assert edge_pipeline.close(timeout=2.0)
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
