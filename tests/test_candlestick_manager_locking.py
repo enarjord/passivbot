@@ -2222,6 +2222,54 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
     md_local._now_ms_callback = lambda: midnight_ts + 40 * minute + 1_000
     assert await md_local.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
 
+    # 1n. Three-manager deferred append vs uncontended peer rewrite (Codex R15):
+    #     Reader consumes an earlier contended rewrite marker and warms its scalar EMA;
+    #     writer B defers a tail append; peer C then performs an uncontended historical
+    #     correction and publishes a newer index.json. Writer B's subsequent deferred
+    #     flush MUST NOT overwrite peer C's newer index or mask the correction behind the
+    #     old rewrite marker.
+    m15_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r15"), archive_enabled=False)
+    m15_b = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r15"), archive_enabled=False)
+    m15_c = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r15"), archive_enabled=False)
+    r15_rows = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(42)],
+        dtype=CANDLE_DTYPE,
+    )
+    r15_rows[0]["c"] = 50_000.0
+    async with m15_b._acquire_fetch_lock(symbol, "1m"):
+        m15_b._persist_rest_minute_batch(symbol, r15_rows[:39], r15_rows[:39], last_refresh_ms=midnight_ts + 38 * minute, defer_index=False)
+    # Create an earlier contended rewrite marker that m15_r consumes before warming its EMA.
+    idx_r15 = m15_b._index_path(symbol, tf="1m")
+    h_r15 = portalocker.Lock(idx_r15 + ".lock", timeout=0, fail_when_locked=True)
+    h_r15.acquire()
+    try:
+        r15_contended = np.array([(midnight_ts + minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with m15_c._acquire_fetch_lock(symbol, "1m"):
+            m15_c._persist_rest_minute_batch(symbol, r15_contended, r15_contended, last_refresh_ms=midnight_ts + 38 * minute, defer_index=False)
+    finally:
+        h_r15.release()
+    for step in (19, 29, 38):
+        m15_r._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+        ema_r15_before = await m15_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_r15_before > 103.0
+    # Writer B loads index and defers a tail append of bar 39.
+    async with m15_b._acquire_fetch_lock(symbol, "1m"):
+        m15_b._persist_rest_minute_batch(symbol, r15_rows[39:40], r15_rows[39:40], last_refresh_ms=midnight_ts + 39 * minute, defer_index=True)
+    # Peer C corrects bar 0 (beyond 2*span) and publishes a newer index.json uncontended.
+    r15_fix0 = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    async with m15_c._acquire_fetch_lock(symbol, "1m"):
+        m15_c._persist_rest_minute_batch(symbol, r15_fix0, r15_fix0, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    # Writer B flushes its stale deferred append: must preserve peer C's newer index.
+    m15_b.flush_deferred_index(symbol, tf="1m")
+    # Even a subsequent reload + append by B must not re-tag C's uncontended rewrite with the old marker.
+    async with m15_b._acquire_fetch_lock(symbol, "1m"):
+        m15_b._persist_rest_minute_batch(symbol, r15_rows[40:41], r15_rows[40:41], last_refresh_ms=midnight_ts + 40 * minute, defer_index=False)
+    m15_r._now_ms_callback = lambda: midnight_ts + 41 * minute + 1_000
+    assert await m15_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+    m15_fresh = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r15"), archive_enabled=False)
+    m15_fresh._now_ms_callback = lambda: midnight_ts + 41 * minute + 1_000
+    assert await m15_fresh.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
     #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).
     prev_day = np.array(

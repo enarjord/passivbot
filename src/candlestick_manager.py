@@ -3033,6 +3033,33 @@ class CandlestickManager:
             idx_obj = self._index[key]
             meta = idx_obj.setdefault("meta", {})
             pending_kind = pending_dirty.get(key)
+            current_idx_rev = self._index_disk_revision(idx_path)
+            expected_idx_rev = self._index_mtime.get(key)
+            if current_idx_rev is not None and current_idx_rev != expected_idx_rev:
+                # A peer replaced index.json since this manager last loaded or saved it.
+                # Preserve the peer's newer index rather than overwriting it with a stale
+                # in-memory snapshot; signal any local durable shard changes through the
+                # lock-free dirty channels and invalidate local caches so the next read
+                # reloads the peer's index.
+                if pending_kind in {"append", "rewrite"}:
+                    append_rev, new_append, rewrite_rev, new_rewrite = (
+                        self._touch_index_dirty_marker(idx_path, kind=pending_kind)
+                    )
+                    pending_dirty.pop(key, None)
+                    dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+                    prev_a_rev, prev_r_rev = dirty_cache.get(key, (None, None))
+                    dirty_cache[key] = (
+                        append_rev if append_rev is not None else prev_a_rev,
+                        rewrite_rev if rewrite_rev is not None else prev_r_rev,
+                    )
+                    state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                    prev_a, prev_r = state_cache.get(key, (0, 0))
+                    state_cache[key] = (max(prev_a, new_append), max(prev_r, new_rewrite))
+                self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
+                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                return False
             rewrite_path = f"{idx_path}.dirty.rewrite"
             disk_r_rev = self._index_disk_revision(rewrite_path)
             disk_r = self._read_dirty_channel_ns(rewrite_path)
@@ -3045,10 +3072,11 @@ class CandlestickManager:
                 new_r = max(time.time_ns(), disk_r + 1, existing_r + 1)
                 meta["dirty_rewrite_ns"] = new_r
                 meta.pop("dirty_rewrite_rev", None)
-            elif disk_r > 0 and disk_r_rev is not None:
-                if disk_r > existing_r:
-                    meta["dirty_rewrite_ns"] = disk_r
+            elif disk_r > 0 and disk_r_rev is not None and disk_r >= existing_r:
+                meta["dirty_rewrite_ns"] = disk_r
                 meta["dirty_rewrite_rev"] = list(disk_r_rev)
+            elif existing_r > disk_r:
+                meta.pop("dirty_rewrite_rev", None)
             payload = json.dumps(idx_obj, sort_keys=True).encode("utf-8")
             try:
                 self._atomic_write_bytes(idx_path, payload)
