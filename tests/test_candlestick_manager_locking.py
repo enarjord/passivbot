@@ -2270,6 +2270,45 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
     m15_fresh._now_ms_callback = lambda: midnight_ts + 41 * minute + 1_000
     assert await m15_fresh.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
 
+    # 1o. A-B-A shard CRC reversion (Codex R16):
+    #     Publish flat shard (CRC C1), rewrite bar 0 -> 50_000 under lock contention (CRC C2 on disk,
+    #     index still C1), warm reader consumes .dirty.rewrite and caches EMA > 103, then writer
+    #     uncontendedly restores bar 0 -> 100 (CRC C1 again, newer dirty_rewrite_ns). Warm reader
+    #     MUST invalidate and match fresh reader at 100.0 despite identical indexed shard CRC.
+    m16_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r16"), archive_enabled=False)
+    m16_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r16"), archive_enabled=False)
+    r16_flat = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(40)],
+        dtype=CANDLE_DTYPE,
+    )
+    async with m16_w._acquire_fetch_lock(symbol, "1m"):
+        m16_w._persist_rest_minute_batch(symbol, r16_flat, r16_flat, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    # Prime reader's cached index with flat CRC C1.
+    m16_r._now_ms_callback = lambda: midnight_ts + 40 * minute + 1_000
+    assert await m16_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+    idx_r16 = m16_w._index_path(symbol, tf="1m")
+    h_r16 = portalocker.Lock(idx_r16 + ".lock", timeout=0, fail_when_locked=True)
+    h_r16.acquire()
+    try:
+        r16_spike = np.array([(midnight_ts, 100.0, 50_000.0, 99.0, 50_000.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with m16_w._acquire_fetch_lock(symbol, "1m"):
+            m16_w._persist_rest_minute_batch(symbol, r16_spike, r16_spike, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    finally:
+        h_r16.release()
+    for step in (19, 29, 39):
+        m16_r._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+        ema_r16_spiked = await m16_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_r16_spiked > 103.0
+    # Uncontended restore of bar 0 -> 100.0 brings indexed CRC back to C1 with newer dirty_rewrite_ns.
+    r16_revert = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    async with m16_w._acquire_fetch_lock(symbol, "1m"):
+        m16_w._persist_rest_minute_batch(symbol, r16_revert, r16_revert, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    m16_r._now_ms_callback = lambda: midnight_ts + 40 * minute + 1_000
+    assert await m16_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+    m16_fresh = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "r16"), archive_enabled=False)
+    m16_fresh._now_ms_callback = lambda: midnight_ts + 40 * minute + 1_000
+    assert await m16_fresh.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
     #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).
     prev_day = np.array(

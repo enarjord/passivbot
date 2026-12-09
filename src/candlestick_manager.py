@@ -2798,24 +2798,29 @@ class CandlestickManager:
                 meta["known_gaps"] = _GapMetadataList(meta["known_gaps"])
             if cached_mtime != current_mtime or removed or (existing is None and idx.get("shards")):
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
-            if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
+            idx_meta = idx.get("meta") or {}
+            idx_rewrite_ns = int(idx_meta.get("dirty_rewrite_ns") or 0)
+            idx_rewrite_rev_raw = idx_meta.get("dirty_rewrite_rev")
+            idx_rewrite_rev = (
+                tuple(int(x) for x in idx_rewrite_rev_raw)
+                if isinstance(idx_rewrite_rev_raw, (list, tuple)) and idx_rewrite_rev_raw
+                else None
+            )
+            state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+            prev_a, prev_r = state_cache.get(key, (0, 0))
+            newer_rewrite = idx_rewrite_ns > prev_r
+            if newer_rewrite:
+                state_cache[key] = (prev_a, idx_rewrite_ns)
+            if existing is not None and (
+                newer_rewrite
+                or self._ema_index_content(existing) != self._ema_index_content(idx)
+            ):
                 old_shards, old_gaps = self._ema_index_content(existing)
                 new_shards, new_gaps = self._ema_index_content(idx)
-                idx_meta = idx.get("meta") or {}
-                idx_rewrite_ns = int(idx_meta.get("dirty_rewrite_ns") or 0)
-                idx_rewrite_rev_raw = idx_meta.get("dirty_rewrite_rev")
-                idx_rewrite_rev = (
-                    tuple(int(x) for x in idx_rewrite_rev_raw)
-                    if isinstance(idx_rewrite_rev_raw, (list, tuple)) and idx_rewrite_rev_raw
-                    else None
-                )
-                state_cache = self.__dict__.setdefault("_index_dirty_state", {})
-                prev_a, prev_r = state_cache.get(key, (0, 0))
-                if idx_rewrite_ns > prev_r:
-                    state_cache[key] = (prev_a, idx_rewrite_ns)
                 cur_a_rev, cur_r_rev = dirty_cache.get(key, (None, None))
                 already_consumed_rewrite = (
-                    not removed
+                    not newer_rewrite
+                    and not removed
                     and old_gaps == new_gaps
                     and set(existing.get("shards") or {}).issubset(idx.get("shards") or {})
                     and idx_rewrite_rev is not None
@@ -2831,6 +2836,8 @@ class CandlestickManager:
                 else:
                     # Another writer changed or removed historical source content.
                     # Its continuation cannot be proven from our bounded EMA window.
+                    if tf_norm == "1m":
+                        self._cache.pop(symbol, None)
                     self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             elif existing is None and idx.get("shards") and symbol in self._ema_cache:
                 self._invalidate_ema_cache(symbol, timeframe=tf_norm)
