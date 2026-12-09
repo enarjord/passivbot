@@ -115,11 +115,35 @@ them. CCXT and archive diagnostics retain code-owned stage, symbol/timeframe, at
 bounded exception type, parameter keys, and a SHA-256 URL hash where needed for correlation. They
 exclude exception text and repr, raw request URLs, and request-parameter values.
 
-`remote.call_started`, `remote.call_succeeded`, `remote.call_failed`, and
-`remote.call_throttled` preserve start/result correlation after this redaction, including concurrent
-archive calls keyed by URL hash. Repeated consumer-side sanitization must be idempotent. Redaction
-and sink failure cannot change fetches, retries, backoff, rate-limit classification, archive
-availability, cache behavior, or trading decisions.
+`remote_call.started`, `remote_call.succeeded`, `remote_call.failed`, and
+`remote_call.throttled` preserve start/result correlation after this redaction, including concurrent
+archive calls keyed by URL hash. Local caller-budget expiry on CCXT OHLCV fetches emits
+`stage=budget_expired` (`budget_expired=True`), which maps to `remote_call.throttled`
+(`level=debug`, `status=deferred`) instead of `remote_call.failed` (`level=warning`), while genuine
+exchange or transport timeouts (`not budget_expired`) retain `stage=error` and
+`remote_call.failed` (`level=warning`). Budget expiry before request start emits no orphan terminal
+event. Repeated consumer-side sanitization must be idempotent. Redaction and sink failure cannot
+change fetches, retries, backoff, rate-limit classification, archive availability, cache behavior,
+or trading decisions.
+
+## Required Candle Disk-Coverage Audits
+
+Periodic `required_disk_audit` checks emit `candle.coverage_checked` per audited `(symbol, timeframe)`
+scope (`console=False`, `text=False`). Unhealthy states are deduplicated per `(symbol, timeframe)`
+using normalized missing spans:
+
+- The first unhealthy observation (`transition=entered`), any new or expanded missing span
+  (`transition=changed`), any missing span touching the audited window tail (`end_ts`), or an
+  unhealthy report without spans emits `level=warning`, `status=degraded` immediately.
+- Subsequent audits whose missing spans remain wholly within the previously reported spans and do
+  not touch `end_ts` (including unchanged internal historical outages and leading-prefix gaps
+  narrowing as `start_ts` advances) emit `level=debug`, `status=degraded`, `transition=unchanged`
+  with bounded `suppressed_audits`, updating tracked spans to the narrowed set so regressions warn
+  immediately.
+- Full recovery (`coverage_ok=True` after an unhealthy state) clears the scope and emits
+  `level=info`, `status=recovered`, `transition=cleared` with `suppressed_audits`. Ongoing healthy
+  audits continue emitting `level=debug`, `status=succeeded`. Full audits (`symbols=None`) prune
+  unhealthy state for scopes no longer in the audited universe.
 
 ## WebSocket Reconnect Diagnostics
 
