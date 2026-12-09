@@ -7562,7 +7562,30 @@ class CandlestickManager:
             existing = indices >= 0
             existing[existing] = canonical_ts[indices[existing]] == candidate_ts[existing]
             changed = np.zeros(len(candidates), dtype=bool)
-            changed[existing] = canonical[indices[existing]] != candidates[existing]
+            # A pre-boundary WS update (emitted or received before ts + ONE_MIN_MS)
+            # is an in-progress bar snapshot, never a finalized-row correction.
+            # Do not let a queued pre-boundary payload overwrite an already
+            # canonical finalized candle, while still allowing successor-based
+            # extension when the canonical row is absent.
+            pre_boundary_ts: set[int] = set()
+            for ts in rows_by_ts:
+                bucket_close_ms = int(ts + ONE_MIN_MS)
+                if (
+                    (update_ts_ms is not None and int(update_ts_ms) < bucket_close_ms)
+                    or (
+                        received_ms is not None
+                        and int(received_ms) > 0
+                        and int(received_ms) < bucket_close_ms
+                    )
+                    or (received_monotonic is not None and observed_ms < bucket_close_ms)
+                ):
+                    pre_boundary_ts.add(int(ts))
+            changed[existing] = [
+                bool(canonical[idx] != cand) and int(ts) not in pre_boundary_ts
+                for idx, cand, ts in zip(
+                    indices[existing], candidates[existing], candidate_ts[existing]
+                )
+            ]
             # An absent row can extend canonical history only with independent
             # successor proof from this uninterrupted watcher session.
             changed[~existing] = [

@@ -654,16 +654,19 @@ async def partition_market_quotes(
 
     snapshots = {}
     harvested_snaps = {}
+    priority_set = set(priority_symbols or ())
     try:
         return await read(symbols)
     except MarketSnapshotUnavailable as exc:
         probe_cap_s = max(0.01, float(max_age_ms) / 2000.0)
-        deadline_mono = time.monotonic() + probe_cap_s
+        priority_deadline_mono = time.monotonic() + probe_cap_s
+        optional_deadline_mono = priority_deadline_mono
         if callable(partial_value):
             partial = getattr(exc, "partial_snapshots", None)
             if isinstance(partial, dict):
                 now_ms = _utc_ms()
                 harvested_symbols: set[str] = set()
+                min_priority_remaining_s: float | None = None
                 for symbol in symbols:
                     snap = partial.get(symbol)
                     if (
@@ -679,12 +682,35 @@ async def partition_market_quotes(
                             snapshots[symbol] = projected
                             harvested_snaps[symbol] = snap
                             harvested_symbols.add(symbol)
+                            if symbol in priority_set:
+                                eff_ttl_ms = effective_snapshot_max_age_ms(
+                                    snap.source, max_age_ms
+                                )
+                                snap_age_s = max(
+                                    0.0, (now_ms - int(snap.fetched_ms)) / 1000.0
+                                )
+                                snap_rem_s = max(
+                                    0.0, (float(eff_ttl_ms) / 1000.0) - snap_age_s
+                                )
+                                if (
+                                    min_priority_remaining_s is None
+                                    or snap_rem_s < min_priority_remaining_s
+                                ):
+                                    min_priority_remaining_s = snap_rem_s
                 if harvested_symbols and isinstance(partial_meta_out, dict):
                     partial_meta_out["symbols"] = harvested_symbols
                     partial_meta_out["meta"] = dict(
                         getattr(exc, "partial_degraded_meta", None) or {}
                     )
                     partial_meta_out["error_type"] = getattr(exc, "primary_error_type", None)
+                if min_priority_remaining_s is not None:
+                    # Optional (non-priority / flat) retries must not outlive an already-quoted
+                    # priority symbol's TTL, while missing priority symbols keep the full bounded
+                    # probe budget so an aging sibling cannot starve their recovery.
+                    optional_deadline_mono = min(
+                        priority_deadline_mono,
+                        time.monotonic() + min_priority_remaining_s * 0.5,
+                    )
         remaining = [symbol for symbol in symbols if symbol not in snapshots]
         if not remaining:
             return snapshots
@@ -709,7 +735,10 @@ async def partition_market_quotes(
     async def probe(symbol):
         if abort_exc is not None:
             return {}
-        remaining_s = deadline_mono - time.monotonic()
+        sym_deadline_mono = (
+            priority_deadline_mono if symbol in priority_set else optional_deadline_mono
+        )
+        remaining_s = sym_deadline_mono - time.monotonic()
         if remaining_s <= 0.0:
             return {}
         try:
@@ -866,7 +895,11 @@ async def filter_fresh_market_snapshot_creations(
             symbols,
             read,
             max_age_ms=bot._live_market_snapshot_max_age_ms(),
-            priority_symbols={order["symbol"] for order in orders if order.get("reduce_only")},
+            priority_symbols={
+                order["symbol"]
+                for order in orders
+                if order.get("symbol") and _order_eligible_for_degraded_quote(bot, order)
+            },
             partial_value=lambda snap: snap,
             partial_meta_out=partial_meta_out,
         )

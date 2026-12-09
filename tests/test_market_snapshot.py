@@ -5517,3 +5517,180 @@ async def test_r18_aging_sibling_full_retry_budget_and_bitunix_replay_candle_pro
         assert latest is not None and latest[0] == pytest.approx(120.0) and latest[1] == m1, (
             f"{replay_phase}: expected finalized close 120.0 at {m1}, got {latest}"
         )
+
+
+@pytest.mark.asyncio
+async def test_r19_optional_flat_retry_preserves_held_quote_and_preboundary_ws_preserves_rest_candle(
+    tmp_path, monkeypatch
+):
+    """R19 regressions: optional flat-symbol retries must not outlive a held symbol's TTL (while missing held symbols keep the full retry budget), and queued pre-boundary Bitunix frames processed after rollover must not overwrite finalized REST candles."""
+    import time as _time
+    import numpy as np
+    import candlestick_manager as cm_mod
+    import exchanges.bitunix as bitunix_mod
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import utils as utils_mod
+
+    sym_held = "BTC/USDT:USDT"
+    sym_held2 = "SOL/USDT:USDT"
+    sym_flat = "ETH/USDT:USDT"
+
+    # 1a. Optional flat-symbol retry stays pending while held symbol already has an 8s-old
+    #     primary quote on a 10s TTL: optional retry must stop around 1s (<= remaining/2),
+    #     keeping the held quote fresh (<10s) so the reduce-only close is admitted.
+    t0_wall = 1_700_000_300_000
+    t0_mono = _time.monotonic()
+    monkeypatch.setattr(
+        market_data,
+        "_utc_ms",
+        lambda: t0_wall + int((_time.monotonic() - t0_mono) * 1000),
+    )
+    release_flat = asyncio.Event()
+
+    async def _held_8s_and_hanging_flat(group):
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("flat missing")
+            err.partial_snapshots = {
+                sym_held: market_snapshot.MarketSnapshot(
+                    symbol=sym_held,
+                    bid=50_000.0,
+                    ask=50_001.0,
+                    last=50_000.5,
+                    fetched_ms=t0_wall - 8_000,
+                    source="fetch_tickers",
+                )
+            }
+            raise err
+        await release_flat.wait()
+        return {}
+
+    started = _time.monotonic()
+    snaps_opt = await market_data.partition_market_quotes(
+        [sym_held, sym_flat],
+        _held_8s_and_hanging_flat,
+        max_age_ms=10_000,
+        priority_symbols={sym_held},
+        partial_value=lambda s: s,
+    )
+    elapsed = _time.monotonic() - started
+    release_flat.set()
+    assert elapsed < 1.8, f"optional flat retry waited {elapsed:.2f}s and risked expiring held quote"
+    assert sym_held in snaps_opt and sym_flat not in snaps_opt
+
+    # 1b. Missing HELD symbol (in priority_symbols) still keeps full retry budget (400ms completes)
+    #     even when sibling held quote is 9.9s old.
+    t1_wall = 1_700_000_400_000
+    t1_mono = _time.monotonic()
+    monkeypatch.setattr(
+        market_data,
+        "_utc_ms",
+        lambda: t1_wall + int((_time.monotonic() - t1_mono) * 1000),
+    )
+
+    async def _held_9900ms_and_400ms_held2(group):
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("held2 missing")
+            err.partial_snapshots = {
+                sym_held: market_snapshot.MarketSnapshot(
+                    symbol=sym_held,
+                    bid=50_000.0,
+                    ask=50_001.0,
+                    last=50_000.5,
+                    fetched_ms=t1_wall - 9_900,
+                    source="fetch_tickers",
+                )
+            }
+            raise err
+        await asyncio.sleep(0.4)
+        return {
+            group[0]: market_snapshot.MarketSnapshot(
+                symbol=group[0],
+                bid=150.0,
+                ask=150.2,
+                last=150.1,
+                fetched_ms=t1_wall + 400,
+                source="fetch_tickers_symbols",
+            )
+        }
+
+    snaps_prio = await market_data.partition_market_quotes(
+        [sym_held, sym_held2],
+        _held_9900ms_and_400ms_held2,
+        max_age_ms=10_000,
+        priority_symbols={sym_held, sym_held2},
+        partial_value=lambda s: s,
+    )
+    assert sym_held2 in snaps_prio and snaps_prio[sym_held2].bid == 150.0
+    assert sym_held not in snaps_prio
+
+    # 2. Queued in-progress Bitunix frame received at +59s (close=110) processed at +60.5s AFTER
+    #    REST persisted finalized close=120 MUST NOT overwrite canonical 120 on disk or in cache,
+    #    including when read back by a fresh manager (restart).
+    m_seed = 1_700_000_040_000
+    m1 = m_seed + 60_000
+    m2 = m1 + 60_000
+    wall_ms = [m1 + 10_000]
+    mono_s = [3000.0]
+    monkeypatch.setattr(utils_mod, "utc_ms", lambda: wall_ms[0])
+    monkeypatch.setattr(bitunix_mod.time, "monotonic", lambda: mono_s[0])
+    monkeypatch.setattr(cm_mod.time, "monotonic", lambda: mono_s[0])
+
+    stream = bitunix_mod.BitunixOrderStream.__new__(bitunix_mod.BitunixOrderStream)
+    stream.rest = type(
+        "_Rest",
+        (),
+        {
+            "safe_symbol": staticmethod(lambda mid: sym_held if mid == "BTCUSDT" else mid),
+            "timeframe_milliseconds": {"1m": 60_000},
+        },
+    )()
+    stream._log_ohlc_envelope_repaired = lambda *a, **kw: None
+
+    cache_dir = str(tmp_path / "cm_r19_preboundary")
+    cm = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=cache_dir,
+        archive_enabled=False,
+    )
+    cm._now_ms_callback = lambda: wall_ms[0]
+    seed_row = np.array([(m_seed, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=cm_mod.CANDLE_DTYPE)
+    async with cm._acquire_fetch_lock(sym_held, "1m"):
+        cm._persist_rest_minute_batch(sym_held, seed_row, seed_row, last_refresh_ms=m_seed, defer_index=False)
+
+    def _frame(ts_ms: int, close_px: float):
+        return {
+            "ch": stream.KLINE_CHANNELS["1m"],
+            "symbol": "BTCUSDT",
+            "ts": ts_ms,
+            "data": {"o": "100", "h": str(max(100.0, close_px)), "l": "99", "c": str(close_px), "b": "10"},
+        }
+
+    # Prime session at +10s
+    sym, r_prime = stream._normalize_ohlcv_payload(_frame(m1 + 10_000, 105.0))
+    await cm.ingest_live_ws_ohlcv(sym, r_prime)
+
+    # In-progress frame arrives on socket at +59s with close=110 (queued before rollover)
+    wall_ms[0], mono_s[0] = m1 + 59_000, 3049.0
+    _, r_queued_59s = stream._normalize_ohlcv_payload(_frame(m1 + 59_000, 110.0))
+
+    # Rollover occurs: REST persists canonical finalized m1 with close=120 at +60.2s
+    wall_ms[0], mono_s[0] = m2 + 200, 3050.2
+    rest_m1 = np.array([(m1, 100.0, 121.0, 99.0, 120.0, 20.0)], dtype=cm_mod.CANDLE_DTYPE)
+    async with cm._acquire_fetch_lock(sym_held, "1m"):
+        cm._persist_rest_minute_batch(sym_held, rest_m1, rest_m1, last_refresh_ms=m2 + 200, defer_index=False)
+
+    # Queued +59s WS frame is now processed at +60.5s: MUST NOT overwrite canonical 120.0!
+    wall_ms[0], mono_s[0] = m2 + 500, 3050.5
+    await cm.ingest_live_ws_ohlcv(sym, r_queued_59s)
+
+    assert cm.get_recent_completed_1m_close(sym_held) == (120.0, m1)
+    cm_restarted = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=cache_dir,
+        archive_enabled=False,
+    )
+    cm_restarted._now_ms_callback = lambda: m2 + 12_000
+    assert cm_restarted.get_recent_completed_1m_close(sym_held) == (120.0, m1)
