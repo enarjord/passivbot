@@ -19130,6 +19130,7 @@ class Passivbot:
 
     async def _get_ordinary_market_snapshots(self, symbols, *, refresh=False, record_surface=True):
         split_read = False
+        deferred_telemetry_meta: dict = {}
 
         async def read(group):
             nonlocal split_read
@@ -19143,6 +19144,11 @@ class Passivbot:
                 self._get_orchestrator_market_snapshots, "prefer_symbols"
             ):
                 options["prefer_symbols"] = True
+            if market_data._accepts_kwarg(
+                self._get_orchestrator_market_snapshots, "defer_quote_telemetry"
+            ):
+                options["defer_quote_telemetry"] = True
+                options["telemetry_meta_out"] = deferred_telemetry_meta
             return await self._get_orchestrator_market_snapshots(group, **options)
 
         max_age = self._live_market_snapshot_max_age_ms()
@@ -19178,15 +19184,19 @@ class Passivbot:
                     context="rust order calculation",
                 )
             raise MarketSnapshotUnavailable("missing ordinary market quotes")
-        partial_symbols = partial_meta_out.get("symbols") or set()
-        if partial_symbols:
-            admitted_partials = partial_symbols & set(quotes)
-            accepted_partial_degraded = {
-                symbol: quotes[symbol]
-                for symbol in admitted_partials
-                if quotes[symbol].source in market_data.DEGRADED_QUOTE_SOURCES
-            }
-            if accepted_partial_degraded:
+        partial_symbols = set(partial_meta_out.get("symbols") or ())
+        deferred_symbols = set(deferred_telemetry_meta.get("symbols") or ())
+        telemetry_symbols = (partial_symbols | deferred_symbols) & set(quotes)
+        if telemetry_symbols:
+            deferred_err_types = deferred_telemetry_meta.get("error_types") or {}
+            partial_err_type = partial_meta_out.get("error_type")
+            degraded_by_err: dict[str | None, dict[str, MarketSnapshot]] = {}
+            for symbol in telemetry_symbols:
+                snap = quotes[symbol]
+                if snap.source in market_data.DEGRADED_QUOTE_SOURCES:
+                    err_type = deferred_err_types.get(symbol, partial_err_type)
+                    degraded_by_err.setdefault(err_type, {})[symbol] = snap
+            for err_type, degraded_group in degraded_by_err.items():
                 fallback_meta = {
                     symbol: {
                         "age_ms": max(0, now - int(snap.fetched_ms)),
@@ -19194,24 +19204,24 @@ class Passivbot:
                             snap.source, max_age
                         ),
                     }
-                    for symbol, snap in accepted_partial_degraded.items()
+                    for symbol, snap in degraded_group.items()
                 }
                 market_data._record_degraded_quote_fallback_usage(
                     self,
-                    accepted_partial_degraded,
+                    degraded_group,
                     fallback_meta,
                     context="orchestrator",
-                    error_type=partial_meta_out.get("error_type"),
+                    error_type=err_type,
                 )
-            accepted_partial_primary = [
+            admitted_primary = [
                 symbol
-                for symbol in admitted_partials
+                for symbol in telemetry_symbols
                 if quotes[symbol].source not in market_data.DEGRADED_QUOTE_SOURCES
                 and quotes[symbol].source != "completed_candle_fallback"
             ]
-            if accepted_partial_primary:
+            if admitted_primary:
                 market_data._record_primary_quote_recovery(
-                    self, accepted_partial_primary, context="orchestrator"
+                    self, admitted_primary, context="orchestrator"
                 )
         Passivbot._report_missing_quotes(self, "flat_symbol_quote_unavailable", missing)
         if record_surface and (split_read or missing):
@@ -19225,10 +19235,17 @@ class Passivbot:
         record_surface: bool = True,
         refresh: bool = False,
         prefer_symbols: bool = False,
+        defer_quote_telemetry: bool = False,
+        telemetry_meta_out: dict | None = None,
     ) -> dict[str, MarketSnapshot]:
         """Acquire quotes and publish the cohort when it belongs to planning."""
         snapshots = await market_data.get_orchestrator_market_snapshots(
-            self, symbols, refresh=refresh, prefer_symbols=prefer_symbols
+            self,
+            symbols,
+            refresh=refresh,
+            prefer_symbols=prefer_symbols,
+            defer_quote_telemetry=defer_quote_telemetry,
+            telemetry_meta_out=telemetry_meta_out,
         )
         if record_surface:
             self._record_market_snapshot_surface(symbols, snapshots)

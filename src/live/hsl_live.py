@@ -2872,13 +2872,17 @@ class Owner:
                         await self.protect()
                         self.schedule_account_reporting()
                         self._current_io_retry.recover()
+                except InvalidNonce:
+                    raise
                 except (
                     NetworkError,
                     AuthoritativeSurfaceUnavailable,
                     MarketSnapshotUnavailable,
                 ) as exc:
-                    delay = getattr(exc, "retry_after_seconds", 0.0)
-                    if isinstance(exc, NetworkError) and delay > 0.0:
+                    delay = getattr(exc, "retry_after_seconds", 0.0) or 0.0
+                    if isinstance(exc, NetworkError) and (
+                        isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS) or delay > 0.0
+                    ):
                         self._current_io_retry.record_failure(
                             now=self._schedule_clock(),
                             category="exchange_backpressure",

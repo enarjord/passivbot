@@ -1343,6 +1343,23 @@ class CCXTBot(Passivbot):
                 if task is not current and not task.done():
                     task.cancel()
 
+        def _retire_fallback_task(task: asyncio.Task) -> None:
+            retiring = getattr(self, "_retiring_fallback_tasks", None)
+            if retiring is None:
+                retiring = set()
+                self._retiring_fallback_tasks = retiring
+            retiring.add(task)
+
+            def _on_done(done_task: asyncio.Task) -> None:
+                retiring.discard(done_task)
+                if not done_task.cancelled():
+                    try:
+                        done_task.exception()
+                    except Exception:
+                        pass
+
+            task.add_done_callback(_on_done)
+
         async def _fetch_one(symbol: str) -> None:
             nonlocal first_transient
             if abort_exc is not None or timed_out:
@@ -1366,6 +1383,8 @@ class CCXTBot(Passivbot):
                         return
                     _abort_all(exc)
                     raise
+                if abort_exc is not None or timed_out:
+                    return
                 received_ms = int(utc_ms())
                 if isinstance(raw, dict):
                     fetched[symbol] = raw
@@ -1374,36 +1393,57 @@ class CCXTBot(Passivbot):
         for sym in ordered:
             tasks.append(asyncio.create_task(_fetch_one(sym)))
         batch_timeout_s = (
-            max(0.01, float(max_age_ms) / 2000.0)
-            if max_age_ms is not None and float(max_age_ms) > 0.0
-            else 5.0
+            (
+                max(0.01, float(max_age_ms) / 3000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
+            if len(ordered) > 1
+            else None
         )
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
         except asyncio.CancelledError:
+            timed_out = True
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done_c, still_c = await asyncio.wait(tasks, timeout=0.05)
+            for task in done_c:
+                if not task.cancelled():
+                    try:
+                        task.exception()
+                    except Exception:
+                        pass
+            for task in still_c:
+                _retire_fallback_task(task)
             raise
+        completed_fetched = dict(fetched)
+        completed_received = dict(received_ms_by_symbol)
         if pending:
             timed_out = True
             for task in pending:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-        if abort_exc is not None:
-            raise abort_exc
+            done_after, still_pending = await asyncio.wait(pending, timeout=0.05)
+            done = set(done) | set(done_after)
+            for task in still_pending:
+                _retire_fallback_task(task)
+        first_done_exc: BaseException | None = None
         for task in done:
             if not task.cancelled():
                 exc = task.exception()
-                if exc is not None:
-                    raise exc
-        if not fetched and first_transient is not None:
+                if exc is not None and first_done_exc is None:
+                    first_done_exc = exc
+        if abort_exc is not None:
+            raise abort_exc
+        if first_done_exc is not None:
+            raise first_done_exc
+        if not completed_fetched and first_transient is not None:
             raise first_transient
-        if not fetched and timed_out:
+        if not completed_fetched and timed_out:
             raise TimeoutError(f"{self.exchange}: single-symbol fallback batch timed out")
-        return self._normalize_fallback_tickers(fetched, received_ms_by_symbol)
+        return self._normalize_fallback_tickers(completed_fetched, completed_received)
 
     def _normalize_tickers(self, fetched: dict) -> dict:
         """Hook: Transform to {symbol: {bid, ask, last}} format.

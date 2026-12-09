@@ -229,9 +229,13 @@ async def _populate_hyperliquid_primary_fallback_quotes(
     """Populate valid primary quotes from Hyperliquid allMids and symbol tickers in place."""
     if not missing:
         return
+    cca = getattr(bot, "cca", None)
+    hl_info_url = getattr(bot, "_hl_info_url", None)
+    if cca is None or not callable(getattr(cca, "fetch", None)) or not callable(hl_info_url):
+        return
     try:
-        fetched = await bot.cca.fetch(
-            bot._hl_info_url(),
+        fetched = await cca.fetch(
+            hl_info_url(),
             method="POST",
             headers={"Content-Type": "application/json"},
             body=json.dumps({"type": "allMids"}),
@@ -648,6 +652,8 @@ async def partition_market_quotes(
     from live.market_snapshot import is_owner_directed_backoff
 
     snapshots = {}
+    started_mono = time.monotonic()
+    deadline_mono = started_mono + max(0.01, float(max_age_ms) * 0.6 / 1000.0)
     try:
         return await read(symbols)
     except MarketSnapshotUnavailable as exc:
@@ -656,6 +662,7 @@ async def partition_market_quotes(
             if isinstance(partial, dict):
                 now_ms = _utc_ms()
                 harvested_symbols: set[str] = set()
+                earliest_primary_fetched_ms: int | None = None
                 for symbol in symbols:
                     snap = partial.get(symbol)
                     if (
@@ -670,12 +677,26 @@ async def partition_market_quotes(
                         if projected is not None:
                             snapshots[symbol] = projected
                             harvested_symbols.add(symbol)
+                            if (
+                                snap.source not in DEGRADED_QUOTE_SOURCES
+                                and snap.source != "completed_candle_fallback"
+                            ):
+                                f_ms = int(snap.fetched_ms)
+                                if (
+                                    earliest_primary_fetched_ms is None
+                                    or f_ms < earliest_primary_fetched_ms
+                                ):
+                                    earliest_primary_fetched_ms = f_ms
                 if harvested_symbols and isinstance(partial_meta_out, dict):
                     partial_meta_out["symbols"] = harvested_symbols
                     partial_meta_out["meta"] = dict(
                         getattr(exc, "partial_degraded_meta", None) or {}
                     )
                     partial_meta_out["error_type"] = getattr(exc, "primary_error_type", None)
+                if earliest_primary_fetched_ms is not None:
+                    harvested_age_s = max(0.0, (now_ms - earliest_primary_fetched_ms) / 1000.0)
+                    max_wait_s = max(0.0, (float(max_age_ms) * 0.75 / 1000.0) - harvested_age_s)
+                    deadline_mono = min(deadline_mono, time.monotonic() + max_wait_s)
         remaining = [symbol for symbol in symbols if symbol not in snapshots]
         if not remaining:
             return snapshots
@@ -700,8 +721,11 @@ async def partition_market_quotes(
     async def probe(symbol):
         if abort_exc is not None:
             return {}
+        remaining_s = deadline_mono - time.monotonic()
+        if remaining_s <= 0.0:
+            return {}
         try:
-            async with asyncio.timeout(max_age_ms / 2000), slots:
+            async with asyncio.timeout(remaining_s), slots:
                 if abort_exc is not None:
                     return {}
                 return await read([symbol])
@@ -844,7 +868,7 @@ async def filter_fresh_market_snapshot_creations(
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
     except Exception as exc:
-        if is_owner_directed_backoff(exc):
+        if is_owner_directed_backoff(exc) or isinstance(exc, ExceptionGroup):
             raise
         error_type = bounded_exception_type(exc)
         structured_console_owned = _emit_pre_create_skip_event(
@@ -1315,6 +1339,8 @@ async def get_orchestrator_market_snapshots(
     *,
     refresh: bool = False,
     prefer_symbols: bool = False,
+    defer_quote_telemetry: bool = False,
+    telemetry_meta_out: dict | None = None,
 ) -> dict[str, MarketSnapshot]:
     """Acquire current bid/ask/last snapshots without publishing planner state."""
     fetch_ttl_ms = bot._live_market_snapshot_fetch_max_age_ms()
@@ -1478,21 +1504,30 @@ async def get_orchestrator_market_snapshots(
             if primary_exc is not None:
                 raise err from primary_exc
             raise err
-    if degraded_fallbacks:
-        _record_degraded_quote_fallback_usage(
-            bot,
-            degraded_fallbacks,
-            degraded_meta,
-            context="orchestrator",
-            error_type=bounded_exception_type(primary_exc) if primary_exc is not None else None,
-        )
-    primary_symbols = [
-        symbol
-        for symbol in symbols
-        if snapshots[symbol].source not in DEGRADED_QUOTE_SOURCES
-    ]
-    if primary_symbols:
-        _record_primary_quote_recovery(bot, primary_symbols, context="orchestrator")
+    if defer_quote_telemetry:
+        if isinstance(telemetry_meta_out, dict):
+            telemetry_meta_out.setdefault("symbols", set()).update(snapshots)
+            if degraded_fallbacks:
+                err_types = telemetry_meta_out.setdefault("error_types", {})
+                err_name = bounded_exception_type(primary_exc) if primary_exc is not None else None
+                for sym in degraded_fallbacks:
+                    err_types[sym] = err_name
+    else:
+        if degraded_fallbacks:
+            _record_degraded_quote_fallback_usage(
+                bot,
+                degraded_fallbacks,
+                degraded_meta,
+                context="orchestrator",
+                error_type=bounded_exception_type(primary_exc) if primary_exc is not None else None,
+            )
+        primary_symbols = [
+            symbol
+            for symbol in symbols
+            if snapshots[symbol].source not in DEGRADED_QUOTE_SOURCES
+        ]
+        if primary_symbols:
+            _record_primary_quote_recovery(bot, primary_symbols, context="orchestrator")
     sources = Counter(snap.source for snap in snapshots.values())
     logging.debug(
         "[state] staged market snapshots ready | symbols=%s | ok=%s | invalid=0 | sources=%s",

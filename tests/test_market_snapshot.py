@@ -3609,3 +3609,276 @@ async def test_r7_hsl_backoff_aggregation_partial_admission_telemetry_and_batch_
     elapsed_ms = (_time.monotonic() - t0) * 1000.0
     assert syms_25[0] in partial_batch
     assert elapsed_ms < 120.0
+
+
+@pytest.mark.asyncio
+async def test_r8_end_to_end_budget_hsl_startup_mixed_precreate_and_split_telemetry():
+    import gc
+    import time as _time
+    from types import SimpleNamespace
+    from ccxt.base.errors import InvalidNonce, NetworkError, RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from live import hsl_live, market_data, market_snapshot
+    from live.event_bus import ReasonCodes
+    from passivbot import Passivbot
+    from utils import utc_ms
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+    sym_c = "SOL/USDT:USDT"
+
+    # 1a. End-to-end pre-create quote budget through provider + CCXTBot / BinanceBot:
+    #     fast held A + hanging sibling B MUST admit A well within max_age_ms at factual utc_ms.
+    for kind in ("ccxt", "binance"):
+        if kind == "ccxt":
+            adapter = CCXTBot.__new__(CCXTBot)
+            adapter.exchange = "bybit"
+            adapter.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+            async def _ccxt_ticker(sym):
+                if sym == sym_a:
+                    return {"bid": 100.0, "ask": 100.2, "last": 100.1}
+                await asyncio.sleep(2.0)
+                return {"bid": 200.0, "ask": 200.2, "last": 200.1}
+
+            adapter.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_ccxt_ticker)
+        else:
+            adapter = BinanceBot.__new__(BinanceBot)
+            adapter.exchange = "binanceusdm"
+            adapter.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+            adapter.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+            async def _bin_book(params):
+                if params.get("symbol") == "BTCUSDT":
+                    return {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+                await asyncio.sleep(2.0)
+                return {"symbol": "ETHUSDT", "bidPrice": "200.0", "askPrice": "200.2"}
+
+            adapter.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_bin_book)
+
+        async def _bulk_fail():
+            raise NetworkError("bulk down")
+
+        provider = market_snapshot.MarketSnapshotProvider(
+            exchange_name=adapter.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_fail,
+            fetch_fallback_tickers_for_symbols=adapter.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        recorded: dict = {}
+        pc_bot = SimpleNamespace(
+            exchange=adapter.exchange,
+            config={},
+            positions={
+                sym_a: {"long": {"size": 1.0}},
+                sym_b: {"long": {"size": 1.0}},
+            },
+            open_orders={},
+            market_snapshot_provider=provider,
+            _degraded_market_quote_state={},
+            _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+            _live_market_snapshot_max_age_ms=lambda: 300,
+            _record_market_snapshot_surface=lambda syms, snaps: recorded.update(snaps),
+            _market_snapshot_signature_invalid=lambda syms: [
+                {"symbol": s, "reason": "stale_or_missing"}
+                for s in syms
+                if s not in recorded
+                or not recorded[s].is_fresh(int(utc_ms()), 300)
+            ],
+            _emit_execution_create_filter_event=lambda **_kw: True,
+            _fresh_entry_eligibility_trace=None,
+            _log_symbols=lambda syms, limit=12: ",".join(syms[:limit]),
+            _log_compact_symbol_payload=lambda d: str(d),
+        )
+
+        async def _live_get(group, *, max_age_ms=300, prefer_symbols=False, **_kw):
+            return await provider.get_snapshots(
+                group, max_age_ms=max_age_ms, prefer_symbols=prefer_symbols
+            )
+
+        pc_bot._get_live_market_snapshots = _live_get
+        orders = [
+            {"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 101.0},
+            {"symbol": sym_b, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 201.0},
+        ]
+        admitted = await market_data.filter_fresh_market_snapshot_creations(pc_bot, orders)
+        assert [o["symbol"] for o in admitted] == [sym_a], f"{kind}: held A should be admitted within TTL"
+        provider.cancel_pending()
+        await provider.wait_pending(timeout_seconds=0.2)
+
+    # 1b. Cancellation-resistant child MUST NOT extend the batch deadline or leak late quotes.
+    for kind in ("ccxt", "binance"):
+        release_stubborn = asyncio.Event()
+        if kind == "ccxt":
+            ad = CCXTBot.__new__(CCXTBot)
+            ad.exchange = "bybit"
+            ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+            async def _stubborn_ccxt(sym):
+                if sym == sym_a:
+                    return {"bid": 100.0, "ask": 100.2, "last": 100.1}
+                try:
+                    await release_stubborn.wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.15)
+                    return {"bid": 999.0, "ask": 999.2, "last": 999.1}
+
+            ad.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_stubborn_ccxt)
+        else:
+            ad = BinanceBot.__new__(BinanceBot)
+            ad.exchange = "binanceusdm"
+            ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+            ad.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+            async def _stubborn_bin(params):
+                if params.get("symbol") == "BTCUSDT":
+                    return {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+                try:
+                    await release_stubborn.wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.15)
+                    return {"symbol": "ETHUSDT", "bidPrice": "999.0", "askPrice": "999.2"}
+
+            ad.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_stubborn_bin)
+
+        t0 = _time.monotonic()
+        res = await ad.fetch_fallback_tickers_for_symbols([sym_a, sym_b], max_age_ms=90)
+        elapsed_ms = (_time.monotonic() - t0) * 1000.0
+        assert sym_a in res
+        assert sym_b not in res
+        assert elapsed_ms < 140.0
+        await asyncio.sleep(0.2)
+
+    # 2. HSL startup during_preparation() MUST arm typed RateLimitExceeded without Retry-After
+    #    on the exchange_backpressure schedule and MUST propagate InvalidNonce.
+    startup_clock = [100.0]
+
+    def _make_startup_owner(exc_to_raise):
+        calls = {"n": 0}
+
+        async def _refresh_auth(require_balance=True):
+            calls["n"] += 1
+            raise exc_to_raise
+
+        bot_s = SimpleNamespace(
+            refresh_protective_authoritative_state=_refresh_auth,
+            live_value=lambda k: 1.0 if k == "execution_delay_seconds" else None,
+        )
+        owner = hsl_live.Owner.__new__(hsl_live.Owner)
+        owner.bot = bot_s
+        owner._running = False
+        owner._current_io_retry = hsl_live.CurrentIoRetry()
+        owner._schedule_clock = lambda: startup_clock[0]
+        owner._shutdown_requested = lambda: False
+        owner.poll_inputs = lambda: None
+        return owner, calls
+
+    owner_429, _calls_429 = _make_startup_owner(RateLimitExceeded("429 without header"))
+
+    async def _short_op():
+        await asyncio.sleep(0.05)
+        return "done"
+
+    assert await owner_429.during_preparation(_short_op()) == "done"
+    assert owner_429._current_io_retry.category == "exchange_backpressure"
+    assert owner_429._current_io_retry.retry_at >= startup_clock[0] + 10.0
+
+    owner_nonce, _ = _make_startup_owner(InvalidNonce("clock skew"))
+    with pytest.raises(InvalidNonce):
+        await owner_nonce.during_preparation(_short_op())
+
+    # 3. Pre-create MUST preserve mixed ExceptionGroup(ValueError, RateLimitExceeded) to owner.
+    async def _raise_mixed(_group, **_kw):
+        rl = RateLimitExceeded("60s backoff")
+        rl.retry_after_seconds = 60.0
+        raise ExceptionGroup("mixed", [ValueError("bad shape"), rl])
+
+    mixed_bot = SimpleNamespace(
+        _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+        _live_market_snapshot_max_age_ms=lambda: 10_000,
+        _get_live_market_snapshots=_raise_mixed,
+        positions={sym_a: {"long": {"size": 1.0}}},
+        open_orders={},
+    )
+    with pytest.raises(ExceptionGroup) as eg_info:
+        await market_data.filter_fresh_market_snapshot_creations(
+            mixed_bot,
+            [{"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 100.0}],
+        )
+    assert any(isinstance(e, RateLimitExceeded) for e in eg_info.value.exceptions)
+
+    # 4. Ordinary mixed cohort [held A, held B, flat C]: split singleton A succeeding via degraded
+    #    candle fallback while held B fails MUST NOT emit degraded telemetry or mutate state.
+    split_events: list = []
+    now_ms_val = int(utc_ms())
+    split_bot = Passivbot.__new__(Passivbot)
+    split_bot.exchange = "gateio"
+    split_bot.positions = {
+        sym_a: {"long": {"size": 1.0}},
+        sym_b: {"long": {"size": 1.0}},
+    }
+    split_bot.open_orders = {}
+    split_bot._degraded_market_quote_state = {}
+    split_bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    split_bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+    split_bot._log_symbols = lambda syms, limit=12: ",".join(syms[:limit])
+    split_bot._emit_event = lambda *a, **kw: split_events.append((a, kw))
+    split_bot._record_market_snapshot_surface = lambda *_a, **_kw: None
+
+    async def _fail_provider(syms, **_kw):
+        raise market_snapshot.MarketSnapshotUnavailable("ticker outage")
+
+    split_bot.market_snapshot_provider = SimpleNamespace(
+        _closing=False, get_snapshots=_fail_provider
+    )
+    # Give ONLY sym_a a valid recent 1m candle; sym_b has none.
+    split_bot.cm = SimpleNamespace(
+        get_latest_cached_live_candle=lambda _s: None,
+        get_latest_cached_1m_candle=lambda s: (
+            {"ts": now_ms_val - 5_000, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 10.0}
+            if s == sym_a
+            else None
+        ),
+    )
+    with pytest.raises(market_snapshot.MarketSnapshotUnavailable):
+        await split_bot._get_ordinary_market_snapshots([sym_a, sym_b, sym_c])
+    assert split_bot._degraded_market_quote_state == {}
+    assert split_events == []
+
+    # 5. Aborting on RateLimitExceeded in CCXTBot and BinanceBot MUST NOT leave unretrieved task exceptions.
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _lp, ctx: unhandled.append(ctx))
+    try:
+        for kind in ("ccxt", "binance"):
+            if kind == "ccxt":
+                ab = CCXTBot.__new__(CCXTBot)
+                ab.exchange = "bybit"
+                ab.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+                async def _rl_ccxt(_s):
+                    raise RateLimitExceeded("429")
+
+                ab.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_rl_ccxt)
+            else:
+                ab = BinanceBot.__new__(BinanceBot)
+                ab.exchange = "binanceusdm"
+                ab.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+                ab.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+                async def _rl_bin(_p):
+                    raise RateLimitExceeded("429")
+
+                ab.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_rl_bin)
+
+            with pytest.raises(RateLimitExceeded):
+                await ab.fetch_fallback_tickers_for_symbols([sym_a, sym_b], max_age_ms=1000)
+        gc.collect()
+        await asyncio.sleep(0)
+        gc.collect()
+        assert unhandled == [], f"Unexpected unhandled task exceptions: {unhandled}"
+    finally:
+        loop.set_exception_handler(prev_handler)

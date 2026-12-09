@@ -509,6 +509,8 @@ class BinanceBot(CCXTBot):
                         return
                     _abort_all(exc)
                     raise
+                if abort_exc is not None or timed_out:
+                    return
                 received_ms = int(utc_ms())
                 if isinstance(raw, list):
                     if len(raw) != 1:
@@ -538,39 +540,76 @@ class BinanceBot(CCXTBot):
                         pass
                 tickers[symbol] = entry
 
+        def _retire_fallback_task(task: asyncio.Task) -> None:
+            retiring = getattr(self, "_retiring_fallback_tasks", None)
+            if retiring is None:
+                retiring = set()
+                self._retiring_fallback_tasks = retiring
+            retiring.add(task)
+
+            def _on_done(done_task: asyncio.Task) -> None:
+                retiring.discard(done_task)
+                if not done_task.cancelled():
+                    try:
+                        done_task.exception()
+                    except Exception:
+                        pass
+
+            task.add_done_callback(_on_done)
+
         for sym in ordered:
             tasks.append(asyncio.create_task(_fetch_one(sym)))
         batch_timeout_s = (
-            max(0.01, float(max_age_ms) / 2000.0)
-            if max_age_ms is not None and float(max_age_ms) > 0.0
-            else 5.0
+            (
+                max(0.01, float(max_age_ms) / 3000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
+            if len(ordered) > 1
+            else None
         )
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
         except asyncio.CancelledError:
+            timed_out = True
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done_c, still_c = await asyncio.wait(tasks, timeout=0.05)
+            for task in done_c:
+                if not task.cancelled():
+                    try:
+                        task.exception()
+                    except Exception:
+                        pass
+            for task in still_c:
+                _retire_fallback_task(task)
             raise
+        completed_tickers = dict(tickers)
         if pending:
             timed_out = True
             for task in pending:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-        if abort_exc is not None:
-            raise abort_exc
+            done_after, still_pending = await asyncio.wait(pending, timeout=0.05)
+            done = set(done) | set(done_after)
+            for task in still_pending:
+                _retire_fallback_task(task)
+        first_done_exc: BaseException | None = None
         for task in done:
             if not task.cancelled():
                 exc = task.exception()
-                if exc is not None:
-                    raise exc
-        if not tickers and first_transient is not None:
+                if exc is not None and first_done_exc is None:
+                    first_done_exc = exc
+        if abort_exc is not None:
+            raise abort_exc
+        if first_done_exc is not None:
+            raise first_done_exc
+        if not completed_tickers and first_transient is not None:
             raise first_transient
-        if not tickers and timed_out:
+        if not completed_tickers and timed_out:
             raise TimeoutError("binance: single-symbol bookTicker fallback batch timed out")
-        return tickers
+        return completed_tickers
 
     async def fetch_pnls(
         self,
