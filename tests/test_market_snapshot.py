@@ -5976,3 +5976,196 @@ async def test_r21_ccxt_sliding_preboundary_and_protective_panic_ready_quote_bud
         release_b.set()
         assert elapsed < 1.8, f"{ready_mode}: protective partition waited {elapsed:.2f}s"
         assert rust_seen_symbols == [sym_a]
+
+
+@pytest.mark.asyncio
+async def test_r22_utc_midnight_sort_ccxt_reappearance_and_protective_cancel_drain(
+    tmp_path, monkeypatch
+):
+    """R22 regressions: UTC midnight delayed successor sorts candidate bounds before canonical read; unchanged CCXT cache-slice reappearance preserves pre-boundary provenance; protective panic planning enforces a hard deadline even when sibling cancellation cleanup stalls."""
+    import time as _time
+    import numpy as np
+    import candlestick_manager as cm_mod
+    import live.market_snapshot as market_snapshot
+    import passivbot as pb_mod
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+    one_min = 60_000
+    midnight = 1_704_931_200_000  # 2024-01-11T00:00:00Z exact UTC midnight
+
+    # 1. Cross-UTC-midnight delayed successor (00:00 observed at 00:00:59.9, ingested at 00:01:00.2
+    #    after REST finalized 23:59 at 120): candidate rows [00:00, 23:59] MUST be sorted before
+    #    canonical disk/cache reads so finalized 23:59 (120.0) is never overwritten with 110.0.
+    wall_ms = [midnight - one_min + 10_000]  # 23:59:10
+    cache_dir_mid = str(tmp_path / "cm_r22_midnight")
+    cm_mid = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bybit",
+        cache_dir=cache_dir_mid,
+        archive_enabled=False,
+    )
+    cm_mid._now_ms_callback = lambda: wall_ms[0]
+    seed_2358 = np.array(
+        [(midnight - 2 * one_min, 100.0, 101.0, 99.0, 100.0, 10.0)],
+        dtype=cm_mod.CANDLE_DTYPE,
+    )
+    async with cm_mid._acquire_fetch_lock(sym_a, "1m"):
+        cm_mid._persist_rest_minute_batch(sym_a, seed_2358, seed_2358, last_refresh_ms=midnight - 2 * one_min, defer_index=False)
+
+    # Prime session on 23:59, then observe open 23:59 at 110.0
+    await cm_mid.ingest_live_ws_ohlcv(sym_a, [[midnight - one_min, 100.0, 106.0, 99.0, 105.0, 10.0]])
+    wall_ms[0] = midnight - 1_000  # 23:59:59
+    await cm_mid.ingest_live_ws_ohlcv(sym_a, [[midnight - one_min, 100.0, 111.0, 99.0, 110.0, 12.0]])
+
+    # REST finalizes 23:59 at 120.0 after midnight
+    wall_ms[0] = midnight + 2_000
+    rest_2359 = np.array([(midnight - one_min, 100.0, 121.0, 99.0, 120.0, 20.0)], dtype=cm_mod.CANDLE_DTYPE)
+    async with cm_mid._acquire_fetch_lock(sym_a, "1m"):
+        cm_mid._persist_rest_minute_batch(sym_a, rest_2359, rest_2359, last_refresh_ms=midnight + 2_000, defer_index=False)
+
+    # Delayed 00:00 successor arrives after 00:01:00.2 so BOTH 00:00 and carried 23:59 are <= latest_finalized.
+    wall_ms[0] = midnight + one_min + 200
+    await cm_mid.ingest_live_ws_ohlcv(sym_a, [[midnight, 120.0, 122.0, 119.0, 121.0, 5.0]])
+    cm_mid_fresh = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bybit",
+        cache_dir=cache_dir_mid,
+        archive_enabled=False,
+    )
+    disk_2359 = cm_mid_fresh._load_from_disk(sym_a, midnight - one_min, midnight - one_min, timeframe="1m", merge_memory_cache=False)
+    row_2359 = disk_2359[disk_2359["ts"] == midnight - one_min]
+    assert len(row_2359) == 1 and float(row_2359[0]["c"]) == pytest.approx(120.0)
+
+    # 2. CCXT cache-slice reappearance: open 110 observed -> REST finalizes 120 -> single-row
+    #    successor omits m1 -> later multi-row slice re-includes unchanged m1=110 alongside m3:
+    #    pre-boundary provenance MUST remain intact and MUST NOT overwrite REST 120.0.
+    m0 = midnight
+    m1 = m0 + one_min
+    m2 = m1 + one_min
+    m3 = m2 + one_min
+    wall_ms2 = [m1 + 10_000]
+    cache_dir_reap = str(tmp_path / "cm_r22_reappear")
+    cm_reap = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bybit",
+        cache_dir=cache_dir_reap,
+        archive_enabled=False,
+    )
+    cm_reap._now_ms_callback = lambda: wall_ms2[0]
+    seed_m0 = np.array([(m0, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=cm_mod.CANDLE_DTYPE)
+    async with cm_reap._acquire_fetch_lock(sym_a, "1m"):
+        cm_reap._persist_rest_minute_batch(sym_a, seed_m0, seed_m0, last_refresh_ms=m0, defer_index=False)
+
+    await cm_reap.ingest_live_ws_ohlcv(sym_a, [[m1, 100.0, 106.0, 99.0, 105.0, 10.0]])
+    wall_ms2[0] = m1 + 59_000
+    await cm_reap.ingest_live_ws_ohlcv(sym_a, [[m1, 100.0, 111.0, 99.0, 110.0, 12.0]])
+    wall_ms2[0] = m2 + 200
+    rest_m1 = np.array([(m1, 100.0, 121.0, 99.0, 120.0, 20.0)], dtype=cm_mod.CANDLE_DTYPE)
+    async with cm_reap._acquire_fetch_lock(sym_a, "1m"):
+        cm_reap._persist_rest_minute_batch(sym_a, rest_m1, rest_m1, last_refresh_ms=m2 + 200, defer_index=False)
+    # One-row successor slice omits m1
+    wall_ms2[0] = m2 + 1_000
+    await cm_reap.ingest_live_ws_ohlcv(sym_a, [[m2, 120.0, 122.0, 119.0, 121.0, 5.0]])
+    # Next wave re-includes unchanged m1=110 alongside new m3
+    wall_ms2[0] = m3 + 1_000
+    await cm_reap.ingest_live_ws_ohlcv(
+        sym_a,
+        [
+            [m1, 100.0, 111.0, 99.0, 110.0, 12.0],
+            [m3, 121.0, 123.0, 120.0, 122.0, 6.0],
+        ],
+    )
+    cm_reap_fresh = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bybit",
+        cache_dir=cache_dir_reap,
+        archive_enabled=False,
+    )
+    disk_m1 = cm_reap_fresh._load_from_disk(sym_a, m1, m1, timeframe="1m", merge_memory_cache=False)
+    row_m1 = disk_m1[disk_m1["ts"] == m1]
+    assert len(row_m1) == 1 and float(row_m1[0]["c"]) == pytest.approx(120.0)
+
+    # 3. Protective panic planning with cancellation-resistant sibling cleanup (1.25s unwind delay):
+    #    8s-old WS quote MUST proceed at ~1.05s (hard deadline) while stalled sibling is retired to
+    #    MarketSnapshotProvider and its late structural error surfaces on the next boundary.
+    t0_wall = 1_700_000_700_000
+    t0_mono = _time.monotonic()
+    monkeypatch.setattr(
+        pb_mod,
+        "utc_ms",
+        lambda: t0_wall + int((_time.monotonic() - t0_mono) * 1000),
+    )
+    unwound = asyncio.Event()
+    provider = market_snapshot.MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=None,
+    )
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.exchange = "hyperliquid"
+    bot.market_snapshot_provider = provider
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+    bot.positions = {
+        sym_a: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+        sym_b: {"long": {"size": 1.0, "price": 2_000.0}, "short": {"size": 0.0, "price": 0.0}},
+    }
+    bot.open_orders = {}
+    bot._emit_live_event = lambda *a, **kw: False
+    bot._risk_input_structured_console_available = lambda: False
+
+    async def _orch_with_slow_cancel(group, **_kw):
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("cohort partial")
+            err.partial_snapshots = {
+                sym_a: market_snapshot.MarketSnapshot(
+                    symbol=sym_a,
+                    bid=50_000.0,
+                    ask=50_000.0,
+                    last=50_000.0,
+                    fetched_ms=t0_wall - 8_000,
+                    source="live_ws_candle_fallback",
+                )
+            }
+            raise err
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cleanup_end = _time.monotonic() + 1.25
+            while True:
+                rem = cleanup_end - _time.monotonic()
+                if rem <= 0.0:
+                    break
+                try:
+                    await asyncio.sleep(rem)
+                except asyncio.CancelledError:
+                    continue
+            unwound.set()
+            raise RuntimeError("late retired transport defect")
+        return {}
+
+    bot._get_orchestrator_market_snapshots = _orch_with_slow_cancel
+    seen = []
+
+    class _Reached(Exception):
+        pass
+
+    def _capture(syms, snaps):
+        seen.extend(syms)
+        assert sym_a in snaps and snaps[sym_a].is_fresh(pb_mod.utc_ms(), 10_000)
+        raise _Reached()
+
+    bot._record_market_snapshot_surface = _capture
+    started = _time.monotonic()
+    with pytest.raises(_Reached):
+        await bot.calc_protective_panic_ideal_orders_orchestrator(
+            target_psides_by_symbol={sym_a: {"long"}, sym_b: {"long"}}
+        )
+    elapsed = _time.monotonic() - started
+    assert elapsed < 1.5, f"protective panic waited {elapsed:.2f}s for cancellation-resistant cleanup"
+    assert seen == [sym_a]
+    assert len(provider.pending_tasks()) == 1
+    await asyncio.wait_for(unwound.wait(), timeout=2.5)
+    await asyncio.sleep(0.02)
+    with pytest.raises(RuntimeError, match="late retired transport defect"):
+        provider.raise_pending_failure()

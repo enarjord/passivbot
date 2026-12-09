@@ -7491,6 +7491,7 @@ class CandlestickManager:
             )
         ):
             self._live_ws_last_price[symbol] = (latest_close, observed_ms, latest_ts)
+        prior_session_vals = {ts: quote_obs.get(ts) for ts in rows_by_ts}
         for ts, (vals, _eligible) in current.items():
             quote_obs[ts] = vals
         if update_ts_ms is not None and (
@@ -7500,8 +7501,8 @@ class CandlestickManager:
         quote_obs_map[symbol] = quote_obs
         # Track which bucket timestamps currently held in watcher observations
         # came from pre-boundary (in-progress bar) payloads so a later
-        # successor-only frame carries that provenance and never overwrites an
-        # already-canonical finalized candle.
+        # successor-only frame or reappearing CCXT cache slice carries that
+        # provenance and never overwrites an already-canonical finalized candle.
         pre_boundary_map = self.__dict__.setdefault("_live_ws_pre_boundary_ts", {})
         pre_boundary_state = {
             ts for ts in pre_boundary_map.get(symbol, set()) if ts >= cutoff
@@ -7519,10 +7520,17 @@ class CandlestickManager:
             )
             if is_pre_boundary:
                 pre_boundary_state.add(int(ts))
-            elif ts in changed_or_new:
+            elif (
+                int(ts) not in pre_boundary_state
+                or (
+                    prior_session_vals.get(int(ts)) is not None
+                    and prior_session_vals[int(ts)] != current[int(ts)][0]
+                )
+            ):
                 # Only clear pre-boundary provenance when a post-boundary frame
-                # delivers a new or updated row for this timestamp — never when a
-                # sliding cache repeats an unchanged pre-boundary open bar.
+                # delivers a genuinely updated row relative to the last retained
+                # watcher observation for this bucket — never when an unchanged
+                # pre-boundary row repeats or reappears in a CCXT cache slice.
                 pre_boundary_state.discard(int(ts))
         pre_boundary_map[symbol] = pre_boundary_state
         # The first non-empty snapshot of every watcher session establishes
@@ -7565,6 +7573,7 @@ class CandlestickManager:
         if int(self.get_last_final_ts(symbol) or 0) <= 0:
             self._live_ws_ohlcv_observations[symbol] = current
             return 0
+        candidate_rows.sort(key=lambda r: int(r[0]))
         candidates = np.array(candidate_rows, dtype=CANDLE_DTYPE)
 
         async with self._acquire_fetch_lock(symbol, "1m"):

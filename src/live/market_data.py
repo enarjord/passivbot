@@ -648,6 +648,7 @@ async def partition_market_quotes(
     priority_symbols=(),
     partial_value=None,
     partial_meta_out=None,
+    on_retired_task=None,
 ):
     """Retry an incomplete cohort per symbol within half the quote lifetime."""
     from live.market_snapshot import is_owner_directed_backoff
@@ -780,6 +781,15 @@ async def partition_market_quotes(
         tasks.append(t)
         task_to_symbol[t] = symbol
 
+    def _retire_stalled_optional(stalled_tasks) -> None:
+        for stalled in stalled_tasks:
+            if callable(on_retired_task):
+                on_retired_task(stalled)
+            else:
+                stalled.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception()
+                )
+
     pending: set[asyncio.Task] = set(tasks)
     try:
         while pending:
@@ -795,9 +805,12 @@ async def partition_market_quotes(
                 if wait_s <= 0.0:
                     for opt_task in list(pending):
                         optional_cancelled.add(opt_task)
-                        if not opt_task.done():
+                        if not opt_task.done() and not opt_task.cancelling():
                             opt_task.cancel()
-                    done, pending = await asyncio.wait(pending)
+                    done, still_pending = await asyncio.wait(pending, timeout=0.05)
+                    if still_pending:
+                        _retire_stalled_optional(still_pending)
+                    pending = set()
                 else:
                     done, pending = await asyncio.wait(
                         pending,
@@ -807,9 +820,12 @@ async def partition_market_quotes(
                     if not done and pending:
                         for opt_task in list(pending):
                             optional_cancelled.add(opt_task)
-                            if not opt_task.done():
+                            if not opt_task.done() and not opt_task.cancelling():
                                 opt_task.cancel()
-                        done, pending = await asyncio.wait(pending)
+                        done, still_pending = await asyncio.wait(pending, timeout=0.05)
+                        if still_pending:
+                            _retire_stalled_optional(still_pending)
+                        pending = set()
             for finished in done:
                 if finished.cancelled():
                     continue
@@ -825,7 +841,9 @@ async def partition_market_quotes(
         for t in tasks:
             if not t.done():
                 t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        _, still_pending = await asyncio.wait(tasks, timeout=0.05)
+        if still_pending:
+            _retire_stalled_optional(still_pending)
         raise
 
     if abort_exc is not None:
@@ -834,6 +852,9 @@ async def partition_market_quotes(
         await asyncio.sleep(0)
         raise abort_exc
     for t in tasks:
+        if not t.done():
+            if t in optional_cancelled:
+                continue
         if t.cancelled():
             if t in optional_cancelled:
                 continue
@@ -971,6 +992,11 @@ async def filter_fresh_market_snapshot_creations(
             },
             partial_value=lambda snap: snap,
             partial_meta_out=partial_meta_out,
+            on_retired_task=getattr(
+                getattr(bot, "market_snapshot_provider", None),
+                "_register_retired_connector_task",
+                None,
+            ),
         )
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)

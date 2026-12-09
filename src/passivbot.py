@@ -14624,6 +14624,17 @@ class Passivbot:
                         _abort_all(probe_exc)
                         raise
 
+                def _retire_stalled_tasks(stalled_tasks) -> None:
+                    provider = getattr(self, "market_snapshot_provider", None)
+                    register = getattr(provider, "_register_retired_connector_task", None)
+                    for stalled in stalled_tasks:
+                        if callable(register):
+                            register(stalled)
+                        else:
+                            stalled.add_done_callback(
+                                lambda t: None if t.cancelled() else t.exception()
+                            )
+
                 tasks = [asyncio.create_task(fetch_one(symbol)) for symbol in remaining]
                 deadline_cancelled: set[asyncio.Task] = set()
                 pending: set[asyncio.Task] = set(tasks)
@@ -14633,9 +14644,12 @@ class Passivbot:
                         if wait_s <= 0.0:
                             for ptask in list(pending):
                                 deadline_cancelled.add(ptask)
-                                if not ptask.done():
+                                if not ptask.done() and not ptask.cancelling():
                                     ptask.cancel()
-                            done, pending = await asyncio.wait(pending)
+                            done, still_pending = await asyncio.wait(pending, timeout=0.05)
+                            if still_pending:
+                                _retire_stalled_tasks(still_pending)
+                            pending = set()
                         else:
                             done, pending = await asyncio.wait(
                                 pending,
@@ -14645,9 +14659,14 @@ class Passivbot:
                             if not done and pending:
                                 for ptask in list(pending):
                                     deadline_cancelled.add(ptask)
-                                    if not ptask.done():
+                                    if not ptask.done() and not ptask.cancelling():
                                         ptask.cancel()
-                                done, pending = await asyncio.wait(pending)
+                                done, still_pending = await asyncio.wait(
+                                    pending, timeout=0.05
+                                )
+                                if still_pending:
+                                    _retire_stalled_tasks(still_pending)
+                                pending = set()
                         for finished in done:
                             if finished.cancelled():
                                 continue
@@ -14662,7 +14681,9 @@ class Passivbot:
                     for task in tasks:
                         if not task.done():
                             task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    _, still_pending = await asyncio.wait(tasks, timeout=0.05)
+                    if still_pending:
+                        _retire_stalled_tasks(still_pending)
                     raise
                 if abort_exc is not None:
                     # Yield once so newly cancelled unwatched provider-owned fallback tasks
@@ -14670,6 +14691,9 @@ class Passivbot:
                     await asyncio.sleep(0)
                     raise abort_exc
                 for task in tasks:
+                    if not task.done():
+                        if task in deadline_cancelled:
+                            continue
                     if task.cancelled():
                         if task in deadline_cancelled:
                             continue
@@ -19284,6 +19308,11 @@ class Passivbot:
             priority_symbols=managed,
             partial_value=lambda snap: snap,
             partial_meta_out=partial_meta_out,
+            on_retired_task=getattr(
+                getattr(self, "market_snapshot_provider", None),
+                "_register_retired_connector_task",
+                None,
+            ),
         )
         now = utc_ms()
         quotes = {
