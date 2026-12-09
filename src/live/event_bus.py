@@ -4057,6 +4057,10 @@ def _hsl_console_state(event: LiveEvent) -> tuple | None:
     )
 
 
+class _ConsoleDeliveryFailed(Exception):
+    """Internal sentinel preventing ConsoleAdmission from advancing when every handler failed."""
+
+
 class ConsoleSummarySink:
     def __init__(
         self,
@@ -4131,60 +4135,73 @@ class ConsoleSummarySink:
             handler.release()
         return not errored
 
-    def _active_handlers_for_level(self, level: int) -> tuple[logging.Handler, ...]:
-        """Return ordered logger handlers eligible for the given logging level."""
+    def _attached_handlers(self) -> tuple[logging.Handler, ...]:
+        """Return ordered attached logger handlers before per-handler level filtering."""
         logger = self.logger
         if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
             return ()
-        if logger.disabled or not logger.isEnabledFor(level):
+        if logger.disabled:
             return ()
         found = 0
-        eligible: list[logging.Handler] = []
+        attached: list[logging.Handler] = []
         cur: logging.Logger | None = logger
         while cur is not None:
             for handler in cur.handlers:
                 found += 1
-                if level >= handler.level:
-                    eligible.append(handler)
+                attached.append(handler)
             if not cur.propagate:
                 break
             cur = cur.parent
         if found == 0:
             last_resort = logging.lastResort
-            if last_resort is not None and level >= last_resort.level:
-                eligible.append(last_resort)
-        return tuple(eligible)
+            if last_resort is not None:
+                attached.append(last_resort)
+        return tuple(attached)
 
     def _log_checked_to_handlers(
         self,
         level: int,
         text: str,
         handlers: Sequence[logging.Handler],
-    ) -> dict[int, bool]:
-        """Emit one console log record to explicit handlers and report delivery per handler id."""
+    ) -> tuple[dict[int, bool], bool]:
+        """Emit one console record to explicit handlers after logger filtering.
+
+        Returns ``(delivered_by_handler_id, any_eligible_failed)``. Handlers skipped
+        solely because the filtered record's level is below ``handler.level`` are
+        marked ``False`` in ``delivered_by_handler_id`` without counting as failures.
+        """
         logger = self.logger
         if not handlers or logger.disabled or not logger.isEnabledFor(level):
-            return {id(handler): False for handler in handlers}
+            return {id(handler): False for handler in handlers}, False
         record = logger.makeRecord(logger.name, level, "(live_event)", 0, text, (), None)
         filtered = self._apply_filter_record(logger, record)
         if filtered is None:
-            return {id(handler): False for handler in handlers}
-        return {
-            id(handler): self._emit_record_to_handler(handler, filtered)
-            for handler in handlers
-        }
+            return {id(handler): False for handler in handlers}, False
+        results: dict[int, bool] = {}
+        any_failed = False
+        for handler in handlers:
+            if filtered.levelno < handler.level:
+                results[id(handler)] = False
+                continue
+            ok = self._emit_record_to_handler(handler, filtered)
+            results[id(handler)] = ok
+            if not ok:
+                any_failed = True
+        return results, any_failed
 
     def _log_checked(self, level: int, text: str) -> bool:
-        """Emit one console log record and report whether handler delivery succeeded."""
+        """Emit one console log record and report whether eligible handler delivery succeeded."""
         logger = self.logger
         if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
             logger.log(level, text)
             return True
-        handlers = self._active_handlers_for_level(level)
+        if logger.disabled or not logger.isEnabledFor(level):
+            return False
+        handlers = self._attached_handlers()
         if not handlers:
             return False
-        results = self._log_checked_to_handlers(level, text, handlers)
-        return bool(results) and all(results.values())
+        results, any_failed = self._log_checked_to_handlers(level, text, handlers)
+        return any(results.values()) and not any_failed
 
     def _write_impl(
         self,
@@ -4230,7 +4247,9 @@ class ConsoleSummarySink:
             nonlocal delivered_ok, emitted_any_line
             emitted_any_line = True
             if target_handlers is not None and handler_delivery is not None:
-                results = self._log_checked_to_handlers(level, line, target_handlers)
+                results, _any_failed = self._log_checked_to_handlers(
+                    level, line, target_handlers
+                )
                 for hid, ok in results.items():
                     if not ok:
                         handler_delivery[hid] = False
@@ -4246,6 +4265,13 @@ class ConsoleSummarySink:
                 # Do not spend another INFO record on unchanged observation ages.
                 for line in split_health_console(main, '[risk]'):
                     emit_line(_logging_level(event.level), line)
+                any_delivered = (
+                    any(handler_delivery.values())
+                    if handler_delivery is not None
+                    else delivered_ok
+                )
+                if not any_delivered:
+                    raise _ConsoleDeliveryFailed()
                 if separator:
                     self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + detail)
             else:
@@ -4257,17 +4283,20 @@ class ConsoleSummarySink:
                     emit_line(_logging_level(event.level), text)
         if state is not None:
             key = (event.exchange, event.user, event.bot_id, event.event_type)
-            written = self.admission.write(
-                key,
-                state,
-                message,
-                emit,
-                reminder_seconds=(
-                    300.0
-                    if event.status == "degraded"
-                    else None
-                ),
-            )
+            try:
+                written = self.admission.write(
+                    key,
+                    state,
+                    message,
+                    emit,
+                    reminder_seconds=(
+                        300.0
+                        if event.status == "degraded"
+                        else None
+                    ),
+                )
+            except _ConsoleDeliveryFailed:
+                return None, set()
             delivered_ids = (
                 {hid for hid, ok in handler_delivery.items() if ok}
                 if handler_delivery is not None and emitted_any_line and written is not None
@@ -4543,6 +4572,7 @@ class LiveEventPipeline:
         self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
         self._throttle_last_emit_ms: dict[tuple[Any, ...], int] = {}
         self._throttle_last_signature: dict[tuple[Any, ...], Any] = {}
+        self._throttle_inflight: dict[tuple[Any, ...], list[tuple[object, int, Any]]] = {}
         self._queue: queue.Queue[_QueuedLiveEvent | object | None] = queue.Queue(
             maxsize=queue_maxsize
         )
@@ -5271,61 +5301,70 @@ class LiveEventPipeline:
                 isinstance(self.console_sink, ConsoleSummarySink)
                 and type(self.console_sink).write is ConsoleSummarySink.write
             )
-            active_handlers = (
-                self.console_sink._active_handlers_for_level(
-                    _logging_level(live_event.level)
-                )
+            attached_handlers = (
+                self.console_sink._attached_handlers()
                 if use_per_handler
                 else ()
             )
-            if len(active_handlers) > 1:
+            if len(attached_handlers) > 1:
                 allowed_entries: list[
-                    tuple[logging.Handler, Callable[[], None] | None]
+                    tuple[logging.Handler, Callable[[bool], None] | None]
                 ] = []
-                for handler in active_handlers:
-                    allowed, rollback_handler = self._prepare_throttled_sink(
+                for handler in attached_handlers:
+                    allowed, finish_handler = self._prepare_throttled_sink(
                         f"console:handler:{id(handler)}", live_event, route
                     )
                     if allowed:
-                        allowed_entries.append((handler, rollback_handler))
+                        allowed_entries.append((handler, finish_handler))
                 if allowed_entries:
-                    delivered_ids = self._write_console_sink_to_handlers(
-                        live_event, [handler for handler, _ in allowed_entries]
-                    )
-                    for handler, rollback_handler in allowed_entries:
-                        if id(handler) in delivered_ids:
-                            console_delivered = True
-                        elif rollback_handler is not None:
-                            rollback_handler()
+                    delivered_ids: set[int] = set()
+                    try:
+                        delivered_ids = self._write_console_sink_to_handlers(
+                            live_event, [handler for handler, _ in allowed_entries]
+                        )
+                    finally:
+                        for handler, finish_handler in allowed_entries:
+                            delivered = id(handler) in delivered_ids
+                            if delivered:
+                                console_delivered = True
+                            if finish_handler is not None:
+                                finish_handler(delivered)
             else:
-                allowed, rollback_console = self._prepare_throttled_sink(
+                allowed, finish_console = self._prepare_throttled_sink(
                     "console", live_event, route
                 )
                 if allowed:
-                    console_delivered = self._write_console_sink(live_event)
-                    if not console_delivered and rollback_console is not None:
-                        rollback_console()
+                    try:
+                        console_delivered = self._write_console_sink(live_event)
+                    finally:
+                        if finish_console is not None:
+                            finish_console(console_delivered)
         self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
             and self.text_sink is not None
             and _operator_sink_event_visible(live_event)
         ):
-            allowed, rollback_text = self._prepare_throttled_sink("text", live_event, route)
+            allowed, finish_text = self._prepare_throttled_sink("text", live_event, route)
             if allowed:
-                text_delivered = self._write_text_sink(live_event)
-                if not text_delivered and rollback_text is not None:
-                    rollback_text()
+                text_delivered = False
+                try:
+                    text_delivered = self._write_text_sink(live_event)
+                finally:
+                    if finish_text is not None:
+                        finish_text(text_delivered)
 
     def _should_emit_throttled_sink(
         self, sink_name: str, event: LiveEvent, route: EventRoute
     ) -> bool:
-        allowed, _rollback = self._prepare_throttled_sink(sink_name, event, route)
+        allowed, finish = self._prepare_throttled_sink(sink_name, event, route)
+        if allowed and finish is not None:
+            finish(True)
         return allowed
 
     def _prepare_throttled_sink(
         self, sink_name: str, event: LiveEvent, route: EventRoute
-    ) -> tuple[bool, Callable[[], None] | None]:
+    ) -> tuple[bool, Callable[[bool], None] | None]:
         interval_ms = int(route.throttle_interval_ms or 0)
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
             interval_ms = 900_000
@@ -5423,91 +5462,77 @@ class LiveEventPipeline:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
         _MISSING = object()
-        with self._state_lock:
-            if is_ema_managed_or_held and ema_transition in {
-                "entered",
-                "changed",
-                "cleared",
-                "reminder",
-            }:
-                prev_ms: Any = self._throttle_last_emit_ms.get(key, _MISSING)
-                prev_sig_saved: Any = self._throttle_last_signature.get(key, _MISSING)
-                reserved_sig = (
-                    ("transition_changed", change_sig[0])
-                    if change_sig is not None
-                    else _MISSING
-                )
-                self._throttle_last_emit_ms[key] = now_ms
-                if reserved_sig is not _MISSING:
-                    self._throttle_last_signature[key] = reserved_sig
+        is_ema_transition = bool(
+            is_ema_managed_or_held
+            and ema_transition in {"entered", "changed", "cleared", "reminder"}
+        )
+        effective_sig: Any = (
+            ("transition_changed", change_sig[0])
+            if is_ema_transition and change_sig is not None
+            else (change_sig if change_sig is not None else _MISSING)
+        )
 
-                def _rollback_transition() -> None:
-                    with self._state_lock:
-                        if self._throttle_last_emit_ms.get(key) != now_ms:
-                            return
-                        if (
-                            reserved_sig is not _MISSING
-                            and self._throttle_last_signature.get(key) != reserved_sig
-                        ):
-                            return
-                        if prev_ms is _MISSING:
-                            self._throttle_last_emit_ms.pop(key, None)
-                        else:
-                            self._throttle_last_emit_ms[key] = prev_ms
-                        if prev_sig_saved is _MISSING:
-                            self._throttle_last_signature.pop(key, None)
-                        else:
-                            self._throttle_last_signature[key] = prev_sig_saved
-
-                return True, _rollback_transition
-            last_ms = self._throttle_last_emit_ms.get(key)
-            if last_ms is not None and now_ms - int(last_ms) < interval_ms:
-                prev_sig = self._throttle_last_signature.get(key)
-                if change_sig is None or prev_sig == change_sig:
-                    return False, None
-                if (
-                    is_ema_managed_or_held
-                    and isinstance(prev_sig, tuple)
-                    and len(prev_sig) == 2
-                    and prev_sig[0] == "transition_changed"
-                    and prev_sig[1] == change_sig[0]
-                ):
-                    return False, None
-            prev_ms = self._throttle_last_emit_ms.get(key, _MISSING)
-            prev_sig_saved = self._throttle_last_signature.get(key, _MISSING)
+        def _blocked_by(prior_ms: int, prior_sig: Any) -> bool:
+            if now_ms - int(prior_ms) >= interval_ms:
+                return False
+            if change_sig is None or prior_sig == change_sig:
+                return True
             if (
-                key not in self._throttle_last_emit_ms
-                and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
+                is_ema_managed_or_held
+                and isinstance(prior_sig, tuple)
+                and len(prior_sig) == 2
+                and prior_sig[0] == "transition_changed"
+                and prior_sig[1] == change_sig[0]
             ):
-                oldest_key = min(
-                    self._throttle_last_emit_ms,
-                    key=lambda k: self._throttle_last_emit_ms[k],
-                )
-                self._throttle_last_emit_ms.pop(oldest_key, None)
-                self._throttle_last_signature.pop(oldest_key, None)
-            self._throttle_last_emit_ms[key] = now_ms
-            if change_sig is not None:
-                self._throttle_last_signature[key] = change_sig
+                return True
+            return False
 
-        def _rollback_emit() -> None:
+        token = object()
+        with self._state_lock:
+            if not is_ema_transition:
+                last_ms = self._throttle_last_emit_ms.get(key)
+                if last_ms is not None and _blocked_by(
+                    last_ms, self._throttle_last_signature.get(key)
+                ):
+                    return False, None
+                for _tok, inflight_ms, inflight_sig in self._throttle_inflight.get(
+                    key, ()
+                ):
+                    if _blocked_by(
+                        inflight_ms,
+                        None if inflight_sig is _MISSING else inflight_sig,
+                    ):
+                        return False, None
+            self._throttle_inflight.setdefault(key, []).append(
+                (token, now_ms, effective_sig)
+            )
+
+        def _finish_emit(delivered: bool) -> None:
             with self._state_lock:
-                if self._throttle_last_emit_ms.get(key) != now_ms:
+                inflight = self._throttle_inflight.get(key)
+                if inflight:
+                    remaining = [entry for entry in inflight if entry[0] is not token]
+                    if remaining:
+                        self._throttle_inflight[key] = remaining
+                    else:
+                        self._throttle_inflight.pop(key, None)
+                if not delivered:
                     return
                 if (
-                    change_sig is not None
-                    and self._throttle_last_signature.get(key) != change_sig
+                    key not in self._throttle_last_emit_ms
+                    and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
                 ):
-                    return
-                if prev_ms is _MISSING:
-                    self._throttle_last_emit_ms.pop(key, None)
-                else:
-                    self._throttle_last_emit_ms[key] = prev_ms
-                if prev_sig_saved is _MISSING:
-                    self._throttle_last_signature.pop(key, None)
-                else:
-                    self._throttle_last_signature[key] = prev_sig_saved
+                    oldest_key = min(
+                        self._throttle_last_emit_ms,
+                        key=lambda k: self._throttle_last_emit_ms[k],
+                    )
+                    self._throttle_last_emit_ms.pop(oldest_key, None)
+                    self._throttle_last_signature.pop(oldest_key, None)
+                self._throttle_last_emit_ms[key] = now_ms
+                if effective_sig is not _MISSING:
+                    self._throttle_last_signature[key] = effective_sig
 
-        return True, _rollback_emit
+        return True, _finish_emit
 
     def flush(self, timeout: float = 2.0) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)

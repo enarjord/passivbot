@@ -2443,6 +2443,281 @@ def test_console_sink_concurrent_throttle_filter_replacement_and_closed_stderr_i
         assert pipeline2.close(timeout=2.0)
 
 
+def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_path):
+    import logging
+    import threading
+    import time
+    from logging.handlers import RotatingFileHandler
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    # 1. Failed HSL console write must NOT advance ConsoleAdmission; recovery retries immediately.
+    class _FailOnceStream:
+        def __init__(self):
+            self.fail_next = True
+            self.lines = []
+
+        def write(self, data):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("hsl stderr write failed")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    hsl_stream = _FailOnceStream()
+    h_hsl = logging.StreamHandler(hsl_stream)
+    h_hsl.handleError = lambda _r: (_ for _ in ()).throw(ValueError("broken handleError"))
+    hsl_logger = logging.getLogger("test.hsl_admission_retry_on_failure")
+    hsl_logger.handlers.clear()
+    hsl_logger.propagate = False
+    hsl_logger.setLevel(logging.INFO)
+    hsl_logger.addHandler(h_hsl)
+
+    hsl_structured = _ListSink()
+    hsl_pipeline = LiveEventPipeline(
+        structured_sinks=[hsl_structured],
+        console_sink=ConsoleSummarySink(logger=hsl_logger),
+    )
+    try:
+        hsl_data = {
+            "pside": "long",
+            "tier": "yellow",
+            "drawdown_score": 0.12,
+            "drawdown_raw": 0.12,
+            "drawdown_ema": 0.11,
+            "halted": False,
+        }
+        ev_hsl_1 = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=4_000_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data=dict(hsl_data),
+        )
+        ev_hsl_2 = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=4_001_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data=dict(hsl_data),
+        )
+        hsl_pipeline.emit(ev_hsl_1)
+        assert hsl_pipeline.flush(timeout=2.0)
+        assert hsl_stream.lines == []
+        hsl_pipeline.emit(ev_hsl_2)
+        assert hsl_pipeline.flush(timeout=2.0)
+        assert len(hsl_stream.lines) == 1
+        assert len(hsl_structured.events) == 2
+    finally:
+        hsl_logger.handlers.clear()
+        assert hsl_pipeline.close(timeout=2.0)
+
+    # 2. Overlapping stderr failures for signatures A and B must NOT leave an undelivered
+    #    throttle checkpoint for A after both fail.
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    entered_b = threading.Event()
+    release_b = threading.Event()
+
+    class _OverlappingFailStream:
+        def __init__(self):
+            self.calls = 0
+            self.lines = []
+
+        def write(self, data):
+            self.calls += 1
+            if self.calls == 1:
+                entered_a.set()
+                assert release_a.wait(timeout=2.0)
+                raise OSError("stderr failure A")
+            if self.calls == 2:
+                entered_b.set()
+                assert release_b.wait(timeout=2.0)
+                raise OSError("stderr failure B")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    ov_log_path = tmp_path / "overlap.log"
+    ov_stream = _OverlappingFailStream()
+    ov_stderr = logging.StreamHandler(ov_stream)
+    ov_stderr.handleError = lambda _r: None
+    ov_file = RotatingFileHandler(str(ov_log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    ov_logger = logging.getLogger("test.overlapping_failures")
+    ov_logger.handlers.clear()
+    ov_logger.propagate = False
+    ov_logger.setLevel(logging.INFO)
+    ov_logger.addHandler(ov_stderr)
+    ov_logger.addHandler(ov_file)
+
+    ov_structured = _ListSink()
+    ov_pipeline = LiveEventPipeline(
+        structured_sinks=[ov_structured],
+        console_sink=ConsoleSummarySink(logger=ov_logger),
+    )
+    try:
+        ev_a = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=5_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "sigA",
+                "orders": [{"id": "cA", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        ev_b = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=5_000_500,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "sigB",
+                "orders": [{"id": "cB", "qty": 2.0, "price": 96.0}],
+            },
+        )
+        t_a = threading.Thread(target=ov_pipeline.emit, args=(ev_a,))
+        t_a.start()
+        assert entered_a.wait(timeout=2.0)
+        t_b = threading.Thread(target=ov_pipeline.emit, args=(ev_b,))
+        t_b.start()
+        # Wait until t_b has reserved its own in-flight throttle slot for ov_stderr
+        # while t_a is still blocked inside ov_stderr's write lock.
+        stderr_key = (
+            f"console:handler:{id(ov_stderr)}",
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            "BTC/USDT:USDT",
+            "long",
+            ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with ov_pipeline._state_lock:
+                if len(ov_pipeline._throttle_inflight.get(stderr_key, ())) >= 2:
+                    break
+            time.sleep(0.005)
+        with ov_pipeline._state_lock:
+            assert len(ov_pipeline._throttle_inflight.get(stderr_key, ())) == 2
+        # Let A fail before B fails.
+        release_a.set()
+        t_a.join(timeout=2.0)
+        assert entered_b.wait(timeout=2.0)
+        release_b.set()
+        t_b.join(timeout=2.0)
+        assert ov_stream.lines == []
+
+        # Now stderr recovered; emitting sigA again MUST deliver immediately to stderr!
+        ev_a2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=5_001_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_a.data),
+        )
+        ov_pipeline.emit(ev_a2)
+        assert ov_pipeline.flush(timeout=2.0)
+        assert len(ov_stream.lines) == 1
+        assert len(ov_structured.events) == 3
+    finally:
+        ov_logger.handlers.clear()
+        ov_file.close()
+        assert ov_pipeline.close(timeout=2.0)
+
+    # 3. Logger-level replacement filter promoting INFO -> WARNING MUST reach WARNING-only file.
+    promo_log_path = tmp_path / "promo.log"
+    promo_stream = _FailOnceStream()
+    promo_stream.fail_next = False
+    h_info = logging.StreamHandler(promo_stream)
+    h_info.setLevel(logging.INFO)
+    h_warn_file = RotatingFileHandler(str(promo_log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    h_warn_file.setLevel(logging.WARNING)
+
+    class _PromoteToWarningFilter(logging.Filter):
+        def filter(self, record):
+            return logging.LogRecord(
+                record.name,
+                logging.WARNING,
+                record.pathname,
+                record.lineno,
+                "[PROMOTED] " + record.getMessage(),
+                (),
+                None,
+            )
+
+    promo_logger = logging.getLogger("test.level_promotion_filter")
+    promo_logger.handlers.clear()
+    promo_logger.filters.clear()
+    promo_logger.propagate = False
+    promo_logger.setLevel(logging.INFO)
+    promo_logger.addFilter(_PromoteToWarningFilter())
+    promo_logger.addHandler(h_info)
+    promo_logger.addHandler(h_warn_file)
+
+    promo_pipeline = LiveEventPipeline(
+        structured_sinks=[],
+        console_sink=ConsoleSummarySink(logger=promo_logger),
+    )
+    try:
+        ev_info = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=6_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "promo1",
+                "orders": [{"id": "c1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        promo_pipeline.emit(ev_info)
+        assert promo_pipeline.flush(timeout=2.0)
+        h_warn_file.flush()
+        warn_lines = [ln for ln in promo_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(promo_stream.lines) == 1
+        assert len(warn_lines) == 1
+        assert "[PROMOTED]" in warn_lines[0]
+    finally:
+        promo_logger.handlers.clear()
+        promo_logger.filters.clear()
+        h_warn_file.close()
+        assert promo_pipeline.close(timeout=2.0)
+
+
 @pytest.mark.parametrize(
     "case",
     ["not_degraded", "flat_position", "panic_mode", "manual_mode", "unstuck_resting", "duplicate_resting"],
