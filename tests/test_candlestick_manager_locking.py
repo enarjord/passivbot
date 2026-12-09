@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -870,3 +871,130 @@ async def test_cancelled_archive_prefetch_drains_all_current_children(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sorted(finished) == sorted(entered) == ["2020-01-01", "2020-01-02"]
+
+
+@pytest.mark.asyncio
+async def test_second_manager_merges_canonical_shard_when_first_skipped_index_publication(
+    tmp_path,
+):
+    import portalocker
+
+    symbol = "BTC/USDT:USDT"
+    day_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+    row_a = np.array([(day_ts, 100.0, 101.0, 99.0, 100.5, 10.0)], dtype=CANDLE_DTYPE)
+    row_b = np.array([(day_ts + 60_000, 100.5, 102.0, 100.0, 101.5, 12.0)], dtype=CANDLE_DTYPE)
+
+    mgr_a = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    mgr_b = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+
+    # Manager B primes its shard listing cache while the day shard is still absent.
+    assert mgr_b._iter_shard_paths(symbol, tf="1m") == {}
+
+    # Hold the index lock so Manager A persists row_a's .npy shard but skips index publication.
+    idx_path = mgr_a._index_path(symbol, tf="1m")
+    os.makedirs(os.path.dirname(idx_path), exist_ok=True)
+    holder = portalocker.Lock(idx_path + ".lock", timeout=0, fail_when_locked=True)
+    holder.acquire()
+    try:
+        async with mgr_a._acquire_fetch_lock(symbol, "1m"):
+            mgr_a._persist_rest_minute_batch(
+                symbol, row_a, row_a, last_refresh_ms=day_ts, defer_index=False
+            )
+    finally:
+        holder.release()
+
+    # Manager B writes disjoint row_b for the same day under the serialized fetch lock;
+    # it MUST merge against A's canonical .npy shard rather than overwriting it.
+    async with mgr_b._acquire_fetch_lock(symbol, "1m"):
+        mgr_b._persist_rest_minute_batch(
+            symbol, row_b, row_b, last_refresh_ms=day_ts + 60_000, defer_index=False
+        )
+
+    shard_path = mgr_b._shard_path(symbol, "2024-01-01", tf="1m")
+    loaded = mgr_b._load_shard(shard_path, strict=True)
+    assert loaded["ts"].tolist() == [day_ts, day_ts + 60_000]
+
+
+def test_save_index_propagates_wrapped_eio_and_write_blocking_io_and_cleans_tmp(
+    tmp_path, monkeypatch
+):
+    import errno
+    import portalocker
+
+    symbol = "BTC/USDT:USDT"
+    cm = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    cm._ensure_symbol_index(symbol)
+    idx_path = cm._index_path(symbol, tf="1m")
+
+    # 1. Wrapped OSError(EIO) inside AlreadyLocked must propagate, NOT be masked as contention.
+    class _EioLock:
+        def __enter__(self):
+            raise portalocker.exceptions.AlreadyLocked(OSError(errno.EIO, "disk I/O error"))
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(cm, "_index_write_lock", lambda _p: _EioLock())
+    with pytest.raises(portalocker.exceptions.AlreadyLocked):
+        cm._save_index(symbol, tf="1m")
+
+    # 2. BlockingIOError during _atomic_write_bytes (fsync) must propagate and unlink .tmp.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        os,
+        "fsync",
+        lambda _fd: (_ for _ in ()).throw(BlockingIOError(errno.EAGAIN, "write stalled")),
+    )
+    with pytest.raises(BlockingIOError):
+        cm._save_index(symbol, tf="1m")
+    assert not os.path.exists(f"{idx_path}.tmp")
+
+
+def test_index_write_contention_emits_structured_live_event_independently_of_caplog(tmp_path):
+    import portalocker
+    from types import SimpleNamespace
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes
+    from live import event_emitters
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    structured = _ListSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured])
+    bot = SimpleNamespace(
+        _live_event_pipeline=pipeline,
+        _emit_live_event=lambda kind, **kwargs: pipeline.emit(LiveEvent(kind, **kwargs)),
+    )
+    symbol = "BTC/USDT:USDT"
+    cm = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    cm.set_index_contention_observer(
+        lambda payload: event_emitters.emit_candle_index_write_contended_event(bot, payload)
+    )
+    cm._ensure_symbol_index(symbol)
+    idx_path = cm._index_path(symbol, tf="1m")
+    os.makedirs(os.path.dirname(idx_path), exist_ok=True)
+    holder = portalocker.Lock(idx_path + ".lock", timeout=0, fail_when_locked=True)
+    holder.acquire()
+    try:
+        assert cm._save_index(symbol, tf="1m") is False
+        assert pipeline.flush(timeout=2.0)
+    finally:
+        holder.release()
+        assert pipeline.close(timeout=2.0)
+
+    contended = [
+        e
+        for e in structured.events
+        if e.event_type == EventTypes.CACHE_FLUSH_COMPLETED
+        and e.reason_code == ReasonCodes.CANDLE_INDEX_WRITE_CONTENDED
+    ]
+    assert len(contended) == 1
+    assert contended[0].level == "warning"
+    assert contended[0].status == "deferred"
+    assert contended[0].symbol == symbol
+    assert contended[0].data["operation"] == "save_index"
+    assert contended[0].data["index_skipped"] is True

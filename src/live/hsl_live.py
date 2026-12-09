@@ -12,6 +12,7 @@ import json
 import logging
 from math import isfinite
 from random import uniform
+import re
 from time import monotonic
 from typing import TYPE_CHECKING
 import weakref
@@ -98,10 +99,42 @@ _NON_TRANSIENT_EXCHANGE_ERRORS = (
     NotSupported,
     OperationRejected,
 )
+_TRANSIENT_EXCHANGE_READ_MARKERS = (
+    "internal server error",
+    "service unavailable",
+    "temporarily unavailable",
+    "system busy",
+    "server busy",
+    "system error",
+    "server error",
+    "bad gateway",
+    "gateway timeout",
+    "too many requests",
+    "request timeout",
+    "timed out",
+    "try again later",
+    "please try again",
+    "overloaded",
+    "under maintenance",
+    "system upgrade",
+)
+_TRANSIENT_EXCHANGE_READ_HTTP_RE = re.compile(
+    r"(?:\bhttp\s*50[0234]\b|\bstatus(?:\s*code)?\s*[:=]?\s*50[0234]\b|"
+    r'"code"\s*:\s*"?50[0234]"?|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b)'
+)
+
+
+class _TransientReadExchangeError(Exception):
+    """Internal marker for a classified transient ExchangeError caught strictly on a read boundary."""
+
+    def __init__(self, exc: ExchangeError, retry_after: float):
+        super().__init__(str(exc))
+        self.exc = exc
+        self.retry_after = float(retry_after)
 
 
 def _is_transient_exchange_read_error(bot, exc: BaseException) -> bool:
-    """Return True for transient non-auth, non-time-sync ExchangeErrors on read surfaces."""
+    """Return True only when an ExchangeError carries positive transient-upstream evidence."""
     if not isinstance(exc, ExchangeError) or isinstance(
         exc, _NON_TRANSIENT_EXCHANGE_ERRORS
     ):
@@ -109,7 +142,15 @@ def _is_transient_exchange_read_error(bot, exc: BaseException) -> bool:
     is_time_sync = getattr(bot, "_is_exchange_time_sync_error", None)
     if callable(is_time_sync) and is_time_sync(exc):
         return False
-    return True
+    if isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS):
+        return True
+    retry_after = getattr(exc, "retry_after_seconds", 0.0)
+    if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0.0:
+        return True
+    msg_l = str(exc).lower()
+    if any(marker in msg_l for marker in _TRANSIENT_EXCHANGE_READ_MARKERS):
+        return True
+    return bool(_TRANSIENT_EXCHANGE_READ_HTTP_RE.search(msg_l))
 
 
 def policy(bot, side, symbol=None):
@@ -1004,6 +1045,7 @@ class Owner:
         if self._current_io_retry is None:
             self._current_io_retry = CurrentIoRetry()
         self._transient_exchange_error_failures = 0
+        self._ordinary_prep_transient_exchange_error_failures = 0
         self._last_transient_exchange_error = None
         self.sources = {}
         self.quotes = {}
@@ -1565,13 +1607,6 @@ class Owner:
             except InvalidNonce:
                 raise
             except (NetworkError, AuthoritativeSurfaceUnavailable) as exc:
-                raise OrdinaryPlanDeferred(
-                    "current_account_refresh_unavailable",
-                    self._current_account_unavailable(int(utc_ms())),
-                ) from exc
-            except ExchangeError as exc:
-                if not _is_transient_exchange_read_error(bot, exc):
-                    raise
                 raise OrdinaryPlanDeferred(
                     "current_account_refresh_unavailable",
                     self._current_account_unavailable(int(utc_ms())),
@@ -2917,9 +2952,24 @@ class Owner:
                     await asyncio.wait((task,), timeout=1.0)
                     continue
                 try:
-                    if await self.bot.refresh_protective_authoritative_state(
-                        require_balance=True
-                    ):
+                    try:
+                        refreshed = await self.bot.refresh_protective_authoritative_state(
+                            require_balance=True
+                        )
+                    except ExchangeError as exc:
+                        if not _is_transient_exchange_read_error(self.bot, exc):
+                            raise
+                        if not self._record_transient_exchange_error_retry(
+                            surface="startup_protection",
+                            category="exchange_error",
+                            error_type=type(exc).__name__,
+                            retry_after=getattr(exc, "retry_after_seconds", 0.0),
+                        ):
+                            raise
+                        await asyncio.wait((task,), timeout=1.0)
+                        continue
+                    if refreshed:
+                        self._transient_exchange_error_failures = 0
                         self.remember_position()
                         self.schedule_history()
                         self.schedule_sources()
@@ -2945,23 +2995,6 @@ class Owner:
                             "[risk] hsl startup current I/O unavailable | error_type=%s",
                             type(exc).__name__,
                         )
-                except ExchangeError as exc:
-                    if not _is_transient_exchange_read_error(self.bot, exc):
-                        raise
-                    delay = getattr(exc, "retry_after_seconds", 0.0)
-                    if delay > 0.0:
-                        self._current_io_retry.record_failure(
-                            now=self._schedule_clock(),
-                            category="exchange_error",
-                            error_type=type(exc).__name__,
-                            retry_after=delay,
-                            execution_delay=float(self.bot.live_value("execution_delay_seconds")),
-                        )
-                    else:
-                        logging.warning(
-                            "[risk] hsl startup current I/O unavailable | error_type=%s",
-                            type(exc).__name__,
-                        )
                 await asyncio.wait((task,), timeout=1.0)
             if task.done():
                 return task.result()
@@ -2975,7 +3008,9 @@ class Owner:
         started_ms, self._ordinary_started_ms = self._ordinary_started_ms, None
         elapsed_ms = None if started_ms is None else max(0, now_ms - started_ms)
         try:
-            return task.result(), elapsed_ms
+            result = task.result()
+            self._ordinary_prep_transient_exchange_error_failures = 0
+            return result, elapsed_ms
         except OrdinaryPlanDeferred as exc:
             self._defer_ordinary(
                 exc.reason, phase="preparation", missing=exc.missing,
@@ -3003,7 +3038,21 @@ class Owner:
         except ExchangeError as exc:
             if not _is_transient_exchange_read_error(self.bot, exc):
                 raise
-            if getattr(exc, "retry_after_seconds", 0.0) > 0.0:
+            retry_after = getattr(exc, "retry_after_seconds", 0.0)
+            if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0.0:
+                raise _TransientReadExchangeError(exc, retry_after) from exc
+            self._ordinary_prep_transient_exchange_error_failures += 1
+            if (
+                self._ordinary_prep_transient_exchange_error_failures
+                > _TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES
+            ):
+                count = self._ordinary_prep_transient_exchange_error_failures
+                self._ordinary_prep_transient_exchange_error_failures = 0
+                self._emit_transient_exchange_error_escalated(
+                    surface="ordinary_preparation",
+                    error_type=type(exc).__name__,
+                    retry_count=count,
+                )
                 raise
             self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
             return None, elapsed_ms
@@ -3251,9 +3300,17 @@ class Owner:
                 )
             phase_started = perf_counter()
             confirming_write = self._awaiting_account_confirmation()
-            refreshed = await bot.refresh_protective_authoritative_state(
-                require_balance=True
-            )
+            try:
+                refreshed = await bot.refresh_protective_authoritative_state(
+                    require_balance=True
+                )
+            except ExchangeError as exc:
+                if not _is_transient_exchange_read_error(bot, exc):
+                    raise
+                retry_after = getattr(exc, "retry_after_seconds", 0.0)
+                raise _TransientReadExchangeError(
+                    exc, retry_after if isinstance(retry_after, (int, float)) and isfinite(retry_after) else 0.0
+                ) from exc
             timings["authoritative"] = int((perf_counter() - phase_started) * 1000)
             if not refreshed or self._shutdown_requested():
                 if retry_after_refresh and not self._shutdown_requested():
@@ -3388,11 +3445,10 @@ class Owner:
                 current_io_unavailable=True,
                 transport_failure=(category, type(exc).__name__, retry_after),
             )
-        except ExchangeError as exc:
-            if not _is_transient_exchange_read_error(bot, exc):
-                raise
-            retry_after = getattr(exc, "retry_after_seconds", 0.0)
-            recoverable_io_failure = history_after_ordinary and (retry_after or 0.0) <= 0.0
+        except _TransientReadExchangeError as wrapped:
+            exc = wrapped.exc
+            retry_after = wrapped.retry_after
+            recoverable_io_failure = history_after_ordinary and retry_after <= 0.0
             self._last_transient_exchange_error = exc
             return dict(
                 updated=False,
@@ -3523,8 +3579,27 @@ class Owner:
                 except asyncio.CancelledError:
                     pass
 
+    def _emit_transient_exchange_error_escalated(
+        self, *, surface: str, error_type: str, retry_count: int
+    ) -> None:
+        from live import event_emitters
+
+        event_emitters.emit_transient_exchange_error_escalated_event(
+            self.bot,
+            surface=surface,
+            error_type=error_type,
+            retry_count=retry_count,
+            max_retries=_TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES,
+        )
+        logging.error(
+            "[risk] transient exchange error persisted after %d failures; escalating | surface=%s error_type=%s",
+            retry_count,
+            surface,
+            error_type,
+        )
+
     def _record_transient_exchange_error_retry(
-        self, *, category, error_type, retry_after
+        self, *, surface: str = "account_refresh", category, error_type, retry_after
     ) -> bool:
         """Record a transient read ExchangeError; return False when sustained failure escalates."""
         self._transient_exchange_error_failures += 1
@@ -3536,12 +3611,13 @@ class Owner:
             execution_delay=float(self.bot.live_value("execution_delay_seconds")),
         )
         if self._transient_exchange_error_failures > _TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES:
-            logging.error(
-                "[risk] transient exchange error persisted after %d failures; escalating | error_type=%s",
-                self._transient_exchange_error_failures,
-                error_type,
-            )
+            count = self._transient_exchange_error_failures
             self._transient_exchange_error_failures = 0
+            self._emit_transient_exchange_error_escalated(
+                surface=surface,
+                error_type=error_type,
+                retry_count=count,
+            )
             return False
         return True
 
@@ -3569,20 +3645,12 @@ class Owner:
                 except (ExchangeError, InvalidNonce) as exc:
                     if self._shutdown_requested():
                         break
-                    if await bot._maybe_recover_exchange_time_sync(
+                    if not await bot._maybe_recover_exchange_time_sync(
                         exc, source="run_execution_loop"
                     ):
-                        bot._health_errors += 1
-                        await bot._sleep_unless_shutdown(0.5, stage="exchange_time_sync")
-                        continue
-                    if not _is_transient_exchange_read_error(bot, exc):
                         raise
-                    if not self._record_transient_exchange_error_retry(
-                        category="exchange_error",
-                        error_type=type(exc).__name__,
-                        retry_after=getattr(exc, "retry_after_seconds", 0.0),
-                    ):
-                        raise
+                    bot._health_errors += 1
+                    await bot._sleep_unless_shutdown(0.5, stage="exchange_time_sync")
                     continue
                 if transport_failure := result.get("transport_failure"):
                     category, error_type, retry_after = transport_failure

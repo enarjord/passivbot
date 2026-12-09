@@ -335,6 +335,7 @@ class ReasonCodes:
     AUTHORITATIVE_CONFIRMATION_TIMEOUT = "authoritative_confirmation_timeout"
     BALANCE_CHANGED = "balance_changed"
     CANDLE_DISK_FLUSH_COMPLETED = "candle_disk_flush_completed"
+    CANDLE_INDEX_WRITE_CONTENDED = "candle_index_write_contended"
     CANDLE_DISK_LOAD_COMPLETED = "candle_disk_load_completed"
     OHLC_ENVELOPE_REPAIRED = "ohlc_envelope_repaired"
     CONNECTOR_CALL_STARTED = "connector_call_started"
@@ -427,6 +428,9 @@ class ReasonCodes:
     ORDER_WRITE_SIGNER_REJECTED = "order_write_signer_rejected"
     TRANSPORT_WRITE_RETRY_DEFERRED = "transport_write_retry_deferred"
     TRANSPORT_WRITE_CLASSIFIER_FAILED = "transport_write_classifier_failed"
+    TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED = (
+        "transient_exchange_error_retry_exhausted"
+    )
     REALIZED_LOSS_GATE_BLOCKED = "realized_loss_gate_blocked"
     REALIZED_CLOSE_ADMISSION_DEFERRED = "realized_close_admission_deferred"
     REALIZED_CLOSE_ORDER_EVIDENCE_UNAVAILABLE = "realized_close_order_evidence_unavailable"

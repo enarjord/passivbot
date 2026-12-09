@@ -3532,6 +3532,76 @@ def emit_candle_ohlc_envelope_repaired_event(
         )
 
 
+def emit_candle_index_write_contended_event(
+    bot: Any, payload: Mapping[str, Any]
+) -> None:
+    """Emit bounded structured telemetry when candle index publication is skipped on lock contention."""
+    try:
+        data = dict(payload or {})
+        symbol = str(data.get("symbol") or "").strip()[:64] or None
+        timeframe = str(data.get("timeframe") or "1m").strip()[:16] or "1m"
+        operation = str(data.get("operation") or "save_index").strip()[:48] or "save_index"
+        error_type = str(data.get("error_type") or "LockException").strip()[:64] or "LockException"
+        _safe_emit(
+            bot,
+            EventTypes.CACHE_FLUSH_COMPLETED,
+            level="warning",
+            component="candles.cache",
+            tags=(EventTags.CACHE, EventTags.CANDLE, EventTags.DEGRADED),
+            cycle_id=current_live_event_cycle_id(bot),
+            symbol=symbol,
+            status="deferred",
+            reason_code=ReasonCodes.CANDLE_INDEX_WRITE_CONTENDED,
+            data={
+                "timeframe": timeframe,
+                "operation": operation,
+                "error_type": error_type,
+                "index_skipped": True,
+            },
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.CACHE_FLUSH_COMPLETED,
+            _bounded_exception_type(exc),
+        )
+
+
+def emit_transient_exchange_error_escalated_event(
+    bot: Any,
+    *,
+    surface: str,
+    error_type: str,
+    retry_count: int,
+    max_retries: int,
+) -> None:
+    """Emit bounded structured telemetry when bounded transient read ExchangeError retries exhaust."""
+    try:
+        _safe_emit(
+            bot,
+            EventTypes.RISK_INPUT_STATUS,
+            level="error",
+            component="hsl.owner",
+            tags=(EventTags.RISK, EventTags.UNAVAILABLE),
+            cycle_id=current_live_event_cycle_id(bot),
+            status="escalated",
+            reason_code=ReasonCodes.TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED,
+            data={
+                "surface": str(surface or "unknown")[:48],
+                "category": "exchange_error",
+                "error_type": str(error_type or "ExchangeError")[:64],
+                "retry_count": int(retry_count),
+                "max_retries": int(max_retries),
+            },
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.RISK_INPUT_STATUS,
+            _bounded_exception_type(exc),
+        )
+
+
 def _emit_cache_flush_completed_event_unchecked(
     bot: Any,
     payload: dict[str, Any],

@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_left
 import calendar
+import errno
 import hashlib
 import heapq
 import inspect
@@ -326,8 +327,50 @@ class OhlcvTerminalEmptyPage(OhlcvFetchError):
 
 _LOCK_STALE_SECONDS = 180.0
 _INDEX_LOCK_CONTENTION_ERRORS = (portalocker.exceptions.LockException, BlockingIOError)
+_LOCK_CONTENTION_ERRNOS = (
+    frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES})
+    if os.name == "nt"
+    else frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
+)
 _EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS = 3
 _EMPTY_REFRESH_CHECKPOINT_LOCK_RETRY_BASE_SECONDS = 0.01
+
+
+def _is_index_lock_contention(exc: BaseException) -> bool:
+    """Return True only when a lock-acquisition failure represents peer contention.
+
+    Portalocker wraps arbitrary ``flock`` OS errors (such as ``EIO``) inside
+    ``AlreadyLocked`` -> ``LockException``. Inspect wrapped ``OSError`` causes
+    so real storage/filesystem errors always propagate instead of being masked.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    saw_os_errno = False
+    matched_contention_errno = False
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(current, OSError) and current.errno is not None:
+            saw_os_errno = True
+            if current.errno in _LOCK_CONTENTION_ERRNOS:
+                matched_contention_errno = True
+            else:
+                return False
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        for arg in getattr(current, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    if matched_contention_errno:
+        return True
+    return not saw_os_errno and isinstance(
+        exc, (portalocker.exceptions.AlreadyLocked, BlockingIOError)
+    )
 
 
 def _stage_candle_index(path: str, payload: bytes) -> str:
@@ -1635,6 +1678,7 @@ class CandlestickManager:
         ] = None
         self._index_stage_slots = asyncio.Semaphore(2)
         self._disk_load_observer: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._index_contention_observer: Optional[Callable[[Dict[str, Any]], None]] = None
         # Summary tracking for strict gap warnings (logged once per 15 min instead of per-event)
         self._strict_gaps_summary: Dict[str, int] = {}  # symbol -> missing count
         self._strict_gaps_summary_last_log: float = 0.0
@@ -2505,6 +2549,22 @@ class CandlestickManager:
             # Observability hooks must never break cache loading or trading.
             return
 
+    def set_index_contention_observer(
+        self,
+        observer: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> None:
+        self._index_contention_observer = observer
+
+    def _emit_index_contention_observer(self, payload: Dict[str, Any]) -> None:
+        observer = self._index_contention_observer
+        if observer is None:
+            return
+        try:
+            observer(payload)
+        except Exception:
+            # Observability hooks must never break cache loading or trading.
+            return
+
     # ----- Paths and index -----
 
     def _symbol_dir(
@@ -2778,11 +2838,16 @@ class CandlestickManager:
     def _atomic_write_bytes(self, path: str, data: bytes) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp_path = f"{path}.tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            raise
 
     def _index_write_lock(self, index_path: str):
         os.makedirs(os.path.dirname(index_path), exist_ok=True)
@@ -2806,22 +2871,41 @@ class CandlestickManager:
         key = f"{symbol}::{tf_norm}"
         idx_path = self._index_path(symbol, timeframe=timeframe, tf=tf_norm)
         payload = json.dumps(self._index[key], sort_keys=True).encode("utf-8")
+        lock = self._index_write_lock(idx_path)
         try:
-            with self._index_write_lock(idx_path):
-                self._atomic_write_bytes(idx_path, payload)
-                self._index_mtime[key] = None
-                with suppress(OSError):
-                    self._index_mtime[key] = self._index_disk_revision(idx_path)
-                return True
+            lock.__enter__()
         except _INDEX_LOCK_CONTENTION_ERRORS as exc:
+            if not _is_index_lock_contention(exc):
+                raise
+            err_type = bounded_exception_type(exc)
+            self._emit_index_contention_observer(
+                {
+                    "symbol": symbol,
+                    "timeframe": tf_norm,
+                    "operation": "save_index",
+                    "error_type": err_type,
+                }
+            )
             self._throttled_warning(
                 f"index_write_contended:{key}",
                 "index_write_contended",
                 symbol=symbol,
                 timeframe=tf_norm,
-                error_type=bounded_exception_type(exc),
+                error_type=err_type,
             )
             return False
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            self._atomic_write_bytes(idx_path, payload)
+            self._index_mtime[key] = None
+            with suppress(OSError):
+                self._index_mtime[key] = self._index_disk_revision(idx_path)
+            return True
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            lock.__exit__(*exc_info)
 
     async def _save_empty_refresh_checkpoint(self, symbol: str, last_refresh_ms: int) -> bool:
         """Stage the index off-loop, publishing only against its original revision."""
@@ -2851,41 +2935,60 @@ class CandlestickManager:
                 raise
             try:
                 for attempt in range(_EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS):
+                    lock = self._index_write_lock(path)
                     try:
-                        with self._index_write_lock(path):
-                            current = self._index.get(key)
-                            if (
-                                self._index_disk_revision(path) != expected_revision
-                                or json.dumps(current, sort_keys=True) != baseline
-                            ):
-                                self._log(
-                                    "debug",
-                                    "empty_refresh_checkpoint_superseded",
-                                    symbol=symbol,
-                                    timeframe="1m",
-                                )
-                                return False
-                            os.replace(staged, path)
-                            self._index[key] = updated
-                            self._index[symbol] = updated
-                            self._index_mtime[key] = None
-                            with suppress(OSError):
-                                self._index_mtime[key] = self._index_disk_revision(path)
-                            return True
+                        lock.__enter__()
                     except _INDEX_LOCK_CONTENTION_ERRORS as exc:
+                        if not _is_index_lock_contention(exc):
+                            raise
                         if attempt + 1 < _EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS:
                             await asyncio.sleep(
                                 _EMPTY_REFRESH_CHECKPOINT_LOCK_RETRY_BASE_SECONDS * (attempt + 1)
                             )
                             continue
+                        err_type = bounded_exception_type(exc)
+                        self._emit_index_contention_observer(
+                            {
+                                "symbol": symbol,
+                                "timeframe": "1m",
+                                "operation": "save_empty_refresh_checkpoint",
+                                "error_type": err_type,
+                            }
+                        )
                         self._throttled_warning(
                             f"index_write_contended:{key}",
                             "index_write_contended",
                             symbol=symbol,
                             timeframe="1m",
-                            error_type=bounded_exception_type(exc),
+                            error_type=err_type,
                         )
                         return False
+                    exc_info: tuple[Any, Any, Any] = (None, None, None)
+                    try:
+                        current = self._index.get(key)
+                        if (
+                            self._index_disk_revision(path) != expected_revision
+                            or json.dumps(current, sort_keys=True) != baseline
+                        ):
+                            self._log(
+                                "debug",
+                                "empty_refresh_checkpoint_superseded",
+                                symbol=symbol,
+                                timeframe="1m",
+                            )
+                            return False
+                        os.replace(staged, path)
+                        self._index[key] = updated
+                        self._index[symbol] = updated
+                        self._index_mtime[key] = None
+                        with suppress(OSError):
+                            self._index_mtime[key] = self._index_disk_revision(path)
+                        return True
+                    except BaseException:
+                        exc_info = sys.exc_info()
+                        raise
+                    finally:
+                        lock.__exit__(*exc_info)
                 return False
             finally:
                 with suppress(FileNotFoundError):
@@ -3731,15 +3834,19 @@ class CandlestickManager:
                 except FileNotFoundError:
                     existing = np.empty((0,), dtype=CANDLE_DTYPE)
             else:
-                path = shard_paths.get(key)
-                if path and reuse_unchanged_shards:
+                # Another manager may have persisted this day's shard while
+                # skipping index publication under lock contention. Always
+                # resolve the canonical target path under the fetch lock before
+                # merging so a stale cached directory listing cannot clobber it.
+                path = shard_paths.get(key) or self._shard_path(symbol, key, tf=tf_norm)
+                if reuse_unchanged_shards:
                     try:
                         existing_identity = self._disk_file_identity(path)
                     except OSError:
                         pass
                     else:
                         existing = self._load_shard(path)
-                elif path and os.path.exists(path):
+                elif os.path.exists(path):
                     existing = self._load_shard(path)
             merged = self._merge_overwrite(existing, chunk)
             unchanged_identity = (

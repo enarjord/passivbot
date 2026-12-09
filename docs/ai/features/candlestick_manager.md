@@ -638,11 +638,14 @@ and release are nonblocking operations in the owning task, with no worker-thread
 handoff that can complete acquisition after cancellation. Historical callers keep
 their existing unbounded acquisition policy unless they explicitly install a budget.
 Protective HSL scheduling retains its independent current-fact requirements.
-A contended candle index write lock (`LockException` / `BlockingIOError`) does not block the
-event loop or crash live callers: synchronous `_save_index` skips the cache-index write immediately
-with a throttled bounded-type `index_write_contended` warning while the lock holder retains its
-atomic write and already-persisted `.npy` shards remain independently discoverable on disk.
-Non-contention persistence I/O errors still propagate.
+A contended candle index write lock (verified contention at lock acquisition via `AlreadyLocked`
+or `EAGAIN`/`EWOULDBLOCK`, inspecting wrapped OS causes) does not block the event loop or crash
+live callers: synchronous `_save_index` skips the cache-index write immediately, emits a bounded
+structured `cache.flush.completed` (`candle_index_write_contended`) warning event and throttled
+warning, while the lock holder retains its atomic write and already-persisted `.npy` shards remain
+independently discoverable and safely merged at their canonical shard path under the fetch lock.
+Non-contention OS errors (such as wrapped `EIO`) and write-body failures still propagate and clean
+up staged temporary files.
 Fetch-lock backoff applies only to acquiring that lock. Errors in the protected operation
 propagate after its fetch lock is released.
 Fetch-lock files persist across release and restart. The OS releases ownership on process
