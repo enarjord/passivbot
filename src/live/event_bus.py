@@ -4,6 +4,7 @@ from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -4057,6 +4058,9 @@ def _hsl_console_state(event: LiveEvent) -> tuple | None:
     )
 
 
+_HANDLER_WRITE_SEQ = itertools.count(1)
+
+
 class _ConsoleDeliveryFailed(Exception):
     """Internal sentinel preventing ConsoleAdmission from advancing when every handler failed."""
 
@@ -4087,20 +4091,21 @@ class ConsoleSummarySink:
     @staticmethod
     def _emit_record_to_handler(
         handler: logging.Handler, record: logging.LogRecord
-    ) -> bool:
-        """Emit one record to a single handler, returning False if handleError or an exception fired."""
+    ) -> tuple[bool, int]:
+        """Emit one record to a single handler, returning (delivered, lock_ordered_write_seq)."""
         if record.levelno < handler.level:
-            return False
+            return False, 0
         target_record = ConsoleSummarySink._apply_filter_record(handler, record)
         if target_record is None:
-            return False
+            return False, 0
         if not hasattr(handler, "__dict__"):
             try:
                 handler.handle(target_record)
-                return True
+                return True, next(_HANDLER_WRITE_SEQ)
             except Exception:
-                return False
+                return False, 0
         errored = False
+        write_seq = 0
         handler.acquire()
         try:
             had_instance_attr = "handleError" in handler.__dict__
@@ -4127,13 +4132,15 @@ class ConsoleSummarySink:
                 errored = True
                 _safe_orig_handle_error(target_record)
             finally:
+                if not errored:
+                    write_seq = next(_HANDLER_WRITE_SEQ)
                 if had_instance_attr:
                     handler.__dict__["handleError"] = prev_instance_attr
                 else:
                     handler.__dict__.pop("handleError", None)
         finally:
             handler.release()
-        return not errored
+        return (not errored), write_seq
 
     def _attached_handlers(self) -> tuple[logging.Handler, ...]:
         """Return ordered attached logger handlers before per-handler level filtering."""
@@ -4163,31 +4170,37 @@ class ConsoleSummarySink:
         level: int,
         text: str,
         handlers: Sequence[logging.Handler],
-    ) -> tuple[dict[int, bool], bool]:
-        """Emit one console record to explicit handlers after logger filtering.
-
-        Returns ``(delivered_by_handler_id, any_eligible_failed)``. Handlers skipped
-        solely because the filtered record's level is below ``handler.level`` are
-        marked ``False`` in ``delivered_by_handler_id`` without counting as failures.
-        """
+    ) -> tuple[dict[int, bool], dict[int, int], bool]:
+        """Emit one console record to explicit handlers after logger filtering."""
         logger = self.logger
         if not handlers or logger.disabled or not logger.isEnabledFor(level):
-            return {id(handler): False for handler in handlers}, False
+            return (
+                {id(handler): False for handler in handlers},
+                {id(handler): 0 for handler in handlers},
+                False,
+            )
         record = logger.makeRecord(logger.name, level, "(live_event)", 0, text, (), None)
         filtered = self._apply_filter_record(logger, record)
         if filtered is None:
-            return {id(handler): False for handler in handlers}, False
+            return (
+                {id(handler): False for handler in handlers},
+                {id(handler): 0 for handler in handlers},
+                False,
+            )
         results: dict[int, bool] = {}
+        seqs: dict[int, int] = {}
         any_failed = False
         for handler in handlers:
             if filtered.levelno < handler.level:
                 results[id(handler)] = False
+                seqs[id(handler)] = 0
                 continue
-            ok = self._emit_record_to_handler(handler, filtered)
+            ok, seq = self._emit_record_to_handler(handler, filtered)
             results[id(handler)] = ok
+            seqs[id(handler)] = seq
             if not ok:
                 any_failed = True
-        return results, any_failed
+        return results, seqs, any_failed
 
     def _log_checked(self, level: int, text: str) -> bool:
         """Emit one console log record and report whether eligible handler delivery succeeded."""
@@ -4200,7 +4213,7 @@ class ConsoleSummarySink:
         handlers = self._attached_handlers()
         if not handlers:
             return False
-        results, any_failed = self._log_checked_to_handlers(level, text, handlers)
+        results, _seqs, any_failed = self._log_checked_to_handlers(level, text, handlers)
         return any(results.values()) and not any_failed
 
     def _write_impl(
@@ -4208,7 +4221,8 @@ class ConsoleSummarySink:
         event: LiveEvent,
         *,
         target_handlers: Sequence[logging.Handler] | None = None,
-    ) -> tuple[str | None, set[int]]:
+        on_handler_done: Callable[[int, bool, int], None] | None = None,
+    ) -> tuple[str | None, dict[int, int]]:
         key = (event.exchange, event.user, event.bot_id, event.event_type)
         state = _hsl_console_state(event)
         if (
@@ -4229,47 +4243,74 @@ class ConsoleSummarySink:
             while len(self._replaced_hsl) > 256:
                 self._replaced_hsl.popitem(last=False)
             self.logger.log(logging.DEBUG, format_console_event(event))
-            return None, set()
+            return None, {}
         message = format_console_event(event)
         if state is not None and key in self._replaced_hsl:
             count, age = self._replaced_hsl[key]
             message += f" replaced_samples={count} max_sample_age={age / 1000.:.1f}s"
 
         delivered_ok = True
-        handler_delivery: dict[int, bool] | None = (
-            {id(handler): True for handler in target_handlers}
-            if target_handlers is not None
-            else None
-        )
-        emitted_any_line = False
+        delivered_seqs: dict[int, int] = {}
 
-        def emit_line(level: int, line: str) -> None:
-            nonlocal delivered_ok, emitted_any_line
-            emitted_any_line = True
-            if target_handlers is not None and handler_delivery is not None:
-                results, _any_failed = self._log_checked_to_handlers(
-                    level, line, target_handlers
-                )
-                for hid, ok in results.items():
-                    if not ok:
-                        handler_delivery[hid] = False
+        def _deliver_lines(lines: list[tuple[int, str]]) -> bool:
+            nonlocal delivered_ok
+            if not lines:
+                return False
+            if target_handlers is None:
+                all_ok = True
+                for level, line in lines:
+                    if not self._log_checked(level, line):
+                        all_ok = False
                         delivered_ok = False
-            else:
-                if not self._log_checked(level, line):
+                return all_ok
+            logger = self.logger
+            if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
+                return False
+            # Run logger-level admission & replacement filters once per line, then
+            # deliver all lines per handler so each handler can finalize immediately
+            # with its lock-ordered write sequence before moving to the next handler.
+            prepared: list[logging.LogRecord | None] = []
+            for level, line in lines:
+                if logger.disabled or not logger.isEnabledFor(level):
+                    prepared.append(None)
+                    continue
+                record = logger.makeRecord(
+                    logger.name, level, "(live_event)", 0, line, (), None
+                )
+                prepared.append(self._apply_filter_record(logger, record))
+            any_handler_delivered = False
+            for handler in target_handlers:
+                hid = id(handler)
+                handler_ok = True
+                last_seq = 0
+                for filtered in prepared:
+                    if filtered is None or filtered.levelno < handler.level:
+                        handler_ok = False
+                        continue
+                    ok, seq = self._emit_record_to_handler(handler, filtered)
+                    if not ok:
+                        handler_ok = False
+                    else:
+                        last_seq = max(last_seq, seq)
+                if handler_ok and last_seq > 0:
+                    delivered_seqs[hid] = last_seq
+                    any_handler_delivered = True
+                else:
                     delivered_ok = False
+                if on_handler_done is not None:
+                    on_handler_done(hid, bool(handler_ok and last_seq > 0), last_seq)
+            return any_handler_delivered
 
         def emit(text):
             if state is not None:
                 main, separator, detail = text.partition(' replaced_samples=')
                 # Equivalent historical replacement churn remains durable detail.
                 # Do not spend another INFO record on unchanged observation ages.
-                for line in split_health_console(main, '[risk]'):
-                    emit_line(_logging_level(event.level), line)
-                any_delivered = (
-                    any(handler_delivery.values())
-                    if handler_delivery is not None
-                    else delivered_ok
-                )
+                lines = [
+                    (_logging_level(event.level), line)
+                    for line in split_health_console(main, '[risk]')
+                ]
+                any_delivered = _deliver_lines(lines)
                 if not any_delivered:
                     raise _ConsoleDeliveryFailed()
                 if separator:
@@ -4277,10 +4318,14 @@ class ConsoleSummarySink:
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
-                    for line in split_health_console(text, prefix):
-                        emit_line(_logging_level(event.level), line)
+                    lines = [
+                        (_logging_level(event.level), line)
+                        for line in split_health_console(text, prefix)
+                    ]
                 else:
-                    emit_line(_logging_level(event.level), text)
+                    lines = [(_logging_level(event.level), text)]
+                _deliver_lines(lines)
+
         if state is not None:
             key = (event.exchange, event.user, event.bot_id, event.event_type)
             try:
@@ -4296,15 +4341,10 @@ class ConsoleSummarySink:
                     ),
                 )
             except _ConsoleDeliveryFailed:
-                return None, set()
-            delivered_ids = (
-                {hid for hid, ok in handler_delivery.items() if ok}
-                if handler_delivery is not None and emitted_any_line and written is not None
-                else set()
-            )
-            if written is not None and (delivered_ok or bool(delivered_ids)):
+                return None, {}
+            if written is not None and (delivered_ok or bool(delivered_seqs)):
                 self._replaced_hsl.pop(key, None)
-            return (written if delivered_ok else None), delivered_ids
+            return (written if delivered_ok else None), (delivered_seqs if written is not None else {})
         counts = event.data.get("filter_counts")
         cancel_first_only = (
             event.event_type == EventTypes.ORDER_WAVE_COMPLETED
@@ -4316,35 +4356,54 @@ class ConsoleSummarySink:
             event.event_type == EventTypes.STATE_REFRESH_TIMING
             and event.data.get("summary") is True
         ):
-            emit_line(logging.DEBUG, message)
+            _deliver_lines([(logging.DEBUG, message)])
         elif (
             event.event_type == EventTypes.HEALTH_SUMMARY
             and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
         ):
-            for line in split_health_console(message):
-                emit(line)
+            all_lines: list[tuple[int, str]] = []
+            for chunk in split_health_console(message):
+                if len(chunk) > 170 and event.level not in ('debug', 'trace'):
+                    prefix = chunk.split(' ', 1)[0]
+                    all_lines.extend(
+                        (_logging_level(event.level), line)
+                        for line in split_health_console(chunk, prefix)
+                    )
+                else:
+                    all_lines.append((_logging_level(event.level), chunk))
+            _deliver_lines(all_lines)
         elif event.event_type == EventTypes.UNSTUCK_STATUS:
-            for line in message.splitlines():
-                emit(line)
+            all_lines = []
+            for chunk in message.splitlines():
+                if len(chunk) > 170 and event.level not in ('debug', 'trace'):
+                    prefix = chunk.split(' ', 1)[0]
+                    all_lines.extend(
+                        (_logging_level(event.level), line)
+                        for line in split_health_console(chunk, prefix)
+                    )
+                else:
+                    all_lines.append((_logging_level(event.level), chunk))
+            _deliver_lines(all_lines)
         else:
             emit(message)
-        delivered_ids = (
-            {hid for hid, ok in handler_delivery.items() if ok}
-            if handler_delivery is not None and emitted_any_line
-            else set()
-        )
-        return (message if delivered_ok else None), delivered_ids
+        return (message if delivered_ok else None), delivered_seqs
 
     def write(self, event: LiveEvent) -> str | None:
         written, _ = self._write_impl(event)
         return written
 
     def write_to_handlers(
-        self, event: LiveEvent, handlers: Sequence[logging.Handler]
-    ) -> set[int]:
-        """Write one event only to the specified handlers and return delivered handler ids."""
-        _, delivered_ids = self._write_impl(event, target_handlers=handlers)
-        return delivered_ids
+        self,
+        event: LiveEvent,
+        handlers: Sequence[logging.Handler],
+        *,
+        on_handler_done: Callable[[int, bool, int], None] | None = None,
+    ) -> dict[int, int]:
+        """Write one event only to the specified handlers and return delivered handler write_seqs."""
+        _, delivered_seqs = self._write_impl(
+            event, target_handlers=handlers, on_handler_done=on_handler_done
+        )
+        return delivered_seqs
 
 
 def _logging_level(level: str) -> int:
@@ -4572,6 +4631,7 @@ class LiveEventPipeline:
         self._console_delivery_by_event_id: OrderedDict[str, bool] = OrderedDict()
         self._throttle_last_emit_ms: dict[tuple[Any, ...], int] = {}
         self._throttle_last_signature: dict[tuple[Any, ...], Any] = {}
+        self._throttle_last_write_seq: dict[tuple[Any, ...], int] = {}
         self._throttle_inflight: dict[tuple[Any, ...], list[tuple[object, int, Any]]] = {}
         self._queue: queue.Queue[_QueuedLiveEvent | object | None] = queue.Queue(
             maxsize=queue_maxsize
@@ -5308,7 +5368,7 @@ class LiveEventPipeline:
             )
             if len(attached_handlers) > 1:
                 allowed_entries: list[
-                    tuple[logging.Handler, Callable[[bool], None] | None]
+                    tuple[logging.Handler, Callable[..., None] | None]
                 ] = []
                 for handler in attached_handlers:
                     allowed, finish_handler = self._prepare_throttled_sink(
@@ -5317,18 +5377,42 @@ class LiveEventPipeline:
                     if allowed:
                         allowed_entries.append((handler, finish_handler))
                 if allowed_entries:
-                    delivered_ids: set[int] = set()
+                    finish_by_hid = {
+                        id(handler): finish_handler
+                        for handler, finish_handler in allowed_entries
+                    }
+                    finalized_hids: set[int] = set()
+
+                    def _on_handler_done(hid: int, delivered: bool, write_seq: int) -> None:
+                        nonlocal console_delivered
+                        if hid in finalized_hids:
+                            return
+                        finalized_hids.add(hid)
+                        if delivered:
+                            console_delivered = True
+                        fn = finish_by_hid.get(hid)
+                        if fn is not None:
+                            fn(delivered, write_seq)
+
+                    delivered_seqs: dict[int, int] = {}
                     try:
-                        delivered_ids = self._write_console_sink_to_handlers(
-                            live_event, [handler for handler, _ in allowed_entries]
+                        delivered_seqs = self._write_console_sink_to_handlers(
+                            live_event,
+                            [handler for handler, _ in allowed_entries],
+                            on_handler_done=_on_handler_done,
                         )
                     finally:
                         for handler, finish_handler in allowed_entries:
-                            delivered = id(handler) in delivered_ids
+                            hid = id(handler)
+                            if hid in finalized_hids:
+                                continue
+                            finalized_hids.add(hid)
+                            seq = delivered_seqs.get(hid, 0)
+                            delivered = seq > 0
                             if delivered:
                                 console_delivered = True
                             if finish_handler is not None:
-                                finish_handler(delivered)
+                                finish_handler(delivered, seq)
             else:
                 allowed, finish_console = self._prepare_throttled_sink(
                     "console", live_event, route
@@ -5507,7 +5591,7 @@ class LiveEventPipeline:
                 (token, now_ms, effective_sig)
             )
 
-        def _finish_emit(delivered: bool) -> None:
+        def _finish_emit(delivered: bool, write_seq: int = 0) -> None:
             with self._state_lock:
                 inflight = self._throttle_inflight.get(key)
                 if inflight:
@@ -5518,6 +5602,12 @@ class LiveEventPipeline:
                         self._throttle_inflight.pop(key, None)
                 if not delivered:
                     return
+                if write_seq > 0:
+                    prev_seq = self._throttle_last_write_seq.get(key, 0)
+                    if write_seq < prev_seq:
+                        # A strictly newer write already finalized on this handler;
+                        # do not regress the checkpoint to an earlier emission.
+                        return
                 if (
                     key not in self._throttle_last_emit_ms
                     and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
@@ -5528,7 +5618,10 @@ class LiveEventPipeline:
                     )
                     self._throttle_last_emit_ms.pop(oldest_key, None)
                     self._throttle_last_signature.pop(oldest_key, None)
+                    self._throttle_last_write_seq.pop(oldest_key, None)
                 self._throttle_last_emit_ms[key] = now_ms
+                if write_seq > 0:
+                    self._throttle_last_write_seq[key] = write_seq
                 if effective_sig is not _MISSING:
                     self._throttle_last_signature[key] = effective_sig
 
@@ -5856,17 +5949,23 @@ class LiveEventPipeline:
         return time.monotonic() + _QUEUE_DROP_REPORT_INTERVAL_SECONDS, None
 
     def _write_console_sink_to_handlers(
-        self, event: LiveEvent, handlers: Sequence[logging.Handler]
-    ) -> set[int]:
+        self,
+        event: LiveEvent,
+        handlers: Sequence[logging.Handler],
+        *,
+        on_handler_done: Callable[[int, bool, int], None] | None = None,
+    ) -> dict[int, int]:
         if not isinstance(self.console_sink, ConsoleSummarySink):
-            return set()
+            return {}
         try:
-            return self.console_sink.write_to_handlers(event, handlers)
+            return self.console_sink.write_to_handlers(
+                event, handlers, on_handler_done=on_handler_done
+            )
         except Exception as exc:
             self._handle_sink_failure("console", exc)
             if event.event_type == EventTypes.RISK_INPUT_STATUS:
                 logging.log(_logging_level(event.level), format_console_event(event))
-            return set()
+            return {}
 
     def _write_console_sink(self, event: LiveEvent) -> bool:
         if self.console_sink is None:

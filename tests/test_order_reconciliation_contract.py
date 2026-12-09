@@ -2495,8 +2495,12 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
     )
     try:
         hsl_data = {
+            "engine": "hsl",
             "pside": "long",
             "tier": "yellow",
+            "console_state": "a" * 64,
+            "observation_status": "current",
+            "account_unavailable": [],
             "drawdown_score": 0.12,
             "drawdown_raw": 0.12,
             "drawdown_ema": 0.11,
@@ -2518,13 +2522,27 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             pside="long",
             data=dict(hsl_data),
         )
+        ev_hsl_3 = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=4_002_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data=dict(hsl_data),
+        )
+        # 1st fails on stream -> admission MUST NOT advance.
         hsl_pipeline.emit(ev_hsl_1)
         assert hsl_pipeline.flush(timeout=2.0)
         assert hsl_stream.lines == []
+        # 2nd recovers -> retries immediately and advances admission.
         hsl_pipeline.emit(ev_hsl_2)
         assert hsl_pipeline.flush(timeout=2.0)
         assert len(hsl_stream.lines) == 1
-        assert len(hsl_structured.events) == 2
+        # 3rd identical warning right after -> suppressed by ConsoleAdmission while structured keeps all 3.
+        hsl_pipeline.emit(ev_hsl_3)
+        assert hsl_pipeline.flush(timeout=2.0)
+        assert len(hsl_stream.lines) == 1
+        assert len(hsl_structured.events) == 3
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
@@ -2716,6 +2734,110 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
         promo_logger.filters.clear()
         h_warn_file.close()
         assert promo_pipeline.close(timeout=2.0)
+
+    # 4. Overlapping successful writes where A pauses in file filter while B finishes both
+    #    handlers MUST NOT let late-finishing A overwrite stderr's newer checkpoint for B.
+    file_pause_entered = threading.Event()
+    file_pause_release = threading.Event()
+    seq_stream = _FailOnceStream()
+    seq_stream.fail_next = False
+    seq_log_path = tmp_path / "seq_order.log"
+    seq_stderr = logging.StreamHandler(seq_stream)
+    seq_file = RotatingFileHandler(str(seq_log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+
+    class _PauseFirstAFilter(logging.Filter):
+        def __init__(self):
+            super().__init__()
+            self.paused = False
+
+        def filter(self, record):
+            if not self.paused:
+                self.paused = True
+                file_pause_entered.set()
+                assert file_pause_release.wait(timeout=2.0)
+            return True
+
+    seq_file.addFilter(_PauseFirstAFilter())
+    seq_logger = logging.getLogger("test.overlapping_success_order")
+    seq_logger.handlers.clear()
+    seq_logger.propagate = False
+    seq_logger.setLevel(logging.INFO)
+    seq_logger.addHandler(seq_stderr)
+    seq_logger.addHandler(seq_file)
+
+    seq_pipeline = LiveEventPipeline(
+        structured_sinks=[],
+        console_sink=ConsoleSummarySink(logger=seq_logger),
+    )
+    try:
+        ev_seq_a = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_001_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "seqA",
+                "orders": [{"id": "cA", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        ev_seq_b = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_002_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "seqB",
+                "orders": [{"id": "cB", "qty": 2.0, "price": 96.0}],
+            },
+        )
+        t_seq_a = threading.Thread(target=seq_pipeline.emit, args=(ev_seq_a,))
+        t_seq_a.start()
+        assert file_pause_entered.wait(timeout=2.0)
+        # B completes both stderr and file while A is paused in file filter.
+        seq_pipeline.emit(ev_seq_b)
+        file_pause_release.set()
+        t_seq_a.join(timeout=2.0)
+        assert len(seq_stream.lines) == 2  # A then B
+
+        # Unchanged repeat of B MUST be suppressed on stderr (not printed a second time).
+        ev_seq_b2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_003_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_seq_b.data),
+        )
+        seq_pipeline.emit(ev_seq_b2)
+        assert len(seq_stream.lines) == 2
+
+        # Material return to A MUST print immediately on stderr (not hidden by stale A checkpoint).
+        ev_seq_a2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_004_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_seq_a.data),
+        )
+        seq_pipeline.emit(ev_seq_a2)
+        assert len(seq_stream.lines) == 3
+    finally:
+        seq_logger.handlers.clear()
+        seq_file.close()
+        assert seq_pipeline.close(timeout=2.0)
 
 
 @pytest.mark.parametrize(
