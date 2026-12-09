@@ -4484,3 +4484,234 @@ async def test_r11_timeout_cancel_retained_runtime_refresh_partials_and_sibling_
                     await ad_s.fetch_fallback_tickers_for_symbols([sym_a, sym_b], max_age_ms=1000)
                 assert any(isinstance(e, ValueError) for e in agg_eg.value.exceptions)
                 assert any(isinstance(e, RateLimitExceeded) for e in agg_eg.value.exceptions)
+
+
+@pytest.mark.asyncio
+async def test_r12_cancel_once_inflight_retained_runtime_and_forced_refresh_provenance(monkeypatch):
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges import binance as binance_mod
+    from exchanges import ccxt_bot as ccxt_bot_mod
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from live import market_data, market_snapshot
+    import utils as utils_mod
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+    sym_c = "SOL/USDT:USDT"
+
+    for kind in ("ccxt", "binance"):
+        # 1a. Three-symbol cancel-once: A raises 1s backoff, B & C enter cancel handler, B raises 2s backoff
+        #     BEFORE C finishes unwinding -> B's abort MUST NOT double-cancel C, so C's 42s backoff wins.
+        rl_1 = RateLimitExceeded("1s")
+        rl_1.retry_after_seconds = 1.0
+        rl_2 = RateLimitExceeded("2s")
+        rl_2.retry_after_seconds = 2.0
+        rl_42 = RateLimitExceeded("42s")
+        rl_42.retry_after_seconds = 42.0
+        b_in = asyncio.Event()
+        c_in = asyncio.Event()
+
+        def _make_adapter(fn_ccxt, fn_bin):
+            if kind == "ccxt":
+                ad = CCXTBot.__new__(CCXTBot)
+                ad.exchange = "bybit"
+                ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}, sym_c: {"id": "SOLUSDT"}}
+                ad.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=fn_ccxt)
+                return ad
+            ad = BinanceBot.__new__(BinanceBot)
+            ad.exchange = "binanceusdm"
+            ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}, sym_c: {"id": "SOLUSDT"}}
+            ad.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT", sym_c: "SOLUSDT"}
+            ad.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=fn_bin)
+            return ad
+
+        async def _three_common(sym):
+            if sym in (sym_a, "BTCUSDT"):
+                await b_in.wait()
+                await c_in.wait()
+                raise rl_1
+            if sym in (sym_b, "ETHUSDT"):
+                b_in.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.01)
+                    raise rl_2
+            c_in.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.03)
+                raise rl_42
+
+        ad3 = _make_adapter(_three_common, lambda p: _three_common(p["symbol"]))
+        with pytest.raises(RateLimitExceeded) as three_exc:
+            await ad3.fetch_fallback_tickers_for_symbols([sym_a, sym_b, sym_c], max_age_ms=1000)
+        assert getattr(three_exc.value, "retry_after_seconds", 0.0) == pytest.approx(42.0)
+
+        # 1b. Two-symbol parent cancel after sibling abort MUST NOT double-cancel the unwinding sibling.
+        b2_in = asyncio.Event()
+        b2_unwinding = asyncio.Event()
+
+        async def _two_common(sym):
+            if sym in (sym_a, "BTCUSDT"):
+                await b2_in.wait()
+                raise rl_1
+            b2_in.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                b2_unwinding.set()
+                await asyncio.sleep(0.03)
+                raise rl_42
+
+        ad2 = _make_adapter(_two_common, lambda p: _two_common(p["symbol"]))
+
+        async def _bulk_fail():
+            raise NetworkError("bulk fail")
+
+        prov2 = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad2.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad2.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        t2 = asyncio.create_task(prov2.get_snapshots([sym_a, sym_b], max_age_ms=1000, prefer_symbols=True))
+        await asyncio.wait_for(b2_unwinding.wait(), timeout=1.0)
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+        prov2._cancel_unwatched_symbol_tasks()
+        await asyncio.sleep(0.06)
+        with pytest.raises(RateLimitExceeded) as p2_exc:
+            prov2.raise_pending_failure()
+        assert getattr(p2_exc.value, "retry_after_seconds", 0.0) == pytest.approx(42.0)
+
+        # 2. Retained structural RuntimeError arriving WHILE a new pre-create bulk read is in flight
+        #    MUST survive BOTH the bulk->fallback retry boundary AND missing-symbol retry boundary.
+        for route in ("bulk_fallback", "missing_retry"):
+            bulk_started = asyncio.Event()
+            release_bulk = asyncio.Event()
+            child_started = asyncio.Event()
+            release_child = asyncio.Event()
+
+            async def _delayed_struct(_sym):
+                child_started.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await release_child.wait()
+                    raise RuntimeError(f"in-flight retained structural {route}")
+
+            ad_in = _make_adapter(_delayed_struct, lambda p: _delayed_struct(p["symbol"]))
+
+            async def _bulk_route(_r=route, _bs=bulk_started, _rb=release_bulk):
+                _bs.set()
+                await _rb.wait()
+                if _r == "bulk_fallback":
+                    raise NetworkError("bulk transient")
+                return {sym_a: {"bid": 100.0, "ask": 100.2, "last": 100.1}}
+
+            async def _sym_retry_noop(_syms):
+                return {}
+
+            prov_in = market_snapshot.MarketSnapshotProvider(
+                exchange_name=ad_in.exchange,
+                ticker_strategy="bulk",
+                fetch_tickers=_bulk_route,
+                fetch_tickers_for_symbols=_sym_retry_noop if route == "missing_retry" else None,
+                fetch_fallback_tickers_for_symbols=ad_in.fetch_fallback_tickers_for_symbols,
+                supports_distinct_symbol_fallback=True,
+            )
+            # Launch an orphan fallback child that will fail AFTER the new pre-create read enters bulk.
+            orphan = asyncio.create_task(prov_in.get_snapshots([sym_a], max_age_ms=1000, prefer_symbols=True))
+            await asyncio.wait_for(child_started.wait(), timeout=1.0)
+            orphan.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await orphan
+            prov_in._cancel_unwatched_symbol_tasks()
+
+            # Start pre-create read (enters bulk BEFORE child raises).
+            bot_in = SimpleNamespace(
+                _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+                _live_market_snapshot_max_age_ms=lambda: 10_000,
+                _get_live_market_snapshots=lambda group, **_kw: prov_in.get_snapshots(group, max_age_ms=10_000),
+                positions={sym_a: {"long": {"size": 1.0}}},
+                open_orders={},
+            )
+            pc_task = asyncio.create_task(
+                market_data.filter_fresh_market_snapshot_creations(
+                    bot_in,
+                    [
+                        {"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 100.0},
+                        {"symbol": sym_b, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 200.0},
+                    ],
+                )
+            )
+            await asyncio.wait_for(bulk_started.wait(), timeout=1.0)
+            # Now release the abandoned child so its structural RuntimeError lands in _pending_failures
+            # while pre-create is waiting on bulk; then release bulk to hit the retry boundary.
+            release_child.set()
+            await asyncio.sleep(0.02)
+            release_bulk.set()
+            with pytest.raises(RuntimeError, match=f"in-flight retained structural {route}"):
+                await pc_task
+
+        # 3. Forced refresh (refresh=True) joining an earlier fallback flight where A was already
+        #    received BEFORE refresh started (and a newer A was cached by bulk before refresh started)
+        #    MUST NOT expose that pre-refresh A in partial_snapshots.
+        clock = [1_700_000_001_000]
+        monkeypatch.setattr(utils_mod, "utc_ms", lambda: clock[0])
+        monkeypatch.setattr(market_snapshot, "utc_ms", lambda: clock[0])
+        monkeypatch.setattr(binance_mod, "utc_ms", lambda: clock[0])
+        a_done = asyncio.Event()
+        release_b = asyncio.Event()
+
+        async def _prov_common(sym):
+            if sym in (sym_a, "BTCUSDT"):
+                a_done.set()
+                return (
+                    {"bid": 100.0, "ask": 100.2, "last": 100.1}
+                    if kind == "ccxt"
+                    else {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+                )
+            await release_b.wait()
+            raise NetworkError("B missing")
+
+        ad_p = _make_adapter(_prov_common, lambda p: _prov_common(p["symbol"]))
+
+        async def _bulk_newer_a():
+            return {sym_a: {"bid": 101.0, "ask": 101.2, "last": 101.1}}
+
+        prov_p = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad_p.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_newer_a,
+            fetch_fallback_tickers_for_symbols=ad_p.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        # First reader starts fallback at t=1000; A finishes immediately at t=1000, B stays pending.
+        first_r = asyncio.create_task(prov_p.get_snapshots([sym_a, sym_b], max_age_ms=5_000, prefer_symbols=True))
+        await asyncio.wait_for(a_done.wait(), timeout=1.0)
+        await asyncio.sleep(0.01)
+        # Separate bulk read caches newer A at t=1050.
+        clock[0] += 50
+        await prov_p.get_snapshots([sym_a], max_age_ms=5_000)
+        # Forced refresh starts at t=1100 and joins the in-flight fallback.
+        clock[0] += 50
+        forced_r = asyncio.create_task(
+            prov_p.get_snapshots([sym_a, sym_b], max_age_ms=5_000, refresh=True, prefer_symbols=True)
+        )
+        await asyncio.sleep(0.01)
+        clock[0] += 20
+        release_b.set()
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable):
+            await first_r
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable) as forced_exc:
+            await forced_r
+        assert sym_a not in getattr(forced_exc.value, "partial_snapshots", {}), (
+            f"{kind}: pre-refresh A from joined fallback must not leak into refresh=True partials"
+        )

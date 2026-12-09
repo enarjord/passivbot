@@ -1338,14 +1338,21 @@ class CCXTBot(Passivbot):
         timed_out = False
         tasks: list[asyncio.Task] = []
 
+        already_cancelled: set[asyncio.Task] = set()
+
+        def _cancel_once(task: asyncio.Task) -> None:
+            if not task.done() and task not in already_cancelled:
+                already_cancelled.add(task)
+                task.cancel()
+
         def _abort_all(exc: BaseException) -> None:
             nonlocal abort_exc
             if abort_exc is None:
                 abort_exc = exc
             current = asyncio.current_task()
             for task in tasks:
-                if task is not current and not task.done():
-                    task.cancel()
+                if task is not current:
+                    _cancel_once(task)
 
         def _retire_fallback_task(task: asyncio.Task) -> None:
             if callable(on_retired_task):
@@ -1419,7 +1426,6 @@ class CCXTBot(Passivbot):
                 else 5.0
             )
         )
-        already_cancelled: set[asyncio.Task] = set()
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
             completed_fetched = dict(fetched)
@@ -1427,9 +1433,7 @@ class CCXTBot(Passivbot):
             if pending:
                 timed_out = True
                 for task in pending:
-                    if not task.done():
-                        task.cancel()
-                        already_cancelled.add(task)
+                    _cancel_once(task)
                 done_after, still_pending = await asyncio.wait(pending, timeout=0.05)
                 done = set(done) | set(done_after)
                 for task in still_pending:
@@ -1437,9 +1441,7 @@ class CCXTBot(Passivbot):
         except asyncio.CancelledError:
             timed_out = True
             for task in tasks:
-                if not task.done() and task not in already_cancelled:
-                    task.cancel()
-                    already_cancelled.add(task)
+                _cancel_once(task)
             for task in tasks:
                 _retire_fallback_task(task)
             raise

@@ -191,6 +191,7 @@ class MarketSnapshotProvider:
         self.raise_pending_failure()
 
         now = int(utc_ms())
+        refresh_started_ms = now
         out: dict[str, MarketSnapshot] = {}
         if not refresh:
             for symbol in ordered_symbols:
@@ -215,7 +216,9 @@ class MarketSnapshotProvider:
                 prefer_symbols=prefer_symbols,
             )
         except Exception as exc:
-            if is_owner_directed_backoff(exc):
+            if is_owner_directed_backoff(exc) or getattr(
+                exc, "_market_snapshot_retained_structural", False
+            ):
                 raise
             self._log.warning(
                 "[market] ticker snapshot fetch failed | exchange=%s symbols=%s "
@@ -248,7 +251,11 @@ class MarketSnapshotProvider:
         self._ensure_open()
         fetched_ms = int(utc_ms())
         received = self._remember_tickers(fetched, fetched_ms, source)
-        refreshed_symbols: set[str] = set(received)
+        refreshed_snapshots: dict[str, MarketSnapshot] = {
+            symbol: snap
+            for symbol, snap in received.items()
+            if snap.is_valid() and int(snap.fetched_ms) >= refresh_started_ms
+        }
         require_returned_quote = refresh and self._fetch_market_tickers_for_symbols is not None
 
         for symbol in missing:
@@ -272,7 +279,9 @@ class MarketSnapshotProvider:
                     missing_after, max_age_ms=max_age_ms
                 )
             except Exception as exc:
-                if is_owner_directed_backoff(exc):
+                if is_owner_directed_backoff(exc) or getattr(
+                    exc, "_market_snapshot_retained_structural", False
+                ):
                     raise
                 self._log.warning(
                     "[market] ticker missing-symbol retry failed | exchange=%s symbols=%s "
@@ -291,15 +300,15 @@ class MarketSnapshotProvider:
                     f"[market] ticker missing-symbol retry failed for {self.exchange_name}; "
                     f"missing={len(missing_after)}"
                 )
-                if isinstance(err, MarketSnapshotUnavailable) and out:
+                if isinstance(err, MarketSnapshotUnavailable) and (refreshed_snapshots if refresh else out):
                     now_fail = int(utc_ms())
+                    partial_pool = refreshed_snapshots if refresh else out
                     fresh_partial = {
                         symbol: snap
-                        for symbol, snap in out.items()
+                        for symbol, snap in partial_pool.items()
                         if snap is not None
                         and snap.is_valid()
                         and snap.is_fresh(now_fail, max_age_ms)
-                        and (not refresh or symbol in refreshed_symbols)
                     }
                     if fresh_partial:
                         err.partial_snapshots = fresh_partial
@@ -312,7 +321,9 @@ class MarketSnapshotProvider:
                 retry_ms,
                 "fetch_tickers_symbols",
             )
-            refreshed_symbols.update(retry_received)
+            for symbol, snap in retry_received.items():
+                if snap.is_valid() and int(snap.fetched_ms) >= refresh_started_ms:
+                    refreshed_snapshots[symbol] = snap
             for symbol in missing_after:
                 snap = self.get_cached(symbol, now_ms=retry_ms, max_age_ms=max_age_ms)
                 if snap is None:
@@ -348,13 +359,13 @@ class MarketSnapshotProvider:
                 f"[market] ticker snapshots incomplete | exchange={self.exchange_name} "
                 f"missing={len(missing_after)} symbols={','.join(missing_after[:12])}"
             )
+            partial_pool = refreshed_snapshots if refresh else out
             fresh_partial = {
                 symbol: snap
-                for symbol, snap in out.items()
+                for symbol, snap in partial_pool.items()
                 if snap is not None
                 and snap.is_valid()
                 and snap.is_fresh(now, max_age_ms)
-                and (not refresh or symbol in refreshed_symbols)
             }
             if fresh_partial:
                 err.partial_snapshots = fresh_partial
