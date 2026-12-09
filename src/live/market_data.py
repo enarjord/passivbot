@@ -637,25 +637,70 @@ def market_snapshot_ticker_strategy(bot) -> str:
 
 async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols=()):
     """Retry an incomplete cohort per symbol within half the quote lifetime."""
+    from live.market_snapshot import is_owner_directed_backoff
+
+    snapshots = {}
     try:
         return await read(symbols)
-    except MarketSnapshotUnavailable:
+    except MarketSnapshotUnavailable as exc:
+        partial = getattr(exc, "partial_snapshots", None)
+        if isinstance(partial, dict):
+            now_ms = _utc_ms()
+            for symbol in symbols:
+                snap = partial.get(symbol)
+                if (
+                    snap is not None
+                    and snap.is_valid()
+                    and snap.is_fresh(now_ms, max_age_ms)
+                ):
+                    snapshots[symbol] = snap
+        remaining = [symbol for symbol in symbols if symbol not in snapshots]
+        if not remaining:
+            return snapshots
         if len(symbols) < 2:
             raise
 
     # A bulk outage must not fan out into unbounded concurrent connector calls.
     slots = asyncio.Semaphore(8)
-    ordered = sorted(symbols, key=lambda symbol: symbol not in priority_symbols)
+    ordered = sorted(remaining, key=lambda symbol: symbol not in priority_symbols)
+    abort_exc: BaseException | None = None
+    tasks: list[asyncio.Task] = []
+
+    def _abort_all(exc: BaseException) -> None:
+        nonlocal abort_exc
+        if abort_exc is None:
+            abort_exc = exc
+        current = asyncio.current_task()
+        for task in tasks:
+            if task is not current and not task.done():
+                task.cancel()
 
     async def probe(symbol):
+        if abort_exc is not None:
+            return {}
         try:
             async with asyncio.timeout(max_age_ms / 2000), slots:
+                if abort_exc is not None:
+                    return {}
                 return await read([symbol])
+        except asyncio.CancelledError:
+            if abort_exc is not None:
+                return {}
+            raise
         except (MarketSnapshotUnavailable, TimeoutError):
             return {}
+        except Exception as exc:
+            if is_owner_directed_backoff(exc):
+                _abort_all(exc)
+            else:
+                _abort_all(exc)
+            raise
 
-    results = await asyncio.gather(*(probe(symbol) for symbol in ordered), return_exceptions=True)
-    snapshots = {}
+    for symbol in ordered:
+        tasks.append(asyncio.create_task(probe(symbol)))
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    if abort_exc is not None:
+        raise abort_exc
     for symbol, result in zip(ordered, results):
         if isinstance(result, BaseException):
             raise result
@@ -1317,18 +1362,28 @@ async def get_orchestrator_market_snapshots(
                     if symbol not in snapshots or not snapshots[symbol].is_valid()
                 ]
         if invalid:
+            valid_partial = {
+                symbol: snap
+                for symbol, snap in snapshots.items()
+                if snap is not None and snap.is_valid()
+            }
             if is_hyperliquid and primary_exc is not None:
-                raise MarketSnapshotUnavailable(
+                err = MarketSnapshotUnavailable(
                     "staged market snapshots incomplete after hyperliquid fallback "
                     f"| missing={bot._log_symbols(invalid, limit=12)} "
                     f"| fallback_error={bounded_exception_type(primary_exc)}"
-                ) from primary_exc
+                )
+                if valid_partial:
+                    err.partial_snapshots = valid_partial
+                raise err from primary_exc
             err = MarketSnapshotUnavailable(
                 "staged market snapshots incomplete "
                 f"| exchange={getattr(bot, 'exchange', '')} "
                 f"| symbols={len(symbols)} "
                 f"| missing={bot._log_symbols(invalid, limit=12)}"
             )
+            if valid_partial:
+                err.partial_snapshots = valid_partial
             if primary_exc is not None:
                 raise err from primary_exc
             raise err

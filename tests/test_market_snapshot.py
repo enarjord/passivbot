@@ -2776,25 +2776,130 @@ async def test_ccxt_fallback_stops_queued_reads_on_backoff_and_preserves_per_sym
     assert provider._cache[sym_a].fetched_ms == 1_800_000_001_000
     assert provider._cache[sym_b].fetched_ms == 1_800_000_021_000
 
-    # 3. Real WeexBot normalizes unified CCXT fetch_ticker fallback cleanly (not raw book-ticker rows).
+    # 3. WeexBot disables single-symbol fetch_ticker fallback because pinned CCXT swap
+    #    fetch_ticker lacks bid/ask, avoiding wasted fallback requests on WEEX.
     weex = WeexBot.__new__(WeexBot)
     weex.exchange = "weex"
     weex.markets_dict = {sym_a: {}}
     weex.symbol_ids_inv = {"cmt_btcusdt": sym_a}
+    weex_fallback_calls = []
 
     async def weex_fetch_ticker(sym):
-        return {
-            "symbol": sym,
-            "bid": 100.0,
-            "ask": 100.5,
-            "last": 100.2,
-            "timestamp": 1_800_000_020_000,
-        }
+        weex_fallback_calls.append(sym)
+        return {"symbol": sym, "bid": None, "ask": None, "last": 100.2}
 
     weex.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=weex_fetch_ticker)
-    out = await weex.fetch_fallback_tickers_for_symbols([sym_a])
-    assert sym_a in out
-    assert out[sym_a]["bid"] == pytest.approx(100.0)
-    assert out[sym_a]["ask"] == pytest.approx(100.5)
-    assert out[sym_a]["last"] == pytest.approx(100.2)
-    assert out[sym_a]["snapshot_received_ms"] == 1_800_000_021_000
+    assert weex._supports_distinct_symbol_ticker_fallback() is False
+    weex_provider = MarketSnapshotProvider(
+        exchange_name="weex",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=None,
+        supports_distinct_symbol_fallback=weex._supports_distinct_symbol_ticker_fallback(),
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await weex_provider.get_snapshots([sym_a], max_age_ms=10_000)
+    assert weex_fallback_calls == []
+
+
+@pytest.mark.asyncio
+async def test_partition_market_quotes_retains_hyperliquid_partials_and_aborts_on_backoff(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import numpy as np
+    from ccxt.base.errors import RateLimitExceeded, RequestTimeout
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from exchanges.ccxt_bot import CCXTBot
+    from live import market_data, market_snapshot
+
+    base_minute = 1_800_000_000_000
+    last_final = base_minute - 60_000
+    now = base_minute + 15_000
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now)
+
+    # 1. Hyperliquid partial cohort (held A + flat B): first allMids returns A=120,
+    #    subsequent reads return empty; partition_market_quotes retains A without re-probing A.
+    sym_a, sym_b = "BTC/USDT:USDT", "ETH/USDT:USDT"
+    cm = CandlestickManager(exchange=None, exchange_name="hyperliquid", cache_dir=str(tmp_path / "hl"))
+    monkeypatch.setattr(cm, "_now_ms", lambda: now)
+    cm._cache[sym_a] = np.array([(last_final, 100.0, 100.0, 100.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    hl_calls = []
+
+    async def fail_primary(*_args):
+        raise RequestTimeout("primary timeout")
+
+    async def hl_fetch_once(_url, **_kwargs):
+        hl_calls.append(1)
+        return {"BTC": "120.0"} if len(hl_calls) == 1 else {}
+
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "hyperliquid"
+    bot.config = {}
+    bot.stop_signal_received = False
+    bot.symbol_ids = {sym_a: "BTC", sym_b: "ETH"}
+    bot.positions = {sym_a: {"long": {"size": 1.0}}}
+    bot.open_orders = {}
+    bot.cm = cm
+    bot.cca = SimpleNamespace(fetch=hl_fetch_once)
+    bot._hl_info_url = lambda: "https://example.invalid/info"
+    bot.fetch_tickers_for_symbols = fail_primary
+    bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=fail_primary,
+        fetch_tickers_for_symbols=fail_primary,
+        ticker_strategy="symbols",
+    )
+
+    resolved = await market_data.partition_market_quotes(
+        [sym_a, sym_b],
+        lambda syms: market_data.get_orchestrator_market_snapshots(
+            bot, syms, prefer_symbols=(len(syms) == 1)
+        ),
+        max_age_ms=10_000,
+        priority_symbols={sym_a},
+    )
+    assert set(resolved) == {sym_a}
+    assert resolved[sym_a].source == "hyperliquid_all_mids"
+    assert resolved[sym_a].last == pytest.approx(120.0)
+    assert len(hl_calls) <= 2  # initial cohort + at most one probe for missing flat B (never re-probing A)
+
+    # 2. Bulk-to-partition 26-symbol cohort MUST abort queued partition probes immediately on backoff.
+    symbols_26 = [f"C{i}/USDT:USDT" for i in range(26)]
+    probe_calls = []
+    rate_err = RateLimitExceeded("429 partition backoff")
+    rate_err.retry_after_seconds = 30.0
+
+    async def fetch_ticker_partition_backoff(sym):
+        probe_calls.append(sym)
+        if len(probe_calls) == 1:
+            raise rate_err
+        await asyncio.sleep(0.05)
+        return {"bid": 10.0, "ask": 10.1, "last": 10.05}
+
+    adapter = CCXTBot.__new__(CCXTBot)
+    adapter.exchange = "bybit"
+    adapter.markets_dict = {s: {} for s in symbols_26}
+    adapter.cca = SimpleNamespace(
+        has={"fetchTicker": True}, fetch_ticker=fetch_ticker_partition_backoff
+    )
+    provider = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=fail_primary,
+        fetch_fallback_tickers_for_symbols=adapter.fetch_fallback_tickers_for_symbols,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(RateLimitExceeded) as raised:
+        await market_data.partition_market_quotes(
+            symbols_26,
+            lambda syms: provider.get_snapshots(
+                syms, max_age_ms=10_000, prefer_symbols=(len(syms) == 1)
+            ),
+            max_age_ms=10_000,
+        )
+    assert raised.value is rate_err
+    assert getattr(raised.value, "retry_after_seconds", None) == 30.0
+    assert len(probe_calls) <= 8

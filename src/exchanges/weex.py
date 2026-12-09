@@ -394,6 +394,10 @@ class WeexBot(CCXTBot):
         # request per symbol.  Callers filter the normalized mapping.
         return await self._do_fetch_tickers()
 
+    def _supports_distinct_symbol_ticker_fallback(self) -> bool:
+        """WEEX's CCXT single-symbol fetch_ticker lacks bid/ask on swaps; skip to managed fallback."""
+        return False
+
     def _normalize_tickers(self, fetched: list[dict] | dict) -> dict:
         rows = fetched if isinstance(fetched, list) else [fetched]
         tickers = {}
