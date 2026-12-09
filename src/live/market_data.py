@@ -807,16 +807,29 @@ async def partition_market_quotes(
                     _retire_stalled(still_pending)
                 pending = set()
                 break
-            has_pending_priority = any(
-                task_to_symbol[t] in priority_set for t in pending
-            )
-            active_deadline = (
-                priority_deadline_mono
-                if has_pending_priority
-                else optional_deadline_mono
-            )
-            wait_s = max(0.0, active_deadline - time.monotonic())
-            if wait_s <= 0.0:
+            now_mono = time.monotonic()
+            pending_priority = [
+                t for t in pending if task_to_symbol[t] in priority_set
+            ]
+            pending_optional = [
+                t for t in pending if task_to_symbol[t] not in priority_set
+            ]
+            # Expire optional probes promptly at optional_deadline_mono even while
+            # priority probes remain active, so optional work cannot outlive its
+            # cutoff or abort active priority recovery.
+            if pending_optional and now_mono >= optional_deadline_mono:
+                for opt_task in pending_optional:
+                    deadline_cancelled.add(opt_task)
+                    _cancel_once(opt_task)
+                    pending.discard(opt_task)
+                if pending_priority:
+                    _retire_stalled(pending_optional)
+                    continue
+                _, still_pending = await asyncio.wait(pending_optional, timeout=0.05)
+                if still_pending:
+                    _retire_stalled(still_pending)
+                break
+            if pending_priority and now_mono >= priority_deadline_mono:
                 for ptask in list(pending):
                     deadline_cancelled.add(ptask)
                     _cancel_once(ptask)
@@ -824,20 +837,18 @@ async def partition_market_quotes(
                 if still_pending:
                     _retire_stalled(still_pending)
                 pending = set()
-            else:
-                done, pending = await asyncio.wait(
-                    pending,
-                    timeout=wait_s,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if not done and pending:
-                    for ptask in list(pending):
-                        deadline_cancelled.add(ptask)
-                        _cancel_once(ptask)
-                    done, still_pending = await asyncio.wait(pending, timeout=0.05)
-                    if still_pending:
-                        _retire_stalled(still_pending)
-                    pending = set()
+                break
+            deadlines = []
+            if pending_priority:
+                deadlines.append(priority_deadline_mono)
+            if pending_optional:
+                deadlines.append(optional_deadline_mono)
+            wait_s = max(0.0, min(deadlines) - now_mono)
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=wait_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             for finished in done:
                 if finished.cancelled():
                     continue
@@ -852,14 +863,19 @@ async def partition_market_quotes(
     except asyncio.CancelledError:
         for t in tasks:
             _cancel_once(t)
-        _, still_pending = await asyncio.wait(tasks, timeout=0.05)
-        if still_pending:
-            _retire_stalled(still_pending)
+        try:
+            unfinished = [t for t in tasks if not t.done()]
+            if unfinished:
+                await asyncio.wait(unfinished, timeout=0.05)
+        finally:
+            _retire_stalled(tasks)
         raise
 
     completed_failures: list[BaseException] = []
     seen_failure_ids: set[int] = set()
     for t in tasks:
+        if t in retired_tasks:
+            continue
         if t.done() and not t.cancelled():
             exc = t.exception()
             if exc is not None and id(exc) not in seen_failure_ids:
@@ -876,6 +892,8 @@ async def partition_market_quotes(
             _retire_stalled(unfinished)
         raise combine_quote_failures(completed_failures)
     for t in tasks:
+        if t in retired_tasks:
+            continue
         if not t.done():
             if t in deadline_cancelled:
                 continue

@@ -14707,9 +14707,12 @@ class Passivbot:
                 except asyncio.CancelledError:
                     for task in tasks:
                         _cancel_once(task)
-                    _, still_pending = await asyncio.wait(tasks, timeout=0.05)
-                    if still_pending:
-                        _retire_stalled_tasks(still_pending)
+                    try:
+                        unfinished = [t for t in tasks if not t.done()]
+                        if unfinished:
+                            await asyncio.wait(unfinished, timeout=0.05)
+                    finally:
+                        _retire_stalled_tasks(tasks)
                     raise
                 completed_failures: list[BaseException] = []
                 seen_failure_ids: set[int] = set()
