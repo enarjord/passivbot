@@ -2097,6 +2097,171 @@ def test_resting_close_preserved_production_console_stream_oserror_does_not_arm_
         assert pipeline.close(timeout=2.0)
 
 
+@pytest.mark.parametrize("failing_target", ["file", "stderr"])
+def test_resting_close_preserved_independent_console_and_rotating_file_checkpoints(
+    tmp_path, failing_target
+):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+        RESTING_CLOSE_PRESERVED_REMINDER_MS,
+    )
+
+    class _FailOnceStream:
+        def __init__(self, fail_once: bool):
+            self.fail_next = fail_once
+            self.lines = []
+
+        def write(self, data):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("transient stderr failure")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    class _FailOnceRotatingFileHandler(RotatingFileHandler):
+        def __init__(self, filename, *, fail_once: bool):
+            super().__init__(filename, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+            self.fail_next = fail_once
+
+        def emit(self, record):
+            if self.fail_next:
+                self.fail_next = False
+                try:
+                    raise OSError("transient rotating file write failure")
+                except Exception:
+                    self.handleError(record)
+                    return
+            super().emit(record)
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    log_path = tmp_path / f"bot_{failing_target}.log"
+    stderr_stream = _FailOnceStream(fail_once=(failing_target == "stderr"))
+    stderr_handler = logging.StreamHandler(stderr_stream)
+    stderr_handler.handleError = lambda _record: None
+    file_handler = _FailOnceRotatingFileHandler(
+        str(log_path), fail_once=(failing_target == "file")
+    )
+    file_handler.handleError = lambda _record: None
+
+    logger = logging.getLogger(f"test.console_and_rotating_file_{failing_target}")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(stderr_handler)
+    logger.addHandler(file_handler)
+
+    structured = _ListSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        console_sink=ConsoleSummarySink(logger=logger),
+    )
+    now_ms = [1_000_000]
+    symbol = "BTC/USDT:USDT"
+    base_data = {
+        "order_count": 1,
+        "position_qty": 2.0,
+        "remaining_qty": 2.0,
+        "orders_digest": "abcd1234",
+        "orders": [{"id": "close-1", "qty": 2.0, "price": 95.0}],
+    }
+
+    def _file_lines():
+        file_handler.flush()
+        text = log_path.read_text(encoding="utf-8")
+        return [line for line in text.splitlines() if line.strip()]
+
+    try:
+        # Minute 0: healthy destination records 1 line and arms its 30m throttle;
+        # failing destination records 0 lines and stays unarmed.
+        ev0 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev0)
+        assert pipeline.flush(timeout=2.0)
+        if failing_target == "file":
+            assert len(stderr_stream.lines) == 1
+            assert len(_file_lines()) == 0
+        else:
+            assert len(stderr_stream.lines) == 0
+            assert len(_file_lines()) == 1
+
+        # Minute 1: ONLY the previously failing destination writes; the already-delivered
+        # destination MUST NOT duplicate its line.
+        now_ms[0] += 60_000
+        ev1 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev1)
+        assert pipeline.flush(timeout=2.0)
+        assert len(stderr_stream.lines) == 1
+        assert len(_file_lines()) == 1
+
+        # Minute 2: both destinations are now throttled; structured still captures the event.
+        now_ms[0] += 60_000
+        ev2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev2)
+        assert pipeline.flush(timeout=2.0)
+        assert len(stderr_stream.lines) == 1
+        assert len(_file_lines()) == 1
+        assert len(structured.events) == 3
+
+        # Past 30m after minute 1: both destinations emit one reminder line each.
+        now_ms[0] += RESTING_CLOSE_PRESERVED_REMINDER_MS
+        ev3 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev3)
+        assert pipeline.flush(timeout=2.0)
+        assert len(stderr_stream.lines) == 2
+        assert len(_file_lines()) == 2
+        assert len(structured.events) == 4
+    finally:
+        logger.handlers.clear()
+        file_handler.close()
+        assert pipeline.close(timeout=2.0)
+
+
 @pytest.mark.parametrize(
     "case",
     ["not_degraded", "flat_position", "panic_mode", "manual_mode", "unstuck_resting", "duplicate_resting"],

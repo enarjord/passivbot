@@ -14,7 +14,7 @@ import time
 from types import MappingProxyType
 import uuid
 import weakref
-from typing import Any, Callable, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from live.balance_composition import balance_delta_is_material, format_balance_composition_sample
 from live.console_admission import ConsoleAdmission
@@ -4061,61 +4061,108 @@ class ConsoleSummarySink:
         self.admission = admission if admission is not None else ConsoleAdmission()
         self._replaced_hsl: OrderedDict[tuple, tuple[int, int]] = OrderedDict()
 
+    @staticmethod
+    def _emit_record_to_handler(
+        handler: logging.Handler, record: logging.LogRecord
+    ) -> bool:
+        """Emit one record to a single handler, returning False if handleError or an exception fired."""
+        if record.levelno < handler.level or not handler.filter(record):
+            return False
+        if not hasattr(handler, "__dict__"):
+            try:
+                handler.handle(record)
+                return True
+            except Exception:
+                return False
+        errored = False
+        handler.acquire()
+        try:
+            had_instance_attr = "handleError" in handler.__dict__
+            prev_instance_attr = handler.__dict__.get("handleError")
+            orig_handle_error = handler.handleError
+
+            def _track_handle_error(rec):
+                nonlocal errored
+                errored = True
+                orig_handle_error(rec)
+
+            handler.handleError = _track_handle_error
+            try:
+                handler.emit(record)
+            except RecursionError:
+                raise
+            except Exception:
+                errored = True
+                orig_handle_error(record)
+            finally:
+                if had_instance_attr:
+                    handler.__dict__["handleError"] = prev_instance_attr
+                else:
+                    handler.__dict__.pop("handleError", None)
+        finally:
+            handler.release()
+        return not errored
+
+    def _active_handlers_for_level(self, level: int) -> tuple[logging.Handler, ...]:
+        """Return ordered logger handlers eligible for the given logging level."""
+        logger = self.logger
+        if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
+            return ()
+        if logger.disabled or not logger.isEnabledFor(level):
+            return ()
+        found = 0
+        eligible: list[logging.Handler] = []
+        cur: logging.Logger | None = logger
+        while cur is not None:
+            for handler in cur.handlers:
+                found += 1
+                if level >= handler.level:
+                    eligible.append(handler)
+            if not cur.propagate:
+                break
+            cur = cur.parent
+        if found == 0:
+            last_resort = logging.lastResort
+            if last_resort is not None and level >= last_resort.level:
+                eligible.append(last_resort)
+        return tuple(eligible)
+
+    def _log_checked_to_handlers(
+        self,
+        level: int,
+        text: str,
+        handlers: Sequence[logging.Handler],
+    ) -> dict[int, bool]:
+        """Emit one console log record to explicit handlers and report delivery per handler id."""
+        logger = self.logger
+        if not handlers or logger.disabled or not logger.isEnabledFor(level):
+            return {id(handler): False for handler in handlers}
+        record = logger.makeRecord(logger.name, level, "(live_event)", 0, text, (), None)
+        if not logger.filter(record):
+            return {id(handler): False for handler in handlers}
+        return {
+            id(handler): self._emit_record_to_handler(handler, record)
+            for handler in handlers
+        }
+
     def _log_checked(self, level: int, text: str) -> bool:
         """Emit one console log record and report whether handler delivery succeeded."""
         logger = self.logger
         if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
             logger.log(level, text)
             return True
-        if logger.disabled or not logger.isEnabledFor(level):
+        handlers = self._active_handlers_for_level(level)
+        if not handlers:
             return False
-        record = logger.makeRecord(logger.name, level, "(live_event)", 0, text, (), None)
-        if not logger.filter(record):
-            return False
-        found = 0
-        delivered = False
-        failed = False
-        cur: logging.Logger | None = logger
-        while cur is not None:
-            for handler in cur.handlers:
-                found += 1
-                if record.levelno < handler.level or not handler.filter(record):
-                    continue
-                if (
-                    isinstance(handler, logging.StreamHandler)
-                    and type(handler).emit is logging.StreamHandler.emit
-                ):
-                    handler.acquire()
-                    try:
-                        msg = handler.format(record)
-                        stream = handler.stream
-                        stream.write(msg + handler.terminator)
-                        handler.flush()
-                        delivered = True
-                    except RecursionError:
-                        raise
-                    except Exception:
-                        handler.handleError(record)
-                        failed = True
-                    finally:
-                        handler.release()
-                else:
-                    try:
-                        handler.handle(record)
-                        delivered = True
-                    except Exception:
-                        failed = True
-            if not cur.propagate:
-                break
-            cur = cur.parent
-        if found == 0:
-            last_resort = logging.lastResort
-            if last_resort is not None and record.levelno >= last_resort.level:
-                last_resort.handle(record)
-                delivered = True
-        return bool(delivered and not failed)
+        results = self._log_checked_to_handlers(level, text, handlers)
+        return bool(results) and all(results.values())
 
-    def write(self, event: LiveEvent) -> str | None:
+    def _write_impl(
+        self,
+        event: LiveEvent,
+        *,
+        target_handlers: Sequence[logging.Handler] | None = None,
+    ) -> tuple[str | None, set[int]]:
         key = (event.exchange, event.user, event.bot_id, event.event_type)
         state = _hsl_console_state(event)
         if (
@@ -4136,34 +4183,49 @@ class ConsoleSummarySink:
             while len(self._replaced_hsl) > 256:
                 self._replaced_hsl.popitem(last=False)
             self.logger.log(logging.DEBUG, format_console_event(event))
-            return None
+            return None, set()
         message = format_console_event(event)
         if state is not None and key in self._replaced_hsl:
             count, age = self._replaced_hsl[key]
             message += f" replaced_samples={count} max_sample_age={age / 1000.:.1f}s"
 
         delivered_ok = True
+        handler_delivery: dict[int, bool] | None = (
+            {id(handler): True for handler in target_handlers}
+            if target_handlers is not None
+            else None
+        )
+        emitted_any_line = False
+
+        def emit_line(level: int, line: str) -> None:
+            nonlocal delivered_ok, emitted_any_line
+            emitted_any_line = True
+            if target_handlers is not None and handler_delivery is not None:
+                results = self._log_checked_to_handlers(level, line, target_handlers)
+                for hid, ok in results.items():
+                    if not ok:
+                        handler_delivery[hid] = False
+                        delivered_ok = False
+            else:
+                if not self._log_checked(level, line):
+                    delivered_ok = False
 
         def emit(text):
-            nonlocal delivered_ok
             if state is not None:
                 main, separator, detail = text.partition(' replaced_samples=')
                 # Equivalent historical replacement churn remains durable detail.
                 # Do not spend another INFO record on unchanged observation ages.
                 for line in split_health_console(main, '[risk]'):
-                    if not self._log_checked(_logging_level(event.level), line):
-                        delivered_ok = False
+                    emit_line(_logging_level(event.level), line)
                 if separator:
                     self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + detail)
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
                     for line in split_health_console(text, prefix):
-                        if not self._log_checked(_logging_level(event.level), line):
-                            delivered_ok = False
+                        emit_line(_logging_level(event.level), line)
                 else:
-                    if not self._log_checked(_logging_level(event.level), text):
-                        delivered_ok = False
+                    emit_line(_logging_level(event.level), text)
         if state is not None:
             key = (event.exchange, event.user, event.bot_id, event.event_type)
             written = self.admission.write(
@@ -4177,9 +4239,14 @@ class ConsoleSummarySink:
                     else None
                 ),
             )
-            if written is not None and delivered_ok:
+            delivered_ids = (
+                {hid for hid, ok in handler_delivery.items() if ok}
+                if handler_delivery is not None and emitted_any_line and written is not None
+                else set()
+            )
+            if written is not None and (delivered_ok or bool(delivered_ids)):
                 self._replaced_hsl.pop(key, None)
-            return written if delivered_ok else None
+            return (written if delivered_ok else None), delivered_ids
         counts = event.data.get("filter_counts")
         cancel_first_only = (
             event.event_type == EventTypes.ORDER_WAVE_COMPLETED
@@ -4191,7 +4258,7 @@ class ConsoleSummarySink:
             event.event_type == EventTypes.STATE_REFRESH_TIMING
             and event.data.get("summary") is True
         ):
-            delivered_ok = self._log_checked(logging.DEBUG, message)
+            emit_line(logging.DEBUG, message)
         elif (
             event.event_type == EventTypes.HEALTH_SUMMARY
             and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
@@ -4203,7 +4270,23 @@ class ConsoleSummarySink:
                 emit(line)
         else:
             emit(message)
-        return message if delivered_ok else None
+        delivered_ids = (
+            {hid for hid, ok in handler_delivery.items() if ok}
+            if handler_delivery is not None and emitted_any_line
+            else set()
+        )
+        return (message if delivered_ok else None), delivered_ids
+
+    def write(self, event: LiveEvent) -> str | None:
+        written, _ = self._write_impl(event)
+        return written
+
+    def write_to_handlers(
+        self, event: LiveEvent, handlers: Sequence[logging.Handler]
+    ) -> set[int]:
+        """Write one event only to the specified handlers and return delivered handler ids."""
+        _, delivered_ids = self._write_impl(event, target_handlers=handlers)
+        return delivered_ids
 
 
 def _logging_level(level: str) -> int:
@@ -5155,11 +5238,40 @@ class LiveEventPipeline:
             and self.console_sink is not None
             and _console_sink_event_visible(live_event)
         ):
-            allowed, commit_console = self._prepare_throttled_sink("console", live_event, route)
-            if allowed:
-                console_delivered = self._write_console_sink(live_event)
-                if console_delivered and commit_console is not None:
-                    commit_console()
+            active_handlers = (
+                self.console_sink._active_handlers_for_level(
+                    _logging_level(live_event.level)
+                )
+                if isinstance(self.console_sink, ConsoleSummarySink)
+                else ()
+            )
+            if len(active_handlers) > 1:
+                allowed_entries: list[
+                    tuple[logging.Handler, Callable[[], None] | None]
+                ] = []
+                for handler in active_handlers:
+                    allowed, commit_handler = self._prepare_throttled_sink(
+                        f"console:handler:{id(handler)}", live_event, route
+                    )
+                    if allowed:
+                        allowed_entries.append((handler, commit_handler))
+                if allowed_entries:
+                    delivered_ids = self._write_console_sink_to_handlers(
+                        live_event, [handler for handler, _ in allowed_entries]
+                    )
+                    for handler, commit_handler in allowed_entries:
+                        if id(handler) in delivered_ids:
+                            console_delivered = True
+                            if commit_handler is not None:
+                                commit_handler()
+            else:
+                allowed, commit_console = self._prepare_throttled_sink(
+                    "console", live_event, route
+                )
+                if allowed:
+                    console_delivered = self._write_console_sink(live_event)
+                    if console_delivered and commit_console is not None:
+                        commit_console()
         self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
@@ -5648,6 +5760,19 @@ class LiveEventPipeline:
         if not reported:
             return next_report, None
         return time.monotonic() + _QUEUE_DROP_REPORT_INTERVAL_SECONDS, None
+
+    def _write_console_sink_to_handlers(
+        self, event: LiveEvent, handlers: Sequence[logging.Handler]
+    ) -> set[int]:
+        if not isinstance(self.console_sink, ConsoleSummarySink):
+            return set()
+        try:
+            return self.console_sink.write_to_handlers(event, handlers)
+        except Exception as exc:
+            self._handle_sink_failure("console", exc)
+            if event.event_type == EventTypes.RISK_INPUT_STATUS:
+                logging.log(_logging_level(event.level), format_console_event(event))
+            return set()
 
     def _write_console_sink(self, event: LiveEvent) -> bool:
         if self.console_sink is None:
