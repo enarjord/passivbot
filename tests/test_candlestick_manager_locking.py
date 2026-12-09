@@ -1797,3 +1797,134 @@ async def test_r8_midnight_new_shard_coalesced_seed_partial_15m_failure_and_scal
     assert hsl_live._is_transient_exchange_read_error(
         dummy_bot, ExchangeError('bitget {"code":"503","msg":"edge unavailable"}')
     ) is True
+
+
+@pytest.mark.asyncio
+async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_path, monkeypatch):
+    import glob as _glob
+    import portalocker
+
+    symbol = "BTC/USDT:USDT"
+    minute = 60_000
+    midnight_ts = 1_704_931_200_000  # 2024-01-11T00:00:00Z
+    span = 10.0
+    alpha = 2.0 / (span + 1.0)
+
+    # 1. Warm scalar EMA continuation MUST hold across contended metadata-only save,
+    #    contended identical refresh, and contended pure append, while still invalidating
+    #    on a contended historical correction beyond the 2-span bootstrap window (even if
+    #    followed by another contended pure append).
+    mw = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "cont"), archive_enabled=False)
+    mr = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "cont"), archive_enabled=False)
+    rows_init = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(40)],
+        dtype=CANDLE_DTYPE,
+    )
+    rows_init[0]["c"] = 50_000.0
+    async with mw._acquire_fetch_lock(symbol, "1m"):
+        mw._persist_rest_minute_batch(
+            symbol, rows_init[:39], rows_init[:39], last_refresh_ms=midnight_ts + 38 * minute, defer_index=False
+        )
+    # Warm mr at bar 19 (bar 0 is inside initial 20-bar bootstrap -> EMA >> 100.0), then advance
+    # to bar 29 and bar 38 so bar 0 is strictly beyond the 2-span (20-bar) bootstrap window
+    # while still influencing the cached scalar continuation.
+    mr._now_ms_callback = lambda: midnight_ts + 20 * minute + 1_000
+    ema_19 = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_19 > 200.0
+    mr._now_ms_callback = lambda: midnight_ts + 30 * minute + 1_000
+    await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    mr._now_ms_callback = lambda: midnight_ts + 39 * minute + 1_000
+    ema_38 = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_38 > 103.0
+
+    idx_path = mw._index_path(symbol, tf="1m")
+    h_lock = portalocker.Lock(idx_path + ".lock", timeout=0, fail_when_locked=True)
+    h_lock.acquire()
+    try:
+        # 1a. Peer contended metadata-only _save_index MUST preserve exact EMA at bar 38.
+        mw._ensure_symbol_index(symbol, tf="1m")["meta"]["last_refresh_ms"] = midnight_ts + 38 * minute + 500
+        assert mw._save_index(symbol, tf="1m") is False
+        ema_after_meta = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_after_meta == pytest.approx(ema_38)
+
+        # 1b. Peer contended identical tail refresh MUST preserve exact EMA at bar 38.
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, rows_init[38:39], rows_init[38:39], last_refresh_ms=midnight_ts + 38 * minute, defer_index=False
+            )
+        ema_after_ident = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_after_ident == pytest.approx(ema_38)
+
+        # 1c. Peer contended pure tail append (bar 39) MUST advance EMA by exact recurrence.
+        bar_39 = np.array([(midnight_ts + 39 * minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, bar_39, bar_39, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False
+            )
+        mr._now_ms_callback = lambda: midnight_ts + 40 * minute + 1_000
+        ema_39 = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        expected_39 = (1.0 - alpha) * ema_38 + alpha * 100.0
+        assert ema_39 == pytest.approx(expected_39)
+
+        # 1d. Peer contended correction of bar 0 (beyond 2-span window!), followed by another
+        #     contended pure append (bar 40), MUST invalidate scalar EMA back to 100.0.
+        fixed_bar_0 = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        bar_40 = np.array([(midnight_ts + 40 * minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, fixed_bar_0, fixed_bar_0, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False
+            )
+            mw._persist_rest_minute_batch(
+                symbol, bar_40, bar_40, last_refresh_ms=midnight_ts + 40 * minute, defer_index=False
+            )
+        mr._now_ms_callback = lambda: midnight_ts + 41 * minute + 1_000
+        ema_40 = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_40 == pytest.approx(100.0)
+    finally:
+        h_lock.release()
+
+    # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
+    #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs.
+    prev_day = np.array(
+        [(midnight_ts - (110 - i) * minute, 100.0, 101.0, 99.0, 100.0 + i * 0.2, 10.0) for i in range(110)],
+        dtype=CANDLE_DTYPE,
+    )
+    row_0000 = np.array([(midnight_ts, 120.0, 122.0, 70.0, 72.0, 50.0)], dtype=CANDLE_DTYPE)
+    mu_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "unidx"), archive_enabled=False)
+    mu_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "unidx"), archive_enabled=False)
+    for m in (mu_w, mu_r):
+        m._now_ms_callback = lambda: midnight_ts + 2 * minute
+    async with mu_w._acquire_fetch_lock(symbol, "1m"):
+        mu_w._persist_rest_minute_batch(symbol, prev_day, prev_day, last_refresh_ms=midnight_ts - minute, defer_index=False)
+    await mu_r.get_rms_emas(
+        symbol, {"forager": {5.0}}, end_ts=midnight_ts - minute, forager_max_age_ms=10 * minute, allow_remote_fetch=False
+    )
+    idx_u = mu_w._index_path(symbol, tf="1m")
+    h_u = portalocker.Lock(idx_u + ".lock", timeout=0, fail_when_locked=True)
+    h_u.acquire()
+    try:
+        async with mu_w._acquire_fetch_lock(symbol, "1m"):
+            mu_w._persist_rest_minute_batch(symbol, row_0000, row_0000, last_refresh_ms=midnight_ts, defer_index=False)
+    finally:
+        h_u.release()
+    # Read #1 discovers & certifies unindexed 00:00 shard.
+    first_res = await mu_r.get_rms_emas(
+        symbol, {"forager": {5.0}}, end_ts=midnight_ts, forager_max_age_ms=10 * minute, allow_remote_fetch=False
+    )
+    assert first_res["forager"][5.0][1] == midnight_ts
+    # Reads #2..#4 at the same cutoff with no further writes MUST do zero globs.
+    glob_calls = 0
+    orig_glob = _glob.glob
+
+    def _counting_glob(*args, **kwargs):
+        nonlocal glob_calls
+        glob_calls += 1
+        return orig_glob(*args, **kwargs)
+
+    monkeypatch.setattr(_glob, "glob", _counting_glob)
+    for _ in range(3):
+        rep_res = await mu_r.get_rms_emas(
+            symbol, {"forager": {5.0}}, end_ts=midnight_ts, forager_max_age_ms=10 * minute, allow_remote_fetch=False
+        )
+        assert rep_res["forager"][5.0][0] == pytest.approx(first_res["forager"][5.0][0])
+    assert glob_calls == 0

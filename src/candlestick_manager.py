@@ -2707,10 +2707,16 @@ class CandlestickManager:
         dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
         if dirty_rev is not None and dirty_cache.get(key) != dirty_rev:
             dirty_cache[key] = dirty_rev
-            self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
-            if tf_norm == "1m":
-                self._cache.pop(symbol, None)
-            self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
+            append_ns, rewrite_ns = self._read_index_dirty_marker(idx_path)
+            state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+            prev_append_ns, prev_rewrite_ns = state_cache.get(key, (0, 0))
+            state_cache[key] = (max(prev_append_ns, append_ns), max(prev_rewrite_ns, rewrite_ns))
+            if append_ns > prev_append_ns or rewrite_ns > prev_rewrite_ns:
+                self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
+            if rewrite_ns > prev_rewrite_ns:
+                self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
 
         if existing is None or cached_mtime != current_mtime:
             idx = {"shards": {}, "meta": {}}
@@ -2878,18 +2884,59 @@ class CandlestickManager:
         return CandlestickManager._disk_stat_identity(stat)
 
     @staticmethod
-    def _touch_index_dirty_marker(idx_path: str) -> None:
-        """Atomically bump a lock-free dirty marker when index publication is contended."""
+    def _read_index_dirty_marker(idx_path: str) -> Tuple[int, int]:
+        """Read ``(append_ns, rewrite_ns)`` from the lock-free ``index.json.dirty`` marker."""
         dirty_path = f"{idx_path}.dirty"
+        try:
+            with open(dirty_path, "r", encoding="ascii") as f:
+                parts = f.read().strip().split()
+            if len(parts) >= 2:
+                return int(parts[0]), int(parts[1])
+            if len(parts) == 1:
+                val = int(parts[0])
+                return val, val
+        except (OSError, ValueError):
+            pass
+        now_ns = time.time_ns()
+        return now_ns, now_ns
+
+    def _touch_index_dirty_marker(
+        self, idx_path: str, *, kind: str = "rewrite"
+    ) -> Optional[Tuple[int, int, int, int, int]]:
+        """Atomically bump a lock-free dirty marker when index publication is contended.
+
+        Tracks monotonic ``(append_ns, rewrite_ns)`` so peer readers can refresh
+        shard discovery / RAM candle cache on contended appends while preserving
+        ordinary scalar EMA continuations unless an existing candle was rewritten.
+        """
+        dirty_path = f"{idx_path}.dirty"
+        prev_append, prev_rewrite = (0, 0)
+        try:
+            with open(dirty_path, "r", encoding="ascii") as f:
+                parts = f.read().strip().split()
+            if len(parts) >= 2:
+                prev_append, prev_rewrite = int(parts[0]), int(parts[1])
+            elif len(parts) == 1:
+                prev_append = prev_rewrite = int(parts[0])
+        except (OSError, ValueError):
+            pass
+        now_ns = max(time.time_ns(), prev_append + 1, prev_rewrite + 1)
+        new_append = now_ns
+        new_rewrite = now_ns if kind == "rewrite" else prev_rewrite
         tmp_path = f"{dirty_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             os.makedirs(os.path.dirname(dirty_path), exist_ok=True)
             with open(tmp_path, "wb") as f:
-                f.write(f"{time.time_ns()}\n".encode("ascii"))
+                f.write(f"{new_append} {new_rewrite}\n".encode("ascii"))
             os.replace(tmp_path, dirty_path)
+            rev = self._index_disk_revision(dirty_path)
+            if rev is None:
+                return None
+            return (rev[0], rev[1], rev[2], new_append, new_rewrite)
         except OSError:
             with suppress(OSError):
                 os.unlink(tmp_path)
+            return None
 
     def _save_index(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
@@ -2899,12 +2946,25 @@ class CandlestickManager:
         idx_path = self._index_path(symbol, timeframe=timeframe, tf=tf_norm)
         payload = json.dumps(self._index[key], sort_keys=True).encode("utf-8")
         lock = self._index_write_lock(idx_path)
+        pending_dirty = self.__dict__.setdefault("_pending_dirty_kind", {})
         try:
             lock.__enter__()
         except _INDEX_LOCK_CONTENTION_ERRORS as exc:
             if not _is_index_lock_contention(exc):
                 raise
-            self._touch_index_dirty_marker(idx_path)
+            dirty_kind = pending_dirty.get(key)
+            if dirty_kind in {"append", "rewrite"}:
+                touched = self._touch_index_dirty_marker(idx_path, kind=dirty_kind)
+                if touched is not None:
+                    rev_ino, rev_mtime, rev_size, new_append, new_rewrite = touched
+                    self.__dict__.setdefault("_index_dirty_rev", {})[key] = (
+                        rev_ino,
+                        rev_mtime,
+                        rev_size,
+                    )
+                    state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                    prev_a, prev_r = state_cache.get(key, (0, 0))
+                    state_cache[key] = (max(prev_a, new_append), max(prev_r, new_rewrite))
             err_type = bounded_exception_type(exc)
             self._emit_index_contention_observer(
                 {
@@ -2925,6 +2985,7 @@ class CandlestickManager:
         exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
             self._atomic_write_bytes(idx_path, payload)
+            pending_dirty.pop(key, None)
             self._index_mtime[key] = None
             with suppress(OSError):
                 self._index_mtime[key] = self._index_disk_revision(idx_path)
@@ -3877,16 +3938,37 @@ class CandlestickManager:
                 elif os.path.exists(path):
                     existing = self._load_shard(path)
             merged = self._merge_overwrite(existing, chunk)
+            unchanged_content = existing.size > 0 and existing.tobytes() == merged.tobytes()
             unchanged_identity = (
                 existing_identity
-                if existing_identity is not None and existing.tobytes() == merged.tobytes()
+                if existing_identity is not None and unchanged_content
                 else None
+            )
+            idx_last_final = int(
+                (self._index.get(f"{symbol}::{tf_norm}") or {})
+                .get("meta", {})
+                .get("last_final_ts", 0)
+                or 0
+            )
+            is_append_only = (
+                unchanged_content
+                or (
+                    existing.size == 0
+                    and (idx_last_final <= 0 or int(merged[0]["ts"]) > idx_last_final)
+                )
+                or (
+                    existing.size > 0
+                    and merged.size >= existing.size
+                    and bool(np.array_equal(merged[: existing.size], existing))
+                )
             )
             # Defer index write for all but the last shard (or all if defer_index=True)
             should_defer = defer_index or not is_last
             if self._save_shard(
                 symbol, key, merged, tf=tf_norm, defer_index=should_defer,
                 unchanged_file_identity=unchanged_identity,
+                is_append_only=is_append_only,
+                unchanged_content=unchanged_content,
             ):
                 shard_paths[key] = self._shard_path(symbol, key, tf=tf_norm)
                 shards_saved.append(key)
@@ -7422,6 +7504,7 @@ class CandlestickManager:
                 idx = self._ensure_symbol_index(symbol, tf=tf_norm)
                 idx.setdefault("shards", {}).pop(day_key, None)
                 self._index[f"{symbol}::{tf_norm}"] = idx
+                self.__dict__.setdefault("_pending_dirty_kind", {})[f"{symbol}::{tf_norm}"] = "rewrite"
                 self._save_index(symbol, tf=tf_norm)
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
         if removed:
@@ -12784,8 +12867,11 @@ class CandlestickManager:
                     fp = self._rms_shard_stat_fingerprint(symbol, tf, day_keys=days)
                     if scoped_fps is not None:
                         scoped_fps[tf] = fp
+                recorded_tf = (getattr(self, "_rms_shard_fingerprints", None) or {}).get(
+                    (symbol, tf)
+                ) or {}
                 for entry in fp:
-                    if entry[0] not in shards:
+                    if entry[0] not in shards and recorded_tf.get(entry[0]) != entry:
                         self._invalidate_shard_paths_cache(symbol, tf=tf)
                         return False
                 if self._rms_shard_fingerprint_changed(
@@ -12962,7 +13048,13 @@ class CandlestickManager:
             self._invalidate_rms_ema_cache(symbol, timeframe="1m")
         else:
             shards_1m_idx = (index or index_map.get(f"{symbol}::1m") or {}).get("shards") or {}
-            if any(entry[0] not in shards_1m_idx for entry in fp_1m_initial):
+            recorded_1m = (getattr(self, "_rms_shard_fingerprints", None) or {}).get(
+                (symbol, "1m")
+            ) or {}
+            if any(
+                entry[0] not in shards_1m_idx and recorded_1m.get(entry[0]) != entry
+                for entry in fp_1m_initial
+            ):
                 if hasattr(self, "_cache"):
                     self._cache.pop(symbol, None)
                 if hasattr(self, "_shard_paths_cache"):
@@ -13916,6 +14008,8 @@ class CandlestickManager:
         tf: Optional[str] = None,
         defer_index: bool = False,
         unchanged_file_identity: Optional[tuple] = None,
+        is_append_only: bool = False,
+        unchanged_content: bool = False,
     ) -> bool:
         """Save shard as .npy and update index.json atomically.
 
@@ -14016,6 +14110,13 @@ class CandlestickManager:
             meta["inception_ts"] = int(arr[0]["ts"])
         key = f"{symbol}::{tf_norm}"
         self._index[key] = idx
+        if not reuse_shard and not unchanged_content:
+            pending_dirty = self.__dict__.setdefault("_pending_dirty_kind", {})
+            if is_append_only:
+                if pending_dirty.get(key) != "rewrite":
+                    pending_dirty[key] = "append"
+            else:
+                pending_dirty[key] = "rewrite"
 
         # Write index to disk unless deferred
         if not defer_index:
