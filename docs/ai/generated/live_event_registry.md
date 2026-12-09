@@ -179,6 +179,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `cancel_batch_capacity`
 - `candle_disk_flush_completed`
 - `candle_disk_load_completed`
+- `candle_index_write_contended`
 - `config_hip3_account_mode_unsupported`
 - `config_isolated_only_market_blocked`
 - `config_market_unsupported`
@@ -291,6 +292,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `strategy_input_unavailable`
 - `submitted_to_exchange`
 - `trailing_status`
+- `transient_exchange_error_retry_exhausted`
 - `transport_write_classifier_failed`
 - `transport_write_retry_deferred`
 - `unresolved_create_attempt`

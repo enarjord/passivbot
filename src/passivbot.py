@@ -1728,6 +1728,7 @@ class Passivbot:
             self.cm.set_persist_batch_observer(self._handle_candle_persist_event)
         if self._live_event_pipeline is not None:
             self.cm.set_disk_load_observer(self._handle_candle_disk_load_event)
+            self.cm.set_index_contention_observer(self._handle_candle_index_contention_event)
             self.cm.set_ohlc_repair_observer(self._handle_candle_ohlc_repair_event)
             if hasattr(self.ccp, "set_ohlc_repair_observer"):
                 self.ccp.set_ohlc_repair_observer(self._handle_candle_ohlc_repair_event)
@@ -6727,6 +6728,10 @@ class Passivbot:
     def _handle_candle_ohlc_repair_event(self, payload: dict[str, Any]) -> None:
         """Emit bounded OHLC envelope repair telemetry into the centralized event stream."""
         live_event_emitters.emit_candle_ohlc_envelope_repaired_event(self, payload)
+
+    def _handle_candle_index_contention_event(self, payload: dict[str, Any]) -> None:
+        """Emit bounded candle-index lock contention telemetry into the centralized event stream."""
+        live_event_emitters.emit_candle_index_write_contended_event(self, payload)
 
     def _handle_candle_disk_load_event(self, payload: dict[str, Any]) -> None:
         """Emit summarized candle disk-load events without flooding monitor storage."""

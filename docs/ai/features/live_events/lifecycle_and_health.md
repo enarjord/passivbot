@@ -127,6 +127,9 @@ chain is a readability and volume decision, not a public/privacy boundary. Trace
 entirely observability-only: hostile or malformed exception accessors produce a bounded
 `projection_failed` detail instead of replacing the original error, its counter update,
 restart-threshold handling, startup propagation, or backoff.
+Terminal `bot.stopped` events emitted for `startup_error` or `runtime_error` (`status=failed`)
+use `level=error`, while graceful (`shutdown_gracefully`) and aborted (`status=skipped`) stops
+remain at `level=info`.
 
 Equivalent repeats use `health.summary` with the execution-error-burst reason. Its latest-failure
 fields are `latest_error_type`, optional `latest_status`, `latest_code`, and `latest_endpoint`; it
