@@ -441,6 +441,108 @@ class BinanceBot(CCXTBot):
                 tickers[symbol] = {"bid": bid, "ask": ask, "last": 0.5 * bid + 0.5 * ask}
         return tickers
 
+    def _supports_distinct_symbol_ticker_fallback(self) -> bool:
+        """Binance USD-M futures uses symbol-scoped bookTicker (24h fetch_ticker omits bid/ask)."""
+        cca = getattr(self, "cca", None)
+        return bool(
+            cca is not None
+            and callable(getattr(cca, "fapipublic_get_ticker_bookticker", None))
+        )
+
+    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        """Fetch per-symbol bookTicker quotes when bulk bookTicker fails transiently."""
+        from ccxt.base.errors import NetworkError, NotSupported
+        from live.market_snapshot import is_owner_directed_backoff
+
+        if not self._supports_distinct_symbol_ticker_fallback():
+            raise NotSupported("binance: single-symbol bookTicker fallback unsupported")
+        ordered = list(dict.fromkeys(str(s) for s in (symbols or []) if s))
+        if not ordered:
+            return {}
+        if len(ordered) > 25:
+            raise NotSupported(
+                f"binance: refusing single-symbol bookTicker fan-out for {len(ordered)} symbols"
+            )
+        sem = asyncio.Semaphore(4)
+        tickers: dict[str, dict] = {}
+        first_transient: Exception | None = None
+        abort_exc: BaseException | None = None
+        tasks: list[asyncio.Task] = []
+
+        def _abort_all(exc: BaseException) -> None:
+            nonlocal abort_exc
+            if abort_exc is None:
+                abort_exc = exc
+            current = asyncio.current_task()
+            for task in tasks:
+                if task is not current and not task.done():
+                    task.cancel()
+
+        async def _fetch_one(symbol: str) -> None:
+            nonlocal first_transient
+            if abort_exc is not None or symbol not in self.markets_dict:
+                return
+            market_id = self.symbol_ids.get(symbol)
+            if not market_id:
+                return
+            async with sem:
+                if abort_exc is not None:
+                    return
+                try:
+                    raw = await self.cca.fapipublic_get_ticker_bookticker(
+                        {"symbol": market_id}
+                    )
+                except asyncio.CancelledError:
+                    if abort_exc is not None:
+                        return
+                    raise
+                except Exception as exc:
+                    if is_owner_directed_backoff(exc):
+                        _abort_all(exc)
+                        raise
+                    if isinstance(exc, (NetworkError, OSError)):
+                        if first_transient is None:
+                            first_transient = exc
+                        return
+                    _abort_all(exc)
+                    raise
+                received_ms = int(utc_ms())
+                if isinstance(raw, list):
+                    raw = raw[0] if raw else None
+                if not isinstance(raw, dict):
+                    return
+                try:
+                    bid = float(raw["bidPrice"])
+                    ask = float(raw["askPrice"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    return
+                if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+                    return
+                entry = {
+                    "bid": bid,
+                    "ask": ask,
+                    "last": 0.5 * bid + 0.5 * ask,
+                    "snapshot_received_ms": received_ms,
+                }
+                if raw.get("time") is not None:
+                    try:
+                        entry["timestamp"] = int(raw["time"])
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+                tickers[symbol] = entry
+
+        for sym in ordered:
+            tasks.append(asyncio.create_task(_fetch_one(sym)))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if abort_exc is not None:
+            raise abort_exc
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if not tickers and first_transient is not None:
+            raise first_transient
+        return tickers
+
     async def fetch_pnls(
         self,
         start_time: int = None,

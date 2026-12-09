@@ -134,6 +134,7 @@ class MarketSnapshotProvider:
         self._pending_failures: dict[asyncio.Task, Exception] = {}
         self._observed_tasks = weakref.WeakSet()
         self._active_readers: dict[asyncio.Task, int] = {}
+        self._backoff_abort_gen: int = 0
         self._last_failed_bulk_task_id: Optional[int] = None
         self._reported_bulk_failure_task_id: Optional[int] = None
         self._closing = False
@@ -360,29 +361,55 @@ class MarketSnapshotProvider:
             err_type,
         )
 
+    async def _fetch_fallback_validated(self, fetcher, *args, **kwargs) -> dict[str, Any]:
+        """Translate NotSupported inside the shared fallback task before failure retention."""
+        try:
+            return await self._fetch_validated(fetcher, *args, **kwargs)
+        except NotSupported as exc:
+            err = MarketSnapshotUnavailable(
+                f"[market] per-symbol ticker fallback unsupported | exchange={self.exchange_name}"
+            )
+            err.unsupported_fallback = True
+            raise err from exc
+
     async def _fetch_fallback_tickers_for_symbols_shared(
         self, symbols: list[str], *, max_age_ms: int
     ) -> dict[str, Any]:
+        self._ensure_open()
+        self.raise_pending_failure()
+        requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
         if self._fetch_fallback_tickers_for_symbols is not None:
-            self._ensure_open()
-            self.raise_pending_failure()
-            requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
-            key = ("fallback", requested)
-            task = self._symbol_fetch_tasks.get(key)
-            if task is None or task.done():
-                task = asyncio.create_task(
-                    self._fetch_validated(self._fetch_fallback_tickers_for_symbols, list(requested))
-                )
-                self._symbol_fetch_tasks[key] = task
+            fetcher = self._fetch_fallback_tickers_for_symbols
+            options: dict[str, Any] = {}
+            key: tuple[Any, ...] = ("fallback", requested)
+        else:
+            fetcher = self._fetch_market_tickers_for_symbols or self._fetch_tickers_for_symbols
+            if fetcher is None:
+                return {}
+            options = (
+                {"max_age_ms": max_age_ms}
+                if self._fetch_market_tickers_for_symbols is not None
+                else {}
+            )
+            key = (
+                ("fallback_symbols", requested, max_age_ms)
+                if options
+                else ("fallback_symbols", requested)
+            )
+        task = self._symbol_fetch_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self._fetch_fallback_validated(fetcher, list(requested), **options)
+            )
+            self._symbol_fetch_tasks[key] = task
 
-                def finished(done):
-                    if self._symbol_fetch_tasks.get(key) is done:
-                        self._symbol_fetch_tasks.pop(key, None)
-                    self._record_completed_failure(done)
+            def finished(done):
+                if self._symbol_fetch_tasks.get(key) is done:
+                    self._symbol_fetch_tasks.pop(key, None)
+                self._record_completed_failure(done)
 
-                task.add_done_callback(finished)
-            return await self._await_shared(task)
-        return await self._fetch_tickers_for_symbols_shared(symbols, max_age_ms=max_age_ms)
+            task.add_done_callback(finished)
+        return await self._await_shared(task)
 
     async def _fetch_tickers_for_missing(
         self,
@@ -434,6 +461,16 @@ class MarketSnapshotProvider:
                     )
                     self._ensure_open()
                     return fetched, "fetch_tickers_symbols"
+                except MarketSnapshotUnavailable as fb_exc:
+                    if getattr(fb_exc, "unsupported_fallback", False):
+                        self._log.debug(
+                            "[market] per-symbol ticker fallback unsupported; propagating bulk failure | "
+                            "exchange=%s symbols=%s action=propagate_bulk_failure",
+                            self.exchange_name,
+                            len(missing),
+                        )
+                        raise exc from fb_exc
+                    raise
                 except NotSupported:
                     self._log.debug(
                         "[market] per-symbol ticker fallback unsupported; propagating bulk failure | "
@@ -524,7 +561,14 @@ class MarketSnapshotProvider:
                 )
             self._pending_failures[task] = failure
 
+    def _cancel_unwatched_symbol_tasks(self) -> None:
+        """Cancel provider-owned symbol tasks that have no active readers remaining."""
+        for task in list(self._symbol_fetch_tasks.values()):
+            if not task.done() and self._active_readers.get(task, 0) <= 0:
+                task.cancel()
+
     async def _await_shared(self, task: asyncio.Task) -> dict[str, Any]:
+        enter_backoff_gen = self._backoff_abort_gen
         self._active_readers[task] = self._active_readers.get(task, 0) + 1
         try:
             # wait() isolates reader cancellation without shield() logging an
@@ -535,6 +579,9 @@ class MarketSnapshotProvider:
         except Exception as exc:
             if not self._closing:
                 self._pending_failures.pop(task, None)  # delivered to this active reader
+            if is_owner_directed_backoff(exc):
+                self._backoff_abort_gen += 1
+                self._cancel_unwatched_symbol_tasks()
             raise
         finally:
             remaining = self._active_readers[task] - 1
@@ -542,6 +589,12 @@ class MarketSnapshotProvider:
                 self._active_readers[task] = remaining
             else:
                 self._active_readers.pop(task)
+                if (
+                    self._backoff_abort_gen > enter_backoff_gen
+                    and not task.done()
+                    and task in self._symbol_fetch_tasks.values()
+                ):
+                    task.cancel()
 
     def raise_pending_failure(self) -> None:
         """Observe completed outcomes before callbacks, then deliver each failure once."""

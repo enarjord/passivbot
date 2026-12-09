@@ -2860,23 +2860,57 @@ async def test_partition_market_quotes_retains_hyperliquid_partials_and_aborts_o
         ),
         max_age_ms=10_000,
         priority_symbols={sym_a},
+        partial_value=lambda snap: snap,
     )
     assert set(resolved) == {sym_a}
     assert resolved[sym_a].source == "hyperliquid_all_mids"
     assert resolved[sym_a].last == pytest.approx(120.0)
     assert len(hl_calls) <= 2  # initial cohort + at most one probe for missing flat B (never re-probing A)
 
-    # 2. Bulk-to-partition 26-symbol cohort MUST abort queued partition probes immediately on backoff.
+    # 1b. update_effective_min_cost MUST project Hyperliquid partial MarketSnapshots to numeric
+    #     floats (zero TypeError) and update BTC while omitting unavailable ETH.
+    hl_calls.clear()
+    bot.active_symbols = [sym_a, sym_b]
+    bot.get_symbols_approved_or_has_pos = lambda: {sym_a, sym_b}
+    bot.effective_min_cost = {sym_a: 5.0, sym_b: 5.0}
+    bot.c_mults = {sym_a: 1.0, sym_b: 1.0}
+    bot.min_qtys = {sym_a: 0.1, sym_b: 0.1}
+    bot.min_costs = {sym_a: 5.0, sym_b: 5.0}
+    bot.qty_steps = {sym_a: 0.01, sym_b: 0.01}
+    bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    bot._report_missing_quotes = lambda *a, **kw: None
+    await pb.Passivbot.update_effective_min_cost(bot)
+    assert sym_a in bot.effective_min_cost
+    assert bot.effective_min_cost[sym_a] == pytest.approx(12.0)  # max(min_cost=5, min_qty=0.1 * 120)
+    assert sym_b not in bot.effective_min_cost
+
+    # 2. Bulk-to-partition 26-symbol cohort MUST abort queued partition probes AND cancel
+    #    unwatched provider-owned sibling tasks waiting behind a transport throttle.
     symbols_26 = [f"C{i}/USDT:USDT" for i in range(26)]
     probe_calls = []
+    dispatched_after_throttle = []
+    cancelled_siblings = []
+    throttle_release = asyncio.Event()
+    seven_waiting = asyncio.Event()
+    waiting_count = 0
     rate_err = RateLimitExceeded("429 partition backoff")
     rate_err.retry_after_seconds = 30.0
 
     async def fetch_ticker_partition_backoff(sym):
+        nonlocal waiting_count
         probe_calls.append(sym)
         if len(probe_calls) == 1:
+            await asyncio.wait_for(seven_waiting.wait(), timeout=2.0)
             raise rate_err
-        await asyncio.sleep(0.05)
+        waiting_count += 1
+        if waiting_count >= 7:
+            seven_waiting.set()
+        try:
+            await throttle_release.wait()
+        except asyncio.CancelledError:
+            cancelled_siblings.append(sym)
+            raise
+        dispatched_after_throttle.append(sym)
         return {"bid": 10.0, "ask": 10.1, "last": 10.05}
 
     adapter = CCXTBot.__new__(CCXTBot)
@@ -2902,4 +2936,73 @@ async def test_partition_market_quotes_retains_hyperliquid_partials_and_aborts_o
         )
     assert raised.value is rate_err
     assert getattr(raised.value, "retry_after_seconds", None) == 30.0
-    assert len(probe_calls) <= 8
+    assert len(probe_calls) == 8
+    assert len(cancelled_siblings) == 7
+    throttle_release.set()
+    await asyncio.sleep(0)
+    assert dispatched_after_throttle == []
+
+    # 3. Abandoned shared fallback task raising NotSupported after reader timeout MUST NOT
+    #    poison subsequent get_snapshots() via raise_pending_failure().
+    from ccxt.base.errors import NotSupported
+
+    release_unsupported = asyncio.Event()
+
+    async def slow_unsupported(_syms):
+        await release_unsupported.wait()
+        raise NotSupported("single-symbol fallback unsupported")
+
+    provider_unsup = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=fail_primary,
+        fetch_fallback_tickers_for_symbols=slow_unsupported,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            provider_unsup.get_snapshots([sym_a], max_age_ms=10_000, prefer_symbols=True),
+            timeout=0.02,
+        )
+    release_unsupported.set()
+    await asyncio.sleep(0.01)
+    # Next reader must see MarketSnapshotUnavailable (NOT raw NotSupported from raise_pending_failure).
+    with pytest.raises(MarketSnapshotUnavailable):
+        await provider_unsup.get_snapshots([sym_a], max_age_ms=10_000, prefer_symbols=True)
+
+    # 4. BinanceBot uses symbol-scoped fapipublic_get_ticker_bookticker (with real bid/ask)
+    #    for single-symbol fallback instead of 24h stats fetch_ticker.
+    from exchanges import binance as binance_mod
+    from exchanges.binance import BinanceBot
+
+    monkeypatch.setattr(binance_mod, "utc_ms", lambda: now)
+
+    binance = BinanceBot.__new__(BinanceBot)
+    binance.exchange = "binance"
+    binance.markets_dict = {sym_a: {}}
+    binance.symbol_ids = {sym_a: "BTCUSDT"}
+    book_calls = []
+
+    async def fake_binance_bookticker(params=None):
+        book_calls.append(params)
+        return {
+            "symbol": "BTCUSDT",
+            "bidPrice": "100.0",
+            "askPrice": "100.4",
+            "time": now,
+        }
+
+    binance.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=fake_binance_bookticker)
+    assert binance._supports_distinct_symbol_ticker_fallback() is True
+    binance_provider = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=fail_primary,
+        fetch_fallback_tickers_for_symbols=binance.fetch_fallback_tickers_for_symbols,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    binance_snaps = await binance_provider.get_snapshots([sym_a], max_age_ms=10_000)
+    assert book_calls == [{"symbol": "BTCUSDT"}]
+    assert binance_snaps[sym_a].bid == pytest.approx(100.0)
+    assert binance_snaps[sym_a].ask == pytest.approx(100.4)
+    assert binance_snaps[sym_a].last == pytest.approx(100.2)

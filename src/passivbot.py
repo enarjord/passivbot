@@ -14345,7 +14345,10 @@ class Passivbot:
             )
 
         last_prices = await market_data.partition_market_quotes(
-            symbols, read, max_age_ms=self._live_market_snapshot_max_age_ms()
+            symbols,
+            read,
+            max_age_ms=self._live_market_snapshot_max_age_ms(),
+            partial_value=lambda snap: float(snap.last),
         )
         missing = []
         for requested in symbols:
@@ -19049,7 +19052,11 @@ class Passivbot:
         }
         managed.update(symbol for symbol, orders in self.open_orders.items() if orders)
         quotes = await market_data.partition_market_quotes(
-            symbols, read, max_age_ms=max_age, priority_symbols=managed
+            symbols,
+            read,
+            max_age_ms=max_age,
+            priority_symbols=managed,
+            partial_value=lambda snap: snap,
         )
         now = utc_ms()
         quotes = {

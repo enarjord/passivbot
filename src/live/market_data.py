@@ -635,7 +635,14 @@ def market_snapshot_ticker_strategy(bot) -> str:
     return "bulk"
 
 
-async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols=()):
+async def partition_market_quotes(
+    symbols,
+    read,
+    *,
+    max_age_ms,
+    priority_symbols=(),
+    partial_value=None,
+):
     """Retry an incomplete cohort per symbol within half the quote lifetime."""
     from live.market_snapshot import is_owner_directed_backoff
 
@@ -643,17 +650,23 @@ async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols
     try:
         return await read(symbols)
     except MarketSnapshotUnavailable as exc:
-        partial = getattr(exc, "partial_snapshots", None)
-        if isinstance(partial, dict):
-            now_ms = _utc_ms()
-            for symbol in symbols:
-                snap = partial.get(symbol)
-                if (
-                    snap is not None
-                    and snap.is_valid()
-                    and snap.is_fresh(now_ms, max_age_ms)
-                ):
-                    snapshots[symbol] = snap
+        if callable(partial_value):
+            partial = getattr(exc, "partial_snapshots", None)
+            if isinstance(partial, dict):
+                now_ms = _utc_ms()
+                for symbol in symbols:
+                    snap = partial.get(symbol)
+                    if (
+                        snap is not None
+                        and snap.is_valid()
+                        and snap.is_fresh(
+                            now_ms,
+                            effective_snapshot_max_age_ms(snap.source, max_age_ms),
+                        )
+                    ):
+                        projected = partial_value(snap)
+                        if projected is not None:
+                            snapshots[symbol] = projected
         remaining = [symbol for symbol in symbols if symbol not in snapshots]
         if not remaining:
             return snapshots
@@ -700,6 +713,9 @@ async def partition_market_quotes(symbols, read, *, max_age_ms, priority_symbols
         tasks.append(asyncio.create_task(probe(symbol)))
     results = await asyncio.gather(*tasks, return_exceptions=True)
     if abort_exc is not None:
+        # Yield once so newly cancelled unwatched provider-owned fallback tasks
+        # process their CancelledError before the caller observes backoff.
+        await asyncio.sleep(0)
         raise abort_exc
     for symbol, result in zip(ordered, results):
         if isinstance(result, BaseException):
