@@ -449,7 +449,9 @@ class BinanceBot(CCXTBot):
             and callable(getattr(cca, "fapipublic_get_ticker_bookticker", None))
         )
 
-    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+    async def fetch_fallback_tickers_for_symbols(
+        self, symbols: list[str], *, max_age_ms: int | None = None
+    ) -> dict:
         """Fetch per-symbol bookTicker quotes when bulk bookTicker fails transiently."""
         from ccxt.base.errors import NetworkError, NotSupported
         from live.market_snapshot import is_owner_directed_backoff
@@ -467,6 +469,7 @@ class BinanceBot(CCXTBot):
         tickers: dict[str, dict] = {}
         first_transient: Exception | None = None
         abort_exc: BaseException | None = None
+        timed_out = False
         tasks: list[asyncio.Task] = []
 
         def _abort_all(exc: BaseException) -> None:
@@ -480,20 +483,20 @@ class BinanceBot(CCXTBot):
 
         async def _fetch_one(symbol: str) -> None:
             nonlocal first_transient
-            if abort_exc is not None or symbol not in self.markets_dict:
+            if abort_exc is not None or timed_out or symbol not in self.markets_dict:
                 return
             market_id = self.symbol_ids.get(symbol)
             if not market_id:
                 return
             async with sem:
-                if abort_exc is not None:
+                if abort_exc is not None or timed_out:
                     return
                 try:
                     raw = await self.cca.fapipublic_get_ticker_bookticker(
                         {"symbol": market_id}
                     )
                 except asyncio.CancelledError:
-                    if abort_exc is not None:
+                    if abort_exc is not None or timed_out:
                         return
                     raise
                 except Exception as exc:
@@ -537,14 +540,36 @@ class BinanceBot(CCXTBot):
 
         for sym in ordered:
             tasks.append(asyncio.create_task(_fetch_one(sym)))
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        batch_timeout_s = (
+            max(0.01, float(max_age_ms) / 2000.0)
+            if max_age_ms is not None and float(max_age_ms) > 0.0
+            else 5.0
+        )
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if pending:
+            timed_out = True
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         if abort_exc is not None:
             raise abort_exc
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
         if not tickers and first_transient is not None:
             raise first_transient
+        if not tickers and timed_out:
+            raise TimeoutError("binance: single-symbol bookTicker fallback batch timed out")
         return tickers
 
     async def fetch_pnls(

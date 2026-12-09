@@ -1303,7 +1303,9 @@ class CCXTBot(Passivbot):
             tickers[symbol] = entry
         return tickers
 
-    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+    async def fetch_fallback_tickers_for_symbols(
+        self, symbols: list[str], *, max_age_ms: int | None = None
+    ) -> dict:
         """Fetch tickers using genuinely symbol-scoped ``fetch_ticker(symbol)`` calls.
 
         Used only as a bounded fallback when bulk ``fetch_tickers()`` fails or during
@@ -1329,6 +1331,7 @@ class CCXTBot(Passivbot):
         received_ms_by_symbol: dict[str, int] = {}
         first_transient: Exception | None = None
         abort_exc: BaseException | None = None
+        timed_out = False
         tasks: list[asyncio.Task] = []
 
         def _abort_all(exc: BaseException) -> None:
@@ -1342,15 +1345,15 @@ class CCXTBot(Passivbot):
 
         async def _fetch_one(symbol: str) -> None:
             nonlocal first_transient
-            if abort_exc is not None:
+            if abort_exc is not None or timed_out:
                 return
             async with sem:
-                if abort_exc is not None:
+                if abort_exc is not None or timed_out:
                     return
                 try:
                     raw = await self.cca.fetch_ticker(symbol)
                 except asyncio.CancelledError:
-                    if abort_exc is not None:
+                    if abort_exc is not None or timed_out:
                         return
                     raise
                 except Exception as exc:
@@ -1370,14 +1373,36 @@ class CCXTBot(Passivbot):
 
         for sym in ordered:
             tasks.append(asyncio.create_task(_fetch_one(sym)))
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        batch_timeout_s = (
+            max(0.01, float(max_age_ms) / 2000.0)
+            if max_age_ms is not None and float(max_age_ms) > 0.0
+            else 5.0
+        )
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if pending:
+            timed_out = True
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         if abort_exc is not None:
             raise abort_exc
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
         if not fetched and first_transient is not None:
             raise first_transient
+        if not fetched and timed_out:
+            raise TimeoutError(f"{self.exchange}: single-symbol fallback batch timed out")
         return self._normalize_fallback_tickers(fetched, received_ms_by_symbol)
 
     def _normalize_tickers(self, fetched: dict) -> dict:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import weakref
@@ -40,17 +41,23 @@ _OWNER_DIRECTED_BACKOFF_ERRORS = (
 )
 
 
-def is_owner_directed_backoff(exc: BaseException) -> bool:
-    """Return True when an exception requires owner-level backoff or time-sync recovery."""
-    if isinstance(exc, _OWNER_DIRECTED_BACKOFF_ERRORS):
-        return True
+def _backoff_retry_after_seconds(exc: BaseException) -> float:
     retry_after = getattr(exc, "retry_after_seconds", 0.0)
-    return (
+    if (
         isinstance(retry_after, (int, float))
         and not isinstance(retry_after, bool)
         and math.isfinite(float(retry_after))
         and float(retry_after) > 0.0
-    )
+    ):
+        return float(retry_after)
+    return 0.0
+
+
+def is_owner_directed_backoff(exc: BaseException) -> bool:
+    """Return True when an exception requires owner-level backoff or time-sync recovery."""
+    if isinstance(exc, _OWNER_DIRECTED_BACKOFF_ERRORS):
+        return True
+    return _backoff_retry_after_seconds(exc) > 0.0
 
 
 def effective_snapshot_max_age_ms(source: Optional[str], default_max_age_ms: int) -> int:
@@ -381,8 +388,19 @@ class MarketSnapshotProvider:
         requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
         if self._fetch_fallback_tickers_for_symbols is not None:
             fetcher = self._fetch_fallback_tickers_for_symbols
-            options: dict[str, Any] = {}
-            key: tuple[Any, ...] = ("fallback", requested)
+            accepts_max_age = False
+            try:
+                sig = inspect.signature(fetcher)
+                accepts_max_age = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "max_age_ms"
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_max_age = False
+            options: dict[str, Any] = {"max_age_ms": max_age_ms} if accepts_max_age else {}
+            key: tuple[Any, ...] = (
+                ("fallback", requested, max_age_ms) if accepts_max_age else ("fallback", requested)
+            )
         else:
             fetcher = self._fetch_market_tickers_for_symbols or self._fetch_tickers_for_symbols
             if fetcher is None:
@@ -637,6 +655,19 @@ class MarketSnapshotProvider:
             failures = [self._pending_failures.pop(task) for task in eligible]
             if len(failures) == 1:
                 raise failures[0]
+            backoffs = [exc for exc in failures if is_owner_directed_backoff(exc)]
+            structural = [exc for exc in failures if not is_owner_directed_backoff(exc)]
+            if backoffs and not structural:
+                # Preserve typed owner-directed backoff classification and the longest
+                # retry delay rather than wrapping concurrent backoffs in ExceptionGroup.
+                dominant = max(
+                    backoffs,
+                    key=lambda exc: (
+                        _backoff_retry_after_seconds(exc),
+                        isinstance(exc, InvalidNonce),
+                    ),
+                )
+                raise dominant
             # A reader or lifecycle boundary receives every concurrent outcome.
             # Keep diagnostics bounded and free of connector exception text.
             error_types = sorted({bounded_exception_type(exc) for exc in failures})

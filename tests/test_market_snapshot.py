@@ -3439,3 +3439,173 @@ async def test_r6_abandoned_backoff_cancels_siblings_panic_expiry_and_degraded_p
     assert len(degraded_evts) == 1
     assert degraded_evts[0]["data"]["symbol"] == sym_a
     assert degraded_evts[0]["data"]["source"] == "recent_1m_candle_fallback"
+
+
+@pytest.mark.asyncio
+async def test_r7_hsl_backoff_aggregation_partial_admission_telemetry_and_batch_deadline(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import time as _time
+    import numpy as np
+    from ccxt.base.errors import RateLimitExceeded, RequestTimeout
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from exchanges.ccxt_bot import CCXTBot
+    from live import hsl_live, market_data, market_snapshot
+    from live.event_bus import EventTypes, ReasonCodes
+
+    base_minute = 1_800_000_000_000
+    last_final = base_minute - 60_000
+    clock_ms = [base_minute + 15_000]
+    monkeypatch.setattr(pb, "utc_ms", lambda: clock_ms[0])
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: clock_ms[0])
+    monkeypatch.setattr(market_data, "_utc_ms", lambda: clock_ms[0])
+
+    # 1. Two abandoned backoffs (30s and 60s) completing together MUST raise a single typed
+    #    dominant RateLimitExceeded (60s), NOT an ExceptionGroup, so pre-create and owners
+    #    preserve backoff classification and the longest retry delay.
+    err_30 = RateLimitExceeded("429 30s")
+    err_30.retry_after_seconds = 30.0
+    err_60 = RateLimitExceeded("429 60s")
+    err_60.retry_after_seconds = 60.0
+    rel_both = asyncio.Event()
+
+    async def fail_both_backoffs(syms):
+        await rel_both.wait()
+        raise err_30 if syms == ["A/USDT:USDT"] else err_60
+
+    async def fail_bulk(*_a, **_kw):
+        raise RequestTimeout("bulk timeout")
+
+    prov_agg = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=fail_both_backoffs,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    for sym in ("A/USDT:USDT", "B/USDT:USDT"):
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                prov_agg.get_snapshots([sym], max_age_ms=10_000, prefer_symbols=True),
+                timeout=0.02,
+            )
+    rel_both.set()
+    await asyncio.sleep(0.02)
+    with pytest.raises(RateLimitExceeded) as agg_info:
+        prov_agg.raise_pending_failure()
+    assert agg_info.value is err_60
+
+    # 2. HSL acquire_quotes MUST NOT swallow owner-directed RateLimitExceeded as a transient miss.
+    hsl_bot = SimpleNamespace()
+    hsl_bot._get_orchestrator_market_snapshots = (
+        lambda syms, record_surface=False: (_ for _ in ()).throw(err_30)
+    )
+
+    async def _raise_30(_syms, record_surface=False):
+        raise err_30
+
+    hsl_bot._get_orchestrator_market_snapshots = _raise_30
+    owner = hsl_live.owner(hsl_bot)
+    with pytest.raises(RateLimitExceeded) as hsl_exc:
+        await owner.acquire_quotes(["A/USDT:USDT"])
+    assert hsl_exc.value is err_30
+
+    # 3. Deferred ordinary plan (degraded partial A + missing held B) MUST NOT emit degraded
+    #    fallback telemetry; and pre-create admitting a primary partial MUST emit recovery.
+    sym_a, sym_b = "A/USDT:USDT", "B/USDT:USDT"
+    cm_ord = CandlestickManager(exchange=None, exchange_name="bybit", cache_dir=str(tmp_path / "ord"))
+    monkeypatch.setattr(cm_ord, "_now_ms", lambda: clock_ms[0])
+    cm_ord._cache[sym_a] = np.array([(last_final, 100.0, 100.0, 100.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    ord_events = []
+    ord_bot = pb.Passivbot.__new__(pb.Passivbot)
+    ord_bot.exchange = "bybit"
+    ord_bot.config = {}
+    ord_bot.stop_signal_received = False
+    ord_bot.positions = {sym_a: {"long": {"size": 1.0}}, sym_b: {"long": {"size": 1.0}}}
+    ord_bot.open_orders = {}
+    ord_bot.cm = cm_ord
+    ord_bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="bybit", fetch_tickers=fail_bulk, ticker_strategy="bulk"
+    )
+    ord_bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    ord_bot._emit_live_event = lambda kind, **kw: ord_events.append((kind, kw)) or True
+    ord_bot._log_symbols = lambda syms, limit=12: ",".join(list(syms)[:limit])
+    ord_bot._get_orchestrator_market_snapshots = (
+        lambda syms, record_surface=True, **kw: market_data.get_orchestrator_market_snapshots(
+            ord_bot, syms, **kw
+        )
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await pb.Passivbot._get_ordinary_market_snapshots(ord_bot, [sym_a, sym_b])
+    assert not any(
+        kw.get("reason_code") == ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK
+        for _, kw in ord_events
+    )
+
+    # Pre-create primary partial recovery after A was previously degraded.
+    ord_bot._degraded_market_quote_state = {sym_a: {"count": 1, "source": "recent_1m_candle_fallback", "last_warn_monotonic": 0.0}}
+    ord_bot._current_planning_snapshot_invalid_for_creations = lambda _syms: []
+    ord_bot._record_fresh_entry_blocks = lambda *a, **kw: None
+    ord_bot._log_compact_symbol_payload = lambda p: str(p)
+    pc_sig = {}
+    ord_bot._record_market_snapshot_surface = lambda syms, snaps: pc_sig.__setitem__(
+        "sig", market_data.market_snapshot_signature(ord_bot, syms, snaps)
+    )
+    ord_bot._market_snapshot_signature = (
+        lambda syms, snaps: market_data.market_snapshot_signature(ord_bot, syms, snaps)
+    )
+    ord_bot._market_snapshot_signature_invalid = lambda syms: [
+        {"symbol": s, "reason": "missing"}
+        for s in syms
+        if s not in {item[0] for item in pc_sig.get("sig", ())}
+    ]
+
+    async def fake_pc_read(syms, **kw):
+        if len(syms) == 2:
+            err = MarketSnapshotUnavailable("missing B")
+            err.partial_snapshots = {
+                sym_a: market_snapshot.MarketSnapshot(
+                    symbol=sym_a, bid=100.0, ask=100.2, last=100.1, fetched_ms=clock_ms[0], source="hyperliquid_all_mids"
+                )
+            }
+            raise err
+        raise MarketSnapshotUnavailable("B still missing")
+
+    ord_bot._get_live_market_snapshots = fake_pc_read
+    ord_events.clear()
+    admitted = await market_data.filter_fresh_market_snapshot_creations(
+        ord_bot,
+        [
+            {"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 101.0},
+            {"symbol": sym_b, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 201.0},
+        ],
+    )
+    assert [o["symbol"] for o in admitted] == [sym_a]
+    assert sym_a not in ord_bot._degraded_market_quote_state
+    assert any(
+        kw.get("reason_code") == ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK
+        and kw.get("status") == "succeeded"
+        for _, kw in ord_events
+    )
+
+    # 4. Aggregate fallback batch deadline MUST preserve an immediate held quote within
+    #    half the quote TTL rather than waiting for 24 timed-out symbols across 4-at-a-time waves.
+    syms_25 = [f"B{i}/USDT:USDT" for i in range(25)]
+
+    async def one_fast_24_slow(sym):
+        if sym == syms_25[0]:
+            return {"bid": 100.0, "ask": 100.2, "last": 100.1}
+        await asyncio.sleep(0.08)
+        raise RequestTimeout("slow symbol")
+
+    adapter = CCXTBot.__new__(CCXTBot)
+    adapter.exchange = "bybit"
+    adapter.markets_dict = {s: {} for s in syms_25}
+    adapter.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=one_fast_24_slow)
+    t0 = _time.monotonic()
+    partial_batch = await adapter.fetch_fallback_tickers_for_symbols(syms_25, max_age_ms=100)
+    elapsed_ms = (_time.monotonic() - t0) * 1000.0
+    assert syms_25[0] in partial_batch
+    assert elapsed_ms < 120.0

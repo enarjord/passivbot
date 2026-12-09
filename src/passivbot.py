@@ -14588,17 +14588,13 @@ class Passivbot:
                 in market_data.DEGRADED_QUOTE_SOURCES
             }
             if accepted_partial_degraded:
-                raw_meta = getattr(exc, "partial_degraded_meta", None) or {}
                 fallback_meta = {
-                    symbol: raw_meta.get(
-                        symbol,
-                        {
-                            "age_ms": max(0, now_after_probe - int(snap.fetched_ms)),
-                            "max_age_ms": market_data.effective_snapshot_max_age_ms(
-                                snap.source, max_age_ms
-                            ),
-                        },
-                    )
+                    symbol: {
+                        "age_ms": max(0, now_after_probe - int(snap.fetched_ms)),
+                        "max_age_ms": market_data.effective_snapshot_max_age_ms(
+                            snap.source, max_age_ms
+                        ),
+                    }
                     for symbol, snap in accepted_partial_degraded.items()
                 }
                 market_data._record_degraded_quote_fallback_usage(
@@ -14607,6 +14603,18 @@ class Passivbot:
                     fallback_meta,
                     context="orchestrator",
                     error_type=getattr(exc, "primary_error_type", None),
+                )
+            accepted_partial_primary = [
+                symbol
+                for symbol in (harvested_partials & set(market_snapshots))
+                if getattr(market_snapshots[symbol], "source", None)
+                not in market_data.DEGRADED_QUOTE_SOURCES
+                and getattr(market_snapshots[symbol], "source", None)
+                != "completed_candle_fallback"
+            ]
+            if accepted_partial_primary:
+                market_data._record_primary_quote_recovery(
+                    self, accepted_partial_primary, context="orchestrator"
                 )
             unavailable = set(symbols) - set(market_snapshots)
             self._hsl_protective_unavailable_symbols.update(unavailable)
@@ -19160,34 +19168,6 @@ class Passivbot:
                 now, market_data.effective_snapshot_max_age_ms(row.source, max_age)
             )
         }
-        partial_symbols = partial_meta_out.get("symbols") or set()
-        if partial_symbols:
-            accepted_partial_degraded = {
-                symbol: quotes[symbol]
-                for symbol in (partial_symbols & set(quotes))
-                if quotes[symbol].source in market_data.DEGRADED_QUOTE_SOURCES
-            }
-            if accepted_partial_degraded:
-                raw_meta = partial_meta_out.get("meta") or {}
-                fallback_meta = {
-                    symbol: raw_meta.get(
-                        symbol,
-                        {
-                            "age_ms": max(0, now - int(snap.fetched_ms)),
-                            "max_age_ms": market_data.effective_snapshot_max_age_ms(
-                                snap.source, max_age
-                            ),
-                        },
-                    )
-                    for symbol, snap in accepted_partial_degraded.items()
-                }
-                market_data._record_degraded_quote_fallback_usage(
-                    self,
-                    accepted_partial_degraded,
-                    fallback_meta,
-                    context="orchestrator",
-                    error_type=partial_meta_out.get("error_type"),
-                )
         missing = set(symbols) - quotes.keys()
         if missing and (not quotes or missing.intersection(managed)):
             if record_surface and not split_read:
@@ -19198,6 +19178,41 @@ class Passivbot:
                     context="rust order calculation",
                 )
             raise MarketSnapshotUnavailable("missing ordinary market quotes")
+        partial_symbols = partial_meta_out.get("symbols") or set()
+        if partial_symbols:
+            admitted_partials = partial_symbols & set(quotes)
+            accepted_partial_degraded = {
+                symbol: quotes[symbol]
+                for symbol in admitted_partials
+                if quotes[symbol].source in market_data.DEGRADED_QUOTE_SOURCES
+            }
+            if accepted_partial_degraded:
+                fallback_meta = {
+                    symbol: {
+                        "age_ms": max(0, now - int(snap.fetched_ms)),
+                        "max_age_ms": market_data.effective_snapshot_max_age_ms(
+                            snap.source, max_age
+                        ),
+                    }
+                    for symbol, snap in accepted_partial_degraded.items()
+                }
+                market_data._record_degraded_quote_fallback_usage(
+                    self,
+                    accepted_partial_degraded,
+                    fallback_meta,
+                    context="orchestrator",
+                    error_type=partial_meta_out.get("error_type"),
+                )
+            accepted_partial_primary = [
+                symbol
+                for symbol in admitted_partials
+                if quotes[symbol].source not in market_data.DEGRADED_QUOTE_SOURCES
+                and quotes[symbol].source != "completed_candle_fallback"
+            ]
+            if accepted_partial_primary:
+                market_data._record_primary_quote_recovery(
+                    self, accepted_partial_primary, context="orchestrator"
+                )
         Passivbot._report_missing_quotes(self, "flat_symbol_quote_unavailable", missing)
         if record_surface and (split_read or missing):
             self._record_market_snapshot_surface(sorted(quotes), quotes)

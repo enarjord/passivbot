@@ -930,24 +930,21 @@ async def filter_fresh_market_snapshot_creations(
     partial_symbols = partial_meta_out.get("symbols") or set()
     if partial_symbols:
         admitted_symbols = {str(order["symbol"]) for order in orders if order.get("symbol")}
+        admitted_partials = partial_symbols & admitted_symbols & set(snapshots)
         accepted_degraded = {
             symbol: snapshots[symbol]
-            for symbol in (partial_symbols & admitted_symbols)
-            if symbol in snapshots and snapshots[symbol].source in DEGRADED_QUOTE_SOURCES
+            for symbol in admitted_partials
+            if snapshots[symbol].source in DEGRADED_QUOTE_SOURCES
         }
         if accepted_degraded:
             now_ms = _utc_ms()
-            raw_meta = partial_meta_out.get("meta") or {}
             fallback_meta = {
-                symbol: raw_meta.get(
-                    symbol,
-                    {
-                        "age_ms": max(0, now_ms - int(snap.fetched_ms)),
-                        "max_age_ms": effective_snapshot_max_age_ms(
-                            snap.source, bot._live_market_snapshot_max_age_ms()
-                        ),
-                    },
-                )
+                symbol: {
+                    "age_ms": max(0, now_ms - int(snap.fetched_ms)),
+                    "max_age_ms": effective_snapshot_max_age_ms(
+                        snap.source, bot._live_market_snapshot_max_age_ms()
+                    ),
+                }
                 for symbol, snap in accepted_degraded.items()
             }
             _record_degraded_quote_fallback_usage(
@@ -957,6 +954,14 @@ async def filter_fresh_market_snapshot_creations(
                 context="pre_create",
                 error_type=partial_meta_out.get("error_type"),
             )
+        accepted_primary = [
+            symbol
+            for symbol in admitted_partials
+            if snapshots[symbol].source not in DEGRADED_QUOTE_SOURCES
+            and snapshots[symbol].source != "completed_candle_fallback"
+        ]
+        if accepted_primary:
+            _record_primary_quote_recovery(bot, accepted_primary, context="pre_create")
     from live import hsl_live
 
     hsl_live.owner(bot).quotes.update(snapshots)

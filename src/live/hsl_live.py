@@ -1844,6 +1844,7 @@ class Owner:
         import asyncio
         from time import monotonic
         from ccxt.base.errors import NetworkError
+        from live.market_snapshot import is_owner_directed_backoff
 
         # Reuse slots occupied by cancellation-resistant requests. No delayed
         # symbol can grow an unbounded queue or suspend independent protection.
@@ -1861,7 +1862,9 @@ class Owner:
                     continue
                 try:
                     result = task.result()
-                except (NetworkError, MarketSnapshotUnavailable):
+                except (NetworkError, MarketSnapshotUnavailable) as exc:
+                    if is_owner_directed_backoff(exc):
+                        raise
                     # A transient refresh failure does not invalidate a prior
                     # observation or change its fetch time.
                     continue
