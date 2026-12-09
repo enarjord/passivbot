@@ -118,6 +118,7 @@ def _record_provisional_gaps(bot, windows, max_missing_minutes):
 
 DEGRADED_REMINDER_SECONDS = 15 * 60
 DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS = 30.0
+DEGRADED_BRIDGED_DEBOUNCE_SECONDS = 90.0
 CURRENT_ROLLOVER_GRACE_MS = 20_000
 _DEGRADED_SAMPLE_LIMIT = 3
 
@@ -155,6 +156,10 @@ def _degradation_kinds(quality):
     return tuple(kinds)
 
 
+def _non_bridged_kinds(kinds):
+    return tuple(kind for kind in kinds if kind != "bridged")
+
+
 def _degraded_sample(key, quality, kinds, failures):
     symbol, scope, span = key
     sample = {
@@ -185,13 +190,33 @@ def _record_degraded_inputs(
     state = getattr(bot, "_rms_degraded_input_state", None) or {}
     previous = state.get("kinds", {})
     pending_unavailable = dict(state.get("pending_unavailable", {}))
+    pending_bridged = state.get("pending_bridged", {})
     warned_at = state.get("warned_at")
     now = time.monotonic()
-    current = {key: _degradation_kinds(quality) for key, quality in degraded.items()}
     complete_set = set(complete)
     unavailable_set = set(unavailable)
-    for key in current:
+
+    current = {}
+    next_pending_bridged = {}
+    for key, quality in degraded.items():
         pending_unavailable.pop(key, None)
+        raw_kinds = _degradation_kinds(quality)
+        prev_kinds = previous.get(key)
+        prev_tuple = prev_kinds or ()
+        if (
+            raw_kinds != prev_tuple
+            and _non_bridged_kinds(raw_kinds) == _non_bridged_kinds(prev_tuple)
+        ):
+            pending = pending_bridged.get(key)
+            first_seen_at = (
+                pending[1] if pending is not None and pending[0] == raw_kinds else now
+            )
+            if now - first_seen_at < DEGRADED_BRIDGED_DEBOUNCE_SECONDS:
+                next_pending_bridged[key] = (raw_kinds, first_seen_at)
+                if prev_kinds is not None:
+                    current[key] = prev_kinds
+                continue
+        current[key] = raw_kinds
     entered = sorted(
         (key for key in current if previous.get(key) != current[key]),
         key=_sample_order,
@@ -230,20 +255,17 @@ def _record_degraded_inputs(
     reminder_due = bool(current) and (
         warned_at is None or now - warned_at >= DEGRADED_REMINDER_SECONDS
     )
-    if not (entered or cleared or reminder_due):
-        bot._rms_degraded_input_state = {
-            "kinds": next_kinds,
-            "pending_unavailable": pending_unavailable,
-            "warned_at": warned_at,
-        }
-        return
-    if current:
+    should_emit = bool(entered or cleared or reminder_due)
+    if should_emit and current:
         warned_at = now
     bot._rms_degraded_input_state = {
         "kinds": next_kinds,
         "pending_unavailable": pending_unavailable,
+        "pending_bridged": next_pending_bridged,
         "warned_at": warned_at,
     }
+    if not should_emit:
+        return
     sample_keys = entered + sorted(
         (key for key in current if key not in set(entered)), key=_sample_order
     )

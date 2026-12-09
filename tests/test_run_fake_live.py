@@ -1130,14 +1130,19 @@ async def test_fake_live_forager_enforces_rms_window_gap_budget(
         )
         bridged = len(missing_offsets) == 1
         assert used_provisional_gaps == bridged
-        # Over the gap budget, the clean suffix is ranked best-effort, not excluded.
+        # Over the gap budget, the clean suffix is ranked best-effort and warns
+        # immediately; a single-step sole-bridged blip stays debounced on
+        # ema.rms_degraded_inputs while still emitting ema.rms_provisional_gaps_used.
         degraded = [
             event["data"] for event in artifacts["live_events"]
             if event.get("event_type") == EventTypes.EMA_RMS_DEGRADED_INPUTS
         ]
-        assert degraded
-        assert degraded[0]["kinds"] == (["bridged"] if bridged else ["short_lookback"])
-        assert degraded[0]["samples"][0]["symbol"] == missing
+        if bridged:
+            assert degraded == []
+        else:
+            assert degraded
+            assert degraded[0]["kinds"] == ["short_lookback"]
+            assert degraded[0]["samples"][0]["symbol"] == missing
         assert selections[-1]["excluded_candidates"] == []
         assert selections[-1]["candidate_count"] == 3
         assert selections[-1]["eligible_count"] == 3
