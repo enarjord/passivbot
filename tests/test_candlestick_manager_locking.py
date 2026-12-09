@@ -1880,11 +1880,76 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
         mr._now_ms_callback = lambda: midnight_ts + 41 * minute + 1_000
         ema_40 = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
         assert ema_40 == pytest.approx(100.0)
+
+        # 1e. After peer consumes a contended correction, subsequent metadata-only save, identical
+        #     refresh, and pure append on the same writer MUST NOT re-publish the old correction.
+        spike_bar = np.array([(midnight_ts + 41 * minute, 100.0, 2000.0, 99.0, 2000.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, spike_bar, spike_bar, last_refresh_ms=midnight_ts + 41 * minute, defer_index=False
+            )
+        mr._now_ms_callback = lambda: midnight_ts + 42 * minute + 1_000
+        ema_41 = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_41 > 400.0
+        # Advance 21 flat bars so spike_bar (bar 41) falls strictly beyond the 2-span window.
+        flat_bars = np.array(
+            [(midnight_ts + (42 + i) * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(21)],
+            dtype=CANDLE_DTYPE,
+        )
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, flat_bars, flat_bars, last_refresh_ms=midnight_ts + 62 * minute, defer_index=False
+            )
+        for step in (52, 62):
+            mr._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+            ema_step = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_step > 105.0
+        # Metadata-only save, identical refresh, and pure append MUST preserve continuation.
+        mw._ensure_symbol_index(symbol, tf="1m")["meta"]["last_refresh_ms"] = midnight_ts + 62 * minute + 500
+        assert mw._save_index(symbol, tf="1m") is False
+        assert await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(ema_step)
+        bar_63 = np.array([(midnight_ts + 63 * minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, flat_bars[-1:], flat_bars[-1:], last_refresh_ms=midnight_ts + 62 * minute, defer_index=False
+            )
+            mw._persist_rest_minute_batch(
+                symbol, bar_63, bar_63, last_refresh_ms=midnight_ts + 63 * minute, defer_index=False
+            )
+        mr._now_ms_callback = lambda: midnight_ts + 64 * minute + 1_000
+        expected_63 = (1.0 - alpha) * ema_step + alpha * 100.0
+        assert await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(expected_63)
+
+        # 1f. Filling the previous UTC day's missing 23:59 candle when a newer day already exists
+        #     MUST be classified as a rewrite so peers rebuild instead of keeping stale EMA.
+        prev_2358 = np.array([(midnight_ts - 2 * minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        prev_2359 = np.array([(midnight_ts - minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, prev_2358, prev_2358, last_refresh_ms=midnight_ts + 63 * minute, defer_index=False
+            )
+        # Re-warm continuation after prev_2358 backfill, then fill prev_2359 (day-tail of older day!).
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, spike_bar, spike_bar, last_refresh_ms=midnight_ts + 63 * minute, defer_index=False
+            )
+        mr._now_ms_callback = lambda: midnight_ts + 42 * minute + 1_000
+        await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        for step in (52, 63):
+            mr._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+            ema_before_gapfill = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_before_gapfill > 104.0
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(
+                symbol, prev_2359, prev_2359, last_refresh_ms=midnight_ts + 63 * minute, defer_index=False
+            )
+        ema_after_gapfill = await mr.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_after_gapfill == pytest.approx(100.0)
     finally:
         h_lock.release()
 
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
-    #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs.
+    #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).
     prev_day = np.array(
         [(midnight_ts - (110 - i) * minute, 100.0, 101.0, 99.0, 100.0 + i * 0.2, 10.0) for i in range(110)],
         dtype=CANDLE_DTYPE,
@@ -1912,16 +1977,25 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
         symbol, {"forager": {5.0}}, end_ts=midnight_ts, forager_max_age_ms=10 * minute, allow_remote_fetch=False
     )
     assert first_res["forager"][5.0][1] == midnight_ts
-    # Reads #2..#4 at the same cutoff with no further writes MUST do zero globs.
+    # Reads #2..#4 at the same cutoff with no further writes MUST do zero Path.glob or glob.glob scans.
+    from pathlib import Path as _Path
+
     glob_calls = 0
     orig_glob = _glob.glob
+    orig_path_glob = _Path.glob
 
     def _counting_glob(*args, **kwargs):
         nonlocal glob_calls
         glob_calls += 1
         return orig_glob(*args, **kwargs)
 
+    def _counting_path_glob(self_p, pattern, *args, **kwargs):
+        nonlocal glob_calls
+        glob_calls += 1
+        return orig_path_glob(self_p, pattern, *args, **kwargs)
+
     monkeypatch.setattr(_glob, "glob", _counting_glob)
+    monkeypatch.setattr(_Path, "glob", _counting_path_glob)
     for _ in range(3):
         rep_res = await mu_r.get_rms_emas(
             symbol, {"forager": {5.0}}, end_ts=midnight_ts, forager_max_age_ms=10 * minute, allow_remote_fetch=False

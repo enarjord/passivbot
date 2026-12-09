@@ -2956,6 +2956,7 @@ class CandlestickManager:
             if dirty_kind in {"append", "rewrite"}:
                 touched = self._touch_index_dirty_marker(idx_path, kind=dirty_kind)
                 if touched is not None:
+                    pending_dirty.pop(key, None)
                     rev_ino, rev_mtime, rev_size, new_append, new_rewrite = touched
                     self.__dict__.setdefault("_index_dirty_rev", {})[key] = (
                         rev_ino,
@@ -3944,22 +3945,27 @@ class CandlestickManager:
                 if existing_identity is not None and unchanged_content
                 else None
             )
-            idx_last_final = int(
-                (self._index.get(f"{symbol}::{tf_norm}") or {})
-                .get("meta", {})
-                .get("last_final_ts", 0)
-                or 0
-            )
+            idx_cur = self._ensure_symbol_index(symbol, tf=tf_norm)
+            idx_last_final = int((idx_cur.get("meta") or {}).get("last_final_ts", 0) or 0)
+            for _sinfo in (idx_cur.get("shards") or {}).values():
+                if isinstance(_sinfo, dict):
+                    _smax = int(_sinfo.get("max_ts", 0) or 0)
+                    if _smax > idx_last_final:
+                        idx_last_final = _smax
+            has_later_day_shard = any(str(d) > str(key) for d in shard_paths)
             is_append_only = (
                 unchanged_content
                 or (
-                    existing.size == 0
+                    not has_later_day_shard
+                    and existing.size == 0
                     and (idx_last_final <= 0 or int(merged[0]["ts"]) > idx_last_final)
                 )
                 or (
-                    existing.size > 0
-                    and merged.size >= existing.size
+                    not has_later_day_shard
+                    and existing.size > 0
+                    and merged.size > existing.size
                     and bool(np.array_equal(merged[: existing.size], existing))
+                    and (idx_last_final <= 0 or int(merged[existing.size]["ts"]) > idx_last_final)
                 )
             )
             # Defer index write for all but the last shard (or all if defer_index=True)
