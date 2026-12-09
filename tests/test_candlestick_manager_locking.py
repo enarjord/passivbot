@@ -1516,3 +1516,105 @@ async def test_rms_remote_1m_tail_fetch_still_acquires_coarse_15m_history(tmp_pa
     assert memo.window_closes == total_minutes
     assert memo.synthetic_15m_minutes > 0
     assert memo.remote_attempted is True
+
+
+@pytest.mark.asyncio
+async def test_rms_out_of_window_rewrite_ignored_and_coarse_failure_preserved_on_retry(
+    tmp_path, monkeypatch
+):
+    import portalocker
+
+    symbol = "BTC/USDT:USDT"
+    minute = 60_000
+    hour = 60 * minute
+    day = 1440 * minute
+    base_ts = 1_704_931_200_000  # 2024-01-11T00:00:00Z
+    old_day_ts = base_ts - 7 * day  # 2024-01-04T00:00:00Z (7 days outside window)
+
+    # 1. Peer rewriting a shard 7 days outside [start_ts, end_ts] after every 1m read
+    #    MUST NOT prevent memo publication or force retries.
+    win_rows = np.array(
+        [(base_ts + i * minute, 100.0, 101.0, 99.0, 100.0 + (i % 2) * 0.5, 10.0) for i in range(110)],
+        dtype=CANDLE_DTYPE,
+    )
+    old_rows = np.array([(old_day_ts, 50.0, 51.0, 49.0, 50.0, 5.0)], dtype=CANDLE_DTYPE)
+    end_ts_1 = base_ts + 109 * minute
+
+    mgr_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "oow"), archive_enabled=False)
+    mgr_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "oow"), archive_enabled=False)
+    for m in (mgr_w, mgr_r):
+        m._now_ms_callback = lambda: end_ts_1 + minute + 1_000
+    async with mgr_w._acquire_fetch_lock(symbol, "1m"):
+        mgr_w._persist_rest_minute_batch(symbol, old_rows, old_rows, last_refresh_ms=old_day_ts, defer_index=False)
+        mgr_w._persist_rest_minute_batch(symbol, win_rows, win_rows, last_refresh_ms=end_ts_1, defer_index=False)
+
+    orig_get = mgr_r.get_candles
+    read_calls = 0
+
+    async def rewrite_old_day_after_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        out = await orig_get(*args, **kwargs)
+        mutated = old_rows.copy()
+        mutated[0]["c"] = 50.0 + read_calls
+        idx_path = mgr_w._index_path(symbol, tf="1m")
+        holder = portalocker.Lock(idx_path + ".lock", timeout=0, fail_when_locked=True)
+        holder.acquire()
+        try:
+            async with mgr_w._acquire_fetch_lock(symbol, "1m"):
+                mgr_w._persist_rest_minute_batch(symbol, mutated, mutated, last_refresh_ms=old_day_ts, defer_index=False)
+        finally:
+            holder.release()
+        return out
+
+    monkeypatch.setattr(mgr_r, "get_candles", rewrite_old_day_after_read)
+    res_1 = await mgr_r.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_ts_1, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+    assert read_calls == 1
+    memo_1 = mgr_r._ema_cache.get(symbol, {}).get(mgr_r._rms_ema_key("current", 5.0))
+    assert memo_1 is not None
+    assert memo_1.value == pytest.approx(res_1["current"][5.0][0])
+
+    # 2. When 15m acquisition fails with OhlcvFetchError and 1h writes a shard (triggering
+    #    cache-only certification retry), the 15m error MUST survive in supplement failures.
+    total_minutes = 1001
+    end_ts_2 = base_ts + (total_minutes - 1) * minute
+    cached_1m_start = end_ts_2 - 59 * minute
+    cached_1m = np.array(
+        [(cached_1m_start + i * minute, 100.0, 102.0, 99.0, 100.0 + (i % 3) * 0.5, 10.0) for i in range(60)],
+        dtype=CANDLE_DTYPE,
+    )
+    bars_1h = [
+        [base_ts + i * hour, 100.0, 101.0, 99.0, 100.0 + (i % 2) * 0.3, 500.0]
+        for i in range((total_minutes // 60) + 2)
+        if base_ts + i * hour <= end_ts_2
+    ]
+
+    class _Fail15mServe1h(FakeExchange):
+        timeframes = {"1m": "1m", "15m": "15m", "1h": "1h"}
+
+        async def fetch_ohlcv(self, sym, timeframe="1m", since=None, limit=None, params=None):
+            if timeframe == "15m":
+                raise OhlcvFetchError("15m endpoint failed")
+            if timeframe == "1h":
+                since_ms = int(since or 0)
+                return [b for b in bars_1h if b[0] >= since_ms][: int(limit or 1000)]
+            return []
+
+    cm_fail = CandlestickManager(
+        exchange=_Fail15mServe1h(),
+        exchange_name="fake",
+        cache_dir=str(tmp_path / "fail15m"),
+        archive_enabled=False,
+    )
+    cm_fail._now_ms_callback = lambda: end_ts_2 + minute + 1_000
+    async with cm_fail._acquire_fetch_lock(symbol, "1m"):
+        cm_fail._persist_rest_minute_batch(
+            symbol, cached_1m, cached_1m, last_refresh_ms=end_ts_2, defer_index=False
+        )
+    res_fail = await cm_fail.get_rms_emas(
+        symbol, {"current": {200.0}}, end_ts=end_ts_2, forager_max_age_ms=0, allow_remote_fetch=True
+    )
+    assert 200.0 in res_fail["current"]
+    assert cm_fail.rms_supplement_failures(symbol) == {"15m": "OhlcvFetchError"}
