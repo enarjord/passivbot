@@ -1420,3 +1420,99 @@ async def test_rms_concurrent_shard_rewrite_during_coarse_await_and_ordinary_ema
     assert rewrote_remote is True
     assert res_remote_1["current"][5.0][0] == pytest.approx(res_rw_fresh["current"][5.0][0])
     assert res_remote_2["current"][5.0][0] == pytest.approx(res_rw_fresh["current"][5.0][0])
+
+
+@pytest.mark.asyncio
+async def test_rms_remote_1m_tail_fetch_still_acquires_coarse_15m_history(tmp_path):
+    symbol = "BTC/USDT:USDT"
+    minute = 60_000
+    fifteen_min = 15 * minute
+    base_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z (aligned to 15m)
+    # 1,001 minutes of history: seed 59 recent 1m bars on disk, serve the 60th newest 1m bar
+    # remotely (so 1m shard writes & triggers certification reread), and serve older 15m bars
+    # remotely so coarse supplementation completes the full 1,001-minute window.
+    total_minutes = 1001
+    end_ts = base_ts + (total_minutes - 1) * minute
+    cached_1m_start = end_ts - 59 * minute
+    cached_1m_rows = np.array(
+        [
+            (cached_1m_start + i * minute, 100.0, 102.0, 99.0, 100.0 + (i % 3) * 0.8, 10.0)
+            for i in range(59)
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    newest_1m_bar = [end_ts, 100.0, 103.0, 99.0, 102.5, 15.0]
+    coarse_15m_bars = [
+        [
+            base_ts + i * fifteen_min,
+            100.0,
+            101.0,
+            99.0,
+            100.0 + (i % 2) * 0.2,
+            100.0,
+        ]
+        for i in range((total_minutes // 15) + 2)
+        if base_ts + i * fifteen_min <= end_ts
+    ]
+
+    fetch_log = []
+
+    class _TailAndCoarseExchange(FakeExchange):
+        timeframes = {"1m": "1m", "15m": "15m", "1h": "1h"}
+
+        async def fetch_ohlcv(self, sym, timeframe="1m", since=None, limit=None, params=None):
+            fetch_log.append((timeframe, since, limit))
+            if timeframe == "1m":
+                return [newest_1m_bar]
+            if timeframe == "15m":
+                since_ms = int(since or 0)
+                return [bar for bar in coarse_15m_bars if bar[0] >= since_ms][: int(limit or 1000)]
+            return []
+
+    cm = CandlestickManager(
+        exchange=_TailAndCoarseExchange(),
+        exchange_name="fake",
+        cache_dir=str(tmp_path / "tail_coarse"),
+        archive_enabled=False,
+    )
+    cm._now_ms_callback = lambda: end_ts + minute + 1_000
+    async with cm._acquire_fetch_lock(symbol, "1m"):
+        cm._persist_rest_minute_batch(
+            symbol,
+            cached_1m_rows,
+            cached_1m_rows,
+            last_refresh_ms=end_ts - minute,
+            defer_index=False,
+        )
+
+    span = 200.0  # requires 1,001 minutes (> 60 cached+fetched 1m bars)
+    first = await cm.get_rms_emas(
+        symbol,
+        {"current": {span}},
+        end_ts=end_ts,
+        forager_max_age_ms=0,
+        allow_remote_fetch=True,
+    )
+    fetches_after_first = list(fetch_log)
+    second = await cm.get_rms_emas(
+        symbol,
+        {"current": {span}},
+        end_ts=end_ts,
+        forager_max_age_ms=0,
+        allow_remote_fetch=True,
+    )
+
+    tfs_fetched = [tf for tf, _, _ in fetches_after_first]
+    assert "1m" in tfs_fetched
+    assert "15m" in tfs_fetched
+    # Second remote-enabled read at the exact same cutoff reuses the certified memo.
+    assert fetch_log == fetches_after_first
+    score_1, ts_1 = first["current"][span]
+    score_2, ts_2 = second["current"][span]
+    assert ts_1 == end_ts
+    assert ts_2 == end_ts
+    assert score_2 == pytest.approx(score_1)
+    memo = cm._ema_cache[symbol][cm._rms_ema_key("current", span)]
+    assert memo.window_closes == total_minutes
+    assert memo.synthetic_15m_minutes > 0
+    assert memo.remote_attempted is True

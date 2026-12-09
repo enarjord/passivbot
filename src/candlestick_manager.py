@@ -12766,15 +12766,19 @@ class CandlestickManager:
         lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
         start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
-        for attempt in range(3):
-            attempt_remote = allow_remote_fetch and attempt == 0
+        remote_1m_remaining = bool(allow_remote_fetch)
+        remote_coarse_remaining = bool(allow_remote_fetch)
+        coarse_remote_attempted = False
+        for attempt in range(4):
+            attempt_remote_1m = remote_1m_remaining
+            remote_1m_remaining = False
             fp_1m_before = self._rms_shard_stat_fingerprint(symbol, "1m")
             try:
                 rows = await self.get_candles(
-                    symbol, allow_remote_fetch=attempt_remote, **read_args
+                    symbol, allow_remote_fetch=attempt_remote_1m, **read_args
                 )
             except TimeoutError:
-                if not attempt_remote:
+                if not attempt_remote_1m:
                     raise
                 # The deadline may have left enough completed history on disk.
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
@@ -12782,7 +12786,7 @@ class CandlestickManager:
             if fp_1m_after_read != fp_1m_before:
                 self._cache.pop(symbol, None)
                 self._invalidate_rms_ema_cache(symbol, timeframe="1m")
-                if attempt < 2:
+                if attempt < 3:
                     continue
             gen_1m = self._ema_generation(symbol, "1m")
             series = self._rms_series(symbol, rows, start_ts, end_ts)
@@ -12823,7 +12827,7 @@ class CandlestickManager:
                 if current_fp_1m != fp_1m_after_read:
                     self._cache.pop(symbol, None)
                     self._invalidate_rms_ema_cache(symbol, timeframe="1m")
-                if stale_1m and attempt < 2:
+                if stale_1m and attempt < 3:
                     continue
                 publish_1m = not stale_1m
                 if publish_1m:
@@ -12845,12 +12849,16 @@ class CandlestickManager:
                         publish_memo=publish_1m,
                     )
                 return result
+            attempt_remote_coarse = remote_coarse_remaining
+            remote_coarse_remaining = False
+            if attempt_remote_coarse:
+                coarse_remote_attempted = True
             coarse_fps_before = {
                 coarse_tf: self._rms_shard_stat_fingerprint(symbol, coarse_tf)
                 for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS
             }
             supplemented, coarse_gens = await self._rms_supplemented_series(
-                symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
+                symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote_coarse
             )
             # Recheck indexes, source generations, and canonical shard identities
             # after awaiting coarse I/O so a concurrent 1m rewrite (even with an
@@ -12876,7 +12884,7 @@ class CandlestickManager:
             if current_fp_1m != fp_1m_after_read:
                 self._cache.pop(symbol, None)
                 self._invalidate_rms_ema_cache(symbol, timeframe="1m")
-            if (stale_1m or stale_coarse) and attempt < 2:
+            if (stale_1m or stale_coarse) and attempt < 3:
                 continue
             publish_1m = not stale_1m
             publish_coarse = not (stale_1m or stale_coarse)
@@ -12929,7 +12937,7 @@ class CandlestickManager:
                     end_ts,
                     result,
                     scores,
-                    remote_attempted=allow_remote_fetch,
+                    remote_attempted=coarse_remote_attempted,
                     publish_memo=publish_coarse,
                 )
             return result
