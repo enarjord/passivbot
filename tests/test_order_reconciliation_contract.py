@@ -1739,11 +1739,2010 @@ def test_degraded_loss_gate_preserves_matching_resting_close_within_tolerance(
         assert to_cancel == []
         (preservation,) = events
         assert preservation.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+        assert preservation.level == "info"
         assert preservation.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
         assert "realized-loss budget degraded" in format_console_event(preservation)
     else:
         assert to_cancel == [resting]
         assert events == []
+
+
+def test_degraded_loss_gate_resting_close_preserved_throttles_console_only_and_hashes_all_orders():
+    from live import event_emitters
+    from live.event_bus import (
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        RESTING_CLOSE_PRESERVED_REMINDER_MS,
+        ReasonCodes,
+    )
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    symbol = "BTC/USDT:USDT"
+    resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    structured = _ListSink()
+    console = _ListSink()
+    text = _ListSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console, text_sink=text
+    )
+    now_ms = [1_000_000]
+    bot = _SnapshotBot([resting])
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {symbol: {"long": {"size": 2.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.002}[key]
+    bot._live_event_pipeline = pipeline
+    bot._emit_live_event = lambda kind, **kwargs: pipeline.emit(
+        LiveEvent(kind, ts_ms=now_ms[0], **kwargs)
+    )
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+
+    def _run_degraded(order, *, pos_size=2.0):
+        bot.positions[symbol]["long"]["size"] = pos_size
+        blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+            bot,
+            _degraded_loss_gate_out(price=order["price"], qty=-order["qty"]),
+            {0: symbol},
+            realized_loss_budget_degraded=True,
+        )
+        return reconciler.reconcile_symbol_orders(
+            bot,
+            symbol,
+            [order],
+            [],
+            keys,
+            apply_mode_filters=False,
+            degraded_loss_gate_blocked_closes=blocked[symbol],
+        )
+
+    def _run_recovered():
+        reconciler.observe_degraded_loss_gate_blocked_closes(
+            bot,
+            _degraded_loss_gate_out(price=95.0, qty=-2.0),
+            {0: symbol},
+            realized_loss_budget_degraded=False,
+        )
+
+    try:
+        # 1. First preservation emits INFO to structured, console, and text sinks.
+        assert _run_degraded(resting) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 1
+        assert len(console.events) == 1
+        assert len(text.events) == 1
+        assert structured.events[-1].level == "info"
+        assert structured.events[-1].reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+
+        # 2. Brief recovery clears reconciler dedup, then degraded recurs 3m later on the exact
+        #    same resting order & position -> structured still records the transition (Event Stream
+        #    First) at INFO while console and text throttle the unchanged repeat.
+        _run_recovered()
+        now_ms[0] += 180_000
+        assert _run_degraded(resting) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 2
+        assert len(console.events) == 1
+        assert len(text.events) == 1
+
+        # 3. After 30m, an unchanged repeat projects one INFO reminder to console and text.
+        _run_recovered()
+        now_ms[0] += RESTING_CLOSE_PRESERVED_REMINDER_MS
+        assert _run_degraded(resting) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 3
+        assert len(console.events) == 2
+        assert len(text.events) == 2
+
+        # 4. Material change (new resting order id / price) projects immediately without waiting 30m.
+        _run_recovered()
+        now_ms[0] += 60_000
+        replaced = _degraded_resting_close(symbol, order_id="close-2", price=96.0, qty=2.0)
+        assert _run_degraded(replaced) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 4
+        assert len(console.events) == 3
+        assert len(text.events) == 3
+        assert console.events[-1].data["orders"][0]["id"] == "close-2"
+
+        # 5. Changing only the 13th preserved order (beyond the 12-row payload cap) changes
+        #    orders_digest and remaining_qty and projects immediately to console and text.
+        thirteen_orders = [
+            _degraded_resting_close(symbol, order_id=f"c-{i}", price=95.0 + i * 0.1, qty=1.0)
+            for i in range(13)
+        ]
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot,
+            symbol,
+            "long",
+            thirteen_orders,
+            13.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(console.events) == 4
+        assert len(console.events[-1].data["orders"]) == 12
+        first_digest = console.events[-1].data["orders_digest"]
+
+        mutated_thirteen = list(thirteen_orders)
+        mutated_thirteen[12] = _degraded_resting_close(
+            symbol, order_id="c-12", price=95.0 + 12 * 0.1, qty=2.0
+        )
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot,
+            symbol,
+            "long",
+            mutated_thirteen,
+            13.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 6
+        assert len(console.events) == 5
+        assert len(text.events) == 5
+        assert len(console.events[-1].data["orders"]) == 12
+        assert console.events[-1].data["remaining_qty"] == pytest.approx(14.0)
+        assert console.events[-1].data["orders_digest"] != first_digest
+
+        # 6. Non-loss-gate preservation (close_unavailable) retains WARNING level and is never throttled.
+        now_ms[0] += 1_000
+        event_emitters.emit_resting_close_preserved(bot, symbol, "long", [replaced], 2.0)
+        now_ms[0] += 1_000
+        event_emitters.emit_resting_close_preserved(bot, symbol, "long", [replaced], 2.0)
+        assert pipeline.flush(timeout=2.0)
+        assert console.events[-1].level == "warning"
+        assert console.events[-1].reason_code is None
+        assert len(console.events) == 7
+        assert len(text.events) == 7
+    finally:
+        assert pipeline.close(timeout=2.0)
+
+
+def test_resting_close_preserved_failed_console_write_does_not_arm_throttle():
+    from live import event_emitters
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes
+
+    class _FailOnceSink:
+        def __init__(self):
+            self.fail_next = True
+            self.events = []
+
+        def write(self, event):
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("transient console write error")
+            self.events.append(event)
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    symbol = "BTC/USDT:USDT"
+    resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    structured = _ListSink()
+    console = _FailOnceSink()
+    text = _FailOnceSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console, text_sink=text
+    )
+    now_ms = [1_000_000]
+    bot = _SnapshotBot([resting])
+    bot._live_event_pipeline = pipeline
+    bot._emit_live_event = lambda kind, **kwargs: pipeline.emit(
+        LiveEvent(kind, ts_ms=now_ms[0], **kwargs)
+    )
+    try:
+        def _preserved(sink):
+            return [e for e in sink.events if e.event_type == EventTypes.RESTING_CLOSE_PRESERVED]
+
+        # 1. First write fails on console and text; structured still records it.
+        event_emitters.emit_resting_close_preserved(
+            bot, symbol, "long", [resting], 2.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(_preserved(structured)) == 1
+        assert len(_preserved(console)) == 0
+        assert len(_preserved(text)) == 0
+
+        # 2. One minute later after sink recovery, the identical preservation MUST project
+        #    immediately because the failed write did not arm the 30-minute throttle.
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot, symbol, "long", [resting], 2.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(_preserved(structured)) == 2
+        assert len(_preserved(console)) == 1
+        assert len(_preserved(text)) == 1
+
+        # 3. Now that delivery succeeded, a repeat 1 minute later IS throttled on console/text.
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot, symbol, "long", [resting], 2.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(_preserved(structured)) == 3
+        assert len(_preserved(console)) == 1
+        assert len(_preserved(text)) == 1
+    finally:
+        assert pipeline.close(timeout=2.0)
+
+
+def test_resting_close_preserved_production_console_stream_oserror_does_not_arm_throttle():
+    import logging
+    from live import event_emitters
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    class _FailOnceStream:
+        def __init__(self):
+            self.fail_next = True
+            self.lines = []
+
+        def write(self, data):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("broken console stream")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    stream = _FailOnceStream()
+    handler = logging.StreamHandler(stream)
+    handler.handleError = lambda _record: None
+    logger = logging.getLogger("test.console_summary_stream_fail_once")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+
+    structured = _ListSink()
+    console_sink = ConsoleSummarySink(logger=logger)
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console_sink
+    )
+    now_ms = [1_000_000]
+    symbol = "BTC/USDT:USDT"
+    resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    bot = _SnapshotBot([resting])
+    bot._live_event_pipeline = pipeline
+    bot._emit_live_event = lambda kind, **kwargs: pipeline.emit(
+        LiveEvent(kind, ts_ms=now_ms[0], **kwargs)
+    )
+    try:
+        ev1 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "abcd1234",
+                "orders": [{"id": "close-1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        pipeline.emit(ev1)
+        assert pipeline.flush(timeout=2.0)
+        assert pipeline.was_delivered_to_console(ev1) is False
+        assert stream.lines == []
+
+        # One minute later with recovered stream -> MUST write to console immediately.
+        now_ms[0] += 60_000
+        ev2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev1.data),
+        )
+        pipeline.emit(ev2)
+        assert pipeline.flush(timeout=2.0)
+        assert pipeline.was_delivered_to_console(ev2) is True
+        assert len(stream.lines) == 1
+
+        # One minute after successful delivery -> throttled on console, still in structured.
+        now_ms[0] += 60_000
+        ev3 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev1.data),
+        )
+        pipeline.emit(ev3)
+        assert pipeline.flush(timeout=2.0)
+        assert pipeline.was_delivered_to_console(ev3) is False
+        assert len(stream.lines) == 1
+        assert len(structured.events) == 3
+    finally:
+        logger.handlers.clear()
+        assert pipeline.close(timeout=2.0)
+
+
+@pytest.mark.parametrize("failing_target", ["file", "stderr"])
+def test_resting_close_preserved_independent_console_and_rotating_file_checkpoints(
+    tmp_path, failing_target
+):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+        RESTING_CLOSE_PRESERVED_REMINDER_MS,
+    )
+
+    class _FailOnceStream:
+        def __init__(self, fail_once: bool):
+            self.fail_next = fail_once
+            self.lines = []
+
+        def write(self, data):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("transient stderr failure")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    class _FailOnceRotatingFileHandler(RotatingFileHandler):
+        def __init__(self, filename, *, fail_once: bool):
+            super().__init__(filename, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+            self.fail_next = fail_once
+
+        def emit(self, record):
+            if self.fail_next:
+                self.fail_next = False
+                try:
+                    raise OSError("transient rotating file write failure")
+                except Exception:
+                    self.handleError(record)
+                    return
+            super().emit(record)
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    log_path = tmp_path / f"bot_{failing_target}.log"
+    stderr_stream = _FailOnceStream(fail_once=(failing_target == "stderr"))
+    stderr_handler = logging.StreamHandler(stderr_stream)
+    stderr_handler.handleError = lambda _record: None
+    file_handler = _FailOnceRotatingFileHandler(
+        str(log_path), fail_once=(failing_target == "file")
+    )
+    file_handler.handleError = lambda _record: None
+
+    logger = logging.getLogger(f"test.console_and_rotating_file_{failing_target}")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(stderr_handler)
+    logger.addHandler(file_handler)
+
+    structured = _ListSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        console_sink=ConsoleSummarySink(logger=logger),
+    )
+    now_ms = [1_000_000]
+    symbol = "BTC/USDT:USDT"
+    base_data = {
+        "order_count": 1,
+        "position_qty": 2.0,
+        "remaining_qty": 2.0,
+        "orders_digest": "abcd1234",
+        "orders": [{"id": "close-1", "qty": 2.0, "price": 95.0}],
+    }
+
+    def _file_lines():
+        file_handler.flush()
+        text = log_path.read_text(encoding="utf-8")
+        return [line for line in text.splitlines() if line.strip() and "console_sink_failed" not in line]
+
+    def _stderr_lines():
+        return [line for line in stderr_stream.lines if "console_sink_failed" not in line]
+
+    try:
+        # Minute 0: healthy destination records 1 line and arms its 30m throttle;
+        # failing destination records 0 lines and stays unarmed.
+        ev0 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev0)
+        assert pipeline.flush(timeout=2.0)
+        if failing_target == "file":
+            assert len(_stderr_lines()) == 1
+            assert len(_file_lines()) == 0
+        else:
+            assert len(_stderr_lines()) == 0
+            assert len(_file_lines()) == 1
+
+        # Minute 1: ONLY the previously failing destination writes; the already-delivered
+        # destination MUST NOT duplicate its line.
+        now_ms[0] += 60_000
+        ev1 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev1)
+        assert pipeline.flush(timeout=2.0)
+        assert len(_stderr_lines()) == 1
+        assert len(_file_lines()) == 1
+
+        # Minute 2: both destinations are now throttled; structured still captures the event.
+        now_ms[0] += 60_000
+        ev2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev2)
+        assert pipeline.flush(timeout=2.0)
+        assert len(_stderr_lines()) == 1
+        assert len(_file_lines()) == 1
+        assert len(structured.events) == 3
+
+        # Past 30m after minute 1: both destinations emit one reminder line each.
+        now_ms[0] += RESTING_CLOSE_PRESERVED_REMINDER_MS
+        ev3 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(base_data),
+        )
+        pipeline.emit(ev3)
+        assert pipeline.flush(timeout=2.0)
+        assert len(_stderr_lines()) == 2
+        assert len(_file_lines()) == 2
+        assert len(structured.events) == 4
+    finally:
+        logger.handlers.clear()
+        file_handler.close()
+        assert pipeline.close(timeout=2.0)
+
+
+def test_console_sink_concurrent_throttle_filter_replacement_and_closed_stderr_isolation(
+    tmp_path,
+):
+    import logging
+    import threading
+    from logging.handlers import RotatingFileHandler
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    # 1. Concurrent emissions while stderr write is paused must reserve admission atomically
+    #    so both destinations receive exactly one line instead of duplicating.
+    entered_write = threading.Event()
+    release_write = threading.Event()
+
+    class _BlockingFirstStream:
+        def __init__(self):
+            self.lines = []
+            self._first = True
+
+        def write(self, data):
+            if self._first:
+                self._first = False
+                entered_write.set()
+                assert release_write.wait(timeout=2.0)
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    log_path = tmp_path / "concurrent.log"
+    stream = _BlockingFirstStream()
+    h_stderr = logging.StreamHandler(stream)
+    h_file = RotatingFileHandler(str(log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+
+    # 2. Destination-specific Python 3.12 LogRecord replacement filter on the rotating file.
+    class _RedactingFilter(logging.Filter):
+        def filter(self, record):
+            return logging.LogRecord(
+                record.name,
+                record.levelno,
+                record.pathname,
+                record.lineno,
+                "[REDACTED_FILE_RECORD]",
+                (),
+                None,
+            )
+
+    h_file.addFilter(_RedactingFilter())
+
+    logger = logging.getLogger("test.console_concurrent_and_filter")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(h_stderr)
+    logger.addHandler(h_file)
+
+    structured = _ListSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        console_sink=ConsoleSummarySink(logger=logger),
+    )
+    try:
+        ev_a = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=2_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "same1234",
+                "orders": [{"id": "c1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        ev_b = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=2_000_100,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_a.data),
+        )
+        t1 = threading.Thread(target=pipeline.emit, args=(ev_a,))
+        t1.start()
+        assert entered_write.wait(timeout=2.0)
+        # Emit identical event concurrently from main thread while t1 is inside stderr write.
+        pipeline.emit(ev_b)
+        release_write.set()
+        t1.join(timeout=2.0)
+        assert not t1.is_alive()
+        assert pipeline.flush(timeout=2.0)
+
+        h_file.flush()
+        file_lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(stream.lines) == 1
+        assert len(file_lines) == 1
+        assert "[REDACTED_FILE_RECORD]" in file_lines[0]
+        assert "[REDACTED_FILE_RECORD]" not in stream.lines[0]
+        assert len(structured.events) == 2
+    finally:
+        logger.handlers.clear()
+        h_file.close()
+        assert pipeline.close(timeout=2.0)
+
+    # 3. Closed stderr stream whose handleError raises ValueError must NOT abort the rotating
+    #    file handler or durable structured enqueueing.
+    log_path2 = tmp_path / "closed_stderr.log"
+
+    class _ClosedStream:
+        def write(self, _data):
+            raise ValueError("I/O operation on closed file")
+
+        def flush(self):
+            raise ValueError("I/O operation on closed file")
+
+    h_bad = logging.StreamHandler(_ClosedStream())
+
+    def _raising_handle_error(_record):
+        raise ValueError("handleError failed on closed stderr")
+
+    h_bad.handleError = _raising_handle_error
+    h_good = RotatingFileHandler(str(log_path2), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+
+    logger2 = logging.getLogger("test.console_closed_stderr_isolation")
+    logger2.handlers.clear()
+    logger2.propagate = False
+    logger2.setLevel(logging.INFO)
+    logger2.addHandler(h_bad)
+    logger2.addHandler(h_good)
+
+    structured2 = _ListSink()
+    pipeline2 = LiveEventPipeline(
+        structured_sinks=[structured2],
+        console_sink=ConsoleSummarySink(logger=logger2),
+    )
+    try:
+        ev = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=3_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "iso1234",
+                "orders": [{"id": "c1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        emitted = pipeline2.emit(ev)
+        assert emitted is not None
+        assert pipeline2.flush(timeout=2.0)
+        h_good.flush()
+        good_lines = [
+            ln
+            for ln in log_path2.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and "console_sink_failed" not in ln
+        ]
+        assert len(good_lines) == 1
+        assert len(structured2.events) == 1
+    finally:
+        logger2.handlers.clear()
+        h_good.close()
+        assert pipeline2.close(timeout=2.0)
+
+
+def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_path):
+    import logging
+    import threading
+    import time
+    from logging.handlers import RotatingFileHandler
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    # 1. Failed HSL console write must NOT advance ConsoleAdmission; recovery retries immediately.
+    class _FailOnceStream:
+        def __init__(self):
+            self.fail_next = True
+            self.lines = []
+
+        def write(self, data):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("hsl stderr write failed")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    hsl_stream = _FailOnceStream()
+    h_hsl = logging.StreamHandler(hsl_stream)
+    h_hsl.handleError = lambda _r: (_ for _ in ()).throw(ValueError("broken handleError"))
+    hsl_logger = logging.getLogger("test.hsl_admission_retry_on_failure")
+    hsl_logger.handlers.clear()
+    hsl_logger.propagate = False
+    hsl_logger.setLevel(logging.INFO)
+    hsl_logger.addHandler(h_hsl)
+
+    hsl_structured = _ListSink()
+    hsl_pipeline = LiveEventPipeline(
+        structured_sinks=[hsl_structured],
+        console_sink=ConsoleSummarySink(logger=hsl_logger),
+    )
+    try:
+        hsl_data = {
+            "engine": "hsl",
+            "pside": "long",
+            "tier": "yellow",
+            "console_state": "a" * 64,
+            "observation_status": "current",
+            "account_unavailable": [],
+            "drawdown_score": 0.12,
+            "drawdown_raw": 0.12,
+            "drawdown_ema": 0.11,
+            "halted": False,
+        }
+        ev_hsl_1 = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=4_000_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data=dict(hsl_data),
+        )
+        ev_hsl_2 = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=4_001_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data=dict(hsl_data),
+        )
+        ev_hsl_3 = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=4_002_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data=dict(hsl_data),
+        )
+        # 1st fails on stream -> admission MUST NOT advance.
+        hsl_pipeline.emit(ev_hsl_1)
+        assert hsl_pipeline.flush(timeout=2.0)
+        assert hsl_stream.lines == []
+        # 2nd recovers -> retries immediately and advances admission.
+        hsl_pipeline.emit(ev_hsl_2)
+        assert hsl_pipeline.flush(timeout=2.0)
+        assert len(hsl_stream.lines) == 1
+        # 3rd identical warning right after -> suppressed by ConsoleAdmission while structured keeps all 3.
+        hsl_pipeline.emit(ev_hsl_3)
+        assert hsl_pipeline.flush(timeout=2.0)
+        assert len(hsl_stream.lines) == 1
+        assert len(hsl_structured.events) == 3
+        # 1b. Split-handler HSL delivery (stderr + rotating file): stderr fails while rotating
+        #     file succeeds -> file advances its admission checkpoint (suppressing repeats),
+        #     while stderr retries immediately on recovery and suppresses the 3rd warning.
+        hsl_split_log = tmp_path / "hsl_split.log"
+        hsl_split_stream = _FailOnceStream()
+        h_hsl_stderr = logging.StreamHandler(hsl_split_stream)
+        h_hsl_stderr.handleError = lambda _r: None
+        h_hsl_file = RotatingFileHandler(
+            str(hsl_split_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+        )
+        hsl_split_logger = logging.getLogger("test.hsl_split_handler_retry")
+        hsl_split_logger.handlers.clear()
+        hsl_split_logger.propagate = False
+        hsl_split_logger.setLevel(logging.INFO)
+        hsl_split_logger.addHandler(h_hsl_stderr)
+        hsl_split_logger.addHandler(h_hsl_file)
+
+        hsl_split_structured = _ListSink()
+        hsl_split_pipeline = LiveEventPipeline(
+            structured_sinks=[hsl_split_structured],
+            console_sink=ConsoleSummarySink(logger=hsl_split_logger),
+        )
+        try:
+            # Event 1: stderr fails, rotating file succeeds.
+            hsl_split_pipeline.emit(ev_hsl_1)
+            assert hsl_split_pipeline.flush(timeout=2.0)
+            h_hsl_file.flush()
+            file_lines_1 = [
+                ln
+                for ln in hsl_split_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            assert len(hsl_split_stream.lines) == 0
+            assert len(file_lines_1) == 1
+
+            # Event 2: stderr recovered -> retries immediately on stderr; file stays suppressed.
+            hsl_split_pipeline.emit(ev_hsl_2)
+            assert hsl_split_pipeline.flush(timeout=2.0)
+            h_hsl_file.flush()
+            file_lines_2 = [
+                ln
+                for ln in hsl_split_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            assert len(hsl_split_stream.lines) == 1
+            assert len(file_lines_2) == 1
+
+            # Event 3: both handlers admitted -> both suppress; structured records all 3.
+            hsl_split_pipeline.emit(ev_hsl_3)
+            assert hsl_split_pipeline.flush(timeout=2.0)
+            h_hsl_file.flush()
+            file_lines_3 = [
+                ln
+                for ln in hsl_split_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            assert len(hsl_split_stream.lines) == 1
+            assert len(file_lines_3) == 1
+            assert len(hsl_split_structured.events) == 3
+        finally:
+            hsl_split_logger.handlers.clear()
+            h_hsl_file.close()
+            assert hsl_split_pipeline.close(timeout=2.0)
+
+        # 1c. Split-handler HSL with pending superseded expiry + staggered recovery + 5-min reminders:
+        #     each handler consumes its own replacement detail once on delivery, neither repeats stale
+        #     replacement detail on its 5-min reminder, and reminder repeats=... stays on WARNING.
+        from live.console_admission import ConsoleAdmission
+
+        rem_clock = [100.0]
+        rem_log = tmp_path / "hsl_split_rem.log"
+        rem_stream = _FailOnceStream()
+        rem_stream.fail_next = False
+        h_rem_stderr = logging.StreamHandler(rem_stream)
+        h_rem_stderr.setLevel(logging.DEBUG)
+        h_rem_stderr.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        h_rem_stderr.handleError = lambda _r: None
+        h_rem_file = RotatingFileHandler(
+            str(rem_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+        )
+        h_rem_file.setLevel(logging.DEBUG)
+        h_rem_file.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        rem_logger = logging.getLogger("test.hsl_split_replaced_and_reminders")
+        rem_logger.handlers.clear()
+        rem_logger.propagate = False
+        rem_logger.setLevel(logging.DEBUG)
+        rem_logger.addHandler(h_rem_stderr)
+        rem_logger.addHandler(h_rem_file)
+
+        rem_sink = ConsoleSummarySink(
+            logger=rem_logger,
+            admission=ConsoleAdmission(clock=lambda: rem_clock[0]),
+        )
+        rem_pipeline = LiveEventPipeline(
+            structured_sinks=[],
+            console_sink=rem_sink,
+        )
+        ev_hsl_superseded = LiveEvent(
+            EventTypes.HSL_STATUS,
+            ts_ms=3_999_000,
+            level="warning",
+            status="degraded",
+            pside="long",
+            data={
+                "engine": "hsl",
+                "pside": "long",
+                "tier": "yellow",
+                "console_state": "a" * 64,
+                "observation_status": "stale",
+                "account_unavailable": [],
+                "stale_reasons": ["input_expired"],
+                "counts": {"green": 2, "red": 0, "inactive": 0, "unavailable": 0, "estimated": 2},
+                "candle_sources": {"failure_count": 0},
+                "console_replaced_observation": True,
+                "age_ms": 9500,
+            },
+        )
+        try:
+            # Record one superseded expiry before staggered recovery.
+            rem_pipeline.emit(ev_hsl_superseded)
+            assert rem_pipeline.flush(timeout=2.0)
+
+            # t=100: Event 1 -> stderr fails, file succeeds (consumes its replacement detail).
+            rem_stream.fail_next = True
+            rem_pipeline.emit(ev_hsl_1)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            assert sum(1 for ln in f_lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in f_lines if "prior observations replaced; count=1" in ln) == 1
+            assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 0
+
+            # t=110: Event 2 -> stderr recovers (consumes its replacement detail); file suppresses.
+            rem_clock[0] = 110.0
+            rem_pipeline.emit(ev_hsl_2)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in rem_stream.lines if "prior observations replaced; count=1" in ln) == 1
+            assert sum(1 for ln in f_lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in f_lines if "prior observations replaced; count=1" in ln) == 1
+
+            # t=400: file's 5-min reminder -> repeats=... on WARNING, zero stale replacement DEBUG.
+            rem_clock[0] = 400.0
+            rem_pipeline.emit(ev_hsl_3)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            f_warns = [ln for ln in f_lines if ln.startswith("WARNING ")]
+            assert len(f_warns) == 2
+            assert "repeats=" in f_warns[1] and "over=300s" in f_warns[1]
+            assert sum(1 for ln in f_lines if "prior observations replaced;" in ln) == 1
+            assert sum(1 for ln in rem_stream.lines if ln.startswith("WARNING ")) == 1
+
+            # t=410: stderr's 5-min reminder -> repeats=... on WARNING, zero stale replacement DEBUG.
+            rem_clock[0] = 410.0
+            rem_pipeline.emit(ev_hsl_3)
+            assert rem_pipeline.flush(timeout=2.0)
+            s_warns = [ln for ln in rem_stream.lines if ln.startswith("WARNING ")]
+            assert len(s_warns) == 2
+            assert "repeats=" in s_warns[1] and "over=300s" in s_warns[1]
+            assert sum(1 for ln in rem_stream.lines if "prior observations replaced;" in ln) == 1
+
+            # t=500 + t=700: a fresh superseded expiry before file's next reminder MUST keep
+            # repeats=... on WARNING and emit replacement detail cleanly on DEBUG without repeats=.
+            rem_clock[0] = 500.0
+            rem_pipeline.emit(ev_hsl_superseded)
+            assert rem_pipeline.flush(timeout=2.0)
+            rem_clock[0] = 700.0
+            rem_pipeline.emit(ev_hsl_3)
+            assert rem_pipeline.flush(timeout=2.0)
+            h_rem_file.flush()
+            f_lines = [
+                ln
+                for ln in rem_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and "console_sink_failed" not in ln
+            ]
+            f_warns = [ln for ln in f_lines if ln.startswith("WARNING ")]
+            f_replaced = [ln for ln in f_lines if "prior observations replaced;" in ln]
+            assert len(f_warns) == 3
+            assert "repeats=" in f_warns[2] and "over=300s" in f_warns[2]
+            assert len(f_replaced) == 2
+            assert "repeats=" not in f_replaced[-1]
+        finally:
+            rem_logger.handlers.clear()
+            h_rem_file.close()
+            assert rem_pipeline.close(timeout=2.0)
+
+        # 1d. Edge-triggered logger-level filter MUST run once per shared rendered HSL line
+        #     so both healthy handlers receive the warning.
+        edge_seen: set[str] = set()
+        edge_calls: list[str] = []
+
+        class _EdgeFilter(logging.Filter):
+            def filter(self, record):
+                msg = record.getMessage()
+                edge_calls.append(msg)
+                if msg in edge_seen:
+                    return False
+                edge_seen.add(msg)
+                return True
+
+        edge_stream_1 = _FailOnceStream()
+        edge_stream_1.fail_next = False
+        edge_stream_2 = _FailOnceStream()
+        edge_stream_2.fail_next = False
+        h_edge_1 = logging.StreamHandler(edge_stream_1)
+        h_edge_2 = logging.StreamHandler(edge_stream_2)
+        edge_logger = logging.getLogger("test.hsl_edge_filter_fanout")
+        edge_logger.handlers.clear()
+        edge_logger.filters.clear()
+        edge_logger.propagate = False
+        edge_logger.setLevel(logging.INFO)
+        edge_logger.addFilter(_EdgeFilter())
+        edge_logger.addHandler(h_edge_1)
+        edge_logger.addHandler(h_edge_2)
+        edge_pipeline = LiveEventPipeline(
+            structured_sinks=[],
+            console_sink=ConsoleSummarySink(logger=edge_logger),
+        )
+        try:
+            edge_pipeline.emit(ev_hsl_1)
+            assert edge_pipeline.flush(timeout=2.0)
+            assert len(edge_calls) == 1
+            assert len(edge_stream_1.lines) == 1
+            assert len(edge_stream_2.lines) == 1
+        finally:
+            edge_logger.handlers.clear()
+            edge_logger.filters.clear()
+            assert edge_pipeline.close(timeout=2.0)
+
+        # 1e. Exception in replacement-detail DEBUG filter MUST NOT rollback primary warning
+        #     admission on handler 1 or abort fan-out to handler 2.
+        aux_clock = [100.0]
+        aux_stream_1 = _FailOnceStream()
+        aux_stream_1.fail_next = False
+        aux_stream_2 = _FailOnceStream()
+        aux_stream_2.fail_next = False
+        h_aux_1 = logging.StreamHandler(aux_stream_1)
+        h_aux_1.setLevel(logging.DEBUG)
+        h_aux_1.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+
+        class _BoomOnAuxDebugFilter(logging.Filter):
+            def filter(self, record):
+                if "prior observations replaced;" in record.getMessage():
+                    raise RuntimeError("aux debug filter failed")
+                return True
+
+        h_aux_1.addFilter(_BoomOnAuxDebugFilter())
+        h_aux_2 = logging.StreamHandler(aux_stream_2)
+        h_aux_2.setLevel(logging.DEBUG)
+        h_aux_2.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        aux_logger = logging.getLogger("test.hsl_aux_debug_filter_isolation")
+        aux_logger.handlers.clear()
+        aux_logger.filters.clear()
+        aux_logger.propagate = False
+        aux_logger.setLevel(logging.DEBUG)
+        aux_logger.addHandler(h_aux_1)
+        aux_logger.addHandler(h_aux_2)
+        aux_pipeline = LiveEventPipeline(
+            structured_sinks=[],
+            console_sink=ConsoleSummarySink(
+                logger=aux_logger,
+                admission=ConsoleAdmission(clock=lambda: aux_clock[0]),
+            ),
+        )
+        try:
+            aux_pipeline.emit(ev_hsl_superseded)
+            assert aux_pipeline.flush(timeout=2.0)
+            aux_pipeline.emit(ev_hsl_1)
+            assert aux_pipeline.flush(timeout=2.0)
+            assert sum(1 for ln in aux_stream_1.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in aux_stream_2.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in aux_stream_2.lines if "prior observations replaced;" in ln) == 1
+
+            # 1 second later, unchanged warning MUST stay suppressed on both handlers.
+            aux_clock[0] = 101.0
+            aux_pipeline.emit(ev_hsl_2)
+            assert aux_pipeline.flush(timeout=2.0)
+            assert sum(1 for ln in aux_stream_1.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in aux_stream_2.lines if ln.startswith("WARNING ")) == 1
+        finally:
+            aux_logger.handlers.clear()
+            aux_logger.filters.clear()
+            assert aux_pipeline.close(timeout=2.0)
+
+        # 1f. Partial fill reducing open remainder (2 -> 1 while original qty/amount stays 2)
+        #     MUST update resting_close_preserved remaining_qty, digest, and bypass 30m throttle.
+        from types import SimpleNamespace
+        from live import reconciler
+
+        pc_structured = _ListSink()
+        pc_console = _ListSink()
+        pc_text = _ListSink()
+        pc_pipeline = LiveEventPipeline(
+            structured_sinks=[pc_structured],
+            console_sink=pc_console,
+            text_sink=pc_text,
+        )
+        pc_bot = SimpleNamespace(
+            exchange="binance",
+            user="u1",
+            bot_id="b1",
+            positions={"BTC/USDT:USDT": {"long": {"size": 2.0, "price": 100.0}}},
+            _live_event_pipeline=pc_pipeline,
+            _emit_live_event=lambda kind, **kw: pc_pipeline.emit(LiveEvent(kind, **kw)),
+            get_order_qty_tolerance=lambda _s: 0.0,
+            get_order_price_tolerance=lambda _s: 0.0,
+            c_mults={"BTC/USDT:USDT": 1.0},
+            qty_steps={"BTC/USDT:USDT": 0.1},
+            price_steps={"BTC/USDT:USDT": 0.1},
+            config={},
+        )
+        ideal_close = {
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "qty": 2.0,
+            "price": 105.0,
+            "reduce_only": True,
+            "pb_order_type": "close_grid_long",
+        }
+        order_before_fill = {
+            "id": "ord-partial-1",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 2.0,
+            "amount": 2.0,
+            "remaining": 2.0,
+            "filled": 0.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        order_after_fill = {
+            "id": "ord-partial-1",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 2.0,
+            "amount": 2.0,
+            "remaining": 1.0,
+            "filled": 1.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        try:
+            reconciler.preserve_degraded_loss_gate_resting_closes(
+                pc_bot,
+                "BTC/USDT:USDT",
+                [],
+                [order_before_fill],
+                [ideal_close],
+            )
+            reconciler.preserve_degraded_loss_gate_resting_closes(
+                pc_bot,
+                "BTC/USDT:USDT",
+                [],
+                [order_after_fill],
+                [ideal_close],
+            )
+            assert pc_pipeline.flush(timeout=2.0)
+        finally:
+            assert pc_pipeline.close(timeout=2.0)
+        assert [e.data["remaining_qty"] for e in pc_structured.events] == [2.0, 1.0]
+        assert [e.data["orders"][0]["qty"] for e in pc_structured.events] == [2.0, 1.0]
+        assert pc_structured.events[0].data["orders_digest"] != pc_structured.events[1].data["orders_digest"]
+        assert len(pc_console.events) == 2
+        assert len(pc_text.events) == 2
+
+        # 1g. Reordering unchanged equal-price resting closes (A/B -> B/A -> A/B) MUST keep
+        #     the same digest, remaining_qty, producer dedup key, and 30m throttle suppression.
+        from live import event_emitters as _ee
+
+        perm_structured = _ListSink()
+        perm_console = _ListSink()
+        perm_text = _ListSink()
+        perm_pipeline = LiveEventPipeline(
+            structured_sinks=[perm_structured],
+            console_sink=perm_console,
+            text_sink=perm_text,
+        )
+        perm_bot = SimpleNamespace(
+            exchange="binance",
+            user="u1",
+            bot_id="b1",
+            positions={"BTC/USDT:USDT": {"long": {"size": 2.0, "price": 100.0}}},
+            _live_event_pipeline=perm_pipeline,
+            _emit_live_event=lambda kind, **kw: perm_pipeline.emit(LiveEvent(kind, **kw)),
+            get_order_qty_tolerance=lambda _s: 0.0,
+            get_order_price_tolerance=lambda _s: 0.0,
+            c_mults={"BTC/USDT:USDT": 1.0},
+            qty_steps={"BTC/USDT:USDT": 0.1},
+            price_steps={"BTC/USDT:USDT": 0.1},
+            config={},
+        )
+        order_a = {
+            "id": "ord-tied-a",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 0.7,
+            "amount": 0.7,
+            "remaining": 0.7,
+            "filled": 0.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        order_b = {
+            "id": "ord-tied-b",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 0.3,
+            "amount": 0.3,
+            "remaining": 0.3,
+            "filled": 0.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        ideals_ab = [
+            {
+                "symbol": "BTC/USDT:USDT",
+                "side": "sell",
+                "position_side": "long",
+                "type": "limit",
+                "qty": 0.7,
+                "price": 105.0,
+                "reduce_only": True,
+                "pb_order_type": "close_grid_long",
+            },
+            {
+                "symbol": "BTC/USDT:USDT",
+                "side": "sell",
+                "position_side": "long",
+                "type": "limit",
+                "qty": 0.3,
+                "price": 105.0,
+                "reduce_only": True,
+                "pb_order_type": "close_grid_long",
+            },
+        ]
+        try:
+            for seq in ([order_a, order_b], [order_b, order_a], [order_a, order_b]):
+                reconciler.preserve_degraded_loss_gate_resting_closes(
+                    perm_bot, "BTC/USDT:USDT", [], seq, ideals_ab
+                )
+            # Also verify emitter digest + pipeline 30m throttle directly under permutation.
+            _ee.emit_resting_close_preserved(
+                perm_bot,
+                "BTC/USDT:USDT",
+                "long",
+                [order_b, order_a],
+                2.0,
+                reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            )
+            assert perm_pipeline.flush(timeout=2.0)
+        finally:
+            assert perm_pipeline.close(timeout=2.0)
+        # Reconciler emitted only once across A/B -> B/A -> A/B, plus 1 direct permuted emit.
+        assert len(perm_structured.events) == 2
+        assert perm_structured.events[0].data["orders_digest"] == perm_structured.events[1].data["orders_digest"]
+        assert perm_structured.events[0].data["remaining_qty"] == perm_structured.events[1].data["remaining_qty"]
+        assert len(perm_console.events) == 1
+        assert len(perm_text.events) == 1
+
+        # 1h. Standard FileHandler reopen failure (missing directory after close) MUST route
+        #     through bounded pipeline sink.degraded reporting (console_sink_failed +
+        #     FileNotFoundError + console error counter), without dumping raw path/traceback
+        #     to stderr, while healthy StreamHandler and text_sink deliver normally.
+        import io
+        import shutil
+        import sys
+
+        reopen_dir = tmp_path / "vanishing_log_dir"
+        reopen_dir.mkdir()
+        reopen_log = reopen_dir / "bot.log"
+        reopen_stream = _FailOnceStream()
+        reopen_stream.fail_next = False
+        h_reopen_stream = logging.StreamHandler(reopen_stream)
+        h_reopen_file = logging.FileHandler(str(reopen_log), mode="a", encoding="utf-8")
+        h_reopen_file.close()
+        shutil.rmtree(reopen_dir)
+
+        reopen_logger = logging.getLogger("test.console_file_reopen_bounded_diagnostic")
+        reopen_logger.handlers.clear()
+        reopen_logger.propagate = False
+        reopen_logger.setLevel(logging.INFO)
+        reopen_logger.addHandler(h_reopen_stream)
+        reopen_logger.addHandler(h_reopen_file)
+
+        reopen_structured = _ListSink()
+        reopen_text = _ListSink()
+        reopen_pipeline = LiveEventPipeline(
+            structured_sinks=[reopen_structured],
+            console_sink=ConsoleSummarySink(logger=reopen_logger),
+            text_sink=reopen_text,
+        )
+        captured_stderr = io.StringIO()
+        prev_stderr = sys.stderr
+        try:
+            sys.stderr = captured_stderr
+            reopen_pipeline.emit(
+                LiveEvent(
+                    EventTypes.REALIZED_LOSS_GATE_BLOCKED,
+                    ts_ms=5_000_000,
+                    level="warning",
+                    symbol="BTC/USDT:USDT",
+                    pside="long",
+                    data={"symbol": "BTC/USDT:USDT", "pside": "long"},
+                )
+            )
+            assert reopen_pipeline.flush(timeout=2.0)
+        finally:
+            sys.stderr = prev_stderr
+            reopen_logger.handlers.clear()
+            assert reopen_pipeline.close(timeout=2.0)
+
+        assert any("[risk] symbol=BTC/USDT:USDT" in ln for ln in reopen_stream.lines)
+        assert any(
+            "console_sink_failed" in ln and "FileNotFoundError" in ln
+            for ln in reopen_stream.lines
+        )
+        assert any(
+            e.event_type == EventTypes.REALIZED_LOSS_GATE_BLOCKED
+            for e in reopen_text.events
+        )
+        assert str(reopen_log) not in captured_stderr.getvalue()
+        assert "Traceback" not in captured_stderr.getvalue()
+        degraded = [
+            e
+            for e in reopen_pipeline.degraded_events
+            if e.event_type == EventTypes.SINK_DEGRADED
+            and e.reason_code == "console_sink_failed"
+        ]
+        assert len(degraded) == 1
+        assert degraded[0].data.get("error_type") == "FileNotFoundError"
+        assert str(reopen_log) not in str(degraded[0].data)
+        assert reopen_pipeline.sink_error_counters["console"] >= 1
+
+        # 1i. Production root-logger layout (propagating logger inheriting StreamHandler +
+        #     broken FileHandler / RotatingFileHandler on root, with BOTH logging.raiseExceptions
+        #     True and False, and broken handler ordered BEFORE healthy stream): MUST NOT escape
+        #     emit(), MUST record exactly 1 console_sink_failed degradation per failed write,
+        #     MUST NOT dump raw traceback/path to stderr, and MUST deliver original events to
+        #     healthy stream (with checkpoint suppression), text_sink, and structured_sinks.
+        root_logger = logging.getLogger()
+        for handler_kind in ("file", "rotating"):
+            for raise_exc_flag in (True, False):
+                prev_root_handlers = list(root_logger.handlers)
+                prev_root_level = root_logger.level
+                prev_raise_exc = logging.raiseExceptions
+                root_dir = tmp_path / f"root_{handler_kind}_{raise_exc_flag}"
+                root_dir.mkdir()
+                root_log = root_dir / "live.log"
+                root_stream = _FailOnceStream()
+                root_stream.fail_next = False
+                h_root_stream = logging.StreamHandler(root_stream)
+                if handler_kind == "file":
+                    h_root_file = logging.FileHandler(str(root_log), mode="a", encoding="utf-8")
+                else:
+                    h_root_file = RotatingFileHandler(
+                        str(root_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+                    )
+                h_root_file.close()
+                shutil.rmtree(root_dir)
+                # Put broken handler FIRST on root to prove healthy sibling AFTER it still delivers.
+                root_logger.handlers = [h_root_file, h_root_stream]
+                root_logger.setLevel(logging.INFO)
+                logging.raiseExceptions = raise_exc_flag
+
+                child_logger = logging.getLogger(
+                    f"test.prod_root_inherit.{handler_kind}.{raise_exc_flag}"
+                )
+                child_logger.handlers.clear()
+                child_logger.propagate = True
+                child_logger.setLevel(logging.NOTSET)
+
+                r_structured = _ListSink()
+                r_text = _ListSink()
+                r_pipeline = LiveEventPipeline(
+                    structured_sinks=[r_structured],
+                    console_sink=ConsoleSummarySink(logger=child_logger),
+                    text_sink=r_text,
+                )
+                cap_err = io.StringIO()
+                prev_stderr = sys.stderr
+                try:
+                    sys.stderr = cap_err
+                    for ts in (6_000_000, 6_001_000):
+                        r_pipeline.emit(
+                            LiveEvent(
+                                EventTypes.RESTING_CLOSE_PRESERVED,
+                                ts_ms=ts,
+                                level="info",
+                                symbol="BTC/USDT:USDT",
+                                pside="long",
+                                reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                                data={
+                                    "order_count": 1,
+                                    "position_qty": 1.0,
+                                    "remaining_qty": 1.0,
+                                    "orders_digest": "abcd1234abcd1234",
+                                    "orders": [{"id": "o1", "qty": 1.0, "price": 100.0}],
+                                },
+                            )
+                        )
+                    assert r_pipeline.flush(timeout=2.0)
+                finally:
+                    sys.stderr = prev_stderr
+                    logging.raiseExceptions = prev_raise_exc
+                    root_logger.handlers = prev_root_handlers
+                    root_logger.setLevel(prev_root_level)
+                    assert r_pipeline.close(timeout=2.0)
+
+                assert len(r_structured.events) == 2
+                assert len(r_text.events) == 1
+                primary_stream_lines = [
+                    ln for ln in root_stream.lines if "console_sink_failed" not in ln
+                ]
+                assert len(primary_stream_lines) == 1
+                assert str(root_log) not in cap_err.getvalue()
+                assert "Traceback" not in cap_err.getvalue()
+                deg = [
+                    e
+                    for e in r_pipeline.degraded_events
+                    if e.event_type == EventTypes.SINK_DEGRADED
+                    and e.reason_code == "console_sink_failed"
+                ]
+                # Only 2 failed file writes (one per emit), NEVER duplicated by _record_degraded.
+                assert len(deg) == 2
+                assert all(e.data.get("error_type") == "FileNotFoundError" for e in deg)
+                assert r_pipeline.sink_error_counters["console"] == 2
+
+        # 1j. Monitor failure during sink.degraded reporting AND HSL auxiliary DEBUG write on a
+        #     broken root FileHandler / RotatingFileHandler MUST NOT re-enter the broken root
+        #     handler, escape emit()/emit_event(), duplicate degradations, leak raw tracebacks/paths
+        #     to stderr, or drop healthy stream/text/structured/monitor deliveries.
+        class _FailMonitorSink:
+            def __init__(self, only_degraded: bool = False):
+                self.only_degraded = only_degraded
+
+            def write(self, event):
+                if not self.only_degraded or event.event_type == EventTypes.SINK_DEGRADED:
+                    raise RuntimeError("monitor disk full")
+
+        for handler_kind in ("file", "rotating"):
+            for file_first in (True, False):
+                for only_degraded in (True, False):
+                    prev_root_handlers = list(root_logger.handlers)
+                    prev_root_level = root_logger.level
+                    prev_raise_exc = logging.raiseExceptions
+                    m_dir = tmp_path / f"root_mon_aux_{handler_kind}_{file_first}_{only_degraded}"
+                    m_dir.mkdir()
+                    m_log = m_dir / "live.log"
+                    m_stream = _FailOnceStream()
+                    m_stream.fail_next = False
+                    h_m_stream = logging.StreamHandler(m_stream)
+                    h_m_stream.setLevel(logging.DEBUG)
+                    if handler_kind == "file":
+                        h_m_file = logging.FileHandler(str(m_log), mode="a", encoding="utf-8")
+                    else:
+                        h_m_file = RotatingFileHandler(
+                            str(m_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+                        )
+                    h_m_file.setLevel(logging.DEBUG)
+                    h_m_file.close()
+                    shutil.rmtree(m_dir)
+                    root_logger.handlers = (
+                        [h_m_file, h_m_stream] if file_first else [h_m_stream, h_m_file]
+                    )
+                    root_logger.setLevel(logging.DEBUG)
+                    logging.raiseExceptions = True
+
+                    m_child = logging.getLogger(
+                        f"test.prod_mon_aux.{handler_kind}.{file_first}.{only_degraded}"
+                    )
+                    m_child.handlers.clear()
+                    m_child.propagate = True
+                    m_child.setLevel(logging.DEBUG)
+
+                    m_structured = _ListSink()
+                    m_text = _ListSink()
+                    m_healthy_mon = _ListSink()
+                    m_pipeline = LiveEventPipeline(
+                        structured_sinks=[m_structured],
+                        console_sink=ConsoleSummarySink(logger=m_child),
+                        text_sink=m_text,
+                        monitor_sinks=[_FailMonitorSink(only_degraded=only_degraded), m_healthy_mon],
+                    )
+                    cap_err = io.StringIO()
+                    prev_stderr = sys.stderr
+                    try:
+                        sys.stderr = cap_err
+                        m_pipeline.emit(
+                            LiveEvent(
+                                EventTypes.RESTING_CLOSE_PRESERVED,
+                                ts_ms=7_000_000,
+                                level="info",
+                                symbol="ETH/USDT:USDT",
+                                pside="long",
+                                reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                                data={
+                                    "order_count": 1,
+                                    "position_qty": 1.0,
+                                    "remaining_qty": 1.0,
+                                    "orders_digest": "1111222233334444",
+                                    "orders": [{"id": "o1", "qty": 1.0, "price": 100.0}],
+                                },
+                            )
+                        )
+                        # Superseded HSL observation with producer-owned state exercises
+                        # _deliver_aux_lines at DEBUG, and a follow-up warning exercises
+                        # replacement-detail DEBUG delivery on the broken root handler.
+                        m_pipeline.emit(ev_hsl_superseded)
+                        m_pipeline.emit(
+                            LiveEvent(
+                                EventTypes.HSL_STATUS,
+                                ts_ms=7_002_000,
+                                level="warning",
+                                source="live",
+                                component="hsl",
+                                status="degraded",
+                                pside="long",
+                                data=dict(hsl_data),
+                            )
+                        )
+                        # Forced emit_event DEBUG fallback on a failing pipeline MUST NOT leak stderr.
+                        from live.event_bus import emit_event as _emit_event
+
+                        class _BrokenPipe:
+                            def emit(self, *_a, **_kw):
+                                raise RuntimeError("forced emit failure")
+
+                        _emit_event(
+                            SimpleNamespace(_live_event_pipeline=_BrokenPipe()),
+                            LiveEvent(EventTypes.RESTING_CLOSE_PRESERVED, level="info"),
+                        )
+                        assert m_pipeline.flush(timeout=2.0)
+                    finally:
+                        sys.stderr = prev_stderr
+                        logging.raiseExceptions = prev_raise_exc
+                        root_logger.handlers = prev_root_handlers
+                        root_logger.setLevel(prev_root_level)
+                        assert m_pipeline.close(timeout=2.0)
+
+                    assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_structured.events)
+                    assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_text.events)
+                    assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_healthy_mon.events)
+                    assert any("ETH/USDT:USDT" in ln for ln in m_stream.lines)
+                    assert any("prior observations replaced; count=1" in ln for ln in m_stream.lines)
+                    assert any("failed to emit order.resting_close_preserved" in ln for ln in m_stream.lines)
+                    assert any("failed to emit sink.degraded to monitor: RuntimeError" in ln for ln in m_stream.lines)
+                    assert str(m_log) not in cap_err.getvalue()
+                    assert "Traceback" not in cap_err.getvalue()
+                    deg_console = [
+                        e
+                        for e in m_pipeline.degraded_events
+                        if e.event_type == EventTypes.SINK_DEGRADED
+                        and e.reason_code == "console_sink_failed"
+                    ]
+                    # Primary resting_close + follow-up HSL warning each failed on broken file once.
+                    assert len(deg_console) == 2
+                    console_deg_lines = [ln for ln in m_stream.lines if "console_sink_failed" in ln]
+                    # Exactly 1 rendered line per console_sink_failed event (never duplicated by root warning).
+                    assert len(console_deg_lines) == 2
+                    if only_degraded:
+                        assert m_pipeline.sink_error_counters["console"] == 2
+                    else:
+                        assert m_pipeline.sink_error_counters["console"] >= 2
+                    assert m_pipeline.sink_error_counters["monitor"] >= 1
+
+        # 1k. Child logger filter dropping monitor-failure breadcrumbs MUST still fall back to
+        #     the healthy root handler.
+        prev_root_handlers = list(root_logger.handlers)
+        prev_root_level = root_logger.level
+        f_dir = tmp_path / "root_filter_breadcrumb"
+        f_dir.mkdir()
+        f_log = f_dir / "live.log"
+        f_stream = _FailOnceStream()
+        f_stream.fail_next = False
+        h_f_stream = logging.StreamHandler(f_stream)
+        h_f_stream.setLevel(logging.WARNING)
+        h_f_file = logging.FileHandler(str(f_log), mode="a", encoding="utf-8")
+        h_f_file.close()
+        shutil.rmtree(f_dir)
+        root_logger.handlers = [h_f_file, h_f_stream]
+        root_logger.setLevel(logging.INFO)
+        f_child = logging.getLogger("test.prod_mon_filter_drop")
+        f_child.handlers.clear()
+        f_child.filters.clear()
+        f_child.propagate = True
+        f_child.setLevel(logging.INFO)
+        f_child.addFilter(lambda rec: "failed to emit sink.degraded to monitor" not in rec.getMessage())
+        f_pipe = LiveEventPipeline(
+            structured_sinks=[_ListSink()],
+            console_sink=ConsoleSummarySink(logger=f_child),
+            monitor_sinks=[_FailMonitorSink(only_degraded=True)],
+        )
+        try:
+            f_pipe.emit(
+                LiveEvent(
+                    EventTypes.REALIZED_LOSS_GATE_BLOCKED,
+                    ts_ms=8_000_000,
+                    level="warning",
+                    symbol="BTC/USDT:USDT",
+                    pside="long",
+                    data={"symbol": "BTC/USDT:USDT", "pside": "long"},
+                )
+            )
+            assert f_pipe.flush(timeout=2.0)
+        finally:
+            f_child.filters.clear()
+            root_logger.handlers = prev_root_handlers
+            root_logger.setLevel(prev_root_level)
+            assert f_pipe.close(timeout=2.0)
+        assert any("failed to emit sink.degraded to monitor: RuntimeError" in ln for ln in f_stream.lines)
+        assert sum(1 for ln in f_stream.lines if "console_sink_failed" in ln) == 1
+    finally:
+        hsl_logger.handlers.clear()
+        assert hsl_pipeline.close(timeout=2.0)
+
+    # 2. Overlapping stderr failures for signatures A and B must NOT leave an undelivered
+    #    throttle checkpoint for A after both fail.
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    entered_b = threading.Event()
+    release_b = threading.Event()
+
+    class _OverlappingFailStream:
+        def __init__(self):
+            self.calls = 0
+            self.lines = []
+
+        def write(self, data):
+            self.calls += 1
+            if self.calls == 1:
+                entered_a.set()
+                assert release_a.wait(timeout=2.0)
+                raise OSError("stderr failure A")
+            if self.calls == 2:
+                entered_b.set()
+                assert release_b.wait(timeout=2.0)
+                raise OSError("stderr failure B")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    ov_log_path = tmp_path / "overlap.log"
+    ov_stream = _OverlappingFailStream()
+    ov_stderr = logging.StreamHandler(ov_stream)
+    ov_stderr.handleError = lambda _r: None
+    ov_file = RotatingFileHandler(str(ov_log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    ov_logger = logging.getLogger("test.overlapping_failures")
+    ov_logger.handlers.clear()
+    ov_logger.propagate = False
+    ov_logger.setLevel(logging.INFO)
+    ov_logger.addHandler(ov_stderr)
+    ov_logger.addHandler(ov_file)
+
+    ov_structured = _ListSink()
+    ov_pipeline = LiveEventPipeline(
+        structured_sinks=[ov_structured],
+        console_sink=ConsoleSummarySink(logger=ov_logger),
+    )
+    try:
+        ev_a = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=5_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "sigA",
+                "orders": [{"id": "cA", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        ev_b = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=5_000_500,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "sigB",
+                "orders": [{"id": "cB", "qty": 2.0, "price": 96.0}],
+            },
+        )
+        t_a = threading.Thread(target=ov_pipeline.emit, args=(ev_a,))
+        t_a.start()
+        assert entered_a.wait(timeout=2.0)
+        t_b = threading.Thread(target=ov_pipeline.emit, args=(ev_b,))
+        t_b.start()
+        # Wait until t_b has reserved its own in-flight throttle slot for ov_stderr
+        # while t_a is still blocked inside ov_stderr's write lock.
+        stderr_key = (
+            f"console:handler:{id(ov_stderr)}",
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            "BTC/USDT:USDT",
+            "long",
+            ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with ov_pipeline._state_lock:
+                if len(ov_pipeline._throttle_inflight.get(stderr_key, ())) >= 2:
+                    break
+            time.sleep(0.005)
+        with ov_pipeline._state_lock:
+            assert len(ov_pipeline._throttle_inflight.get(stderr_key, ())) == 2
+        # Let A fail before B fails.
+        release_a.set()
+        t_a.join(timeout=2.0)
+        assert entered_b.wait(timeout=2.0)
+        release_b.set()
+        t_b.join(timeout=2.0)
+        assert ov_stream.lines == []
+
+        # Now stderr recovered; emitting sigA again MUST deliver immediately to stderr!
+        ev_a2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=5_001_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_a.data),
+        )
+        ov_pipeline.emit(ev_a2)
+        assert ov_pipeline.flush(timeout=2.0)
+        assert len(ov_stream.lines) == 1
+        assert len(ov_structured.events) == 3
+    finally:
+        ov_logger.handlers.clear()
+        ov_file.close()
+        assert ov_pipeline.close(timeout=2.0)
+
+    # 3. Logger-level replacement filter promoting INFO -> WARNING MUST reach WARNING-only file.
+    promo_log_path = tmp_path / "promo.log"
+    promo_stream = _FailOnceStream()
+    promo_stream.fail_next = False
+    h_info = logging.StreamHandler(promo_stream)
+    h_info.setLevel(logging.INFO)
+    h_warn_file = RotatingFileHandler(str(promo_log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    h_warn_file.setLevel(logging.WARNING)
+
+    class _PromoteToWarningFilter(logging.Filter):
+        def filter(self, record):
+            return logging.LogRecord(
+                record.name,
+                logging.WARNING,
+                record.pathname,
+                record.lineno,
+                "[PROMOTED] " + record.getMessage(),
+                (),
+                None,
+            )
+
+    promo_logger = logging.getLogger("test.level_promotion_filter")
+    promo_logger.handlers.clear()
+    promo_logger.filters.clear()
+    promo_logger.propagate = False
+    promo_logger.setLevel(logging.INFO)
+    promo_logger.addFilter(_PromoteToWarningFilter())
+    promo_logger.addHandler(h_info)
+    promo_logger.addHandler(h_warn_file)
+
+    promo_pipeline = LiveEventPipeline(
+        structured_sinks=[],
+        console_sink=ConsoleSummarySink(logger=promo_logger),
+    )
+    try:
+        ev_info = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=6_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "promo1",
+                "orders": [{"id": "c1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        promo_pipeline.emit(ev_info)
+        assert promo_pipeline.flush(timeout=2.0)
+        h_warn_file.flush()
+        warn_lines = [ln for ln in promo_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(promo_stream.lines) == 1
+        assert len(warn_lines) == 1
+        assert "[PROMOTED]" in warn_lines[0]
+    finally:
+        promo_logger.handlers.clear()
+        promo_logger.filters.clear()
+        h_warn_file.close()
+        assert promo_pipeline.close(timeout=2.0)
+
+    # 4. Overlapping successful writes where A pauses in file filter while B finishes both
+    #    handlers MUST NOT let late-finishing A overwrite stderr's newer checkpoint for B.
+    file_pause_entered = threading.Event()
+    file_pause_release = threading.Event()
+    seq_stream = _FailOnceStream()
+    seq_stream.fail_next = False
+    seq_log_path = tmp_path / "seq_order.log"
+    seq_stderr = logging.StreamHandler(seq_stream)
+    seq_file = RotatingFileHandler(str(seq_log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+
+    class _PauseFirstAFilter(logging.Filter):
+        def __init__(self):
+            super().__init__()
+            self.paused = False
+
+        def filter(self, record):
+            if not self.paused:
+                self.paused = True
+                file_pause_entered.set()
+                assert file_pause_release.wait(timeout=2.0)
+            return True
+
+    seq_file.addFilter(_PauseFirstAFilter())
+    seq_logger = logging.getLogger("test.overlapping_success_order")
+    seq_logger.handlers.clear()
+    seq_logger.propagate = False
+    seq_logger.setLevel(logging.INFO)
+    seq_logger.addHandler(seq_stderr)
+    seq_logger.addHandler(seq_file)
+
+    seq_pipeline = LiveEventPipeline(
+        structured_sinks=[],
+        console_sink=ConsoleSummarySink(logger=seq_logger),
+    )
+    try:
+        ev_seq_a = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_001_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "seqA",
+                "orders": [{"id": "cA", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        ev_seq_b = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_002_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "seqB",
+                "orders": [{"id": "cB", "qty": 2.0, "price": 96.0}],
+            },
+        )
+        t_seq_a = threading.Thread(target=seq_pipeline.emit, args=(ev_seq_a,))
+        t_seq_a.start()
+        assert file_pause_entered.wait(timeout=2.0)
+        # B completes both stderr and file while A is paused in file filter.
+        seq_pipeline.emit(ev_seq_b)
+        file_pause_release.set()
+        t_seq_a.join(timeout=2.0)
+        assert len(seq_stream.lines) == 2  # A then B
+
+        # Unchanged repeat of B MUST be suppressed on stderr (not printed a second time).
+        ev_seq_b2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_003_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_seq_b.data),
+        )
+        seq_pipeline.emit(ev_seq_b2)
+        assert len(seq_stream.lines) == 2
+
+        # Material return to A MUST print immediately on stderr (not hidden by stale A checkpoint).
+        ev_seq_a2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=7_004_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_seq_a.data),
+        )
+        seq_pipeline.emit(ev_seq_a2)
+        assert len(seq_stream.lines) == 3
+    finally:
+        seq_logger.handlers.clear()
+        seq_file.close()
+        assert seq_pipeline.close(timeout=2.0)
+
+    # 5. Single-handler stderr-only logging MUST also enforce lock-ordered write_seq checkpoints
+    #    when A finishes after B has already committed.
+    single_stream = _FailOnceStream()
+    single_stream.fail_next = False
+    single_stderr = logging.StreamHandler(single_stream)
+    single_logger = logging.getLogger("test.single_handler_lock_ordered_seq")
+    single_logger.handlers.clear()
+    single_logger.propagate = False
+    single_logger.setLevel(logging.INFO)
+    single_logger.addHandler(single_stderr)
+
+    single_sink = ConsoleSummarySink(logger=single_logger)
+    single_pipeline = LiveEventPipeline(
+        structured_sinks=[],
+        console_sink=single_sink,
+    )
+    a_paused_post_write = threading.Event()
+    a_resume_post_write = threading.Event()
+    orig_write_to_handlers = single_sink.write_to_handlers
+    delayed_once = [False]
+
+    def _delayed_first_finalize(event, handlers, *, on_handler_done=None, **kwargs):
+        if not delayed_once[0]:
+            delayed_once[0] = True
+            captured = []
+
+            def _capture(hid, delivered, seq):
+                captured.append((hid, delivered, seq))
+
+            seqs = orig_write_to_handlers(event, handlers, on_handler_done=_capture, **kwargs)
+            a_paused_post_write.set()
+            assert a_resume_post_write.wait(timeout=2.0)
+            if on_handler_done is not None:
+                for hid, delivered, seq in captured:
+                    on_handler_done(hid, delivered, seq)
+            return seqs
+        return orig_write_to_handlers(event, handlers, on_handler_done=on_handler_done, **kwargs)
+
+    single_sink.write_to_handlers = _delayed_first_finalize
+    try:
+        t_single_a = threading.Thread(target=single_pipeline.emit, args=(ev_seq_a,))
+        t_single_a.start()
+        assert a_paused_post_write.wait(timeout=2.0)
+        # B writes and commits while A is delayed after releasing stderr lock.
+        single_pipeline.emit(ev_seq_b)
+        a_resume_post_write.set()
+        t_single_a.join(timeout=2.0)
+        assert len(single_stream.lines) == 2
+
+        # Unchanged repeat of B MUST be suppressed; material return to A MUST print immediately.
+        single_pipeline.emit(ev_seq_b2)
+        assert len(single_stream.lines) == 2
+        single_pipeline.emit(ev_seq_a2)
+        assert len(single_stream.lines) == 3
+    finally:
+        single_logger.handlers.clear()
+        assert single_pipeline.close(timeout=2.0)
 
 
 @pytest.mark.parametrize(

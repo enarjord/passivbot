@@ -4836,15 +4836,74 @@ def test_authoritative_duration_is_numeric_only_and_context_scoped():
 
 
 def test_slow_fill_refresh_console_threshold_and_throttle():
+    from live.event_bus import FILLS_REFRESH_SLOW_WARNING_MS
+
+    assert FILLS_REFRESH_SLOW_WARNING_MS == 30_000
     console = ListEventSink()
     structured = ListEventSink()
     pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
-    for stamp, elapsed in ((1, 9999), (2, 10000), (3, 20000), (900002, 10000)):
-        pipeline.emit(LiveEvent(EventTypes.FILLS_REFRESH_SUMMARY, ts_ms=stamp,
-                                level="warning", data={"elapsed_ms": elapsed}))
+    for stamp, elapsed in (
+        (1, 12_000),
+        (2, 29_999),
+        (3, 30_000),
+        (4, 45_000),
+        (900_003, 30_000),
+    ):
+        pipeline.emit(
+            LiveEvent(
+                EventTypes.FILLS_REFRESH_SUMMARY,
+                ts_ms=stamp,
+                level="warning",
+                data={"elapsed_ms": elapsed},
+            )
+        )
     assert pipeline.close(timeout=2)
-    assert [event.ts_ms for event in console.events] == [2, 900002]
-    assert len(structured.events) == 4
+    assert [event.ts_ms for event in console.events] == [3, 900_003]
+    assert len(structured.events) == 5
+
+
+def test_emit_fills_refresh_summary_slow_warning_threshold_aligned_to_30s():
+    from types import SimpleNamespace
+
+    structured = ListEventSink()
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
+    bot = SimpleNamespace(
+        exchange="binance",
+        user="test_user",
+        bot_id="bot_fills",
+        _live_event_current_cycle_id="cy_fills",
+        _live_event_pipeline=pipeline,
+        _emit_live_event=lambda kind, **kw: pipeline.emit(LiveEvent(kind, **kw)),
+    )
+    for elapsed_ms, caller_level in (
+        (12_000, "info"),
+        (29_999, "debug"),
+        (30_000, "info"),
+        (50_000, "error"),
+    ):
+        live_event_emitters.emit_fills_refresh_summary_event(
+            bot,
+            source="periodic",
+            refresh_mode="incremental",
+            status="succeeded" if caller_level != "error" else "failed",
+            reason_code="fills_refresh_succeeded" if caller_level != "error" else "fill_refresh_failed",
+            elapsed_ms=elapsed_ms,
+            lookback=30.0,
+            history_scope="window",
+            event_count_before=10,
+            event_count_after=10,
+            new_count=0,
+            level=caller_level,
+        )
+    assert pipeline.close(timeout=2)
+    assert [(e.data["elapsed_ms"], e.level) for e in structured.events] == [
+        (12_000, "info"),
+        (29_999, "debug"),
+        (30_000, "warning"),
+        (50_000, "error"),
+    ]
+    assert [e.data["elapsed_ms"] for e in console.events] == [30_000]
 
 
 def test_realized_close_warning_throttle_preserves_other_skip_reasons():
