@@ -3229,3 +3229,213 @@ async def test_r5_panic_backoff_unwinding_coalesce_and_pre_create_partial(tmp_pa
     admitted = await market_data.filter_fresh_market_snapshot_creations(hl_bot, orders_in)
     assert [o["symbol"] for o in admitted] == [sym_btc]
     assert len(hl_calls) <= 2
+
+
+@pytest.mark.asyncio
+async def test_r6_abandoned_backoff_cancels_siblings_panic_expiry_and_degraded_partial_telemetry(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import numpy as np
+    from ccxt.base.errors import RateLimitExceeded, RequestTimeout
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from exchanges import binance as binance_mod
+    from exchanges.binance import BinanceBot
+    from live import market_data, market_snapshot
+    from live.event_bus import EventTypes, ReasonCodes
+
+    base_minute = 1_800_000_000_000
+    last_final = base_minute - 60_000
+    clock_ms = [base_minute + 15_000]
+    monkeypatch.setattr(pb, "utc_ms", lambda: clock_ms[0])
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: clock_ms[0])
+    monkeypatch.setattr(market_data, "_utc_ms", lambda: clock_ms[0])
+    monkeypatch.setattr(binance_mod, "utc_ms", lambda: clock_ms[0])
+
+    # 1. Abandoned 429 arriving AFTER panic probe deadline MUST cancel all 7 queued sibling
+    #    provider tasks and retain the backoff for raise_pending_failure().
+    symbols_26 = [f"Q{i}/USDT:USDT" for i in range(26)]
+    abandoned_calls = []
+    abandoned_after_throttle = []
+    abandoned_cancelled = []
+    release_429 = asyncio.Event()
+    release_throttle = asyncio.Event()
+    eight_entered = asyncio.Event()
+    abandoned_rate_err = RateLimitExceeded("429 after panic deadline")
+    abandoned_rate_err.retry_after_seconds = 30.0
+
+    async def fail_bulk(*_a, **_kw):
+        raise RequestTimeout("bulk timeout")
+
+    async def late_bookticker(params=None):
+        mid = (params or {}).get("symbol", "")
+        abandoned_calls.append(mid)
+        idx = len(abandoned_calls)
+        if idx >= 8:
+            eight_entered.set()
+        if idx == 1:
+            await release_429.wait()
+            raise abandoned_rate_err
+        try:
+            await release_throttle.wait()
+        except asyncio.CancelledError:
+            abandoned_cancelled.append(mid)
+            raise
+        abandoned_after_throttle.append(mid)
+        return {"symbol": mid, "bidPrice": "10.0", "askPrice": "10.1", "time": clock_ms[0]}
+
+    b_bot = BinanceBot.__new__(BinanceBot)
+    b_bot.exchange = "binance"
+    b_bot.config = {}
+    b_bot.stop_signal_received = False
+    b_bot.markets_dict = {s: {} for s in symbols_26}
+    b_bot.symbol_ids = {s: f"Q{i}USDT" for i, s in enumerate(symbols_26)}
+    b_bot.positions = {s: {"long": {"size": 1.0}} for s in symbols_26}
+    b_bot.open_orders = {}
+    b_bot._hsl_protective_unavailable_symbols = set()
+    b_bot.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=late_bookticker)
+    provider = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=b_bot.fetch_fallback_tickers_for_symbols,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    b_bot.market_snapshot_provider = provider
+    b_bot._live_market_snapshot_max_age_ms = lambda: 100
+    b_bot._live_market_snapshot_fetch_max_age_ms = lambda: 60  # 20ms panic probe deadline
+    b_bot._get_orchestrator_market_snapshots = (
+        lambda syms, prefer_symbols=False: market_data.get_orchestrator_market_snapshots(
+            b_bot, syms, prefer_symbols=prefer_symbols
+        )
+    )
+    # Panic cohort times out cleanly at 20ms before the 429 lands.
+    from live import state_refresh
+
+    with pytest.raises(state_refresh.AuthoritativeSurfaceUnavailable):
+        await pb.Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+            b_bot, target_psides_by_symbol={s: {"long"} for s in symbols_26}
+        )
+    await asyncio.wait_for(eight_entered.wait(), timeout=1.0)
+    assert len(abandoned_calls) == 8
+    # Now the abandoned 429 completes -> MUST cancel all 7 unwatched siblings & retain backoff.
+    release_429.set()
+    await asyncio.sleep(0.02)
+    assert len(abandoned_cancelled) == 7
+    release_throttle.set()
+    await asyncio.sleep(0.01)
+    assert abandoned_after_throttle == []
+    with pytest.raises(RateLimitExceeded) as pending_info:
+        provider.raise_pending_failure()
+    assert pending_info.value is abandoned_rate_err
+
+    # 2. Panic partial quote that ages past 80s during a sibling probe MUST exclude only
+    #    the expired symbol while stamping and keeping the still-fresh symbol.
+    sym_a, sym_b, sym_c = "A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT"
+    clock_ms[0] = base_minute + 19_900  # last_final is 79.9s old at start
+    snap_a_expiring = market_snapshot.MarketSnapshot(
+        symbol=sym_a, bid=10.0, ask=10.0, last=10.0, fetched_ms=last_final, source="recent_1m_candle_fallback"
+    )
+    snap_b_fresh = market_snapshot.MarketSnapshot(
+        symbol=sym_b, bid=20.0, ask=20.2, last=20.1, fetched_ms=clock_ms[0], source="fetch_tickers"
+    )
+    stamped_cohorts = []
+    panic_bot = pb.Passivbot.__new__(pb.Passivbot)
+    panic_bot.exchange = "bybit"
+    panic_bot.config = {}
+    panic_bot.positions = {
+        sym_a: {"long": {"size": 1.0}},
+        sym_b: {"long": {"size": 1.0}},
+        sym_c: {"long": {"size": 1.0}},
+    }
+    panic_bot.open_orders = {}
+    panic_bot._hsl_protective_unavailable_symbols = set()
+    panic_bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    panic_bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+
+    async def fake_panic_orch(syms, prefer_symbols=False):
+        if len(syms) == 3:
+            err = MarketSnapshotUnavailable("missing C")
+            err.partial_snapshots = {sym_a: snap_a_expiring, sym_b: snap_b_fresh}
+            raise err
+        # Probing missing C advances clock by 200ms -> sym_a is now 80.1s old (expired!), sym_b is 0.2s old (fresh!).
+        clock_ms[0] = base_minute + 20_100
+        raise MarketSnapshotUnavailable("C still missing")
+
+    panic_bot._get_orchestrator_market_snapshots = fake_panic_orch
+    panic_bot._record_market_snapshot_surface = lambda syms, snaps: stamped_cohorts.append((list(syms), dict(snaps)))
+    from live import planning_gates
+
+    class _StopAfterCapture(RuntimeError):
+        pass
+
+    monkeypatch.setattr(
+        planning_gates,
+        "build_protective_planning_snapshot",
+        lambda _b, syms, snaps: (_ for _ in ()).throw(_StopAfterCapture(f"{syms}")),
+    )
+    with pytest.raises(_StopAfterCapture):
+        await pb.Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+            panic_bot, target_psides_by_symbol={sym_a: {"long"}, sym_b: {"long"}, sym_c: {"long"}}
+        )
+    assert len(stamped_cohorts) == 1
+    assert stamped_cohorts[0][0] == [sym_b]
+    assert set(stamped_cohorts[0][1]) == {sym_b}
+    assert panic_bot._hsl_protective_unavailable_symbols == {sym_a, sym_c}
+
+    # 3. Pre-create gate accepting a degraded partial quote MUST emit market_quote_degraded_fallback.
+    clock_ms[0] = base_minute + 15_000
+    cm_deg = CandlestickManager(exchange=None, exchange_name="bybit", cache_dir=str(tmp_path / "deg"))
+    monkeypatch.setattr(cm_deg, "_now_ms", lambda: clock_ms[0])
+    cm_deg._cache[sym_a] = np.array([(last_final, 100.0, 100.0, 100.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    emitted_events = []
+    deg_bot = pb.Passivbot.__new__(pb.Passivbot)
+    deg_bot.exchange = "bybit"
+    deg_bot.config = {}
+    deg_bot.stop_signal_received = False
+    deg_bot.positions = {sym_a: {"long": {"size": 1.0}}, sym_b: {"long": {"size": 1.0}}}
+    deg_bot.open_orders = {}
+    deg_bot.cm = cm_deg
+    deg_bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=fail_bulk,
+        ticker_strategy="bulk",
+    )
+    deg_bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    deg_bot._get_live_market_snapshots = (
+        lambda syms, **kw: market_data.get_live_market_snapshots(deg_bot, syms, **kw)
+    )
+    deg_bot._current_planning_snapshot_invalid_for_creations = lambda _syms: []
+    deg_bot._record_fresh_entry_blocks = lambda *a, **kw: None
+    deg_bot._log_symbols = lambda syms, limit=12: ",".join(list(syms)[:limit])
+    deg_bot._log_compact_symbol_payload = lambda payload: str(payload)
+    deg_bot._emit_live_event = lambda kind, **kw: emitted_events.append((kind, kw)) or True
+    deg_sig = {}
+    deg_bot._record_market_snapshot_surface = lambda syms, snaps: deg_sig.__setitem__(
+        "sig", market_data.market_snapshot_signature(deg_bot, syms, snaps)
+    )
+    deg_bot._market_snapshot_signature = (
+        lambda syms, snaps: market_data.market_snapshot_signature(deg_bot, syms, snaps)
+    )
+    deg_bot._market_snapshot_signature_invalid = lambda syms: [
+        {"symbol": s, "reason": "missing"}
+        for s in syms
+        if s not in {item[0] for item in deg_sig.get("sig", ())}
+    ]
+
+    deg_orders = [
+        {"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 101.0},
+        {"symbol": sym_b, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 201.0},
+    ]
+    admitted_deg = await market_data.filter_fresh_market_snapshot_creations(deg_bot, deg_orders)
+    assert [o["symbol"] for o in admitted_deg] == [sym_a]
+    degraded_evts = [
+        kw
+        for kind, kw in emitted_events
+        if kind == EventTypes.RISK_INPUT_STATUS
+        and kw.get("reason_code") == ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK
+    ]
+    assert len(degraded_evts) == 1
+    assert degraded_evts[0]["data"]["symbol"] == sym_a
+    assert degraded_evts[0]["data"]["source"] == "recent_1m_candle_fallback"

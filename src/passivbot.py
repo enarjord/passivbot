@@ -14490,6 +14490,7 @@ class Passivbot:
                         )
                     ):
                         market_snapshots[symbol] = snap
+            harvested_partials = set(market_snapshots)
             remaining = [symbol for symbol in symbols if symbol not in market_snapshots]
             if remaining and len(symbols) > 1:
                 # Reserve half the fetch-to-hard-TTL headroom for planning.
@@ -14559,6 +14560,54 @@ class Passivbot:
                     if isinstance(result, BaseException):
                         raise result
                     market_snapshots.update(result)
+            # Re-verify validity and source-specific age after probing so a harvested
+            # partial that aged out during slow sibling probes excludes only itself
+            # rather than deferring unrelated ready protective closes.
+            now_after_probe = utc_ms()
+            market_snapshots = {
+                symbol: snap
+                for symbol, snap in market_snapshots.items()
+                if snap is not None
+                and (
+                    not callable(getattr(snap, "is_valid", None))
+                    or (
+                        snap.is_valid()
+                        and snap.is_fresh(
+                            now_after_probe,
+                            market_data.effective_snapshot_max_age_ms(
+                                getattr(snap, "source", None), max_age_ms
+                            ),
+                        )
+                    )
+                )
+            }
+            accepted_partial_degraded = {
+                symbol: market_snapshots[symbol]
+                for symbol in (harvested_partials & set(market_snapshots))
+                if getattr(market_snapshots[symbol], "source", None)
+                in market_data.DEGRADED_QUOTE_SOURCES
+            }
+            if accepted_partial_degraded:
+                raw_meta = getattr(exc, "partial_degraded_meta", None) or {}
+                fallback_meta = {
+                    symbol: raw_meta.get(
+                        symbol,
+                        {
+                            "age_ms": max(0, now_after_probe - int(snap.fetched_ms)),
+                            "max_age_ms": market_data.effective_snapshot_max_age_ms(
+                                snap.source, max_age_ms
+                            ),
+                        },
+                    )
+                    for symbol, snap in accepted_partial_degraded.items()
+                }
+                market_data._record_degraded_quote_fallback_usage(
+                    self,
+                    accepted_partial_degraded,
+                    fallback_meta,
+                    context="orchestrator",
+                    error_type=getattr(exc, "primary_error_type", None),
+                )
             unavailable = set(symbols) - set(market_snapshots)
             self._hsl_protective_unavailable_symbols.update(unavailable)
             logging.warning(
@@ -19094,18 +19143,51 @@ class Passivbot:
             if any(position["size"] != 0 for position in sides.values())
         }
         managed.update(symbol for symbol, orders in self.open_orders.items() if orders)
+        partial_meta_out: dict = {}
         quotes = await market_data.partition_market_quotes(
             symbols,
             read,
             max_age_ms=max_age,
             priority_symbols=managed,
             partial_value=lambda snap: snap,
+            partial_meta_out=partial_meta_out,
         )
         now = utc_ms()
         quotes = {
             symbol: row for symbol, row in quotes.items()
-            if row.is_valid() and row.is_fresh(now, max_age)
+            if row.is_valid()
+            and row.is_fresh(
+                now, market_data.effective_snapshot_max_age_ms(row.source, max_age)
+            )
         }
+        partial_symbols = partial_meta_out.get("symbols") or set()
+        if partial_symbols:
+            accepted_partial_degraded = {
+                symbol: quotes[symbol]
+                for symbol in (partial_symbols & set(quotes))
+                if quotes[symbol].source in market_data.DEGRADED_QUOTE_SOURCES
+            }
+            if accepted_partial_degraded:
+                raw_meta = partial_meta_out.get("meta") or {}
+                fallback_meta = {
+                    symbol: raw_meta.get(
+                        symbol,
+                        {
+                            "age_ms": max(0, now - int(snap.fetched_ms)),
+                            "max_age_ms": market_data.effective_snapshot_max_age_ms(
+                                snap.source, max_age
+                            ),
+                        },
+                    )
+                    for symbol, snap in accepted_partial_degraded.items()
+                }
+                market_data._record_degraded_quote_fallback_usage(
+                    self,
+                    accepted_partial_degraded,
+                    fallback_meta,
+                    context="orchestrator",
+                    error_type=partial_meta_out.get("error_type"),
+                )
         missing = set(symbols) - quotes.keys()
         if missing and (not quotes or missing.intersection(managed)):
             if record_surface and not split_read:

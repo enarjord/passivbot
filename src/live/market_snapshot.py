@@ -551,7 +551,19 @@ class MarketSnapshotProvider:
         if task.cancelled():
             return
         failure = task.exception()
-        if failure is not None and not isinstance(
+        if failure is None:
+            return
+        if is_owner_directed_backoff(failure):
+            self._backoff_abort_gen += 1
+            self._cancel_unwatched_symbol_tasks()
+            if self._closing:
+                self._log.error(
+                    "[market] quote request failed during shutdown | error_type=%s action=report_cleanup_failure",
+                    bounded_exception_type(failure),
+                )
+            self._pending_failures[task] = failure
+            return
+        if not isinstance(
             failure, (NetworkError, OSError, MarketSnapshotUnavailable)
         ):
             if self._closing:
@@ -592,7 +604,6 @@ class MarketSnapshotProvider:
             if not self._closing:
                 self._pending_failures.pop(task, None)  # delivered to this active reader
             if is_owner_directed_backoff(exc):
-                self._backoff_abort_gen += 1
                 self._cancel_unwatched_symbol_tasks()
             raise
         finally:

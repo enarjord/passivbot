@@ -642,6 +642,7 @@ async def partition_market_quotes(
     max_age_ms,
     priority_symbols=(),
     partial_value=None,
+    partial_meta_out=None,
 ):
     """Retry an incomplete cohort per symbol within half the quote lifetime."""
     from live.market_snapshot import is_owner_directed_backoff
@@ -654,6 +655,7 @@ async def partition_market_quotes(
             partial = getattr(exc, "partial_snapshots", None)
             if isinstance(partial, dict):
                 now_ms = _utc_ms()
+                harvested_symbols: set[str] = set()
                 for symbol in symbols:
                     snap = partial.get(symbol)
                     if (
@@ -667,6 +669,13 @@ async def partition_market_quotes(
                         projected = partial_value(snap)
                         if projected is not None:
                             snapshots[symbol] = projected
+                            harvested_symbols.add(symbol)
+                if harvested_symbols and isinstance(partial_meta_out, dict):
+                    partial_meta_out["symbols"] = harvested_symbols
+                    partial_meta_out["meta"] = dict(
+                        getattr(exc, "partial_degraded_meta", None) or {}
+                    )
+                    partial_meta_out["error_type"] = getattr(exc, "primary_error_type", None)
         remaining = [symbol for symbol in symbols if symbol not in snapshots]
         if not remaining:
             return snapshots
@@ -822,6 +831,7 @@ async def filter_fresh_market_snapshot_creations(
             **options,
         )
 
+    partial_meta_out: dict = {}
     try:
         snapshots = await partition_market_quotes(
             symbols,
@@ -829,6 +839,7 @@ async def filter_fresh_market_snapshot_creations(
             max_age_ms=bot._live_market_snapshot_max_age_ms(),
             priority_symbols={order["symbol"] for order in orders if order.get("reduce_only")},
             partial_value=lambda snap: snap,
+            partial_meta_out=partial_meta_out,
         )
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
@@ -916,6 +927,36 @@ async def filter_fresh_market_snapshot_creations(
         orders = [order for order in orders if id(order) not in blocked_ids]
         if not orders:
             return []
+    partial_symbols = partial_meta_out.get("symbols") or set()
+    if partial_symbols:
+        admitted_symbols = {str(order["symbol"]) for order in orders if order.get("symbol")}
+        accepted_degraded = {
+            symbol: snapshots[symbol]
+            for symbol in (partial_symbols & admitted_symbols)
+            if symbol in snapshots and snapshots[symbol].source in DEGRADED_QUOTE_SOURCES
+        }
+        if accepted_degraded:
+            now_ms = _utc_ms()
+            raw_meta = partial_meta_out.get("meta") or {}
+            fallback_meta = {
+                symbol: raw_meta.get(
+                    symbol,
+                    {
+                        "age_ms": max(0, now_ms - int(snap.fetched_ms)),
+                        "max_age_ms": effective_snapshot_max_age_ms(
+                            snap.source, bot._live_market_snapshot_max_age_ms()
+                        ),
+                    },
+                )
+                for symbol, snap in accepted_degraded.items()
+            }
+            _record_degraded_quote_fallback_usage(
+                bot,
+                accepted_degraded,
+                fallback_meta,
+                context="pre_create",
+                error_type=partial_meta_out.get("error_type"),
+            )
     from live import hsl_live
 
     hsl_live.owner(bot).quotes.update(snapshots)
@@ -1230,6 +1271,15 @@ async def get_live_market_snapshots(
         }
         if valid_partial:
             err.partial_snapshots = valid_partial
+            partial_degraded_meta = {
+                symbol: degraded_meta[symbol]
+                for symbol in valid_partial
+                if symbol in degraded_meta
+            }
+            if partial_degraded_meta:
+                err.partial_degraded_meta = partial_degraded_meta
+            if primary_exc is not None:
+                err.primary_error_type = bounded_exception_type(primary_exc)
         if hyperliquid_all_mids_attempted:
             err.hyperliquid_all_mids_attempted = True
         if primary_exc is not None:
@@ -1394,6 +1444,14 @@ async def get_orchestrator_market_snapshots(
                 )
                 if valid_partial:
                     err.partial_snapshots = valid_partial
+                    partial_degraded_meta = {
+                        symbol: degraded_meta[symbol]
+                        for symbol in valid_partial
+                        if symbol in degraded_meta
+                    }
+                    if partial_degraded_meta:
+                        err.partial_degraded_meta = partial_degraded_meta
+                    err.primary_error_type = bounded_exception_type(primary_exc)
                 raise err from primary_exc
             err = MarketSnapshotUnavailable(
                 "staged market snapshots incomplete "
@@ -1403,6 +1461,15 @@ async def get_orchestrator_market_snapshots(
             )
             if valid_partial:
                 err.partial_snapshots = valid_partial
+                partial_degraded_meta = {
+                    symbol: degraded_meta[symbol]
+                    for symbol in valid_partial
+                    if symbol in degraded_meta
+                }
+                if partial_degraded_meta:
+                    err.partial_degraded_meta = partial_degraded_meta
+                if primary_exc is not None:
+                    err.primary_error_type = bounded_exception_type(primary_exc)
             if primary_exc is not None:
                 raise err from primary_exc
             raise err
