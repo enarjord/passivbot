@@ -286,10 +286,20 @@ class MarketSnapshotProvider:
                     raise
                 error_type = (MarketSnapshotUnavailable if isinstance(exc, (MarketSnapshotUnavailable, NetworkError, OSError))
                               else RuntimeError)
-                raise error_type(
+                err = error_type(
                     f"[market] ticker missing-symbol retry failed for {self.exchange_name}; "
                     f"missing={len(missing_after)}"
-                ) from exc
+                )
+                if isinstance(err, MarketSnapshotUnavailable) and out:
+                    now_fail = int(utc_ms())
+                    fresh_partial = {
+                        symbol: snap
+                        for symbol, snap in out.items()
+                        if snap is not None and snap.is_valid() and snap.is_fresh(now_fail, max_age_ms)
+                    }
+                    if fresh_partial:
+                        err.partial_snapshots = fresh_partial
+                raise err from exc
             self._ensure_open()
             retry_ms = int(utc_ms())
             requested = set(missing_after)

@@ -19088,6 +19088,7 @@ class Passivbot:
         context: str = "live",
         allow_completed_candle_fallback: bool = False,
         allow_managed_candle_fallback: bool = False,
+        managed_candle_fallback_symbols: Iterable[str] | None = None,
         prefer_symbols: bool = False,
     ) -> dict[str, MarketSnapshot]:
         """Return live market snapshots without using in-progress candles.
@@ -19105,6 +19106,7 @@ class Passivbot:
             context=context,
             allow_completed_candle_fallback=allow_completed_candle_fallback,
             allow_managed_candle_fallback=allow_managed_candle_fallback,
+            managed_candle_fallback_symbols=managed_candle_fallback_symbols,
             prefer_symbols=prefer_symbols,
         )
 

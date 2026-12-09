@@ -1351,6 +1351,13 @@ class CCXTBot(Passivbot):
             if callable(on_retired_task):
                 on_retired_task(task)
                 return
+            if task.done():
+                if not task.cancelled():
+                    try:
+                        task.exception()
+                    except Exception:
+                        pass
+                return
             retiring = getattr(self, "_retiring_fallback_tasks", None)
             if retiring is None:
                 retiring = set()
@@ -1421,11 +1428,7 @@ class CCXTBot(Passivbot):
                     task.cancel()
             done_c, still_c = await asyncio.wait(tasks, timeout=0.05)
             for task in done_c:
-                if not task.cancelled():
-                    try:
-                        task.exception()
-                    except Exception:
-                        pass
+                _retire_fallback_task(task)
             for task in still_c:
                 _retire_fallback_task(task)
             raise

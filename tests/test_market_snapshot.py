@@ -4048,3 +4048,217 @@ async def test_r8_end_to_end_budget_hsl_startup_mixed_precreate_and_split_teleme
             )
         await asyncio.sleep(0.08)
         assert not prov_stall._symbol_fetch_tasks, f"{kind}: stalled singleton must finish within finite deadline"
+
+
+@pytest.mark.asyncio
+async def test_r10_parent_cancel_failures_structural_precreate_refresh_partials_and_mixed_candle():
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from live import market_data, market_snapshot
+    from utils import utc_ms
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+
+    for kind in ("ccxt", "binance"):
+        # 1. Child raising 42s RateLimitExceeded (10ms < 50ms grace) during parent cancellation
+        #    MUST still reach provider.raise_pending_failure().
+        for fail_mode in ("backoff", "structural"):
+            child_err = (
+                RateLimitExceeded("42s during parent cancel")
+                if fail_mode == "backoff"
+                else ValueError("bad payload during parent cancel")
+            )
+            if fail_mode == "backoff":
+                child_err.retry_after_seconds = 42.0
+            entered = asyncio.Event()
+            if kind == "ccxt":
+                ad = CCXTBot.__new__(CCXTBot)
+                ad.exchange = "bybit"
+                ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+                async def _fn_ccxt(sym, _err=child_err, _ent=entered):
+                    _ent.set()
+                    try:
+                        await asyncio.sleep(5.0)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.01)
+                        raise _err
+
+                ad.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_fn_ccxt)
+            else:
+                ad = BinanceBot.__new__(BinanceBot)
+                ad.exchange = "binanceusdm"
+                ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+                ad.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+                async def _fn_bin(params, _err=child_err, _ent=entered):
+                    _ent.set()
+                    try:
+                        await asyncio.sleep(5.0)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.01)
+                        raise _err
+
+                ad.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_fn_bin)
+
+            async def _bulk_fail():
+                raise NetworkError("bulk down")
+
+            prov = market_snapshot.MarketSnapshotProvider(
+                exchange_name=ad.exchange,
+                ticker_strategy="bulk",
+                fetch_tickers=_bulk_fail,
+                fetch_fallback_tickers_for_symbols=ad.fetch_fallback_tickers_for_symbols,
+                supports_distinct_symbol_fallback=True,
+            )
+            t = asyncio.create_task(prov.get_snapshots([sym_a, sym_b], max_age_ms=1000))
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+            prov._cancel_unwatched_symbol_tasks()
+            await asyncio.sleep(0.04)
+            if fail_mode == "backoff":
+                with pytest.raises(RateLimitExceeded) as rl_i:
+                    prov.raise_pending_failure()
+                assert getattr(rl_i.value, "retry_after_seconds", 0.0) == pytest.approx(42.0)
+            else:
+                with pytest.raises(ValueError):
+                    prov.raise_pending_failure()
+
+        # 2. Pre-create MUST propagate a single structural ValueError (and PayloadError) to owner.
+        for structural_exc in (
+            ValueError("single structural error"),
+            market_snapshot.MarketSnapshotPayloadError("malformed payload"),
+        ):
+            async def _raise_struct(_group, **_kw):
+                raise structural_exc
+
+            s_bot = SimpleNamespace(
+                _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+                _live_market_snapshot_max_age_ms=lambda: 10_000,
+                _get_live_market_snapshots=_raise_struct,
+                positions={sym_a: {"long": {"size": 1.0}}},
+                open_orders={},
+            )
+            with pytest.raises(type(structural_exc)):
+                await market_data.filter_fresh_market_snapshot_creations(
+                    s_bot,
+                    [{"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 100.0}],
+                )
+
+        # 3a. Follow-up missing-symbol retry raising NetworkError MUST preserve fresh A from bulk.
+        async def _bulk_only_a():
+            return {sym_a: {"bid": 100.0, "ask": 100.2, "last": 100.1}}
+
+        async def _retry_b_fails(syms):
+            raise NetworkError("B retry failed")
+
+        prov_retry = market_snapshot.MarketSnapshotProvider(
+            exchange_name="bybit" if kind == "ccxt" else "binanceusdm",
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_only_a,
+            fetch_tickers_for_symbols=_retry_b_fails,
+        )
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable) as r_exc:
+            await prov_retry.get_snapshots([sym_a, sym_b], max_age_ms=5_000)
+        assert sym_a in getattr(r_exc.value, "partial_snapshots", {})
+
+        # 3b. Orchestrator refresh=True MUST preserve fresh A returned by THAT refresh.
+        orch_bot = SimpleNamespace(
+            exchange=prov_retry.exchange_name,
+            positions={sym_a: {"long": {"size": 1.0}}},
+            open_orders={},
+            market_snapshot_provider=prov_retry,
+            _live_market_snapshot_fetch_max_age_ms=lambda: 5_000,
+            _log_symbols=lambda syms, limit=12: ",".join(syms[:limit]),
+        )
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable) as o_exc:
+            await market_data.get_orchestrator_market_snapshots(
+                orch_bot, [sym_a, sym_b], refresh=True
+            )
+        assert sym_a in getattr(o_exc.value, "partial_snapshots", {})
+
+        # 4. Mixed pre-create cohort [held A close, flat B entry] when bulk fails after spending
+        #    partition budget AND per-symbol REST fails MUST still admit held A via local 1m candle
+        #    while rejecting flat B.
+        async def _slow_bulk():
+            await asyncio.sleep(0.15)
+            raise NetworkError("bulk timeout")
+
+        async def _all_rest_fail(_syms, **_kw):
+            raise NetworkError("per-symbol down")
+
+        prov_mix = market_snapshot.MarketSnapshotProvider(
+            exchange_name="bybit" if kind == "ccxt" else "binanceusdm",
+            ticker_strategy="bulk",
+            fetch_tickers=_slow_bulk,
+            fetch_fallback_tickers_for_symbols=_all_rest_fail,
+            supports_distinct_symbol_fallback=True,
+        )
+        now_ms_mix = int(utc_ms())
+        rec_mix: dict = {}
+        mix_bot = SimpleNamespace(
+            exchange=prov_mix.exchange_name,
+            config={},
+            positions={sym_a: {"long": {"size": 1.0}}},
+            open_orders={},
+            market_snapshot_provider=prov_mix,
+            cm=SimpleNamespace(
+                get_recent_live_ws_price=lambda _s, **_kw: None,
+                get_recent_completed_1m_close=lambda s, **_kw: (
+                    (100.5, now_ms_mix - 65_000) if s == sym_a else None
+                ),
+            ),
+            _degraded_market_quote_state={},
+            _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+            _live_market_snapshot_max_age_ms=lambda: 200,
+            _record_market_snapshot_surface=lambda syms, snaps: rec_mix.update(snaps),
+            _market_snapshot_signature_invalid=lambda syms: [
+                {"symbol": s, "reason": "stale_or_missing"}
+                for s in syms
+                if s not in rec_mix
+                or not rec_mix[s].is_fresh(
+                    int(utc_ms()),
+                    market_data.effective_snapshot_max_age_ms(rec_mix[s].source, 200),
+                )
+            ],
+            _emit_execution_create_filter_event=lambda **_kw: True,
+            _emit_live_event=lambda *_a, **_kw: True,
+            _fresh_entry_eligibility_trace=None,
+            _log_symbols=lambda syms, limit=12: ",".join(syms[:limit]),
+            _log_compact_symbol_payload=lambda d: str(d),
+        )
+
+        async def _get_live_mix(
+            group,
+            *,
+            max_age_ms=200,
+            prefer_symbols=False,
+            allow_managed_candle_fallback=False,
+            managed_candle_fallback_symbols=None,
+            **_kw,
+        ):
+            return await market_data.get_live_market_snapshots(
+                mix_bot,
+                group,
+                max_age_ms=max_age_ms,
+                context="pre_create",
+                allow_completed_candle_fallback=False,
+                allow_managed_candle_fallback=allow_managed_candle_fallback,
+                managed_candle_fallback_symbols=managed_candle_fallback_symbols,
+                prefer_symbols=prefer_symbols,
+            )
+
+        mix_bot._get_live_market_snapshots = _get_live_mix
+        admitted_mix = await market_data.filter_fresh_market_snapshot_creations(
+            mix_bot,
+            [
+                {"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 101.0},
+                {"symbol": sym_b, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_normal_long", "side": "buy", "qty": 0.5, "price": 200.0},
+            ],
+        )
+        assert [o["symbol"] for o in admitted_mix] == [sym_a], f"{kind}: held A close must use local candle fallback in mixed cohort"

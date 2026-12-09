@@ -18,6 +18,7 @@ from live.market_snapshot import (
     DEGRADED_QUOTE_SOURCE_LIVE_WS,
     DEGRADED_QUOTE_SOURCE_RECENT_1M,
     MarketSnapshot,
+    MarketSnapshotPayloadError,
     MarketSnapshotUnavailable,
     RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS,
     effective_snapshot_max_age_ms,
@@ -839,14 +840,17 @@ async def filter_fresh_market_snapshot_creations(
             bot._get_live_market_snapshots, "prefer_symbols"
         ):
             options["prefer_symbols"] = True
-        if (
-            degraded_eligible_symbols
-            and set(group).issubset(degraded_eligible_symbols)
-            and _accepts_kwarg(
-                bot._get_live_market_snapshots, "allow_managed_candle_fallback"
-            )
+        eligible_in_group = degraded_eligible_symbols & set(group)
+        if eligible_in_group and _accepts_kwarg(
+            bot._get_live_market_snapshots, "allow_managed_candle_fallback"
         ):
-            options["allow_managed_candle_fallback"] = True
+            if _accepts_kwarg(
+                bot._get_live_market_snapshots, "managed_candle_fallback_symbols"
+            ):
+                options["allow_managed_candle_fallback"] = True
+                options["managed_candle_fallback_symbols"] = eligible_in_group
+            elif set(group).issubset(degraded_eligible_symbols):
+                options["allow_managed_candle_fallback"] = True
         return await bot._get_live_market_snapshots(
             group,
             max_age_ms=bot._live_market_snapshot_max_age_ms(),
@@ -868,7 +872,20 @@ async def filter_fresh_market_snapshot_creations(
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
     except Exception as exc:
-        if is_owner_directed_backoff(exc) or isinstance(exc, ExceptionGroup):
+        if (
+            is_owner_directed_backoff(exc)
+            or isinstance(exc, (ExceptionGroup, MarketSnapshotPayloadError))
+            or not isinstance(
+                exc,
+                (
+                    MarketSnapshotUnavailable,
+                    NetworkError,
+                    OSError,
+                    TimeoutError,
+                    RuntimeError,
+                ),
+            )
+        ):
             raise
         error_type = bounded_exception_type(exc)
         structured_console_owned = _emit_pre_create_skip_event(
@@ -1171,6 +1188,7 @@ async def get_live_market_snapshots(
     context: str = "live",
     allow_completed_candle_fallback: bool = False,
     allow_managed_candle_fallback: bool = False,
+    managed_candle_fallback_symbols: Iterable[str] | None = None,
     prefer_symbols: bool = False,
 ) -> dict[str, MarketSnapshot]:
     """Return live market snapshots without using in-progress candles."""
@@ -1218,10 +1236,23 @@ async def get_live_market_snapshots(
                     bounded_exception_type(exc),
                 )
             snapshots = {}
+            partial_from_provider = getattr(exc, "partial_snapshots", None)
+            if isinstance(partial_from_provider, dict):
+                now_partial = _utc_ms()
+                for symbol in ordered_symbols:
+                    snap = partial_from_provider.get(symbol)
+                    if (
+                        snap is not None
+                        and snap.is_valid()
+                        and snap.is_fresh(now_partial, max_age_ms)
+                    ):
+                        snapshots[symbol] = snap
             get_cached = getattr(provider, "get_cached", None)
             if callable(get_cached):
                 now_cached = _utc_ms()
                 for symbol in ordered_symbols:
+                    if symbol in snapshots:
+                        continue
                     cached = get_cached(symbol, now_ms=now_cached, max_age_ms=max_age_ms)
                     if cached is not None and cached.is_valid():
                         snapshots[symbol] = cached
@@ -1253,9 +1284,15 @@ async def get_live_market_snapshots(
         if _market_snapshot_shutting_down(bot):
             raise MarketSnapshotUnavailable("market snapshot provider closing")
         managed = managed_market_symbols(bot)
-        if set(missing).issubset(managed):
+        eligible_set = (
+            managed & set(managed_candle_fallback_symbols)
+            if managed_candle_fallback_symbols is not None
+            else managed
+        )
+        fallback_targets = [symbol for symbol in missing if symbol in eligible_set]
+        if fallback_targets:
             degraded_fallbacks, degraded_meta = _resolve_degraded_managed_quote_fallbacks(
-                bot, missing, now_ms=_utc_ms()
+                bot, fallback_targets, now_ms=_utc_ms()
             )
             snapshots.update(degraded_fallbacks)
             missing = [
@@ -1385,11 +1422,24 @@ async def get_orchestrator_market_snapshots(
                     bounded_exception_type(exc),
                 )
             snapshots = {}
+            partial_from_provider = getattr(exc, "partial_snapshots", None)
+            if isinstance(partial_from_provider, dict):
+                now_partial = _utc_ms()
+                for symbol in symbols:
+                    snap = partial_from_provider.get(symbol)
+                    if (
+                        snap is not None
+                        and snap.is_valid()
+                        and snap.is_fresh(now_partial, fetch_ttl_ms)
+                    ):
+                        snapshots[symbol] = snap
             if not refresh:
                 get_cached = getattr(provider, "get_cached", None)
                 if callable(get_cached):
                     now_cached = _utc_ms()
                     for symbol in symbols:
+                        if symbol in snapshots:
+                            continue
                         cached = get_cached(
                             symbol, now_ms=now_cached, max_age_ms=fetch_ttl_ms
                         )
@@ -1451,9 +1501,10 @@ async def get_orchestrator_market_snapshots(
             if _market_snapshot_shutting_down(bot):
                 raise MarketSnapshotUnavailable("market snapshot provider closing")
             managed = managed_market_symbols(bot)
-            if set(invalid).issubset(managed):
+            managed_missing = [symbol for symbol in invalid if symbol in managed]
+            if managed_missing:
                 degraded_fallbacks, degraded_meta = _resolve_degraded_managed_quote_fallbacks(
-                    bot, invalid, now_ms=_utc_ms()
+                    bot, managed_missing, now_ms=_utc_ms()
                 )
                 snapshots.update(degraded_fallbacks)
                 invalid = [
