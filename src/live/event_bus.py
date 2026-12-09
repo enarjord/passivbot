@@ -4289,7 +4289,11 @@ class ConsoleSummarySink:
                     if filtered is None or filtered.levelno < handler.level:
                         continue
                     try:
-                        self._emit_record_to_handler(handler, filtered)
+                        self._emit_record_to_handler(
+                            handler,
+                            filtered,
+                            on_error=lambda _h, _exc: None,
+                        )
                     except Exception:
                         continue
 
@@ -4321,8 +4325,13 @@ class ConsoleSummarySink:
             superseded_line = format_console_event(event)
             if target_handlers is not None:
                 _deliver_aux_lines([(logging.DEBUG, superseded_line)], target_handlers)
+            elif isinstance(self.logger, logging.Logger) and "log" not in self.logger.__dict__:
+                _deliver_aux_lines([(logging.DEBUG, superseded_line)], self._attached_handlers())
             else:
-                self.logger.log(logging.DEBUG, superseded_line)
+                try:
+                    self.logger.log(logging.DEBUG, superseded_line)
+                except Exception:
+                    pass
             return None, {}
         message = format_console_event(event)
 
@@ -4463,13 +4472,14 @@ class ConsoleSummarySink:
                 replaced = self._replaced_hsl.pop(key, None)
                 if replaced is not None:
                     count, age = replaced
-                    try:
-                        self.logger.log(
-                            logging.DEBUG,
-                            f"[risk] prior observations replaced; count={count} max_sample_age={age / 1000.:.1f}s",
-                        )
-                    except Exception:
-                        pass
+                    replaced_line = f"[risk] prior observations replaced; count={count} max_sample_age={age / 1000.:.1f}s"
+                    if isinstance(self.logger, logging.Logger) and "log" not in self.logger.__dict__:
+                        _deliver_aux_lines([(logging.DEBUG, replaced_line)], self._attached_handlers())
+                    else:
+                        try:
+                            self.logger.log(logging.DEBUG, replaced_line)
+                        except Exception:
+                            pass
             return (written if delivered_ok else None), (delivered_seqs if written is not None else {})
         counts = event.data.get("filter_counts")
         cancel_first_only = (
@@ -6097,14 +6107,18 @@ class LiveEventPipeline:
     ) -> dict[int, int]:
         if not isinstance(self.console_sink, ConsoleSummarySink):
             return {}
+        def _on_handler_error(h: logging.Handler, exc: Exception) -> None:
+            try:
+                self._handle_sink_failure("console", exc, failed_handler=h)
+            except Exception:
+                pass
+
         try:
             return self.console_sink.write_to_handlers(
                 event,
                 handlers,
                 on_handler_done=on_handler_done,
-                on_error=lambda h, exc: self._handle_sink_failure(
-                    "console", exc, failed_handler=h
-                ),
+                on_error=_on_handler_error,
             )
         except Exception as exc:
             self._handle_sink_failure("console", exc)
@@ -6239,24 +6253,93 @@ class LiveEventPipeline:
         ).with_context(self.context)
         with self._state_lock:
             self.degraded_events.append(degraded)
-        root_handlers = logging.getLogger().handlers
-        if failed_handler is None or failed_handler not in root_handlers:
+        def _bump_console_error(_h: logging.Handler, _exc: Exception) -> None:
+            with self._state_lock:
+                self.sink_error_counters["console"] += 1
+
+        def _emit_safe_to_handlers(
+            logger: logging.Logger,
+            level: int,
+            text: str,
+            handlers: Sequence[logging.Handler],
+        ) -> None:
+            if not handlers or logger.disabled or not logger.isEnabledFor(level):
+                return
             try:
-                logging.warning("[event] %s | reason=%s", message, reason_code)
+                record = logger.makeRecord(
+                    logger.name, level, "(live_event)", 0, text, (), None
+                )
+                filtered = ConsoleSummarySink._apply_filter_record(logger, record)
+                if filtered is None:
+                    return
+                for handler in handlers:
+                    if filtered.levelno < handler.level:
+                        continue
+                    try:
+                        ConsoleSummarySink._emit_record_to_handler(
+                            handler,
+                            filtered,
+                            on_error=lambda _h, _exc: None,
+                        )
+                    except Exception:
+                        continue
             except Exception:
-                pass
-        if self.console_sink is not None:
-            try:
-                if failed_handler is not None and isinstance(
-                    self.console_sink, ConsoleSummarySink
-                ):
+                return
+
+        def _emit_root_warning_safe(text: str) -> None:
+            root_logger = logging.getLogger()
+            handlers = tuple(h for h in root_logger.handlers if h is not failed_handler)
+            if handlers:
+                _emit_safe_to_handlers(root_logger, logging.WARNING, text, handlers)
+            elif failed_handler is None and logging.lastResort is not None:
+                _emit_safe_to_handlers(
+                    root_logger, logging.WARNING, text, (logging.lastResort,)
+                )
+
+        def _emit_monitor_degraded_breadcrumb(err_type: str) -> None:
+            breadcrumb = f"[event] failed to emit sink.degraded to monitor: {err_type}"
+            emitted_handlers: set[int] = set()
+            if isinstance(self.console_sink, ConsoleSummarySink):
+                logger = self.console_sink.logger
+                if isinstance(logger, logging.Logger) and "log" not in logger.__dict__:
                     healthy_handlers = tuple(
                         h
                         for h in self.console_sink._attached_handlers()
                         if h is not failed_handler
                     )
                     if healthy_handlers:
-                        self.console_sink.write_to_handlers(degraded, healthy_handlers)
+                        _emit_safe_to_handlers(
+                            logger, logging.WARNING, breadcrumb, healthy_handlers
+                        )
+                        emitted_handlers.update(id(h) for h in healthy_handlers)
+            root_logger = logging.getLogger()
+            extra_root = tuple(
+                h
+                for h in root_logger.handlers
+                if h is not failed_handler and id(h) not in emitted_handlers
+            )
+            if extra_root:
+                _emit_safe_to_handlers(root_logger, logging.WARNING, breadcrumb, extra_root)
+            elif not emitted_handlers and failed_handler is None and logging.lastResort is not None:
+                _emit_safe_to_handlers(
+                    root_logger, logging.WARNING, breadcrumb, (logging.lastResort,)
+                )
+
+        _emit_root_warning_safe(f"[event] {message} | reason={reason_code}")
+        if self.console_sink is not None:
+            try:
+                if isinstance(self.console_sink, ConsoleSummarySink):
+                    healthy_handlers = tuple(
+                        h
+                        for h in self.console_sink._attached_handlers()
+                        if h is not failed_handler
+                    )
+                    if healthy_handlers:
+                        self.console_sink.write_to_handlers(
+                            degraded,
+                            healthy_handlers,
+                            on_error=_bump_console_error,
+                        )
                 else:
                     self.console_sink.write(degraded)
             except Exception:
@@ -6292,17 +6375,11 @@ class LiveEventPipeline:
                         sink_write_timing.record_monitor_phase_timing(exc.timing)
                     with self._state_lock:
                         self.sink_error_counters["monitor"] += 1
-                    logging.warning(
-                        "[event] failed to emit sink.degraded to monitor: %s",
-                        bounded_exception_type(exc.error),
-                    )
+                    _emit_monitor_degraded_breadcrumb(bounded_exception_type(exc.error))
                 except Exception as exc:
                     with self._state_lock:
                         self.sink_error_counters["monitor"] += 1
-                    logging.warning(
-                        "[event] failed to emit sink.degraded to monitor: %s",
-                        bounded_exception_type(exc),
-                    )
+                    _emit_monitor_degraded_breadcrumb(bounded_exception_type(exc))
                 finally:
                     if sink_write_timing is not None:
                         sink_write_timing.record(
@@ -6338,9 +6415,32 @@ def emit_event(
         except Exception:
             raw_event_type = None
         event_type = bounded_diagnostic_event_type(raw_event_type)
-        logging.debug(
-            "[event] failed to emit %s error_type=%s",
-            event_type,
-            bounded_exception_type(exc),
-        )
+        try:
+            root_logger = logging.getLogger()
+            if not root_logger.disabled and root_logger.isEnabledFor(logging.DEBUG):
+                msg = (
+                    f"[event] failed to emit {event_type} "
+                    f"error_type={bounded_exception_type(exc)}"
+                )
+                record = root_logger.makeRecord(
+                    root_logger.name, logging.DEBUG, "(live_event)", 0, msg, (), None
+                )
+                filtered = ConsoleSummarySink._apply_filter_record(root_logger, record)
+                if filtered is not None:
+                    handlers = tuple(root_logger.handlers) or (
+                        (logging.lastResort,) if logging.lastResort is not None else ()
+                    )
+                    for handler in handlers:
+                        if filtered.levelno < handler.level:
+                            continue
+                        try:
+                            ConsoleSummarySink._emit_record_to_handler(
+                                handler,
+                                filtered,
+                                on_error=lambda _h, _exc: None,
+                            )
+                        except Exception:
+                            continue
+        except Exception:
+            pass
         return None

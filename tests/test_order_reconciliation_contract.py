@@ -3205,6 +3205,132 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
                 assert len(deg) == 2
                 assert all(e.data.get("error_type") == "FileNotFoundError" for e in deg)
                 assert r_pipeline.sink_error_counters["console"] == 2
+
+        # 1j. Monitor failure during sink.degraded reporting AND HSL auxiliary DEBUG write on a
+        #     broken root FileHandler / RotatingFileHandler MUST NOT re-enter the broken root
+        #     handler, escape emit()/emit_event(), duplicate degradations, leak raw tracebacks/paths
+        #     to stderr, or drop healthy stream/text/structured/monitor deliveries.
+        class _FailMonitorSink:
+            def __init__(self, only_degraded: bool = False):
+                self.only_degraded = only_degraded
+
+            def write(self, event):
+                if not self.only_degraded or event.event_type == EventTypes.SINK_DEGRADED:
+                    raise RuntimeError("monitor disk full")
+
+        for handler_kind in ("file", "rotating"):
+            for file_first in (True, False):
+                for only_degraded in (True, False):
+                    prev_root_handlers = list(root_logger.handlers)
+                    prev_root_level = root_logger.level
+                    prev_raise_exc = logging.raiseExceptions
+                    m_dir = tmp_path / f"root_mon_aux_{handler_kind}_{file_first}_{only_degraded}"
+                    m_dir.mkdir()
+                    m_log = m_dir / "live.log"
+                    m_stream = _FailOnceStream()
+                    m_stream.fail_next = False
+                    h_m_stream = logging.StreamHandler(m_stream)
+                    h_m_stream.setLevel(logging.DEBUG)
+                    if handler_kind == "file":
+                        h_m_file = logging.FileHandler(str(m_log), mode="a", encoding="utf-8")
+                    else:
+                        h_m_file = RotatingFileHandler(
+                            str(m_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+                        )
+                    h_m_file.setLevel(logging.DEBUG)
+                    h_m_file.close()
+                    shutil.rmtree(m_dir)
+                    root_logger.handlers = (
+                        [h_m_file, h_m_stream] if file_first else [h_m_stream, h_m_file]
+                    )
+                    root_logger.setLevel(logging.DEBUG)
+                    logging.raiseExceptions = True
+
+                    m_child = logging.getLogger(
+                        f"test.prod_mon_aux.{handler_kind}.{file_first}.{only_degraded}"
+                    )
+                    m_child.handlers.clear()
+                    m_child.propagate = True
+                    m_child.setLevel(logging.DEBUG)
+
+                    m_structured = _ListSink()
+                    m_text = _ListSink()
+                    m_healthy_mon = _ListSink()
+                    m_pipeline = LiveEventPipeline(
+                        structured_sinks=[m_structured],
+                        console_sink=ConsoleSummarySink(logger=m_child),
+                        text_sink=m_text,
+                        monitor_sinks=[_FailMonitorSink(only_degraded=only_degraded), m_healthy_mon],
+                    )
+                    cap_err = io.StringIO()
+                    prev_stderr = sys.stderr
+                    try:
+                        sys.stderr = cap_err
+                        m_pipeline.emit(
+                            LiveEvent(
+                                EventTypes.RESTING_CLOSE_PRESERVED,
+                                ts_ms=7_000_000,
+                                level="info",
+                                symbol="ETH/USDT:USDT",
+                                pside="long",
+                                reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                                data={
+                                    "order_count": 1,
+                                    "position_qty": 1.0,
+                                    "remaining_qty": 1.0,
+                                    "orders_digest": "1111222233334444",
+                                    "orders": [{"id": "o1", "qty": 1.0, "price": 100.0}],
+                                },
+                            )
+                        )
+                        # Superseded HSL observation exercises _deliver_aux_lines at DEBUG on the broken handler.
+                        m_pipeline.emit(
+                            LiveEvent(
+                                EventTypes.HSL_STATUS,
+                                ts_ms=7_001_000,
+                                level="debug",
+                                source="live",
+                                component="hsl",
+                                status="succeeded",
+                                symbol="ETH/USDT:USDT",
+                                pside="long",
+                                data={
+                                    "pside": "long",
+                                    "tier": "GREEN",
+                                    "drawdown_score": 0.01,
+                                    "candle_sources": {"failure_count": 0},
+                                    "console_replaced_observation": True,
+                                    "age_ms": 9500,
+                                },
+                            )
+                        )
+                        assert m_pipeline.flush(timeout=2.0)
+                    finally:
+                        sys.stderr = prev_stderr
+                        logging.raiseExceptions = prev_raise_exc
+                        root_logger.handlers = prev_root_handlers
+                        root_logger.setLevel(prev_root_level)
+                        assert m_pipeline.close(timeout=2.0)
+
+                    assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_structured.events)
+                    assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_text.events)
+                    assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_healthy_mon.events)
+                    assert any("ETH/USDT:USDT" in ln for ln in m_stream.lines)
+                    assert any("failed to emit sink.degraded to monitor: RuntimeError" in ln for ln in m_stream.lines)
+                    assert str(m_log) not in cap_err.getvalue()
+                    assert "Traceback" not in cap_err.getvalue()
+                    deg_console = [
+                        e
+                        for e in m_pipeline.degraded_events
+                        if e.event_type == EventTypes.SINK_DEGRADED
+                        and e.reason_code == "console_sink_failed"
+                    ]
+                    assert len(deg_console) == 1
+                    if only_degraded:
+                        assert m_pipeline.sink_error_counters["console"] == 1
+                    else:
+                        assert m_pipeline.sink_error_counters["console"] >= 1
+                    assert m_pipeline.sink_error_counters["monitor"] >= 1
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
