@@ -14152,8 +14152,13 @@ class Passivbot:
             self.effective_min_cost.pop(requested, None)
 
         async def read(group):
+            options = {}
+            if group != symbols and market_data._accepts_kwarg(
+                self._get_live_last_prices, "prefer_symbols"
+            ):
+                options["prefer_symbols"] = True
             return await self._get_live_last_prices(
-                group, max_age_ms=600_000, context="effective_min_cost"
+                group, max_age_ms=600_000, context="effective_min_cost", **options
             )
 
         last_prices = await market_data.partition_market_quotes(
@@ -14288,7 +14293,14 @@ class Passivbot:
 
                 async def fetch_one(symbol):
                     try:
-                        return await self._get_orchestrator_market_snapshots([symbol])
+                        options = {}
+                        if market_data._accepts_kwarg(
+                            self._get_orchestrator_market_snapshots, "prefer_symbols"
+                        ):
+                            options["prefer_symbols"] = True
+                        return await self._get_orchestrator_market_snapshots(
+                            [symbol], **options
+                        )
                     except MarketSnapshotUnavailable:
                         return {}
 
@@ -18780,12 +18792,16 @@ class Passivbot:
         max_age_ms: int = 10_000,
         context: str = "live",
         allow_completed_candle_fallback: bool = False,
+        allow_managed_candle_fallback: bool = False,
+        prefer_symbols: bool = False,
     ) -> dict[str, MarketSnapshot]:
         """Return live market snapshots without using in-progress candles.
 
         Ticker/market APIs are the source of current bid/ask/last.  Completed
         candle fallback is explicit and should only be used for non-critical
-        display/sorting paths.
+        display/sorting paths.  Bounded managed-symbol fallback uses fresh live
+        WS or recent completed 1m closes only during transient REST ticker
+        outages.
         """
         return await market_data.get_live_market_snapshots(
             self,
@@ -18793,6 +18809,8 @@ class Passivbot:
             max_age_ms=max_age_ms,
             context=context,
             allow_completed_candle_fallback=allow_completed_candle_fallback,
+            allow_managed_candle_fallback=allow_managed_candle_fallback,
+            prefer_symbols=prefer_symbols,
         )
 
     async def _get_live_last_prices(
@@ -18802,12 +18820,16 @@ class Passivbot:
         max_age_ms: int = 10_000,
         context: str = "live",
         allow_completed_candle_fallback: bool = False,
+        allow_managed_candle_fallback: bool = False,
+        prefer_symbols: bool = False,
     ) -> dict[str, float]:
         snapshots = await self._get_live_market_snapshots(
             symbols,
             max_age_ms=max_age_ms,
             context=context,
             allow_completed_candle_fallback=allow_completed_candle_fallback,
+            allow_managed_candle_fallback=allow_managed_candle_fallback,
+            prefer_symbols=prefer_symbols,
         )
         return {symbol: float(snap.last) for symbol, snap in snapshots.items()}
 
@@ -18822,6 +18844,10 @@ class Passivbot:
                 options["refresh"] = True
             if not record_surface or group != symbols:
                 options["record_surface"] = False
+            if group != symbols and market_data._accepts_kwarg(
+                self._get_orchestrator_market_snapshots, "prefer_symbols"
+            ):
+                options["prefer_symbols"] = True
             return await self._get_orchestrator_market_snapshots(group, **options)
 
         max_age = self._live_market_snapshot_max_age_ms()
@@ -18854,11 +18880,16 @@ class Passivbot:
         return quotes
 
     async def _get_orchestrator_market_snapshots(
-        self, symbols: list[str], *, record_surface: bool = True, refresh: bool = False
+        self,
+        symbols: list[str],
+        *,
+        record_surface: bool = True,
+        refresh: bool = False,
+        prefer_symbols: bool = False,
     ) -> dict[str, MarketSnapshot]:
         """Acquire quotes and publish the cohort when it belongs to planning."""
         snapshots = await market_data.get_orchestrator_market_snapshots(
-            self, symbols, refresh=refresh
+            self, symbols, refresh=refresh, prefer_symbols=prefer_symbols
         )
         if record_surface:
             self._record_market_snapshot_surface(symbols, snapshots)

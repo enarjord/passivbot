@@ -218,6 +218,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `limit_order_create_market_distance`
 - `low_balance`
 - `malformed_open_order_snapshot`
+- `market_quote_degraded_fallback`
 - `market_snapshot_diagnostic_skipped`
 - `memory_snapshot`
 - `min_effective_cost_blocked`

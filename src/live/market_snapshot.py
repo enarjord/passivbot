@@ -7,7 +7,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
-from ccxt.base.errors import NetworkError
+from ccxt.base.errors import NetworkError, NotSupported
 
 from live.diagnostic_safety import bounded_exception_type
 from utils import utc_ms
@@ -113,7 +113,12 @@ class MarketSnapshotProvider:
         return snapshots
 
     async def get_snapshots(
-        self, symbols: Iterable[str], *, max_age_ms: int = 10_000, refresh: bool = False
+        self,
+        symbols: Iterable[str],
+        *,
+        max_age_ms: int = 10_000,
+        refresh: bool = False,
+        prefer_symbols: bool = False,
     ) -> dict[str, MarketSnapshot]:
         self._ensure_open()
         ordered_symbols = list(dict.fromkeys(str(s) for s in symbols if s))
@@ -143,7 +148,10 @@ class MarketSnapshotProvider:
 
         try:
             fetched, source = await self._fetch_tickers_for_missing(
-                missing, max_age_ms=max_age_ms, refresh=refresh
+                missing,
+                max_age_ms=max_age_ms,
+                refresh=refresh,
+                prefer_symbols=prefer_symbols,
             )
         except Exception as exc:
             self._log.warning(
@@ -257,17 +265,50 @@ class MarketSnapshotProvider:
         )
 
     async def _fetch_tickers_for_missing(
-        self, missing: list[str], *, max_age_ms: int, refresh: bool
+        self,
+        missing: list[str],
+        *,
+        max_age_ms: int,
+        refresh: bool,
+        prefer_symbols: bool = False,
     ) -> tuple[dict[str, Any], str]:
         targeted_refresh = refresh and self._fetch_market_tickers_for_symbols is not None
-        if (self._ticker_strategy == "symbols" or targeted_refresh) and self._has_symbol_fetcher():
+        if (
+            self._ticker_strategy == "symbols"
+            or targeted_refresh
+            or prefer_symbols
+        ) and self._has_symbol_fetcher():
             fetched = await self._fetch_tickers_for_symbols_shared(
                 missing, max_age_ms=max_age_ms
             )
             return fetched, "fetch_tickers_symbols"
         if self._fetch_tickers is not None:
-            fetched = await self._fetch_tickers_shared()
-            return fetched, "fetch_tickers"
+            try:
+                fetched = await self._fetch_tickers_shared()
+                return fetched, "fetch_tickers"
+            except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
+                if self._closing or not self._has_symbol_fetcher():
+                    raise
+                self._log.warning(
+                    "[market] bulk ticker snapshot fetch failed; falling back to per-symbol tickers | "
+                    "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
+                    self.exchange_name,
+                    len(missing),
+                    bounded_exception_type(exc),
+                )
+                try:
+                    fetched = await self._fetch_tickers_for_symbols_shared(
+                        missing, max_age_ms=max_age_ms
+                    )
+                    return fetched, "fetch_tickers_symbols"
+                except NotSupported:
+                    self._log.debug(
+                        "[market] per-symbol ticker fallback unsupported; propagating bulk failure | "
+                        "exchange=%s symbols=%s action=propagate_bulk_failure",
+                        self.exchange_name,
+                        len(missing),
+                    )
+                    raise exc
         fetched = await self._fetch_tickers_for_symbols_shared(
             missing, max_age_ms=max_age_ms
         )

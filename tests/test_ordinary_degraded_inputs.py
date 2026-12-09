@@ -270,3 +270,122 @@ def test_held_ineligible_market_mode(reason, expected):
     bot.positions = {symbol: {"long": {"size": 1.0}}}
     bot.ineligible_symbols = {symbol: reason}
     assert bot._orchestrator_mode_override("long", symbol) == expected
+
+
+@pytest.mark.asyncio
+async def test_held_position_close_executes_during_rest_ticker_outage_via_degraded_candle_fallback(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+    from ccxt.base.errors import RequestTimeout
+    from candlestick_manager import CANDLE_DTYPE
+    from live import market_data
+    from live.event_bus import EventTypes, ReasonCodes
+
+    symbol = "BTC/USDT:USDT"
+    flat = "ETH/USDT:USDT"
+    user = f"fake_rest_ticker_outage_{tmp_path.name}"
+    cfg = generated_template(mutable_runtime_fixture(load_fake_hsl_config()))
+    for side in ("long", "short"):
+        cfg["bot"][side]["risk"]["hsl"]["enabled"] = False
+    cfg["bot"]["long"]["universe"]["approved_coins"] = ["BTC", "ETH"]
+    cfg["live"]["execution"]["time_in_force"] = "post_only"
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}))
+    scenario = hjson.loads((REPO_ROOT / "scenarios/fake_live/hsl_long_red_restart.hjson").read_text())
+    for markets in (scenario["symbols"], scenario["replay"]["symbols"]):
+        markets[flat] = deepcopy(markets[symbol])
+    scenario.pop("assertions")
+    scenario["run_initial_cycle"] = True
+    scenario_path = tmp_path / "scenario.hjson"
+    scenario_path.write_text(hjson.dumps(scenario))
+    completed = []
+
+    async def exercise(bot):
+        import passivbot as pb
+        from live import market_snapshot
+
+        await bot.refresh_protective_authoritative_state(require_balance=True)
+        now_ms = int(pb.utc_ms())
+        last_final = (now_ms // 60_000) * 60_000 - 60_000
+        # Seed a recent authoritative completed 1m candle for both symbols.
+        fresh_row = np.array(
+            [(last_final, 99.5, 100.5, 99.0, 100.0, 25.0)], dtype=CANDLE_DTYPE
+        )
+        bot.cm._cache[symbol] = fresh_row.copy()
+        bot.cm._cache[flat] = fresh_row.copy()
+
+        # Simulate a complete REST ticker outage (both bulk and per-symbol fail).
+        provider = bot.market_snapshot_provider
+        provider._cache.clear()
+
+        async def fail_rest(*_args, **_kwargs):
+            raise RequestTimeout("synthetic rest ticker outage")
+
+        monkeypatch.setattr(provider, "_fetch_tickers", fail_rest)
+        monkeypatch.setattr(provider, "_fetch_tickers_for_symbols", fail_rest)
+        monkeypatch.setattr(provider, "_fetch_market_tickers_for_symbols", None)
+        monkeypatch.setattr(pb, "utc_ms", lambda: now_ms)
+        monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now_ms)
+
+        emitted_events = []
+        original_emit = bot._emit_live_event
+
+        def capture_emit(event_type, **kwargs):
+            emitted_events.append((event_type, kwargs))
+            return original_emit(event_type, **kwargs)
+
+        monkeypatch.setattr(bot, "_emit_live_event", capture_emit)
+
+        owner = hsl_live.owner(bot)
+        prepared = await owner._acquire_ordinary_inputs()
+        assert set(prepared.quotes) == {symbol}
+        assert prepared.quotes[symbol].source == market_data.DEGRADED_QUOTE_SOURCE_RECENT_1M
+        assert owner._prepared_ordinary_quotes_current(prepared)
+
+        cancels, creates, snapshot, wave = await owner._plan_with_current_account(
+            prepared, owner._ordinary_account_cohort()
+        )
+        assert snapshot.symbols == (symbol,)
+        closes = [order for order in creates if order["reduce_only"]]
+        assert closes and all(order["symbol"] == symbol and order["price"] > 100 for order in closes)
+        owner.bind(wave, cancels, creates, ordinary=True)
+        bot._current_planning_snapshot = snapshot
+        offset = len(bot.cca.export_request_log())
+        await bot.execute_order_plan_to_exchange(cancels, creates)
+        submitted = [
+            row
+            for row in bot.cca.export_request_log()[offset:]
+            if row["method"] == "create_order"
+        ]
+        assert submitted and all(
+            row["symbol"] == symbol and row["reduce_only"] and row["price"] > 100
+            for row in submitted
+        )
+        degraded_events = [
+            kwargs
+            for event_type, kwargs in emitted_events
+            if event_type == EventTypes.RISK_INPUT_STATUS
+            and kwargs.get("reason_code") == ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK
+        ]
+        assert degraded_events
+        assert degraded_events[0]["symbol"] == symbol
+        assert degraded_events[0]["data"]["source"] == market_data.DEGRADED_QUOTE_SOURCE_RECENT_1M
+        completed.append(True)
+        return {}
+
+    monkeypatch.setattr(runner, "_run_fake_cycle", exercise)
+    try:
+        args = argparse.Namespace(
+            config=str(config_path),
+            scenario=str(scenario_path),
+            user=user,
+            max_steps=1,
+            output_dir=str(tmp_path),
+            log_level=1,
+            snapshot_each_step=False,
+        )
+        assert await runner._async_main(args) == 0
+        assert completed
+    finally:
+        _cleanup_fake_user_state(user)

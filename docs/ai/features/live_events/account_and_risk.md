@@ -103,6 +103,15 @@ resetting the timer when the consumer clears or succeeds. Once `fills` is confir
 faults (`fill_history_coverage_unavailable`) and all other non-transient fill-risk reasons
 (`missing_fill_manager`, `pending_realized_pnl`, and `degraded_realized_pnl`) warn immediately.
 
+Managed-symbol market-quote degradation (`component=market.quotes`,
+`reason_code=market_quote_degraded_fallback`) emits `warning`/`degraded` immediately on first
+fallback use, on fallback source transitions (`live_ws_candle_fallback` vs.
+`recent_1m_candle_fallback`), and at most once per minute while degraded, recording `symbol`,
+`context`, `reason`, `source`, `age_ms`, `max_age_ms`, `consecutive_uses`, and bounded
+`error_type`; when primary REST ticker quotes recover for a previously degraded symbol, it emits
+`info`/`succeeded` with `previous_source` and `previous_consecutive_uses` and clears the
+per-symbol counter.
+
 ## HSL Observations
 
 HSL emits `hsl.status` with `engine=hsl` and one bounded aggregate per

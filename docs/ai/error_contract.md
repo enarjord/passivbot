@@ -267,6 +267,24 @@ Ordinary preparation may omit a flat symbol without resting orders when its quot
 The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
 available prices for the rest. Missing quotes for held symbols or resting orders defer the
 ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
+When a bulk `fetch_tickers()` call fails transiently on a bulk-strategy venue and a per-symbol
+ticker fetcher is configured, `MarketSnapshotProvider` falls back to `fetch_tickers_for_symbols`,
+and per-symbol partition retries bypass the failing bulk endpoint directly to the symbol fetcher;
+permanent connector and payload errors propagate without fallback. If primary REST ticker fetching
+(and any venue-specific ticker fallback such as Hyperliquid `allMids`) still fails transiently or
+omits a managed symbol (a symbol with an active position or resting open orders), staged
+orchestrator and pre-create quote reads may use a bounded, observable cross-venue degraded fallback
+for managed symbols only: first a fresh live WebSocket 1m candle close observed within the live
+quote safety TTL (`source=live_ws_candle_fallback`, preserving its factual local observation time
+as `fetched_ms`), then an authoritative non-synthetic recent completed 1m candle close from local
+`CandlestickManager` memory or disk storage within 80 seconds of bar close (one 1m interval plus
+the 20-second minute-rollover grace, `source=recent_1m_candle_fallback`), with
+`bid = ask = last = close`. Flat symbols without positions or resting orders never use this
+degraded fallback. Degraded fallback snapshots are never cached in
+`MarketSnapshotProvider._cache`, so recovery to primary REST tickers is immediate with no sticky
+hidden state. When no fresh live WebSocket or completed 1m price exists (or when the quote
+provider is shutting down), the read fails closed with `MarketSnapshotUnavailable` rather than
+fabricating neutral defaults or using stale/synthetic candles.
 Exchange backpressure, explicit request-local retry delays and nonce errors retain their
 owner-level recovery policies.
 
@@ -468,6 +486,7 @@ violate an explicit ownership or safety policy.
 | Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero, and at most one already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order is preserved account-wide on an eligible side while configured auto-unstuck is transiently deferred by unavailable realized PnL. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
+| Live market quotes | `MarketSnapshotUnavailable` / scoped defer | Bulk `fetch_tickers` transient failure → `fetch_tickers_for_symbols` (and direct per-symbol partition retry); if REST tickers remain unavailable for managed symbols (held position or resting open orders), fresh live WS 1m close within live quote safety TTL (`live_ws_candle_fallback`, factual `fetched_ms`) → authoritative non-synthetic completed 1m close within 80s of bar close (`recent_1m_candle_fallback`), `bid = ask = last = close`, never cached in `MarketSnapshotProvider._cache` and never used for flat symbols | `risk.input.status` (`component=market.quotes`, `reason_code=market_quote_degraded_fallback`), distinct snapshot `source`, bounded warning/recovery telemetry, regression tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |
 
 Fallback visibility includes the relevant symbol/input, reason, source, age when applicable, and

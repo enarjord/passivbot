@@ -1660,6 +1660,11 @@ class CandlestickManager:
         self._live_ws_ohlcv_observations: Dict[
             str, Dict[int, Tuple[Tuple[float, ...], bool]]
         ] = {}
+        # RAM-only latest live WS 1m close observation per symbol:
+        # symbol -> (close_price, observed_ms, candle_ts). Never persisted to
+        # disk or merged into completed-candle storage; used only as a bounded
+        # degraded quote fallback during REST ticker outages.
+        self._live_ws_last_price: Dict[str, Tuple[float, int, int]] = {}
         self._index: Dict[str, dict] = {}
         self._index_mtime: Dict[str, Optional[Tuple[int, ...]]] = {}
         # Cache for EMA computations: per symbol -> {(metric, span, tf): (value, end_ts, computed_at_ms)}
@@ -6848,6 +6853,94 @@ class CandlestickManager:
     def clear_live_ws_ohlcv_state(self, symbol: str) -> None:
         """Discard volatile CCXT-cache provenance without deleting candles."""
         self._live_ws_ohlcv_observations.pop(symbol, None)
+        self._live_ws_last_price.pop(symbol, None)
+
+    def get_recent_live_ws_price(
+        self,
+        symbol: str,
+        *,
+        now_ms: Optional[int] = None,
+        max_age_ms: int = 10_000,
+    ) -> Optional[Tuple[float, int, int]]:
+        """Return (close_price, observed_ms, candle_ts) if a fresh live WS 1m price exists."""
+        if max_age_ms < 0:
+            raise ValueError("max_age_ms cannot be negative")
+        entry = self._live_ws_last_price.get(symbol)
+        if entry is None:
+            return None
+        price, observed_ms, candle_ts = entry
+        now = int(self._now_ms() if now_ms is None else now_ms)
+        if (
+            not math.isfinite(float(price))
+            or float(price) <= 0.0
+            or observed_ms <= 0
+            or observed_ms > now
+            or now - observed_ms > max_age_ms
+            or candle_ts <= 0
+            or candle_ts > now
+            or now - candle_ts > max_age_ms + ONE_MIN_MS
+        ):
+            return None
+        return float(price), int(observed_ms), int(candle_ts)
+
+    def get_recent_completed_1m_close(
+        self,
+        symbol: str,
+        *,
+        now_ms: Optional[int] = None,
+        max_age_ms: int = 80_000,
+    ) -> Optional[Tuple[float, int]]:
+        """Return (close_price, candle_ts) for the newest real completed 1m candle within max_age_ms of bar close.
+
+        Reads local memory and canonical disk shards only (no remote fetch and no gap synthesis).
+        """
+        if max_age_ms < 0:
+            raise ValueError("max_age_ms cannot be negative")
+        now = int(self._now_ms() if now_ms is None else now_ms)
+        last_final = _floor_minute(now) - ONE_MIN_MS
+        if last_final < 0:
+            return None
+        min_candle_ts = max(0, now - int(max_age_ms) - ONE_MIN_MS)
+        if min_candle_ts > last_final:
+            return None
+        synthetic_ts = self._synthetic_timestamps.get(symbol, ())
+
+        def _pick_newest(arr: Optional[np.ndarray]) -> Optional[Tuple[float, int]]:
+            if arr is None or arr.size == 0:
+                return None
+            sliced = self._slice_ts_range(arr, min_candle_ts, last_final)
+            if sliced.size == 0:
+                return None
+            for idx in range(sliced.size - 1, -1, -1):
+                row = sliced[idx]
+                ts = int(row["ts"])
+                if ts > last_final or ts < min_candle_ts or ts in synthetic_ts:
+                    continue
+                close_age_ms = now - (ts + ONE_MIN_MS)
+                if close_age_ms < 0 or close_age_ms > max_age_ms:
+                    continue
+                close_price = float(row["c"])
+                if math.isfinite(close_price) and close_price > 0.0:
+                    return close_price, ts
+            return None
+
+        best_mem = _pick_newest(self._cache.get(symbol))
+        if best_mem is not None and best_mem[1] == last_final:
+            return best_mem
+        disk = self._load_from_disk(
+            symbol,
+            min_candle_ts,
+            last_final,
+            timeframe="1m",
+            merge_memory_cache=False,
+            strict=False,
+        )
+        best_disk = _pick_newest(disk)
+        if best_mem is None:
+            return best_disk
+        if best_disk is None:
+            return best_mem
+        return best_disk if best_disk[1] > best_mem[1] else best_mem
 
     async def ingest_live_ws_ohlcv(
         self,
@@ -6909,6 +7002,28 @@ class CandlestickManager:
                 )
             )
             current[ts] = (values, successor_eligible)
+        # Track RAM-only latest live WS 1m close for bounded degraded quote
+        # fallback during REST ticker outages (never persisted to disk).
+        latest_row = arr[-1]
+        latest_ts = int(latest_row["ts"])
+        latest_close = float(latest_row["c"])
+        current_minute = int(latest_finalized + ONE_MIN_MS)
+        if (
+            math.isfinite(latest_close)
+            and latest_close > 0.0
+            and (
+                (
+                    latest_ts == current_minute
+                    and latest_ts <= now < latest_ts + ONE_MIN_MS
+                )
+                or (
+                    session_primed
+                    and latest_ts == latest_finalized
+                    and latest_ts in changed_or_new
+                )
+            )
+        ):
+            self._live_ws_last_price[symbol] = (latest_close, now, latest_ts)
         # The first non-empty snapshot of every watcher session establishes
         # provenance only. It may be a replay of a partial pre-disconnect row,
         # so reconnect recovery remains REST-owned.

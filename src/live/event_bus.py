@@ -366,6 +366,7 @@ class ReasonCodes:
     LENGTH_MISMATCH = "length_mismatch"
     LIMIT_ORDER_CREATE_MARKET_DISTANCE = "limit_order_create_market_distance"
     LOW_BALANCE = "low_balance"
+    MARKET_QUOTE_DEGRADED_FALLBACK = "market_quote_degraded_fallback"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market_snapshot_diagnostic_skipped"
     MIN_EFFECTIVE_COST_BLOCKED = "min_effective_cost_blocked"
     MEMORY_SNAPSHOT = "memory_snapshot"
