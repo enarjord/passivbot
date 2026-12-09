@@ -21,8 +21,11 @@ from live.market_snapshot import (
     MarketSnapshotPayloadError,
     MarketSnapshotUnavailable,
     RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS,
+    bind_quote_probe_guard,
     effective_snapshot_max_age_ms,
     is_owner_directed_backoff,
+    is_quote_probe_expired,
+    reset_quote_probe_guard,
 )
 from ccxt.base.errors import NetworkError
 from utils import utc_ms
@@ -234,6 +237,8 @@ async def _populate_hyperliquid_primary_fallback_quotes(
     hl_info_url = getattr(bot, "_hl_info_url", None)
     if cca is None or not callable(getattr(cca, "fetch", None)) or not callable(hl_info_url):
         return
+    if is_quote_probe_expired():
+        return
     try:
         fetched = await cca.fetch(
             hl_info_url(),
@@ -272,6 +277,8 @@ async def _populate_hyperliquid_primary_fallback_quotes(
         )
     if _market_snapshot_shutting_down(bot):
         raise MarketSnapshotUnavailable("market snapshot provider closing")
+    if is_quote_probe_expired():
+        return
     still_missing = [
         symbol
         for symbol in missing
@@ -752,18 +759,27 @@ async def partition_market_quotes(
             return {}
         try:
             async with slots:
-                sym_deadline_now = (
-                    priority_deadline_mono
-                    if symbol in priority_set
-                    else optional_deadline_mono
-                )
-                if (
-                    abort_exc is not None
-                    or sym_deadline_now - time.monotonic() <= 0.0
-                    or asyncio.current_task() in retired_tasks
-                ):
+                current_task = asyncio.current_task()
+
+                def _probe_expired() -> bool:
+                    sym_deadline_now = (
+                        priority_deadline_mono
+                        if symbol in priority_set
+                        else optional_deadline_mono
+                    )
+                    return (
+                        abort_exc is not None
+                        or sym_deadline_now - time.monotonic() <= 0.0
+                        or (current_task is not None and current_task in retired_tasks)
+                    )
+
+                if _probe_expired():
                     return {}
-                return await read([symbol])
+                guard_token = bind_quote_probe_guard(_probe_expired)
+                try:
+                    return await read([symbol])
+                finally:
+                    reset_quote_probe_guard(guard_token)
         except asyncio.CancelledError:
             if abort_exc is not None:
                 return {}
@@ -1445,12 +1461,16 @@ async def get_live_market_snapshots(
     if missing and is_hyperliquid:
         if _market_snapshot_shutting_down(bot):
             raise MarketSnapshotUnavailable("market snapshot provider closing")
+        if is_quote_probe_expired():
+            raise MarketSnapshotUnavailable("market quote probe expired")
         hyperliquid_all_mids_attempted = True
         await _populate_hyperliquid_primary_fallback_quotes(
             bot, missing, snapshots, context=context
         )
         if _market_snapshot_shutting_down(bot):
             raise MarketSnapshotUnavailable("market snapshot provider closing")
+        if is_quote_probe_expired():
+            raise MarketSnapshotUnavailable("market quote probe expired")
         missing = [
             symbol
             for symbol in ordered_symbols
@@ -1481,6 +1501,8 @@ async def get_live_market_snapshots(
             ]
 
     if missing and allow_completed_candle_fallback:
+        if is_quote_probe_expired():
+            raise MarketSnapshotUnavailable("market quote probe expired")
         completed_prices = await bot.cm.get_last_prices(missing, max_age_ms=max_age_ms)
         now_ms = _utc_ms()
         for symbol in missing:
@@ -1642,6 +1664,8 @@ async def get_orchestrator_market_snapshots(
         if is_hyperliquid:
             if _market_snapshot_shutting_down(bot):
                 raise MarketSnapshotUnavailable("market snapshot provider closing")
+            if is_quote_probe_expired():
+                raise MarketSnapshotUnavailable("market quote probe expired")
             try:
                 hl_snapshots = await bot._get_live_market_snapshots(
                     invalid,
@@ -1652,7 +1676,7 @@ async def get_orchestrator_market_snapshots(
                 snapshots.update(hl_snapshots)
             except MarketSnapshotUnavailable as exc:
                 primary_exc = exc
-                if _market_snapshot_shutting_down(bot):
+                if _market_snapshot_shutting_down(bot) or is_quote_probe_expired():
                     raise
                 partial = getattr(exc, "partial_snapshots", None)
                 if isinstance(partial, dict):
@@ -1665,12 +1689,14 @@ async def get_orchestrator_market_snapshots(
                         for sym in invalid
                         if sym not in snapshots or not snapshots[sym].is_valid()
                     ]
-                    if remaining_hl:
+                    if remaining_hl and not is_quote_probe_expired():
                         await _populate_hyperliquid_primary_fallback_quotes(
                             bot, remaining_hl, snapshots, context="orchestrator"
                         )
             if _market_snapshot_shutting_down(bot):
                 raise MarketSnapshotUnavailable("market snapshot provider closing")
+            if is_quote_probe_expired():
+                raise MarketSnapshotUnavailable("market quote probe expired")
             invalid = [
                 symbol
                 for symbol in symbols

@@ -6916,3 +6916,248 @@ async def test_r27_protective_immediate_deadline_retirement_and_post_slot_deadli
     )
     assert sym_held in snaps_q
     assert not ninth_called, "9th queued flat probe must not start read() after optional cutoff"
+
+
+@pytest.mark.asyncio
+async def test_r28_retired_hyperliquid_probe_stops_second_stage_and_preserves_in_flight_backoff(
+    monkeypatch,
+):
+    """Retired Hyperliquid probes must not dispatch fetch_tickers_for_symbols after allMids unwinds."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from live import hsl_live, market_data
+    from live.freshness import FreshnessLedger
+    from live.market_snapshot import MarketSnapshot, MarketSnapshotUnavailable
+    from passivbot import Passivbot
+    from utils import utc_ms
+
+    for mode in ("ordinary_empty", "protective_empty", "ordinary_inflight_backoff"):
+        release_all_mids = asyncio.Event()
+        all_mids_started = asyncio.Event()
+        all_mids_calls = 0
+        symbol_ticker_calls = 0
+
+        async def _cca_fetch(url, **kwargs):
+            nonlocal all_mids_calls
+            all_mids_calls += 1
+            all_mids_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release_all_mids.wait()
+                if mode == "ordinary_inflight_backoff":
+                    err = RateLimitExceeded("in-flight allMids rate limit")
+                    err.retry_after_seconds = 42.0
+                    raise err
+                return {}
+
+        async def _fetch_tickers_for_symbols(symbols):
+            nonlocal symbol_ticker_calls
+            symbol_ticker_calls += 1
+            err = RateLimitExceeded("unexpected second stage backoff")
+            err.retry_after_seconds = 42.0
+            raise err
+
+        async def _provider_bulk_fail():
+            raise NetworkError("bulk unavailable")
+
+        provider = MarketSnapshotProvider(
+            exchange_name="hyperliquid",
+            fetch_tickers=_provider_bulk_fail,
+            supports_distinct_symbol_fallback=False,
+        )
+        now_ms = int(utc_ms())
+        held_snap = MarketSnapshot(
+            symbol="HELD/USDC:USDC",
+            bid=100.0,
+            ask=100.2,
+            last=100.1,
+            fetched_ms=now_ms,
+            source="hyperliquid_all_mids",
+        )
+        ledger = FreshnessLedger()
+        ledger.begin_epoch()
+        for surface in ("positions", "open_orders"):
+            ledger.stamp(surface, (), now_ms=now_ms)
+
+        bot = SimpleNamespace(
+            exchange="hyperliquid",
+            cca=SimpleNamespace(fetch=_cca_fetch),
+            _hl_info_url=lambda: "https://api.hyperliquid.xyz/info",
+            symbol_ids={"HELD/USDC:USDC": "HELD", "STALLED/USDC:USDC": "STALLED"},
+            symbol_ids_inv={"HELD": "HELD/USDC:USDC", "STALLED": "STALLED/USDC:USDC"},
+            markets_dict={
+                "HELD/USDC:USDC": {"info": {}},
+                "STALLED/USDC:USDC": {"info": {}},
+            },
+            positions={"HELD/USDC:USDC": {"long": {"size": 2.0}}, "STALLED/USDC:USDC": {"long": {"size": 2.0}}},
+            open_orders={},
+            price_steps={"HELD/USDC:USDC": 0.1, "STALLED/USDC:USDC": 0.1},
+            market_snapshot_provider=provider,
+            _ensure_freshness_ledger=lambda: ledger,
+            _live_market_snapshot_max_age_ms=lambda: 120,
+            _live_market_snapshot_fetch_max_age_ms=lambda: 60,
+            _log_symbols=lambda syms, limit=12: ",".join(list(syms)[:limit]),
+            config_get=lambda *a: "fake_hl_r28",
+            _to_executable_orders=lambda orders, prices: (orders, []),
+            _finalize_reduce_only_orders=lambda orders, prices: orders,
+            fetch_tickers_for_symbols=_fetch_tickers_for_symbols,
+            _get_hl_dex_for_symbol=lambda s: "",
+        )
+        bot._get_live_market_snapshots = (
+            lambda symbols, **kw: market_data.get_live_market_snapshots(bot, symbols, **kw)
+        )
+        bot._market_snapshot_signature = (
+            lambda symbols, snapshots: market_data.market_snapshot_signature(bot, symbols, snapshots)
+        )
+        bot._record_market_snapshot_surface = (
+            lambda symbols, snapshots: market_data.record_market_snapshot_surface(bot, symbols, snapshots)
+        )
+        bot._market_snapshot_signature_invalid = (
+            lambda symbols: market_data.market_snapshot_signature_invalid(bot, symbols)
+        )
+
+        async def _orch_read(symbols, **kw):
+            if len(symbols) > 1:
+                raise MarketSnapshotUnavailable("cohort unavailable")
+            if symbols == ["HELD/USDC:USDC"]:
+                return {"HELD/USDC:USDC": held_snap}
+            return await market_data.get_orchestrator_market_snapshots(bot, symbols, **kw)
+
+        bot._get_orchestrator_market_snapshots = _orch_read
+
+        if mode.startswith("ordinary"):
+            ready = await market_data.partition_market_quotes(
+                ["HELD/USDC:USDC", "STALLED/USDC:USDC"],
+                read=lambda syms: _orch_read(syms, prefer_symbols=True),
+                max_age_ms=120,
+                priority_symbols=["HELD/USDC:USDC"],
+                on_retired_task=provider._register_retired_connector_task,
+            )
+            assert "HELD/USDC:USDC" in ready
+            assert "STALLED/USDC:USDC" not in ready
+        else:
+            monkeypatch.setattr(
+                hsl_live,
+                "policy",
+                lambda *a: {"enabled": False, "panic_close_order_type": "limit"},
+            )
+            monkeypatch.setattr(Passivbot, "_monitor_record_price_ticks", lambda *a, **k: None)
+            orders = await Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+                bot,
+                target_psides_by_symbol={
+                    "HELD/USDC:USDC": {"long"},
+                    "STALLED/USDC:USDC": {"long"},
+                },
+            )
+            assert orders.get("HELD/USDC:USDC")
+
+        assert all_mids_started.is_set()
+        release_all_mids.set()
+        for _ in range(5):
+            await asyncio.sleep(0.005)
+        assert symbol_ticker_calls == 0, f"{mode}: retired probe must not dispatch fetch_tickers_for_symbols"
+        assert all_mids_calls == 1, f"{mode}: retired probe must not dispatch a second allMids call"
+        if mode == "ordinary_inflight_backoff":
+            with pytest.raises(RateLimitExceeded) as exc_info:
+                provider.raise_pending_failure()
+            assert getattr(exc_info.value, "retry_after_seconds", None) == 42.0
+        else:
+            provider.raise_pending_failure()
+
+
+@pytest.mark.asyncio
+async def test_r28_ccxt_and_binance_fallback_recheck_batch_deadline_after_semaphore(monkeypatch):
+    """Queued CCXT/Binance fallback children must not dispatch after batch_deadline_mono."""
+    import time as time_mod
+    from types import SimpleNamespace
+    from ccxt.base.errors import RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+
+    syms = [f"SYM{i}/USDT:USDT" for i in range(5)]
+
+    for adapter_kind in ("ccxt", "binance"):
+        fake_now = [1000.0]
+        monkeypatch.setattr(time_mod, "monotonic", lambda: fake_now[0])
+        started: list[str] = []
+        four_active = asyncio.Event()
+        release_first = asyncio.Event()
+        hold_others = asyncio.Event()
+
+        async def _ccxt_fetch_ticker(sym: str):
+            started.append(sym)
+            if len(started) == 4:
+                four_active.set()
+            if sym == syms[0]:
+                await release_first.wait()
+                return {
+                    "symbol": sym,
+                    "bid": 100.0,
+                    "ask": 100.2,
+                    "last": 100.1,
+                    "info": {"symbol": sym.split("/")[0] + "USDT"},
+                }
+            if sym == syms[4]:
+                err = RateLimitExceeded("late 5th request backoff")
+                err.retry_after_seconds = 42.0
+                raise err
+            await hold_others.wait()
+            return {}
+
+        async def _binance_bookticker(params: dict):
+            mid = params["symbol"]
+            sym = f"{mid[:-4]}/USDT:USDT"
+            started.append(sym)
+            if len(started) == 4:
+                four_active.set()
+            if sym == syms[0]:
+                await release_first.wait()
+                return {
+                    "symbol": mid,
+                    "bidPrice": "100.0",
+                    "askPrice": "100.2",
+                    "time": 1_700_000_000_000,
+                }
+            if sym == syms[4]:
+                err = RateLimitExceeded("late 5th request backoff")
+                err.retry_after_seconds = 42.0
+                raise err
+            await hold_others.wait()
+            return {}
+
+        markets_dict = {
+            s: {"id": s.split("/")[0] + "USDT", "symbol": s, "active": True} for s in syms
+        }
+        symbol_ids = {s: s.split("/")[0] + "USDT" for s in syms}
+
+        if adapter_kind == "ccxt":
+            bot = CCXTBot.__new__(CCXTBot)
+            bot.exchange = "bybit"
+            bot.markets_dict = markets_dict
+            bot.symbol_ids = symbol_ids
+            bot.cca = SimpleNamespace(
+                has={"fetchTicker": True},
+                fetch_ticker=_ccxt_fetch_ticker,
+            )
+            call_coro = bot.fetch_fallback_tickers_for_symbols(syms, max_age_ms=100)
+        else:
+            bot = BinanceBot.__new__(BinanceBot)
+            bot.exchange = "binance"
+            bot.markets_dict = markets_dict
+            bot.symbol_ids = symbol_ids
+            bot.cca = SimpleNamespace(
+                fapipublic_get_ticker_bookticker=_binance_bookticker,
+            )
+            call_coro = bot.fetch_fallback_tickers_for_symbols(syms, max_age_ms=100)
+
+        task = asyncio.create_task(call_coro)
+        await four_active.wait()
+        # Advance controlled monotonic clock past the 33.33ms cutoff before slot 0 releases.
+        fake_now[0] = 1000.035
+        release_first.set()
+        res = await task
+        hold_others.set()
+        assert syms[0] in res, f"{adapter_kind}: completed first ticker must be preserved"
+        assert syms[4] not in started, f"{adapter_kind}: 5th queued request must not start after batch cutoff"
+        assert len(started) == 4, f"{adapter_kind}: expected 4 requests, got {started}"

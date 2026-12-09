@@ -1432,12 +1432,30 @@ class CCXTBot(Passivbot):
 
             task.add_done_callback(_on_done)
 
+        batch_timeout_s = (
+            (
+                max(0.01, float(max_age_ms) / 3000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
+            if len(ordered) > 1
+            else (
+                max(0.05, float(max_age_ms) / 1000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
+        )
+        batch_deadline_mono = time.monotonic() + batch_timeout_s
+
+        def _batch_expired() -> bool:
+            return timed_out or time.monotonic() >= batch_deadline_mono
+
         async def _fetch_one(symbol: str) -> None:
             nonlocal first_transient
-            if abort_exc is not None or timed_out:
+            if abort_exc is not None or _batch_expired():
                 return
             async with sem:
-                if abort_exc is not None or timed_out:
+                if abort_exc is not None or _batch_expired():
                     return
                 try:
                     raw = await self.cca.fetch_ticker(symbol)
@@ -1464,19 +1482,6 @@ class CCXTBot(Passivbot):
 
         for sym in ordered:
             tasks.append(asyncio.create_task(_fetch_one(sym)))
-        batch_timeout_s = (
-            (
-                max(0.01, float(max_age_ms) / 3000.0)
-                if max_age_ms is not None and float(max_age_ms) > 0.0
-                else 5.0
-            )
-            if len(ordered) > 1
-            else (
-                max(0.05, float(max_age_ms) / 1000.0)
-                if max_age_ms is not None and float(max_age_ms) > 0.0
-                else 5.0
-            )
-        )
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
             completed_fetched = dict(fetched)

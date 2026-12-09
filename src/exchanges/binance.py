@@ -9,6 +9,7 @@ from passivbot_exceptions import FatalBotException
 import asyncio
 import math
 import re
+import time
 from contextvars import ContextVar
 from ccxt.base.errors import MarginModeAlreadySet
 from utils import cancel_tasks_on_error, symbol_to_coin, ts_to_date, utc_ms
@@ -492,15 +493,33 @@ class BinanceBot(CCXTBot):
                 if task is not current:
                     _cancel_once(task)
 
+        batch_timeout_s = (
+            (
+                max(0.01, float(max_age_ms) / 3000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
+            if len(ordered) > 1
+            else (
+                max(0.05, float(max_age_ms) / 1000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
+        )
+        batch_deadline_mono = time.monotonic() + batch_timeout_s
+
+        def _batch_expired() -> bool:
+            return timed_out or time.monotonic() >= batch_deadline_mono
+
         async def _fetch_one(symbol: str) -> None:
             nonlocal first_transient
-            if abort_exc is not None or timed_out or symbol not in self.markets_dict:
+            if abort_exc is not None or _batch_expired() or symbol not in self.markets_dict:
                 return
             market_id = self.symbol_ids.get(symbol)
             if not market_id:
                 return
             async with sem:
-                if abort_exc is not None or timed_out:
+                if abort_exc is not None or _batch_expired():
                     return
                 try:
                     raw = await self.cca.fapipublic_get_ticker_bookticker(
@@ -580,19 +599,6 @@ class BinanceBot(CCXTBot):
 
         for sym in ordered:
             tasks.append(asyncio.create_task(_fetch_one(sym)))
-        batch_timeout_s = (
-            (
-                max(0.01, float(max_age_ms) / 3000.0)
-                if max_age_ms is not None and float(max_age_ms) > 0.0
-                else 5.0
-            )
-            if len(ordered) > 1
-            else (
-                max(0.05, float(max_age_ms) / 1000.0)
-                if max_age_ms is not None and float(max_age_ms) > 0.0
-                else 5.0
-            )
-        )
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
             completed_tickers = dict(tickers)

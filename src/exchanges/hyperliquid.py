@@ -1720,12 +1720,18 @@ class HyperliquidBot(CCXTBot):
                 hip3_by_dex.setdefault(dex, []).append(symbol)
             else:
                 vanilla_symbols.append(symbol)
+        from live.market_snapshot import is_quote_probe_expired
+
         if vanilla_symbols:
+            if is_quote_probe_expired():
+                return out
             bulk = await self.fetch_tickers()
             out.update(
                 {symbol: bulk[symbol] for symbol in vanilla_symbols if symbol in bulk}
             )
         for dex, dex_symbols in hip3_by_dex.items():
+            if is_quote_probe_expired():
+                break
             out.update(await self._fetch_hip3_tickers_for_symbols(dex, dex_symbols))
         return out
 

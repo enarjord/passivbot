@@ -14622,20 +14622,37 @@ class Passivbot:
                         return {}
                     try:
                         async with slots:
-                            if (
-                                abort_exc is not None
-                                or deadline - loop.time() <= 0.0
-                                or asyncio.current_task() in retired_tasks
-                            ):
+                            current_task = asyncio.current_task()
+
+                            def _probe_expired() -> bool:
+                                return (
+                                    abort_exc is not None
+                                    or deadline - loop.time() <= 0.0
+                                    or (
+                                        current_task is not None
+                                        and current_task in retired_tasks
+                                    )
+                                )
+
+                            if _probe_expired():
                                 return {}
                             options = {}
                             if market_data._accepts_kwarg(
                                 self._get_orchestrator_market_snapshots, "prefer_symbols"
                             ):
                                 options["prefer_symbols"] = True
-                            return await self._get_orchestrator_market_snapshots(
-                                [symbol], **options
+                            from live.market_snapshot import (
+                                bind_quote_probe_guard,
+                                reset_quote_probe_guard,
                             )
+
+                            guard_token = bind_quote_probe_guard(_probe_expired)
+                            try:
+                                return await self._get_orchestrator_market_snapshots(
+                                    [symbol], **options
+                                )
+                            finally:
+                                reset_quote_probe_guard(guard_token)
                     except asyncio.CancelledError:
                         if abort_exc is not None:
                             return {}

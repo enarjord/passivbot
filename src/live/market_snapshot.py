@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar, Token
 import inspect
 import logging
 import math
@@ -39,6 +40,27 @@ _OWNER_DIRECTED_BACKOFF_ERRORS = (
     OnMaintenance,
     RateLimitExceeded,
 )
+_QUOTE_PROBE_GUARD: ContextVar[Optional[Callable[[], bool]]] = ContextVar(
+    "market_snapshot_quote_probe_guard", default=None
+)
+
+
+def is_quote_probe_expired() -> bool:
+    """Return True when the active quote probe has been retired or passed its deadline."""
+    guard = _QUOTE_PROBE_GUARD.get()
+    return bool(guard()) if callable(guard) else False
+
+
+def bind_quote_probe_guard(
+    guard: Optional[Callable[[], bool]],
+) -> Token[Optional[Callable[[], bool]]]:
+    """Bind a probe expiry/retirement predicate to the current async context."""
+    return _QUOTE_PROBE_GUARD.set(guard)
+
+
+def reset_quote_probe_guard(token: Token[Optional[Callable[[], bool]]]) -> None:
+    """Restore the previous quote probe guard in the current async context."""
+    _QUOTE_PROBE_GUARD.reset(token)
 
 
 def _backoff_retry_after_seconds(exc: BaseException) -> float:
@@ -304,6 +326,7 @@ class MarketSnapshotProvider:
             missing_after
             and source != "fetch_tickers_symbols"
             and self._has_symbol_fetcher()
+            and not is_quote_probe_expired()
         ):
             retry_meta: dict[str, Any] = {}
             try:
@@ -530,6 +553,8 @@ class MarketSnapshotProvider:
         task = self._symbol_fetch_tasks.get(key)
         task_seqs = self.__dict__.setdefault("_task_seqs", {})
         if task is None or task.done() or task.cancelling():
+            if is_quote_probe_expired():
+                raise MarketSnapshotUnavailable("market quote probe expired")
             task = asyncio.create_task(
                 self._fetch_fallback_validated(fetcher, list(requested), **options)
             )
@@ -588,6 +613,7 @@ class MarketSnapshotProvider:
                 if (
                     self._closing
                     or is_owner_directed_backoff(exc)
+                    or is_quote_probe_expired()
                     or not self._has_distinct_symbol_fallback()
                 ):
                     raise
@@ -624,8 +650,14 @@ class MarketSnapshotProvider:
 
     async def _fetch_validated(self, fetcher, *args, **kwargs) -> dict[str, Any]:
         # Result-shape validation belongs to the shared owner too: readers may
-        # all time out before a connector returns a malformed result.
-        fetched = await fetcher(*args, **kwargs)
+        # all time out before a connector returns a malformed result. Clear any
+        # caller-scoped probe guard because shared flights can serve multiple
+        # readers with independent deadlines.
+        token = _QUOTE_PROBE_GUARD.set(None)
+        try:
+            fetched = await fetcher(*args, **kwargs)
+        finally:
+            _QUOTE_PROBE_GUARD.reset(token)
         if not isinstance(fetched, dict):
             raise MarketSnapshotPayloadError(
                 f"[market] ticker snapshot fetch returned non-dict for {self.exchange_name}: "
@@ -643,6 +675,8 @@ class MarketSnapshotProvider:
         task = self._fetch_task
         task_seqs = self.__dict__.setdefault("_task_seqs", {})
         if task is None or task.done() or task.cancelling():
+            if is_quote_probe_expired():
+                raise MarketSnapshotUnavailable("market quote probe expired")
             task = asyncio.create_task(self._fetch_validated(self._fetch_tickers))
             self._fetch_task = task
             task_seqs[task] = self._next_flight_seq()
@@ -683,6 +717,8 @@ class MarketSnapshotProvider:
         task = self._symbol_fetch_tasks.get(key)
         task_seqs = self.__dict__.setdefault("_task_seqs", {})
         if task is None or task.done() or task.cancelling():
+            if is_quote_probe_expired():
+                raise MarketSnapshotUnavailable("market quote probe expired")
             task = asyncio.create_task(self._fetch_validated(fetcher, list(requested), **options))
             self._symbol_fetch_tasks[key] = task
             task_seqs[task] = self._next_flight_seq()
