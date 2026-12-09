@@ -6326,3 +6326,137 @@ async def test_r23_priority_hard_deadline_min_cost_retirement_and_retired_cancel
     with pytest.raises(RateLimitExceeded) as mc_rl:
         provider_mc.raise_pending_failure()
     assert getattr(mc_rl.value, "retry_after_seconds", None) == 42.0
+
+
+@pytest.mark.asyncio
+async def test_r24_single_cancel_path_and_concurrent_backoff_aggregation():
+    """R24 regressions: no per-probe inner timer can double-cancel an already-aborted/retired sibling past its original deadline, and both partition loops aggregate a sibling's 42s backoff over an earlier 1s backoff."""
+    from ccxt.base.errors import RateLimitExceeded
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import passivbot as pb_mod
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+
+    # 1. Single cancellation path (no inner timer double-cancellation) across both partition_market_quotes
+    #    and protective panic: sibling A raises 1s RateLimitExceeded immediately, cancelling sibling B;
+    #    B unwinds for 0.35s (PAST the 0.2s partition deadline!) and raises 42s RateLimitExceeded.
+    #    B MUST receive only ONE cancellation and its 42s backoff MUST reach provider.raise_pending_failure().
+    for mode in ("partition", "protective"):
+        provider = market_snapshot.MarketSnapshotProvider(
+            exchange_name="hyperliquid",
+            fetch_tickers=None,
+        )
+        b_double_cancelled = False
+        b_done = asyncio.Event()
+
+        async def _read_abort_then_late_42s(group, **_kw):
+            nonlocal b_double_cancelled
+            if len(group) > 1:
+                raise market_snapshot.MarketSnapshotUnavailable("cohort failed")
+            if group[0] == sym_a:
+                await asyncio.sleep(0.02)
+                rl1 = RateLimitExceeded("early 1s")
+                rl1.retry_after_seconds = 1.0
+                raise rl1
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.sleep(0.35)  # outlives the 0.2s partition deadline!
+                except asyncio.CancelledError:
+                    b_double_cancelled = True
+                    raise
+                b_done.set()
+                rl42 = RateLimitExceeded("late 42s")
+                rl42.retry_after_seconds = 42.0
+                raise rl42
+            return {}
+
+        if mode == "partition":
+            with pytest.raises(RateLimitExceeded) as exc_info:
+                await market_data.partition_market_quotes(
+                    [sym_a, sym_b],
+                    _read_abort_then_late_42s,
+                    max_age_ms=400,  # 0.2s deadline
+                    on_retired_task=provider._register_retired_connector_task,
+                )
+            assert getattr(exc_info.value, "retry_after_seconds", None) == 1.0
+        else:
+            bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+            bot.exchange = "hyperliquid"
+            bot.market_snapshot_provider = provider
+            bot._live_market_snapshot_max_age_ms = lambda: 600
+            bot._live_market_snapshot_fetch_max_age_ms = lambda: 200  # 0.2s deadline
+            bot.positions = {
+                sym_a: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+                sym_b: {"long": {"size": 1.0, "price": 2_000.0}, "short": {"size": 0.0, "price": 0.0}},
+            }
+            bot.open_orders = {}
+            bot._get_orchestrator_market_snapshots = _read_abort_then_late_42s
+            with pytest.raises(RateLimitExceeded) as exc_info:
+                await bot.calc_protective_panic_ideal_orders_orchestrator(
+                    target_psides_by_symbol={sym_a: {"long"}, sym_b: {"long"}}
+                )
+            assert getattr(exc_info.value, "retry_after_seconds", None) == 1.0
+
+        await asyncio.wait_for(b_done.wait(), timeout=1.5)
+        await asyncio.sleep(0.02)
+        assert not b_double_cancelled, f"{mode}: per-probe timer double-cancelled retired sibling"
+        with pytest.raises(RateLimitExceeded) as late_exc:
+            provider.raise_pending_failure()
+        assert getattr(late_exc.value, "retry_after_seconds", None) == 42.0
+
+    # 2. Fast-completing sibling backoff aggregation (10ms cleanup) across BOTH partition_market_quotes
+    #    and protective panic: sibling A raises 1s RateLimitExceeded, sibling B raises 42s RateLimitExceeded
+    #    10ms into cancellation cleanup -> caller MUST receive the dominant 42s backoff!
+    for mode in ("partition", "protective"):
+        provider2 = market_snapshot.MarketSnapshotProvider(
+            exchange_name="hyperliquid",
+            fetch_tickers=None,
+        )
+
+        async def _read_1s_and_10ms_42s(group, **_kw):
+            if len(group) > 1:
+                raise market_snapshot.MarketSnapshotUnavailable("cohort failed")
+            if group[0] == sym_a:
+                await asyncio.sleep(0.01)
+                rl1 = RateLimitExceeded("early 1s")
+                rl1.retry_after_seconds = 1.0
+                raise rl1
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.01)
+                rl42 = RateLimitExceeded("dominant 42s")
+                rl42.retry_after_seconds = 42.0
+                raise rl42
+            return {}
+
+        if mode == "partition":
+            with pytest.raises(RateLimitExceeded) as agg_exc:
+                await market_data.partition_market_quotes(
+                    [sym_a, sym_b],
+                    _read_1s_and_10ms_42s,
+                    max_age_ms=10_000,
+                    on_retired_task=provider2._register_retired_connector_task,
+                )
+            assert getattr(agg_exc.value, "retry_after_seconds", None) == 42.0
+        else:
+            bot2 = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+            bot2.exchange = "hyperliquid"
+            bot2.market_snapshot_provider = provider2
+            bot2._live_market_snapshot_max_age_ms = lambda: 10_000
+            bot2._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+            bot2.positions = {
+                sym_a: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+                sym_b: {"long": {"size": 1.0, "price": 2_000.0}, "short": {"size": 0.0, "price": 0.0}},
+            }
+            bot2.open_orders = {}
+            bot2._get_orchestrator_market_snapshots = _read_1s_and_10ms_42s
+            with pytest.raises(RateLimitExceeded) as agg_exc:
+                await bot2.calc_protective_panic_ideal_orders_orchestrator(
+                    target_psides_by_symbol={sym_a: {"long"}, sym_b: {"long"}}
+                )
+            assert getattr(agg_exc.value, "retry_after_seconds", None) == 42.0

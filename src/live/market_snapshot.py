@@ -106,6 +106,23 @@ MarketTickerFetcher = Callable[..., Awaitable[dict[str, Any]]]
 CacheSink = Callable[[str, float, int], None]
 
 
+def combine_quote_failures(failures: list[BaseException]) -> BaseException:
+    """Select the dominant typed backoff or combine concurrent quote failures."""
+    if len(failures) == 1:
+        return failures[0]
+    backoffs = [exc for exc in failures if is_owner_directed_backoff(exc)]
+    structural = [exc for exc in failures if not is_owner_directed_backoff(exc)]
+    if backoffs and not structural:
+        return max(
+            backoffs,
+            key=lambda exc: (
+                _backoff_retry_after_seconds(exc),
+                isinstance(exc, InvalidNonce),
+            ),
+        )
+    return ExceptionGroup("concurrent quote request failures", failures)
+
+
 class MarketSnapshotProvider:
     """Fetch and cache live bid/ask/last snapshots independently of candle state."""
 

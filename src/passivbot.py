@@ -14621,7 +14621,7 @@ class Passivbot:
                     if deadline - loop.time() <= 0.0:
                         return {}
                     try:
-                        async with asyncio.timeout_at(deadline), slots:
+                        async with slots:
                             if abort_exc is not None:
                                 return {}
                             options = {}
@@ -14661,6 +14661,14 @@ class Passivbot:
                 pending: set[asyncio.Task] = set(tasks)
                 try:
                     while pending:
+                        if abort_exc is not None:
+                            done, still_pending = await asyncio.wait(
+                                pending, timeout=0.05
+                            )
+                            if still_pending:
+                                _retire_stalled_tasks(still_pending)
+                            pending = set()
+                            break
                         wait_s = max(0.0, deadline - loop.time())
                         if wait_s <= 0.0:
                             for ptask in list(pending):
@@ -14703,14 +14711,26 @@ class Passivbot:
                     if still_pending:
                         _retire_stalled_tasks(still_pending)
                     raise
-                if abort_exc is not None:
+                completed_failures: list[BaseException] = []
+                seen_failure_ids: set[int] = set()
+                for task in tasks:
+                    if task.done() and not task.cancelled():
+                        task_exc = task.exception()
+                        if task_exc is not None and id(task_exc) not in seen_failure_ids:
+                            seen_failure_ids.add(id(task_exc))
+                            completed_failures.append(task_exc)
+                if abort_exc is not None and id(abort_exc) not in seen_failure_ids:
+                    completed_failures.insert(0, abort_exc)
+                if abort_exc is not None or completed_failures:
                     # Yield once so newly cancelled unwatched provider-owned fallback tasks
                     # process their CancelledError before the caller observes backoff.
                     await asyncio.sleep(0)
                     unfinished = [t for t in tasks if not t.done()]
                     if unfinished:
                         _retire_stalled_tasks(unfinished)
-                    raise abort_exc
+                    from live.market_snapshot import combine_quote_failures
+
+                    raise combine_quote_failures(completed_failures)
                 for task in tasks:
                     if not task.done():
                         if task in deadline_cancelled:
@@ -14719,9 +14739,6 @@ class Passivbot:
                         if task in deadline_cancelled:
                             continue
                         raise asyncio.CancelledError()
-                    task_exc = task.exception()
-                    if task_exc is not None:
-                        raise task_exc
             # Re-verify validity and source-specific age after probing so a harvested
             # partial that aged out during slow sibling probes excludes only itself
             # rather than deferring unrelated ready protective closes.

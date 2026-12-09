@@ -651,7 +651,7 @@ async def partition_market_quotes(
     on_retired_task=None,
 ):
     """Retry an incomplete cohort per symbol within half the quote lifetime."""
-    from live.market_snapshot import is_owner_directed_backoff
+    from live.market_snapshot import combine_quote_failures, is_owner_directed_backoff
 
     snapshots = {}
     harvested_snaps = {}
@@ -748,11 +748,10 @@ async def partition_market_quotes(
         sym_deadline_mono = (
             priority_deadline_mono if symbol in priority_set else optional_deadline_mono
         )
-        remaining_s = sym_deadline_mono - time.monotonic()
-        if remaining_s <= 0.0:
+        if sym_deadline_mono - time.monotonic() <= 0.0:
             return {}
         try:
-            async with asyncio.timeout(remaining_s), slots:
+            async with slots:
                 if abort_exc is not None:
                     return {}
                 return await read([symbol])
@@ -802,6 +801,12 @@ async def partition_market_quotes(
     pending: set[asyncio.Task] = set(tasks)
     try:
         while pending:
+            if abort_exc is not None:
+                done, still_pending = await asyncio.wait(pending, timeout=0.05)
+                if still_pending:
+                    _retire_stalled(still_pending)
+                pending = set()
+                break
             has_pending_priority = any(
                 task_to_symbol[t] in priority_set for t in pending
             )
@@ -852,14 +857,24 @@ async def partition_market_quotes(
             _retire_stalled(still_pending)
         raise
 
-    if abort_exc is not None:
+    completed_failures: list[BaseException] = []
+    seen_failure_ids: set[int] = set()
+    for t in tasks:
+        if t.done() and not t.cancelled():
+            exc = t.exception()
+            if exc is not None and id(exc) not in seen_failure_ids:
+                seen_failure_ids.add(id(exc))
+                completed_failures.append(exc)
+    if abort_exc is not None and id(abort_exc) not in seen_failure_ids:
+        completed_failures.insert(0, abort_exc)
+    if abort_exc is not None or completed_failures:
         # Yield once so newly cancelled unwatched provider-owned fallback tasks
         # process their CancelledError before the caller observes backoff.
         await asyncio.sleep(0)
         unfinished = [t for t in tasks if not t.done()]
         if unfinished:
             _retire_stalled(unfinished)
-        raise abort_exc
+        raise combine_quote_failures(completed_failures)
     for t in tasks:
         if not t.done():
             if t in deadline_cancelled:
@@ -868,9 +883,6 @@ async def partition_market_quotes(
             if t in deadline_cancelled:
                 continue
             raise asyncio.CancelledError()
-        exc = t.exception()
-        if exc is not None:
-            raise exc
     if harvested_snaps:
         post_ms = _utc_ms()
         expired_harvested: set[str] = set()
