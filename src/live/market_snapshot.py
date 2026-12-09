@@ -208,12 +208,14 @@ class MarketSnapshotProvider:
                 f"missing={len(missing)}"
             )
 
+        flight_meta: dict[str, Any] = {}
         try:
             fetched, source = await self._fetch_tickers_for_missing(
                 missing,
                 max_age_ms=max_age_ms,
                 refresh=refresh,
                 prefer_symbols=prefer_symbols,
+                flight_meta=flight_meta,
             )
         except Exception as exc:
             if is_owner_directed_backoff(exc) or getattr(
@@ -256,10 +258,16 @@ class MarketSnapshotProvider:
         self._ensure_open()
         fetched_ms = int(utc_ms())
         received = self._remember_tickers(fetched, fetched_ms, source)
+        joined_pre_refresh = bool(
+            refresh
+            and flight_meta.get("task_started_ms") is not None
+            and int(flight_meta["task_started_ms"]) < refresh_started_ms
+        )
         refreshed_snapshots: dict[str, MarketSnapshot] = {
             symbol: snap
             for symbol, snap in received.items()
-            if snap.is_valid() and int(snap.fetched_ms) >= refresh_started_ms
+            if snap.is_valid()
+            and (not joined_pre_refresh or int(snap.fetched_ms) >= refresh_started_ms)
         }
         for symbol in missing:
             if refresh:
@@ -279,9 +287,10 @@ class MarketSnapshotProvider:
             and source != "fetch_tickers_symbols"
             and self._has_symbol_fetcher()
         ):
+            retry_meta: dict[str, Any] = {}
             try:
                 symbol_fetched = await self._fetch_tickers_for_symbols_shared(
-                    missing_after, max_age_ms=max_age_ms
+                    missing_after, max_age_ms=max_age_ms, flight_meta=retry_meta
                 )
             except Exception as exc:
                 if is_owner_directed_backoff(exc) or getattr(
@@ -331,8 +340,15 @@ class MarketSnapshotProvider:
                 retry_ms,
                 "fetch_tickers_symbols",
             )
+            retry_joined_pre_refresh = bool(
+                refresh
+                and retry_meta.get("task_started_ms") is not None
+                and int(retry_meta["task_started_ms"]) < refresh_started_ms
+            )
             for symbol, snap in retry_received.items():
-                if snap.is_valid() and int(snap.fetched_ms) >= refresh_started_ms:
+                if snap.is_valid() and (
+                    not retry_joined_pre_refresh or int(snap.fetched_ms) >= refresh_started_ms
+                ):
                     refreshed_snapshots[symbol] = snap
             for symbol in missing_after:
                 if refresh:
@@ -444,7 +460,11 @@ class MarketSnapshotProvider:
             raise err from exc
 
     async def _fetch_fallback_tickers_for_symbols_shared(
-        self, symbols: list[str], *, max_age_ms: int
+        self,
+        symbols: list[str],
+        *,
+        max_age_ms: int,
+        flight_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._ensure_open()
         self.raise_pending_failure()
@@ -485,18 +505,23 @@ class MarketSnapshotProvider:
                 else ("fallback_symbols", requested)
             )
         task = self._symbol_fetch_tasks.get(key)
+        task_started = self.__dict__.setdefault("_task_started_ms", {})
         if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(
                 self._fetch_fallback_validated(fetcher, list(requested), **options)
             )
             self._symbol_fetch_tasks[key] = task
+            task_started[task] = int(utc_ms())
 
             def finished(done):
                 if self._symbol_fetch_tasks.get(key) is done:
                     self._symbol_fetch_tasks.pop(key, None)
+                task_started.pop(done, None)
                 self._record_completed_failure(done)
 
             task.add_done_callback(finished)
+        if flight_meta is not None:
+            flight_meta["task_started_ms"] = task_started.get(task)
         return await self._await_shared(task)
 
     async def _fetch_tickers_for_missing(
@@ -506,17 +531,18 @@ class MarketSnapshotProvider:
         max_age_ms: int,
         refresh: bool,
         prefer_symbols: bool = False,
+        flight_meta: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], str]:
         targeted_refresh = refresh and self._fetch_market_tickers_for_symbols is not None
         if (self._ticker_strategy == "symbols" or targeted_refresh) and self._has_symbol_fetcher():
             fetched = await self._fetch_tickers_for_symbols_shared(
-                missing, max_age_ms=max_age_ms
+                missing, max_age_ms=max_age_ms, flight_meta=flight_meta
             )
             return fetched, "fetch_tickers_symbols"
         if prefer_symbols and self._has_distinct_symbol_fallback():
             try:
                 fetched = await self._fetch_fallback_tickers_for_symbols_shared(
-                    missing, max_age_ms=max_age_ms
+                    missing, max_age_ms=max_age_ms, flight_meta=flight_meta
                 )
                 self._ensure_open()
                 return fetched, "fetch_tickers_symbols"
@@ -532,7 +558,7 @@ class MarketSnapshotProvider:
                 ) from exc
         if self._fetch_tickers is not None:
             try:
-                fetched = await self._fetch_tickers_shared()
+                fetched = await self._fetch_tickers_shared(flight_meta=flight_meta)
                 self._ensure_open()
                 return fetched, "fetch_tickers"
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
@@ -545,7 +571,7 @@ class MarketSnapshotProvider:
                 self._emit_bulk_fallback_diagnostic(symbol_count=len(missing), exc=exc)
                 try:
                     fetched = await self._fetch_fallback_tickers_for_symbols_shared(
-                        missing, max_age_ms=max_age_ms
+                        missing, max_age_ms=max_age_ms, flight_meta=flight_meta
                     )
                     self._ensure_open()
                     return fetched, "fetch_tickers_symbols"
@@ -568,7 +594,7 @@ class MarketSnapshotProvider:
                     )
                     raise exc
         fetched = await self._fetch_tickers_for_symbols_shared(
-            missing, max_age_ms=max_age_ms
+            missing, max_age_ms=max_age_ms, flight_meta=flight_meta
         )
         self._ensure_open()
         return fetched, "fetch_tickers_symbols"
@@ -584,20 +610,27 @@ class MarketSnapshotProvider:
             )
         return fetched
 
-    async def _fetch_tickers_shared(self) -> dict[str, Any]:
+    async def _fetch_tickers_shared(
+        self, *, flight_meta: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         self._ensure_open()
         self.raise_pending_failure()
         if self._fetch_tickers is None:
             return {}
         task = self._fetch_task
+        task_started = self.__dict__.setdefault("_task_started_ms", {})
         if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(self._fetch_validated(self._fetch_tickers))
             self._fetch_task = task
+            task_started[task] = int(utc_ms())
             def finished(done):
                 if self._fetch_task is done:
                     self._fetch_task = None
+                task_started.pop(done, None)
                 self._record_completed_failure(done)
             task.add_done_callback(finished)
+        if flight_meta is not None:
+            flight_meta["task_started_ms"] = task_started.get(task)
         # A protection reader's deadline belongs to that reader, not to another
         # planning reader sharing the same underlying exchange request.
         try:
@@ -607,7 +640,11 @@ class MarketSnapshotProvider:
             raise
 
     async def _fetch_tickers_for_symbols_shared(
-        self, symbols: list[str], *, max_age_ms: int
+        self,
+        symbols: list[str],
+        *,
+        max_age_ms: int,
+        flight_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._ensure_open()
         self.raise_pending_failure()
@@ -621,14 +658,19 @@ class MarketSnapshotProvider:
             options = dict(max_age_ms=max_age_ms)
             key = (requested, max_age_ms)
         task = self._symbol_fetch_tasks.get(key)
+        task_started = self.__dict__.setdefault("_task_started_ms", {})
         if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(self._fetch_validated(fetcher, list(requested), **options))
             self._symbol_fetch_tasks[key] = task
+            task_started[task] = int(utc_ms())
             def finished(done):
                 if self._symbol_fetch_tasks.get(key) is done:
                     self._symbol_fetch_tasks.pop(key, None)
+                task_started.pop(done, None)
                 self._record_completed_failure(done)
             task.add_done_callback(finished)
+        if flight_meta is not None:
+            flight_meta["task_started_ms"] = task_started.get(task)
         return await self._await_shared(task)
 
     def _record_completed_failure(self, task: asyncio.Task) -> None:

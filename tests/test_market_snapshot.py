@@ -4789,3 +4789,107 @@ async def test_r12_cancel_once_inflight_retained_runtime_and_forced_refresh_prov
                 bot_act,
                 [{"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 100.0}],
             )
+
+
+@pytest.mark.asyncio
+async def test_r14_ccxt_symbol_validation_bitunix_ws_refresh_and_emulated_route(monkeypatch):
+    """R14 regressions: reject mismatched CCXT ticker identity, preserve fresh targeted WS quotes on refresh, and exclude emulated fetchTicker."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError
+    import exchanges.ccxt_bot as ccxt_bot_mod
+    import live.market_snapshot as market_snapshot
+    import utils as utils_mod
+
+    sym_btc = "BTC/USDT:USDT"
+    sym_eth = "ETH/USDT:USDT"
+
+    # 1. CCXT per-symbol fallback MUST reject a mismatched-symbol ticker payload (e.g. ETH returned for BTC)
+    #    and MUST NOT cache ETH's price under BTC.
+    bot_mismatch = ccxt_bot_mod.CCXTBot.__new__(ccxt_bot_mod.CCXTBot)
+    bot_mismatch.exchange = "bybit"
+    bot_mismatch.symbol_ids = {sym_btc: "BTCUSDT", sym_eth: "ETHUSDT"}
+    bot_mismatch.markets_dict = {
+        sym_btc: {"id": "BTCUSDT", "symbol": sym_btc},
+        sym_eth: {"id": "ETHUSDT", "symbol": sym_eth},
+    }
+
+    async def _fetch_ticker_wrong_symbol(sym):
+        if sym == sym_btc:
+            return {"symbol": sym_eth, "bid": 2000.0, "ask": 2001.0, "last": 2000.5}
+        return {"symbol": sym_eth, "bid": 2000.0, "ask": 2001.0, "last": 2000.5}
+
+    bot_mismatch.cca = SimpleNamespace(
+        has={"fetchTicker": True},
+        fetch_ticker=_fetch_ticker_wrong_symbol,
+    )
+    fallback_res = await bot_mismatch.fetch_fallback_tickers_for_symbols([sym_btc, sym_eth])
+    assert sym_btc not in fallback_res, "mismatched ETH payload must not be cached under BTC"
+    assert sym_eth in fallback_res and fallback_res[sym_eth]["bid"] == 2000.0
+
+    # Also verify _normalize_fallback_tickers rejects mismatched dict entries directly.
+    normalized = bot_mismatch._normalize_fallback_tickers(
+        {sym_btc: {"symbol": sym_eth, "bid": 2000.0, "ask": 2001.0, "last": 2000.5}},
+        {sym_btc: 1_700_000_000_000},
+    )
+    assert sym_btc not in normalized
+
+    # 2. Forced refresh (refresh=True) on a targeted WS+depth adapter (Bitunix-style) MUST accept a valid
+    #    100ms-old WS quote within its 5s TTL instead of rejecting it against refresh_started_ms.
+    clock = [1_700_000_010_000]
+    monkeypatch.setattr(utils_mod, "utc_ms", lambda: clock[0])
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: clock[0])
+
+    async def _bitunix_targeted(symbols, *, max_age_ms):
+        return {
+            sym: {
+                "bid": 100.0,
+                "ask": 100.2,
+                "last": 100.1,
+                "snapshot_received_ms": clock[0] - 100,
+                "snapshot_source": "ws_ticker",
+            }
+            for sym in symbols
+        }
+
+    prov_ws = market_snapshot.MarketSnapshotProvider(
+        exchange_name="bitunix",
+        ticker_strategy="symbols",
+        fetch_tickers=None,
+        fetch_market_tickers_for_symbols=_bitunix_targeted,
+    )
+    snaps = await prov_ws.get_snapshots([sym_btc], max_age_ms=5_000, refresh=True)
+    assert sym_btc in snaps and snaps[sym_btc].bid == 100.0 and snaps[sym_btc].fetched_ms == clock[0] - 100
+
+    # 3. CCXT adapter whose cca.has["fetchTicker"] == "emulated" (e.g. Hyperliquid) MUST report
+    #    _supports_distinct_symbol_ticker_fallback() is False and MUST NOT fan out per-symbol fallback calls.
+    bot_emulated = ccxt_bot_mod.CCXTBot.__new__(ccxt_bot_mod.CCXTBot)
+    bot_emulated.exchange = "hyperliquid"
+    calls = []
+
+    async def _emulated_fetch_ticker(sym):
+        calls.append(sym)
+        return {"symbol": sym, "bid": 100.0, "ask": 100.2, "last": 100.1}
+
+    bot_emulated.cca = SimpleNamespace(
+        has={"fetchTicker": "emulated"},
+        fetch_ticker=_emulated_fetch_ticker,
+    )
+    assert bot_emulated._supports_distinct_symbol_ticker_fallback() is False
+
+    async def _bulk_err():
+        raise NetworkError("bulk timeout")
+
+    prov_emul = market_snapshot.MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        ticker_strategy="bulk",
+        fetch_tickers=_bulk_err,
+        fetch_fallback_tickers_for_symbols=(
+            bot_emulated.fetch_fallback_tickers_for_symbols
+            if bot_emulated._supports_distinct_symbol_ticker_fallback()
+            else None
+        ),
+        supports_distinct_symbol_fallback=bot_emulated._supports_distinct_symbol_ticker_fallback(),
+    )
+    with pytest.raises(market_snapshot.MarketSnapshotUnavailable):
+        await prov_emul.get_snapshots([sym_btc, sym_eth, "SOL/USDT:USDT"], max_age_ms=5_000)
+    assert calls == [], f"emulated fetchTicker must not fan out per-symbol fallback calls: {calls}"

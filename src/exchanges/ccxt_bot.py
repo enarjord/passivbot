@@ -1274,7 +1274,23 @@ class CCXTBot(Passivbot):
         if cca is None or not callable(getattr(cca, "fetch_ticker", None)):
             return False
         has = getattr(cca, "has", None)
-        return bool(isinstance(has, dict) and has.get("fetchTicker"))
+        return isinstance(has, dict) and has.get("fetchTicker") is True
+
+    def _fallback_ticker_matches_symbol(self, symbol: str, data: dict) -> bool:
+        raw_symbol = data.get("symbol")
+        if raw_symbol is None:
+            return True
+        expected = {str(symbol)}
+        sym_ids = getattr(self, "symbol_ids", None)
+        if isinstance(sym_ids, dict) and sym_ids.get(symbol):
+            expected.add(str(sym_ids[symbol]))
+        mkt = self.markets_dict.get(symbol)
+        if isinstance(mkt, dict):
+            for field in ("id", "symbol"):
+                val = mkt.get(field)
+                if val:
+                    expected.add(str(val))
+        return str(raw_symbol) in expected
 
     def _normalize_fallback_tickers(
         self, fetched: dict[str, dict], received_ms_by_symbol: dict[str, int]
@@ -1283,6 +1299,8 @@ class CCXTBot(Passivbot):
         tickers = {}
         for symbol, data in fetched.items():
             if symbol not in self.markets_dict or not isinstance(data, dict):
+                continue
+            if not self._fallback_ticker_matches_symbol(symbol, data):
                 continue
             bid = float(data.get("bid") or 0)
             ask = float(data.get("ask") or 0)
@@ -1407,7 +1425,7 @@ class CCXTBot(Passivbot):
                 if abort_exc is not None or timed_out:
                     return
                 received_ms = int(utc_ms())
-                if isinstance(raw, dict):
+                if isinstance(raw, dict) and self._fallback_ticker_matches_symbol(symbol, raw):
                     fetched[symbol] = raw
                     received_ms_by_symbol[symbol] = received_ms
 
