@@ -4746,9 +4746,17 @@ def preserve_close_unavailable_resting_closes(
             remaining_budgets[pside] = budget
         if kept:
             log_key = (symbol, pside)
-            log_value = (abs(size), tuple(
-                (order.get("id"), float(order["qty"]), float(order["price"])) for order in kept
-            ))
+            log_value = (abs(size), tuple(sorted(
+                (
+                    (
+                        order.get("id"),
+                        abs(float(extract_order_remaining_qty(order) if extract_order_remaining_qty(order) is not None else order["qty"])),
+                        float(order["price"]),
+                    )
+                    for order in kept
+                ),
+                key=lambda row: (row[0] is None, "" if row[0] is None else str(row[0]), row[1], row[2]),
+            )))
             log_state = getattr(bot, "_close_unavailable_preserved_log", None)
             if not isinstance(log_state, dict):
                 log_state = {}
@@ -4908,10 +4916,17 @@ def preserve_degraded_loss_gate_resting_closes(
             log_key = (symbol, pside)
             log_value = (
                 abs(size),
-                tuple(
-                    (order.get("id"), float(order["qty"]), float(order["price"]))
-                    for order in kept
-                ),
+                tuple(sorted(
+                    (
+                        (
+                            order.get("id"),
+                            abs(float(extract_order_remaining_qty(order) if extract_order_remaining_qty(order) is not None else order["qty"])),
+                            float(order["price"]),
+                        )
+                        for order in kept
+                    ),
+                    key=lambda row: (row[0] is None, "" if row[0] is None else str(row[0]), row[1], row[2]),
+                )),
             )
             log_state = getattr(bot, "_degraded_loss_gate_preserved_log", None)
             if not isinstance(log_state, dict):
@@ -5149,10 +5164,17 @@ def preserve_degraded_unstuck_resting_closes(
             log_key = (symbol, pside)
             log_value = (
                 abs(size),
-                tuple(
-                    (order.get("id"), float(order["qty"]), float(order["price"]))
-                    for order in kept
-                ),
+                tuple(sorted(
+                    (
+                        (
+                            order.get("id"),
+                            abs(float(extract_order_remaining_qty(order) if extract_order_remaining_qty(order) is not None else order["qty"])),
+                            float(order["price"]),
+                        )
+                        for order in kept
+                    ),
+                    key=lambda row: (row[0] is None, "" if row[0] is None else str(row[0]), row[1], row[2]),
+                )),
             )
             log_state = getattr(bot, "_degraded_unstuck_preserved_log", None)
             if not isinstance(log_state, dict):
