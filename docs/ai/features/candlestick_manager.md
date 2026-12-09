@@ -643,9 +643,14 @@ and release are nonblocking operations in the owning task, with no worker-thread
 handoff that can complete acquisition after cancellation. Historical callers keep
 their existing unbounded acquisition policy unless they explicitly install a budget.
 Protective HSL scheduling retains its independent current-fact requirements.
-A contended candle index write lock fails immediately through the existing persistence
-error path. The lock holder retains its atomic write. A later acquisition can retry the
-write without blocking the event loop on the lock.
+A contended candle index write lock (verified contention at lock acquisition via `AlreadyLocked`
+or `EAGAIN`/`EWOULDBLOCK`, inspecting wrapped OS causes) does not block the event loop or crash
+live callers: synchronous `_save_index` skips the cache-index write immediately, emits a bounded
+structured `cache.flush.completed` (`candle_index_write_contended`) warning event and throttled
+warning, while the lock holder retains its atomic write and already-persisted `.npy` shards remain
+independently discoverable and safely merged at their canonical shard path under the fetch lock.
+Non-contention OS errors (such as wrapped `EIO`) and write-body failures still propagate and clean
+up staged temporary files.
 Fetch-lock backoff applies only to acquiring that lock. Errors in the protected operation
 propagate after its fetch lock is released.
 Fetch-lock files persist across release and restart. The OS releases ownership on process
@@ -654,8 +659,10 @@ different inode for the same symbol. Apply this rule to every writer sharing the
 
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index
-lock after checking both the disk revision and the in-memory index. Cancellation
-discards the staged file, and a competing update remains authoritative. Gap repair
+lock with tiny bounded async retries on brief lock contention after checking both the disk
+revision and the in-memory index. Cancellation discards the staged file, a competing update
+remains authoritative and skips publication cleanly, and sustained lock contention skips with a
+throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
 
 Trailing reconstruction still requires a completed candle beginning strictly after

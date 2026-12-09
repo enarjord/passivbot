@@ -255,8 +255,17 @@ denial, or uncertain, inexact, or rejected placement stops the wave. Request ful
 after the wave if any member entered transport. On restart recover each submitted member
 independently and hold ordinary creates until all pending attempts are resolved.
 
-The live execution owner backs off transport failures, including exchange backpressure,
-with an interruptible bounded schedule and logs persistent outages. A valid request-local
+The live execution owner backs off transport failures, including exchange backpressure and
+classified transient upstream read-surface `ExchangeError` glitches (with explicit `Retry-After`
+or transient server/availability evidence, strictly isolated to read boundaries and never write
+paths or malformed-payload errors),
+with an interruptible bounded schedule and logs persistent outages. Sustained consecutive
+transient `ExchangeError` read failures on account refresh, startup protection, or ordinary
+preparation emit a structured `risk.input.status` (`transient_exchange_error_retry_exhausted`)
+escalation event and escalate to the outer restart policy after bounded retries, while
+authentication/permission (`AuthenticationError`, `PermissionDenied`, `AccountSuspended`,
+`AccountNotEnabled`), request/contract (`BadRequest`, `ValueError`, `RuntimeError`), write-path,
+and malformed-output failures continue to fail fast. A valid request-local
 HTTP `Retry-After` on a current I/O transport failure can extend that wait. The owner
 uses a monotonic deadline and does not retry the failed cycle before it expires. Ordinary
 readiness deferrals keep their existing cadence. An outage does not authorize action on an
@@ -267,7 +276,7 @@ Ordinary preparation may omit a flat symbol without resting orders when its quot
 The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
 available prices for the rest. Missing quotes for held symbols or resting orders defer the
 ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
-Exchange backpressure, explicit request-local retry delays and nonce errors retain their
+Exchange backpressure, explicit request-local retry delays and nonce/time-sync errors retain their
 owner-level recovery policies.
 
 A missing, invalid or stale pre-create quote defers creations for its symbol. Account
