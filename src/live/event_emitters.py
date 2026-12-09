@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import logging
 import hashlib
+import json
+import logging
 import math
 import re
 from collections import Counter
@@ -13,6 +14,7 @@ from typing import Any
 from live.event_bus import (
     EventTags,
     EventTypes,
+    FILLS_REFRESH_SLOW_WARNING_MS,
     LiveEvent,
     ReasonCodes,
     authoritative_reason_code,
@@ -4785,21 +4787,69 @@ def emit_held_entry_availability(
     )
 
 
+def _resting_close_order_qty(order: Mapping[str, Any]) -> float:
+    from live.reconciler import extract_order_remaining_qty
+
+    remaining = extract_order_remaining_qty(order) if isinstance(order, dict) else None
+    if remaining is not None:
+        return abs(float(remaining))
+    return abs(float(order["qty"]))
+
+
+def _resting_close_orders_digest(orders: Iterable[Mapping[str, Any]]) -> str:
+    canonical = sorted(
+        (
+            [
+                str(order["id"]) if order.get("id") is not None else None,
+                _safe_float(_resting_close_order_qty(order)),
+                _safe_float(order.get("price")),
+            ]
+            for order in orders
+        ),
+        key=lambda row: (
+            row[0] is None,
+            "" if row[0] is None else row[0],
+            row[1] is None,
+            0.0 if row[1] is None else row[1],
+            row[2] is None,
+            0.0 if row[2] is None else row[2],
+        ),
+    )
+    payload = json.dumps(canonical, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
 def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
+    order_list = list(orders)
+    qtys = [_resting_close_order_qty(order) for order in order_list]
+    order_rows = [
+        {
+            "id": str(order["id"])[:96] if order.get("id") is not None else None,
+            "qty": qty,
+            "price": order["price"],
+        }
+        for order, qty in zip(order_list[:12], qtys[:12])
+    ]
+    is_loss_gate = reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    data: dict[str, Any] = {
+        "order_count": len(order_list),
+        "position_qty": position_qty,
+        "remaining_qty": math.fsum(sorted(qtys)),
+        "orders": order_rows,
+    }
+    if is_loss_gate:
+        data["orders_digest"] = _resting_close_orders_digest(order_list)
     _safe_emit(
-        bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
-        component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
-        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        bot,
+        EventTypes.RESTING_CLOSE_PRESERVED,
+        level="info" if is_loss_gate else "warning",
+        component="order.reconciliation",
+        tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=symbol,
+        pside=pside,
         reason_code=reason_code,
-        data={
-            "order_count": len(orders), "position_qty": position_qty,
-            "remaining_qty": sum(order["qty"] for order in orders),
-            "orders": [
-                {"id": str(order["id"])[:96] if order.get("id") is not None else None,
-                 "qty": order["qty"], "price": order["price"]}
-                for order in orders[:12]
-            ],
-        },
+        data=data,
     )
 
 
@@ -5607,6 +5657,9 @@ def emit_risk_mode_changed_event(
         )
 
 
+REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS = 30 * 60 * 1000
+
+
 def emit_realized_loss_gate_blocked_event(
     bot: Any,
     *,
@@ -6375,7 +6428,12 @@ def _emit_fills_refresh_summary_event_unchecked(
     _safe_emit(
         bot,
         EventTypes.FILLS_REFRESH_SUMMARY,
-        level="warning" if data["elapsed_ms"] >= 10_000 and str(level).lower() not in ("error", "critical") else str(level).lower(),
+        level=(
+            "warning"
+            if data["elapsed_ms"] >= FILLS_REFRESH_SLOW_WARNING_MS
+            and str(level).lower() not in ("error", "critical")
+            else str(level).lower()
+        ),
         component="fills.refresh",
         tags=(EventTags.FILLS, EventTags.REFRESH, EventTags.COVERAGE),
         cycle_id=current_live_event_cycle_id(bot),

@@ -113,6 +113,7 @@ from live.console_health import (
 from live.event_bus import (
     ConsoleSummarySink,
     EventTypes,
+    FILLS_REFRESH_SLOW_WARNING_MS,
     format_ema_unavailable_console,
     format_entry_distance_percent,
     format_forager_eligibility_console,
@@ -1864,7 +1865,10 @@ class Passivbot:
 
         # Realized-loss gate logging throttle
         self._loss_gate_last_log_ms = {}
-        self._loss_gate_log_interval_ms = 5 * 60 * 1000  # 5 minutes
+        self._loss_gate_active_state = {}
+        self._loss_gate_log_interval_ms = (
+            live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS
+        )
         # Effective min-cost gate logging throttle
         self._min_effective_cost_last_log_ms = {}
         self._min_effective_cost_log_interval_ms = 60 * 60 * 1000  # 1 hour
@@ -12317,7 +12321,7 @@ class Passivbot:
                 logging.INFO
                 if new_events
                 or blocking_or_confirmation_refresh
-                or elapsed_ms >= 30_000
+                or elapsed_ms >= FILLS_REFRESH_SLOW_WARNING_MS
                 else logging.DEBUG
             )
             logging.debug(
@@ -13025,9 +13029,44 @@ class Passivbot:
         self, out: dict, idx_to_symbol: dict[int, str]
     ) -> None:
         """Emit visible warnings for close orders blocked by realized-loss gate."""
-        diagnostics = out.get("diagnostics", {}) if isinstance(out, dict) else {}
-        blocks = diagnostics.get("loss_gate_blocks", [])
+        if not isinstance(out, dict):
+            return
+        diagnostics = out.get("diagnostics", {})
+        blocks = (
+            diagnostics.get("loss_gate_blocks", [])
+            if isinstance(diagnostics, dict)
+            else []
+        )
+        last_log_map = getattr(self, "_loss_gate_last_log_ms", None)
+        if not isinstance(last_log_map, dict):
+            last_log_map = {}
+            self._loss_gate_last_log_ms = last_log_map
+        active_state_map = getattr(self, "_loss_gate_active_state", None)
+        if not isinstance(active_state_map, dict):
+            active_state_map = {}
+            self._loss_gate_active_state = active_state_map
         if not isinstance(blocks, list) or not blocks:
+            last_log_map.clear()
+            active_state_map.clear()
+            return
+        valid_blocks = []
+        active_keys = set()
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            symbol = idx_to_symbol.get(int(block.get("symbol_idx", -1)), "unknown")
+            pside = str(block.get("pside", "unknown"))
+            order_type = str(block.get("order_type", "unknown"))
+            throttle_key = f"{symbol}:{pside}:{order_type}"
+            active_keys.add(throttle_key)
+            valid_blocks.append((block, symbol, pside, order_type, throttle_key))
+        for stale_key in list(last_log_map):
+            if stale_key not in active_keys:
+                last_log_map.pop(stale_key, None)
+        for stale_key in list(active_state_map):
+            if stale_key not in active_keys:
+                active_state_map.pop(stale_key, None)
+        if not valid_blocks:
             return
         emit_blocked_event = getattr(
             self, "_emit_realized_loss_gate_blocked_event", None
@@ -13038,24 +13077,32 @@ class Passivbot:
             and Passivbot._live_event_console_available(self)
             and getattr(pipeline, "console_sink", None) is not None
         )
+        interval_ms = getattr(
+            self,
+            "_loss_gate_log_interval_ms",
+            live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS,
+        )
         now_ms = utc_ms()
-        for block in blocks:
-            if not isinstance(block, dict):
+        for block, symbol, pside, order_type, throttle_key in valid_blocks:
+            loss_gate_enabled = bool(block["loss_gate_enabled"])
+            max_drawdown_fraction = block["loss_gate_max_drawdown_fraction"]
+            material_state = (
+                loss_gate_enabled,
+                live_event_emitters._safe_float(max_drawdown_fraction),
+            )
+            previous_state = active_state_map.get(throttle_key)
+            last_log_ms = last_log_map.get(throttle_key)
+            material_change = previous_state != material_state
+            reminder_due = last_log_ms is None or (now_ms - last_log_ms) >= interval_ms
+            if not material_change and not reminder_due:
                 continue
-            symbol = idx_to_symbol.get(int(block.get("symbol_idx", -1)), "unknown")
-            pside = str(block.get("pside", "unknown"))
-            order_type = str(block.get("order_type", "unknown"))
-            throttle_key = f"{symbol}:{pside}:{order_type}"
-            last_log_ms = self._loss_gate_last_log_ms.get(throttle_key, 0)
-            if (now_ms - last_log_ms) < self._loss_gate_log_interval_ms:
-                continue
-            self._loss_gate_last_log_ms[throttle_key] = now_ms
+            last_log_map[throttle_key] = now_ms
+            active_state_map[throttle_key] = material_state
             qty = float(block.get("qty", 0.0) or 0.0)
             price = float(block.get("price", 0.0) or 0.0)
             projected_pnl = float(block.get("projected_pnl", 0.0) or 0.0)
             projected_balance = float(block.get("projected_balance_after", 0.0) or 0.0)
             balance_floor = float(block.get("balance_floor", 0.0) or 0.0)
-            max_drawdown_fraction = block["loss_gate_max_drawdown_fraction"]
             if not structured_console_available:
                 logging.warning(
                     "[risk] order blocked by realized-loss gate | %s %s %s qty=%.10g price=%.10g "
@@ -13362,8 +13409,16 @@ class Passivbot:
         if not isinstance(selections, list) or not selections:
             self._forager_health_state = {}
             return
+        selected_indices_by_pside = {
+            selection["pside"]: list(selection.get("selected_symbol_indices") or ())
+            for selection in selections
+            if isinstance(selection, dict) and selection.get("pside") in ("long", "short")
+        }
+        planned_orders = out.get("orders") if isinstance(out, dict) else None
         twel_saturated = forager_health.twel_saturated_from_orchestrator_input(
-            orchestrator_input
+            orchestrator_input,
+            selected_symbol_indices=selected_indices_by_pside,
+            planned_orders=planned_orders,
         )
         health_inputs = {
             selection["pside"]: {
