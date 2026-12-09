@@ -125,14 +125,19 @@
 6. Remote-fetch diagnostics retain only bounded exception type, URL hash, parameter keys,
    operation/stage, symbol/timeframe, attempt/status/timing, and correlation. Manager callbacks,
    HLCV progress logs, archive fetch/day logs, structured events, and fake-live traces do not retain
-   exception text or repr, raw request URLs, or request-parameter values. This diagnostic boundary
+   exception text or repr, raw request URLs, or request-parameter values. Local caller-budget
+   expiry during CCXT OHLCV fetches emits `stage=budget_expired` (`budget_expired=True`) without
+   starting transport failure cooldown, while genuine exchange/transport timeouts retain
+   `stage=error`; see `live_events/market_data.md`. This diagnostic boundary
    must not alter retry, rate-limit classification, exception propagation, or cache behavior.
 7. Local storage diagnostics for migration, cleanup, locks, indexes, shards, disk/cache health,
    inception metadata, and deferred index writes retain bounded exception type instead of exception
    text, repr, or exception-value traceback. Redaction must not alter cache contents, migration and
    cleanup behavior, lock handling, retries, fallbacks, or exception propagation.
-   The periodic disk-coverage audit stamps its check timestamp before auditing; an audit failure is
-   type-only and does not prevent the regular market refresh or normal cycle sleep.
+   The periodic disk-coverage audit stamps its check timestamp before auditing, deduplicates
+   unchanged persistent historical gaps per `(symbol, timeframe)` (see `live_events/market_data.md`),
+   and an audit failure is type-only and does not prevent the regular market refresh or normal cycle
+   sleep.
 8. Direct live lifecycle diagnostics for completed-close fallback, startup/index/background
    warmup, forager refresh, active refresh, and refresh-cap handling retain bounded exception type
    instead of exception text or exception-value traceback. Redaction must not alter warmup,

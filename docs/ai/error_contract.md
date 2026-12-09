@@ -358,7 +358,10 @@ bit-identical to Rust. Backtests are unchanged. Best-effort and provisional scor
 1m repair and coarse supplementation eligible, canonical 1m and coarse updates invalidate affected
 degraded scores (and concurrent 1m repairs prevent publishing stale pre-await snapshots), and the
 event stream reports each degraded window's source breakdown and lookback (debouncing brief
-`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability).
+`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability, and
+bridged-only kind flaps—including sole-`bridged` blips and `bridged` additions/clearances on degraded
+windows—for 90 seconds while preserving immediate reporting for non-bridged kind transitions and full
+recoveries from reported degradation).
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.

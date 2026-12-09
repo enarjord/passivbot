@@ -2262,6 +2262,187 @@ def test_resting_close_preserved_independent_console_and_rotating_file_checkpoin
         assert pipeline.close(timeout=2.0)
 
 
+def test_console_sink_concurrent_throttle_filter_replacement_and_closed_stderr_isolation(
+    tmp_path,
+):
+    import logging
+    import threading
+    from logging.handlers import RotatingFileHandler
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    # 1. Concurrent emissions while stderr write is paused must reserve admission atomically
+    #    so both destinations receive exactly one line instead of duplicating.
+    entered_write = threading.Event()
+    release_write = threading.Event()
+
+    class _BlockingFirstStream:
+        def __init__(self):
+            self.lines = []
+            self._first = True
+
+        def write(self, data):
+            if self._first:
+                self._first = False
+                entered_write.set()
+                assert release_write.wait(timeout=2.0)
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    log_path = tmp_path / "concurrent.log"
+    stream = _BlockingFirstStream()
+    h_stderr = logging.StreamHandler(stream)
+    h_file = RotatingFileHandler(str(log_path), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+
+    # 2. Destination-specific Python 3.12 LogRecord replacement filter on the rotating file.
+    class _RedactingFilter(logging.Filter):
+        def filter(self, record):
+            return logging.LogRecord(
+                record.name,
+                record.levelno,
+                record.pathname,
+                record.lineno,
+                "[REDACTED_FILE_RECORD]",
+                (),
+                None,
+            )
+
+    h_file.addFilter(_RedactingFilter())
+
+    logger = logging.getLogger("test.console_concurrent_and_filter")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(h_stderr)
+    logger.addHandler(h_file)
+
+    structured = _ListSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured],
+        console_sink=ConsoleSummarySink(logger=logger),
+    )
+    try:
+        ev_a = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=2_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "same1234",
+                "orders": [{"id": "c1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        ev_b = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=2_000_100,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev_a.data),
+        )
+        t1 = threading.Thread(target=pipeline.emit, args=(ev_a,))
+        t1.start()
+        assert entered_write.wait(timeout=2.0)
+        # Emit identical event concurrently from main thread while t1 is inside stderr write.
+        pipeline.emit(ev_b)
+        release_write.set()
+        t1.join(timeout=2.0)
+        assert not t1.is_alive()
+        assert pipeline.flush(timeout=2.0)
+
+        h_file.flush()
+        file_lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(stream.lines) == 1
+        assert len(file_lines) == 1
+        assert "[REDACTED_FILE_RECORD]" in file_lines[0]
+        assert "[REDACTED_FILE_RECORD]" not in stream.lines[0]
+        assert len(structured.events) == 2
+    finally:
+        logger.handlers.clear()
+        h_file.close()
+        assert pipeline.close(timeout=2.0)
+
+    # 3. Closed stderr stream whose handleError raises ValueError must NOT abort the rotating
+    #    file handler or durable structured enqueueing.
+    log_path2 = tmp_path / "closed_stderr.log"
+
+    class _ClosedStream:
+        def write(self, _data):
+            raise ValueError("I/O operation on closed file")
+
+        def flush(self):
+            raise ValueError("I/O operation on closed file")
+
+    h_bad = logging.StreamHandler(_ClosedStream())
+
+    def _raising_handle_error(_record):
+        raise ValueError("handleError failed on closed stderr")
+
+    h_bad.handleError = _raising_handle_error
+    h_good = RotatingFileHandler(str(log_path2), maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+
+    logger2 = logging.getLogger("test.console_closed_stderr_isolation")
+    logger2.handlers.clear()
+    logger2.propagate = False
+    logger2.setLevel(logging.INFO)
+    logger2.addHandler(h_bad)
+    logger2.addHandler(h_good)
+
+    structured2 = _ListSink()
+    pipeline2 = LiveEventPipeline(
+        structured_sinks=[structured2],
+        console_sink=ConsoleSummarySink(logger=logger2),
+    )
+    try:
+        ev = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=3_000_000,
+            level="info",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "iso1234",
+                "orders": [{"id": "c1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        emitted = pipeline2.emit(ev)
+        assert emitted is not None
+        assert pipeline2.flush(timeout=2.0)
+        h_good.flush()
+        good_lines = [ln for ln in log_path2.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(good_lines) == 1
+        assert len(structured2.events) == 1
+    finally:
+        logger2.handlers.clear()
+        h_good.close()
+        assert pipeline2.close(timeout=2.0)
+
+
 @pytest.mark.parametrize(
     "case",
     ["not_degraded", "flat_position", "panic_mode", "manual_mode", "unstuck_resting", "duplicate_resting"],

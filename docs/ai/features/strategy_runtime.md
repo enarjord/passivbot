@@ -622,6 +622,10 @@ authoritative 1m endpoint within scope age. Ranking uses an authoritative-ending
 whose end is within the existing forager age allowance checked at the final cutoff.
 Current-scope cooldown requires the latest completed minute (within its bounded 20-second
 minute-rollover grace window after `:00`) and reads a scope-specific cache.
+Degraded-input transition alerts (`ema.rms_degraded_inputs`) debounce transient `degraded -> unavailable`
+flickers for 30 seconds and bridged-only kind flaps (including sole-`bridged` entry blips and `bridged`
+additions/clearances on already degraded windows) for 90 seconds, while keeping non-bridged kind changes,
+sustained bridged degradation, sustained unavailability, and full recoveries from reported degradation immediate.
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 
