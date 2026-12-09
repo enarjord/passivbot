@@ -317,7 +317,7 @@ def _monitor_emit_stop(
                 )
                 emit_live_event(
                     EventTypes.BOT_STOPPED,
-                    level="info",
+                    level="error" if status == "failed" else "info",
                     component="lifecycle",
                     tags=("bot", "lifecycle", "stop"),
                     status=status,

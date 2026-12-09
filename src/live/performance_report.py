@@ -2817,8 +2817,17 @@ class _CacheWarmupAccumulator:
         event_type = str(live_event.get("event_type") or row.get("kind") or "")
         if event_type not in _CACHE_EVENT_TYPES:
             return
+        raw_data = live_event.get("data") if isinstance(live_event.get("data"), dict) else {}
+        is_contended_index_skip = bool(
+            event_type == "cache.flush.completed"
+            and (
+                live_event.get("status") == "deferred"
+                or live_event.get("reason_code") == "candle_index_write_contended"
+                or bool(raw_data.get("index_skipped"))
+            )
+        )
         data = _bounded_cache_event_data(live_event.get("data"))
-        if not data:
+        if not data and not is_contended_index_skip:
             return
         bot = _bot_key(row, live_event)
         state = self.bots.get(bot)
@@ -2846,6 +2855,10 @@ class _CacheWarmupAccumulator:
                 "suppressed_flush_rows": 0,
             }
             self.bots[bot] = state
+
+        if is_contended_index_skip:
+            state["contended_index_skips"] = int(state.get("contended_index_skips") or 0) + 1
+            return
 
         self.total_events += 1
         self.event_types[event_type] += 1
@@ -2968,6 +2981,8 @@ class _CacheWarmupAccumulator:
                     "suppressed_rows": int(state.get("suppressed_flush_rows") or 0),
                     "latest": state.get("latest_flush_completed"),
                 }
+            if int(state.get("contended_index_skips") or 0) > 0:
+                flush["contended_index_skips"] = int(state["contended_index_skips"])
             group = {
                 "bot": bot,
                 "total_events": int(state.get("total_events") or 0),
