@@ -6473,6 +6473,7 @@ class CandlestickManager:
                     attempt=attempt + 1,
                     param_keys=_bounded_remote_fetch_param_keys(params),
                 )
+                remaining_budget = self._remote_fetch_time_remaining()
                 request_timeout = asyncio.timeout(remaining_budget)
                 async with request_timeout:
                     if getattr(self, "_net_sem", None) is not None:
