@@ -664,7 +664,6 @@ async def partition_market_quotes(
             if isinstance(partial, dict):
                 now_ms = _utc_ms()
                 harvested_symbols: set[str] = set()
-                earliest_primary_fetched_ms: int | None = None
                 for symbol in symbols:
                     snap = partial.get(symbol)
                     if (
@@ -680,32 +679,12 @@ async def partition_market_quotes(
                             snapshots[symbol] = projected
                             harvested_snaps[symbol] = snap
                             harvested_symbols.add(symbol)
-                            if (
-                                snap.source not in DEGRADED_QUOTE_SOURCES
-                                and snap.source != "completed_candle_fallback"
-                            ):
-                                f_ms = int(snap.fetched_ms)
-                                if (
-                                    earliest_primary_fetched_ms is None
-                                    or f_ms < earliest_primary_fetched_ms
-                                ):
-                                    earliest_primary_fetched_ms = f_ms
                 if harvested_symbols and isinstance(partial_meta_out, dict):
                     partial_meta_out["symbols"] = harvested_symbols
                     partial_meta_out["meta"] = dict(
                         getattr(exc, "partial_degraded_meta", None) or {}
                     )
                     partial_meta_out["error_type"] = getattr(exc, "primary_error_type", None)
-                if earliest_primary_fetched_ms is not None:
-                    harvested_age_s = max(0.0, (now_ms - earliest_primary_fetched_ms) / 1000.0)
-                    harvested_remaining_s = max(
-                        0.0, (float(max_age_ms) / 1000.0) - harvested_age_s
-                    )
-                    min_retry_s = min(0.25, probe_cap_s)
-                    max_wait_s = min(
-                        probe_cap_s, max(min_retry_s, harvested_remaining_s * 0.5)
-                    )
-                    deadline_mono = min(deadline_mono, time.monotonic() + max_wait_s)
         remaining = [symbol for symbol in symbols if symbol not in snapshots]
         if not remaining:
             return snapshots
