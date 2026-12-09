@@ -2118,12 +2118,15 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
         h_fw.release()
     assert await mfail_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
 
-    # 1k. Real filesystem error (EIO) while writing dirty marker MUST clean up temp file and propagate.
+    # 1k. Real filesystem error (EIO) while writing or reading dirty markers MUST clean up temp
+    #     files, propagate OSError, and NEVER let an append erase or overwrite a peer's rewrite channel.
+    import builtins as _builtins
     import errno as _errno
+
     orig_replace = os.replace
 
     def _fail_replace_dirty(src, dst):
-        if str(dst).endswith(".dirty"):
+        if ".dirty." in str(dst):
             raise OSError(_errno.EIO, "dirty marker EIO")
         return orig_replace(src, dst)
 
@@ -2133,6 +2136,26 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
     assert eio_exc.value.errno == _errno.EIO
     monkeypatch.setattr(os, "replace", orig_replace)
     assert not [p for p in os.listdir(os.path.dirname(idx_fw)) if p.endswith(".tmp")]
+
+    # 1l. Concurrent append after rewrite (even with EIO on reading .dirty.rewrite) MUST NOT touch
+    #     or erase .dirty.rewrite, and reading .dirty.rewrite on EIO MUST propagate OSError.
+    orig_open = _builtins.open
+    rw_before = mfail_w._read_dirty_channel_ns(f"{idx_fw}.dirty.rewrite")
+    assert rw_before > 0
+
+    def _fail_open_rewrite(file, *args, **kwargs):
+        if str(file).endswith(".dirty.rewrite"):
+            raise OSError(_errno.EIO, "rewrite marker read EIO")
+        return orig_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(_builtins, "open", _fail_open_rewrite)
+    # Append channel succeeds without touching .dirty.rewrite; rewrite channel read propagates EIO.
+    mfail_w._touch_index_dirty_marker(idx_fw, kind="append")
+    with pytest.raises(OSError) as rw_eio:
+        mfail_w._read_dirty_channel_ns(f"{idx_fw}.dirty.rewrite")
+    assert rw_eio.value.errno == _errno.EIO
+    monkeypatch.setattr(_builtins, "open", orig_open)
+    assert mfail_w._read_dirty_channel_ns(f"{idx_fw}.dirty.rewrite") == rw_before
 
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
     #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).

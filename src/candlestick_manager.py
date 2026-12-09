@@ -2701,22 +2701,37 @@ class CandlestickManager:
             current_mtime = self._index_disk_revision(idx_path)
         except OSError:
             current_mtime = None
-        try:
-            dirty_rev = self._index_disk_revision(f"{idx_path}.dirty")
-        except OSError:
-            dirty_rev = None
+        append_path = f"{idx_path}.dirty.append"
+        rewrite_path = f"{idx_path}.dirty.rewrite"
+        append_rev = self._index_disk_revision(append_path)
+        rewrite_rev = self._index_disk_revision(rewrite_path)
         dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
-        if dirty_rev is not None and dirty_cache.get(key) != dirty_rev:
-            dirty_cache[key] = dirty_rev
-            append_ns, rewrite_ns = self._read_index_dirty_marker(idx_path)
+        prev_append_rev, prev_rewrite_rev = dirty_cache.get(key, (None, None))
+        append_changed = append_rev is not None and append_rev != prev_append_rev
+        rewrite_changed = rewrite_rev is not None and rewrite_rev != prev_rewrite_rev
+        if append_changed or rewrite_changed:
             state_cache = self.__dict__.setdefault("_index_dirty_state", {})
             prev_append_ns, prev_rewrite_ns = state_cache.get(key, (0, 0))
-            state_cache[key] = (max(prev_append_ns, append_ns), max(prev_rewrite_ns, rewrite_ns))
-            if append_ns > prev_append_ns or rewrite_ns > prev_rewrite_ns:
+            new_append_ns = prev_append_ns
+            new_rewrite_ns = prev_rewrite_ns
+            if append_changed:
+                a_ns = self._read_dirty_channel_ns(append_path)
+                if a_ns > new_append_ns:
+                    new_append_ns = a_ns
+            if rewrite_changed:
+                r_ns = self._read_dirty_channel_ns(rewrite_path)
+                if r_ns > new_rewrite_ns:
+                    new_rewrite_ns = r_ns
+            dirty_cache[key] = (
+                append_rev if append_rev is not None else prev_append_rev,
+                rewrite_rev if rewrite_rev is not None else prev_rewrite_rev,
+            )
+            state_cache[key] = (new_append_ns, new_rewrite_ns)
+            if new_append_ns > prev_append_ns or new_rewrite_ns > prev_rewrite_ns:
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
                 if tf_norm == "1m":
                     self._cache.pop(symbol, None)
-            if rewrite_ns > prev_rewrite_ns:
+            if new_rewrite_ns > prev_rewrite_ns:
                 self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
 
         if existing is None or cached_mtime != current_mtime:
@@ -2904,75 +2919,59 @@ class CandlestickManager:
         return CandlestickManager._disk_stat_identity(stat)
 
     @staticmethod
-    def _read_index_dirty_marker(idx_path: str) -> Tuple[int, int]:
-        """Read ``(append_ns, rewrite_ns)`` from the lock-free ``index.json.dirty`` marker."""
-        dirty_path = f"{idx_path}.dirty"
-        try:
-            with open(dirty_path, "r", encoding="ascii") as f:
-                parts = f.read().strip().split()
-            if len(parts) >= 2:
-                return int(parts[0]), int(parts[1])
-            if len(parts) == 1:
-                val = int(parts[0])
-                return val, val
-        except (OSError, ValueError):
-            pass
-        now_ns = time.time_ns()
-        return now_ns, now_ns
+    def _read_dirty_channel_ns(path: str) -> int:
+        """Read a monotonic nanosecond timestamp from one dirty marker channel.
 
-    def _touch_index_dirty_marker(
-        self, idx_path: str, *, kind: str = "rewrite"
-    ) -> Optional[Tuple[int, int, int, int, int]]:
-        """Atomically bump a lock-free dirty marker when index publication is contended.
-
-        Tracks monotonic ``(append_ns, rewrite_ns)`` so peer readers can refresh
-        shard discovery / RAM candle cache on contended appends while preserving
-        ordinary scalar EMA continuations unless an existing candle was rewritten.
+        Returns ``0`` only when the marker file does not exist; real filesystem
+        errors (such as ``EIO``) propagate so callers never mistake a read
+        failure for an absent rewrite signal.
         """
-        dirty_path = f"{idx_path}.dirty"
-        prev_append, prev_rewrite = (0, 0)
         try:
-            with open(dirty_path, "r", encoding="ascii") as f:
-                parts = f.read().strip().split()
-            if len(parts) >= 2:
-                prev_append, prev_rewrite = int(parts[0]), int(parts[1])
-            elif len(parts) == 1:
-                prev_append = prev_rewrite = int(parts[0])
-        except (OSError, ValueError):
-            pass
-        now_ns = max(time.time_ns(), prev_append + 1, prev_rewrite + 1)
-        new_append = now_ns
-        new_rewrite = now_ns if kind == "rewrite" else prev_rewrite
-        tmp_path = f"{dirty_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(path, "r", encoding="ascii") as f:
+                text = f.read().strip()
+        except FileNotFoundError:
+            return 0
+        if not text:
+            return 0
         try:
-            os.makedirs(os.path.dirname(dirty_path), exist_ok=True)
+            return int(text.split()[0])
+        except ValueError:
+            return time.time_ns()
+
+    def _write_dirty_channel(self, path: str) -> Tuple[Optional[tuple[int, ...]], int]:
+        """Atomically advance one lock-free dirty marker channel file."""
+        prev_ns = self._read_dirty_channel_ns(path)
+        now_ns = max(time.time_ns(), prev_ns + 1)
+        tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(tmp_path, "wb") as f:
-                f.write(f"{new_append} {new_rewrite}\n".encode("ascii"))
-            os.replace(tmp_path, dirty_path)
-            rev = self._index_disk_revision(dirty_path)
-            if rev is None:
-                return None
-            return (rev[0], rev[1], rev[2], new_append, new_rewrite)
+                f.write(f"{now_ns}\n".encode("ascii"))
+            os.replace(tmp_path, path)
+            rev = self._index_disk_revision(path)
+            return rev, now_ns
         except OSError:
             with suppress(OSError):
                 os.unlink(tmp_path)
             raise
 
-    @staticmethod
-    def _read_index_dirty_marker_if_exists(idx_path: str) -> Tuple[int, int]:
-        """Read ``(append_ns, rewrite_ns)`` if ``index.json.dirty`` exists, else ``(0, 0)``."""
-        dirty_path = f"{idx_path}.dirty"
-        try:
-            with open(dirty_path, "r", encoding="ascii") as f:
-                parts = f.read().strip().split()
-            if len(parts) >= 2:
-                return int(parts[0]), int(parts[1])
-            if len(parts) == 1:
-                val = int(parts[0])
-                return val, val
-        except (OSError, ValueError):
-            pass
-        return (0, 0)
+    def _touch_index_dirty_marker(
+        self, idx_path: str, *, kind: str = "rewrite"
+    ) -> Tuple[Optional[tuple[int, ...]], int, Optional[tuple[int, ...]], int]:
+        """Atomically bump independent append/rewrite dirty marker channels.
+
+        Append-only writes only touch ``index.json.dirty.append`` and never read
+        or replace ``index.json.dirty.rewrite``, so concurrent appends (or read
+        errors) can never overwrite a peer's rewrite signal.
+        """
+        append_rev: Optional[tuple[int, ...]] = None
+        append_ns = 0
+        rewrite_rev: Optional[tuple[int, ...]] = None
+        rewrite_ns = 0
+        if kind == "rewrite":
+            rewrite_rev, rewrite_ns = self._write_dirty_channel(f"{idx_path}.dirty.rewrite")
+        append_rev, append_ns = self._write_dirty_channel(f"{idx_path}.dirty.append")
+        return append_rev, append_ns, rewrite_rev, rewrite_ns
 
     def _save_index(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
@@ -2989,18 +2988,19 @@ class CandlestickManager:
                 raise
             dirty_kind = pending_dirty.get(key)
             if dirty_kind in {"append", "rewrite"}:
-                touched = self._touch_index_dirty_marker(idx_path, kind=dirty_kind)
-                if touched is not None:
-                    pending_dirty.pop(key, None)
-                    rev_ino, rev_mtime, rev_size, new_append, new_rewrite = touched
-                    self.__dict__.setdefault("_index_dirty_rev", {})[key] = (
-                        rev_ino,
-                        rev_mtime,
-                        rev_size,
-                    )
-                    state_cache = self.__dict__.setdefault("_index_dirty_state", {})
-                    prev_a, prev_r = state_cache.get(key, (0, 0))
-                    state_cache[key] = (max(prev_a, new_append), max(prev_r, new_rewrite))
+                append_rev, new_append, rewrite_rev, new_rewrite = self._touch_index_dirty_marker(
+                    idx_path, kind=dirty_kind
+                )
+                pending_dirty.pop(key, None)
+                dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+                prev_a_rev, prev_r_rev = dirty_cache.get(key, (None, None))
+                dirty_cache[key] = (
+                    append_rev if append_rev is not None else prev_a_rev,
+                    rewrite_rev if rewrite_rev is not None else prev_r_rev,
+                )
+                state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                prev_a, prev_r = state_cache.get(key, (0, 0))
+                state_cache[key] = (max(prev_a, new_append), max(prev_r, new_rewrite))
             err_type = bounded_exception_type(exc)
             self._emit_index_contention_observer(
                 {
@@ -3023,7 +3023,7 @@ class CandlestickManager:
             idx_obj = self._index[key]
             meta = idx_obj.setdefault("meta", {})
             pending_kind = pending_dirty.get(key)
-            _disk_a, disk_r = self._read_index_dirty_marker_if_exists(idx_path)
+            disk_r = self._read_dirty_channel_ns(f"{idx_path}.dirty.rewrite")
             had_meta_r = "dirty_rewrite_ns" in meta
             prev_meta_r = meta.get("dirty_rewrite_ns")
             existing_r = int(prev_meta_r or 0)
