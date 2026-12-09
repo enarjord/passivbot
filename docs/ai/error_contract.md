@@ -16,9 +16,38 @@ whole bot.
 “Fail loudly” means propagate, expose unavailability, or stop at the contract boundary appropriate
 to the caller. It does not mean every failed symbol fetch must crash the whole bot.
 
+## Liveness Versus Input Perfection
+
+Acting on uncertain, stale, or incomplete data is undesirable, but blocking the live bot from
+emitting orders because of overly strict completeness gates is worse. Passivbot trades leveraged
+martingale mean-reversion with equity hard stop loss; in that regime, stalling closes, DCA,
+protective actions, or routine minute-boundary order updates is far more dangerous than submitting
+an order whose price, quantity, or timing is slightly off.
+
+- Treat "good enough to act safely" as the design target for live readiness, not perfect input
+  completeness.
+- Do not add a new blocking gate or broaden a deferral unless concrete evidence shows that acting
+  without it causes a worse trading or accounting failure than withholding orders.
+- Scope every live deferral that can stall order emission to the affected symbol and order class
+  unless a documented account-critical surface is missing (`Required Behavior` item 3) or a
+  documented gate protects shared account-level safety or accounting state (such as Bitunix's
+  unresolved-create entry hold or account-wide realized-loss headroom). Waits for recoverable
+  readiness or confirmation must carry both a finite bound and a defined outcome on expiry
+  (degraded tier, recovery transition, or explicit fatal stop) rather than renewing indefinitely.
+  Documented fail-closed holds on persistent invalid exchange state or durable write-proof
+  obligations (such as a malformed resting open order on a known symbol, missing account-critical
+  facts, or an unresolved create or close write lacking authoritative disposition) persist through
+  observable recovery and escalation until trustworthy reconciliation resolves them.
+- Prefer bounded, observable best-effort continuity (such as canonical candle projections, bounded
+  internal gap tolerance, or finite confirmation deadlines) over silent stalls, while still never
+  fabricating neutral values (`0.0`, `None`, empty collections) or relaxing atomic validation of
+  malformed Rust output.
+
 ## Required Behavior
 
-1. Required inputs must be complete before their consumer runs.
+1. Required inputs must satisfy their consumer's canonical readiness contract (including any
+   documented bounded continuity or degraded tier) before the consumer runs; do not require
+   stricter raw completeness than the consumer actually needs.
 2. Exchange fetch methods propagate exceptions; their callers own retry, restart, or scoped-defer
    policy.
 3. Missing inputs block only the symbols and order classes that require them unless an

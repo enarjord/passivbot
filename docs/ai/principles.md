@@ -60,6 +60,10 @@ Config section ownership and default resolution follow
 
 ## Failure Handling
 
+- Preserve trading liveness over input perfection: for leveraged martingale mean-reversion with
+  hard stop loss, blocking order emission is more dangerous than acting on slightly imperfect price,
+  quantity, or timing. Avoid unbounded deferrals and unnecessary blocking gates; see
+  `error_contract.md`.
 - Required trading inputs must never be replaced with fabricated neutral values.
 - Exchange fetch methods propagate failures to caller policy rather than silently downgrading them.
 - Any allowed fallback must be bounded, observable, and tested.
@@ -76,6 +80,8 @@ Use streamlined JSON for human-authored or human-edited configs and normal JSON 
 ## Scope, Testing, And Compatibility
 
 - Keep changes aligned with the requested task; avoid speculative abstractions and unrelated cleanup.
+- When fixing bugs, prefer deleting code, then simplifying architecture to eliminate bug classes,
+  then general cross-venue fixes, over narrow venue patches.
 - Add targeted tests for changed behavior, edge cases, and regressions.
 - Compatibility code is for supported released-version boundaries, not intermediate development
   iterations, unless the user explicitly requests it or a documented compatibility contract exists.
