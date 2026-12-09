@@ -6169,3 +6169,160 @@ async def test_r22_utc_midnight_sort_ccxt_reappearance_and_protective_cancel_dra
     await asyncio.sleep(0.02)
     with pytest.raises(RuntimeError, match="late retired transport defect"):
         provider.raise_pending_failure()
+
+
+@pytest.mark.asyncio
+async def test_r23_priority_hard_deadline_min_cost_retirement_and_retired_cancel_once(
+    monkeypatch,
+):
+    """R23 regressions: priority branch in partition_market_quotes enforces hard outer deadline + retirement; update_effective_min_cost wires provider retirement; two retired probes report independent late failures without double-cancelling each other."""
+    import time as _time
+    from ccxt.base.errors import RateLimitExceeded
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import passivbot as pb_mod
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+    sym_c = "SOL/USDT:USDT"
+
+    # 1. Priority branch hard deadline + independent retired sibling error reporting (cancel-once):
+    #    sym_a has a fresh quote (400ms TTL=1000ms -> priority deadline 500ms); sym_b and sym_c are
+    #    both priority symbols with cancellation-resistant cleanups. Once retired, sym_b raises
+    #    ValueError while sym_c is still unwinding and later raises RateLimitExceeded(42s).
+    #    sym_b's abort MUST NOT double-cancel sym_c; BOTH failures must reach provider._pending_failures.
+    t0_wall = 1_700_000_800_000
+    t0_mono = _time.monotonic()
+    monkeypatch.setattr(
+        market_data,
+        "_utc_ms",
+        lambda: t0_wall + int((_time.monotonic() - t0_mono) * 1000),
+    )
+    release_b = asyncio.Event()
+    release_c = asyncio.Event()
+    c_double_cancelled = False
+    provider = market_snapshot.MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=None,
+    )
+
+    async def _read_priority_stalled(group):
+        nonlocal c_double_cancelled
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("cohort partial")
+            err.partial_snapshots = {
+                sym_a: market_snapshot.MarketSnapshot(
+                    symbol=sym_a,
+                    bid=50_000.0,
+                    ask=50_000.0,
+                    last=50_000.0,
+                    fetched_ms=t0_wall - 200,
+                    source="live_ws_candle_fallback",
+                )
+            }
+            raise err
+        sym = group[0]
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            if sym == sym_b:
+                while not release_b.is_set():
+                    try:
+                        await release_b.wait()
+                    except asyncio.CancelledError:
+                        continue
+                raise ValueError("retired structural B")
+            try:
+                await release_c.wait()
+            except asyncio.CancelledError:
+                c_double_cancelled = True
+                raise
+            rl = RateLimitExceeded("rate limited 42s")
+            rl.retry_after_seconds = 42.0
+            raise rl
+        return {}
+
+    started = _time.monotonic()
+    snaps = await market_data.partition_market_quotes(
+        [sym_a, sym_b, sym_c],
+        _read_priority_stalled,
+        max_age_ms=1_000,
+        priority_symbols={sym_a, sym_b, sym_c},
+        partial_value=lambda s: s,
+        on_retired_task=provider._register_retired_connector_task,
+    )
+    elapsed = _time.monotonic() - started
+    assert elapsed < 0.85, f"priority branch waited {elapsed:.2f}s past 0.5s hard deadline"
+    assert sym_a in snaps and sym_b not in snaps and sym_c not in snaps
+    assert len(provider.pending_tasks()) == 2
+
+    # Release sym_b first (ValueError), give event loop a tick, then release sym_c (RateLimitExceeded 42s).
+    release_b.set()
+    await asyncio.sleep(0.03)
+    release_c.set()
+    await asyncio.sleep(0.05)
+    assert not c_double_cancelled, "retired sym_b must not double-cancel already-cancelling sym_c"
+    with pytest.raises(ExceptionGroup) as eg:
+        provider.raise_pending_failure()
+    exc_types = {type(e) for e in eg.value.exceptions}
+    assert ValueError in exc_types and RateLimitExceeded in exc_types
+    rl_exc = next(e for e in eg.value.exceptions if isinstance(e, RateLimitExceeded))
+    assert getattr(rl_exc, "retry_after_seconds", None) == 42.0
+
+    # 2. update_effective_min_cost wires provider._register_retired_connector_task so a late
+    #    RateLimitExceeded(42s) from a retired probe reaches provider.raise_pending_failure().
+    provider_mc = market_snapshot.MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=None,
+    )
+    bot_mc = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot_mc.exchange = "hyperliquid"
+    bot_mc.market_snapshot_provider = provider_mc
+    bot_mc._live_market_snapshot_max_age_ms = lambda: 400
+    bot_mc.active_symbols = [sym_a, sym_b]
+    bot_mc.effective_min_cost = {}
+    bot_mc.min_costs = {sym_a: 5.0, sym_b: 5.0}
+    bot_mc.min_qtys = {sym_a: 0.001, sym_b: 0.001}
+    bot_mc.qty_steps = {sym_a: 0.001, sym_b: 0.001}
+    bot_mc.c_mults = {sym_a: 1.0, sym_b: 1.0}
+    release_mc = asyncio.Event()
+
+    async def _get_live_last_prices_mc(group, **_kw):
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("partial min cost")
+            err.partial_snapshots = {
+                sym_a: market_snapshot.MarketSnapshot(
+                    symbol=sym_a,
+                    bid=50_000.0,
+                    ask=50_000.0,
+                    last=50_000.0,
+                    fetched_ms=market_data._utc_ms(),
+                    source="fetch_tickers",
+                )
+            }
+            raise err
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            while not release_mc.is_set():
+                try:
+                    await release_mc.wait()
+                except asyncio.CancelledError:
+                    continue
+            rl = RateLimitExceeded("min-cost late 42s")
+            rl.retry_after_seconds = 42.0
+            raise rl
+        return {}
+
+    bot_mc.get_symbols_approved_or_has_pos = lambda: [sym_a, sym_b]
+    bot_mc._get_live_last_prices = _get_live_last_prices_mc
+    try:
+        await bot_mc.update_effective_min_cost()
+        assert sym_a in bot_mc.effective_min_cost
+        assert len(provider_mc.pending_tasks()) == 1
+    finally:
+        release_mc.set()
+    await asyncio.sleep(0.05)
+    with pytest.raises(RateLimitExceeded) as mc_rl:
+        provider_mc.raise_pending_failure()
+    assert getattr(mc_rl.value, "retry_after_seconds", None) == 42.0

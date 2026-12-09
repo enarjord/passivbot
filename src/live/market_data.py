@@ -723,15 +723,24 @@ async def partition_market_quotes(
     ordered = sorted(remaining, key=lambda symbol: symbol not in priority_symbols)
     abort_exc: BaseException | None = None
     tasks: list[asyncio.Task] = []
+    already_cancelled: set[asyncio.Task] = set()
+    retired_tasks: set[asyncio.Task] = set()
+
+    def _cancel_once(task: asyncio.Task) -> None:
+        if not task.done() and not task.cancelling() and task not in already_cancelled:
+            already_cancelled.add(task)
+            task.cancel()
 
     def _abort_all(exc: BaseException) -> None:
         nonlocal abort_exc
+        current = asyncio.current_task()
+        if current in retired_tasks:
+            return
         if abort_exc is None:
             abort_exc = exc
-        current = asyncio.current_task()
         for task in tasks:
-            if task is not current and not task.done():
-                task.cancel()
+            if task is not current and task not in retired_tasks:
+                _cancel_once(task)
 
     async def probe(symbol):
         if abort_exc is not None:
@@ -754,10 +763,7 @@ async def partition_market_quotes(
         except (MarketSnapshotUnavailable, TimeoutError):
             return {}
         except Exception as exc:
-            if is_owner_directed_backoff(exc):
-                _abort_all(exc)
-            else:
-                _abort_all(exc)
+            _abort_all(exc)
             raise
 
     def _tighten_optional_deadline_for_priority_value(val) -> None:
@@ -775,14 +781,17 @@ async def partition_market_quotes(
         )
 
     task_to_symbol: dict[asyncio.Task, str] = {}
-    optional_cancelled: set[asyncio.Task] = set()
+    deadline_cancelled: set[asyncio.Task] = set()
     for symbol in ordered:
         t = asyncio.create_task(probe(symbol))
         tasks.append(t)
         task_to_symbol[t] = symbol
 
-    def _retire_stalled_optional(stalled_tasks) -> None:
+    def _retire_stalled(stalled_tasks) -> None:
         for stalled in stalled_tasks:
+            if stalled in retired_tasks:
+                continue
+            retired_tasks.add(stalled)
             if callable(on_retired_task):
                 on_retired_task(stalled)
             else:
@@ -796,36 +805,34 @@ async def partition_market_quotes(
             has_pending_priority = any(
                 task_to_symbol[t] in priority_set for t in pending
             )
-            if has_pending_priority:
-                done, pending = await asyncio.wait(
-                    pending, return_when=asyncio.FIRST_COMPLETED
-                )
+            active_deadline = (
+                priority_deadline_mono
+                if has_pending_priority
+                else optional_deadline_mono
+            )
+            wait_s = max(0.0, active_deadline - time.monotonic())
+            if wait_s <= 0.0:
+                for ptask in list(pending):
+                    deadline_cancelled.add(ptask)
+                    _cancel_once(ptask)
+                done, still_pending = await asyncio.wait(pending, timeout=0.05)
+                if still_pending:
+                    _retire_stalled(still_pending)
+                pending = set()
             else:
-                wait_s = max(0.0, optional_deadline_mono - time.monotonic())
-                if wait_s <= 0.0:
-                    for opt_task in list(pending):
-                        optional_cancelled.add(opt_task)
-                        if not opt_task.done() and not opt_task.cancelling():
-                            opt_task.cancel()
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=wait_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done and pending:
+                    for ptask in list(pending):
+                        deadline_cancelled.add(ptask)
+                        _cancel_once(ptask)
                     done, still_pending = await asyncio.wait(pending, timeout=0.05)
                     if still_pending:
-                        _retire_stalled_optional(still_pending)
+                        _retire_stalled(still_pending)
                     pending = set()
-                else:
-                    done, pending = await asyncio.wait(
-                        pending,
-                        timeout=wait_s,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if not done and pending:
-                        for opt_task in list(pending):
-                            optional_cancelled.add(opt_task)
-                            if not opt_task.done() and not opt_task.cancelling():
-                                opt_task.cancel()
-                        done, still_pending = await asyncio.wait(pending, timeout=0.05)
-                        if still_pending:
-                            _retire_stalled_optional(still_pending)
-                        pending = set()
             for finished in done:
                 if finished.cancelled():
                     continue
@@ -839,24 +846,26 @@ async def partition_market_quotes(
                         _tighten_optional_deadline_for_priority_value(res[sym])
     except asyncio.CancelledError:
         for t in tasks:
-            if not t.done():
-                t.cancel()
+            _cancel_once(t)
         _, still_pending = await asyncio.wait(tasks, timeout=0.05)
         if still_pending:
-            _retire_stalled_optional(still_pending)
+            _retire_stalled(still_pending)
         raise
 
     if abort_exc is not None:
         # Yield once so newly cancelled unwatched provider-owned fallback tasks
         # process their CancelledError before the caller observes backoff.
         await asyncio.sleep(0)
+        unfinished = [t for t in tasks if not t.done()]
+        if unfinished:
+            _retire_stalled(unfinished)
         raise abort_exc
     for t in tasks:
         if not t.done():
-            if t in optional_cancelled:
+            if t in deadline_cancelled:
                 continue
         if t.cancelled():
-            if t in optional_cancelled:
+            if t in deadline_cancelled:
                 continue
             raise asyncio.CancelledError()
         exc = t.exception()

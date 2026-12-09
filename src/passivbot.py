@@ -14409,6 +14409,11 @@ class Passivbot:
             read,
             max_age_ms=self._live_market_snapshot_max_age_ms(),
             partial_value=lambda snap: float(snap.last),
+            on_retired_task=getattr(
+                getattr(self, "market_snapshot_provider", None),
+                "_register_retired_connector_task",
+                None,
+            ),
         )
         missing = []
         for requested in symbols:
@@ -14587,15 +14592,28 @@ class Passivbot:
                 slots = asyncio.Semaphore(8)
                 abort_exc: BaseException | None = None
                 tasks: list[asyncio.Task] = []
+                already_cancelled: set[asyncio.Task] = set()
+                retired_tasks: set[asyncio.Task] = set()
+
+                def _cancel_once(task: asyncio.Task) -> None:
+                    if (
+                        not task.done()
+                        and not task.cancelling()
+                        and task not in already_cancelled
+                    ):
+                        already_cancelled.add(task)
+                        task.cancel()
 
                 def _abort_all(err: BaseException) -> None:
                     nonlocal abort_exc
+                    current = asyncio.current_task()
+                    if current in retired_tasks:
+                        return
                     if abort_exc is None:
                         abort_exc = err
-                    current = asyncio.current_task()
                     for task in tasks:
-                        if task is not current and not task.done():
-                            task.cancel()
+                        if task is not current and task not in retired_tasks:
+                            _cancel_once(task)
 
                 async def fetch_one(symbol):
                     if abort_exc is not None:
@@ -14628,6 +14646,9 @@ class Passivbot:
                     provider = getattr(self, "market_snapshot_provider", None)
                     register = getattr(provider, "_register_retired_connector_task", None)
                     for stalled in stalled_tasks:
+                        if stalled in retired_tasks:
+                            continue
+                        retired_tasks.add(stalled)
                         if callable(register):
                             register(stalled)
                         else:
@@ -14644,8 +14665,7 @@ class Passivbot:
                         if wait_s <= 0.0:
                             for ptask in list(pending):
                                 deadline_cancelled.add(ptask)
-                                if not ptask.done() and not ptask.cancelling():
-                                    ptask.cancel()
+                                _cancel_once(ptask)
                             done, still_pending = await asyncio.wait(pending, timeout=0.05)
                             if still_pending:
                                 _retire_stalled_tasks(still_pending)
@@ -14659,8 +14679,7 @@ class Passivbot:
                             if not done and pending:
                                 for ptask in list(pending):
                                     deadline_cancelled.add(ptask)
-                                    if not ptask.done() and not ptask.cancelling():
-                                        ptask.cancel()
+                                    _cancel_once(ptask)
                                 done, still_pending = await asyncio.wait(
                                     pending, timeout=0.05
                                 )
@@ -14679,8 +14698,7 @@ class Passivbot:
                                     _tighten_deadline_for_ready_quote(snap)
                 except asyncio.CancelledError:
                     for task in tasks:
-                        if not task.done():
-                            task.cancel()
+                        _cancel_once(task)
                     _, still_pending = await asyncio.wait(tasks, timeout=0.05)
                     if still_pending:
                         _retire_stalled_tasks(still_pending)
@@ -14689,6 +14707,9 @@ class Passivbot:
                     # Yield once so newly cancelled unwatched provider-owned fallback tasks
                     # process their CancelledError before the caller observes backoff.
                     await asyncio.sleep(0)
+                    unfinished = [t for t in tasks if not t.done()]
+                    if unfinished:
+                        _retire_stalled_tasks(unfinished)
                     raise abort_exc
                 for task in tasks:
                     if not task.done():
