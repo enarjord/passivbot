@@ -6262,36 +6262,47 @@ class LiveEventPipeline:
             level: int,
             text: str,
             handlers: Sequence[logging.Handler],
-        ) -> None:
+        ) -> set[int]:
+            delivered: set[int] = set()
             if not handlers or logger.disabled or not logger.isEnabledFor(level):
-                return
+                return delivered
             try:
                 record = logger.makeRecord(
                     logger.name, level, "(live_event)", 0, text, (), None
                 )
                 filtered = ConsoleSummarySink._apply_filter_record(logger, record)
                 if filtered is None:
-                    return
+                    return delivered
                 for handler in handlers:
                     if filtered.levelno < handler.level:
                         continue
                     try:
-                        ConsoleSummarySink._emit_record_to_handler(
+                        ok, _seq = ConsoleSummarySink._emit_record_to_handler(
                             handler,
                             filtered,
                             on_error=lambda _h, _exc: None,
                         )
+                        if ok:
+                            delivered.add(id(handler))
                     except Exception:
                         continue
             except Exception:
-                return
+                return delivered
+            return delivered
 
-        def _emit_root_warning_safe(text: str) -> None:
+        def _emit_root_warning_safe(
+            text: str, *, exclude_ids: set[int] | None = None
+        ) -> None:
+            skip = exclude_ids or set()
             root_logger = logging.getLogger()
-            handlers = tuple(h for h in root_logger.handlers if h is not failed_handler)
+            handlers = tuple(
+                h
+                for h in root_logger.handlers
+                if h is not failed_handler and id(h) not in skip
+            )
             if handlers:
                 _emit_safe_to_handlers(root_logger, logging.WARNING, text, handlers)
-            elif failed_handler is None and logging.lastResort is not None:
+            elif not skip and failed_handler is None and logging.lastResort is not None:
                 _emit_safe_to_handlers(
                     root_logger, logging.WARNING, text, (logging.lastResort,)
                 )
@@ -6308,10 +6319,11 @@ class LiveEventPipeline:
                         if h is not failed_handler
                     )
                     if healthy_handlers:
-                        _emit_safe_to_handlers(
-                            logger, logging.WARNING, breadcrumb, healthy_handlers
+                        emitted_handlers.update(
+                            _emit_safe_to_handlers(
+                                logger, logging.WARNING, breadcrumb, healthy_handlers
+                            )
                         )
-                        emitted_handlers.update(id(h) for h in healthy_handlers)
             root_logger = logging.getLogger()
             extra_root = tuple(
                 h
@@ -6325,7 +6337,7 @@ class LiveEventPipeline:
                     root_logger, logging.WARNING, breadcrumb, (logging.lastResort,)
                 )
 
-        _emit_root_warning_safe(f"[event] {message} | reason={reason_code}")
+        console_delivered_ids: set[int] = set()
         if self.console_sink is not None:
             try:
                 if isinstance(self.console_sink, ConsoleSummarySink):
@@ -6335,16 +6347,21 @@ class LiveEventPipeline:
                         if h is not failed_handler
                     )
                     if healthy_handlers:
-                        self.console_sink.write_to_handlers(
+                        delivered_seqs = self.console_sink.write_to_handlers(
                             degraded,
                             healthy_handlers,
                             on_error=_bump_console_error,
                         )
+                        console_delivered_ids.update(delivered_seqs)
                 else:
                     self.console_sink.write(degraded)
             except Exception:
                 with self._state_lock:
                     self.sink_error_counters["console"] += 1
+        _emit_root_warning_safe(
+            f"[event] {message} | reason={reason_code}",
+            exclude_ids=console_delivered_ids,
+        )
         if reason_code != "monitor_sink_failed":
             disable_rotation = (
                 reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL

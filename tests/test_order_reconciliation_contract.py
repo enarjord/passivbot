@@ -3283,26 +3283,32 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
                                 },
                             )
                         )
-                        # Superseded HSL observation exercises _deliver_aux_lines at DEBUG on the broken handler.
+                        # Superseded HSL observation with producer-owned state exercises
+                        # _deliver_aux_lines at DEBUG, and a follow-up warning exercises
+                        # replacement-detail DEBUG delivery on the broken root handler.
+                        m_pipeline.emit(ev_hsl_superseded)
                         m_pipeline.emit(
                             LiveEvent(
                                 EventTypes.HSL_STATUS,
-                                ts_ms=7_001_000,
-                                level="debug",
+                                ts_ms=7_002_000,
+                                level="warning",
                                 source="live",
                                 component="hsl",
-                                status="succeeded",
-                                symbol="ETH/USDT:USDT",
+                                status="degraded",
                                 pside="long",
-                                data={
-                                    "pside": "long",
-                                    "tier": "GREEN",
-                                    "drawdown_score": 0.01,
-                                    "candle_sources": {"failure_count": 0},
-                                    "console_replaced_observation": True,
-                                    "age_ms": 9500,
-                                },
+                                data=dict(hsl_data),
                             )
+                        )
+                        # Forced emit_event DEBUG fallback on a failing pipeline MUST NOT leak stderr.
+                        from live.event_bus import emit_event as _emit_event
+
+                        class _BrokenPipe:
+                            def emit(self, *_a, **_kw):
+                                raise RuntimeError("forced emit failure")
+
+                        _emit_event(
+                            SimpleNamespace(_live_event_pipeline=_BrokenPipe()),
+                            LiveEvent(EventTypes.RESTING_CLOSE_PRESERVED, level="info"),
                         )
                         assert m_pipeline.flush(timeout=2.0)
                     finally:
@@ -3316,6 +3322,8 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
                     assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_text.events)
                     assert any(e.event_type == EventTypes.RESTING_CLOSE_PRESERVED for e in m_healthy_mon.events)
                     assert any("ETH/USDT:USDT" in ln for ln in m_stream.lines)
+                    assert any("prior observations replaced; count=1" in ln for ln in m_stream.lines)
+                    assert any("failed to emit order.resting_close_preserved" in ln for ln in m_stream.lines)
                     assert any("failed to emit sink.degraded to monitor: RuntimeError" in ln for ln in m_stream.lines)
                     assert str(m_log) not in cap_err.getvalue()
                     assert "Traceback" not in cap_err.getvalue()
@@ -3325,12 +3333,63 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
                         if e.event_type == EventTypes.SINK_DEGRADED
                         and e.reason_code == "console_sink_failed"
                     ]
-                    assert len(deg_console) == 1
+                    # Primary resting_close + follow-up HSL warning each failed on broken file once.
+                    assert len(deg_console) == 2
+                    console_deg_lines = [ln for ln in m_stream.lines if "console_sink_failed" in ln]
+                    # Exactly 1 rendered line per console_sink_failed event (never duplicated by root warning).
+                    assert len(console_deg_lines) == 2
                     if only_degraded:
-                        assert m_pipeline.sink_error_counters["console"] == 1
+                        assert m_pipeline.sink_error_counters["console"] == 2
                     else:
-                        assert m_pipeline.sink_error_counters["console"] >= 1
+                        assert m_pipeline.sink_error_counters["console"] >= 2
                     assert m_pipeline.sink_error_counters["monitor"] >= 1
+
+        # 1k. Child logger filter dropping monitor-failure breadcrumbs MUST still fall back to
+        #     the healthy root handler.
+        prev_root_handlers = list(root_logger.handlers)
+        prev_root_level = root_logger.level
+        f_dir = tmp_path / "root_filter_breadcrumb"
+        f_dir.mkdir()
+        f_log = f_dir / "live.log"
+        f_stream = _FailOnceStream()
+        f_stream.fail_next = False
+        h_f_stream = logging.StreamHandler(f_stream)
+        h_f_stream.setLevel(logging.WARNING)
+        h_f_file = logging.FileHandler(str(f_log), mode="a", encoding="utf-8")
+        h_f_file.close()
+        shutil.rmtree(f_dir)
+        root_logger.handlers = [h_f_file, h_f_stream]
+        root_logger.setLevel(logging.INFO)
+        f_child = logging.getLogger("test.prod_mon_filter_drop")
+        f_child.handlers.clear()
+        f_child.filters.clear()
+        f_child.propagate = True
+        f_child.setLevel(logging.INFO)
+        f_child.addFilter(lambda rec: "failed to emit sink.degraded to monitor" not in rec.getMessage())
+        f_pipe = LiveEventPipeline(
+            structured_sinks=[_ListSink()],
+            console_sink=ConsoleSummarySink(logger=f_child),
+            monitor_sinks=[_FailMonitorSink(only_degraded=True)],
+        )
+        try:
+            f_pipe.emit(
+                LiveEvent(
+                    EventTypes.REALIZED_LOSS_GATE_BLOCKED,
+                    ts_ms=8_000_000,
+                    level="warning",
+                    symbol="BTC/USDT:USDT",
+                    pside="long",
+                    data={"symbol": "BTC/USDT:USDT", "pside": "long"},
+                )
+            )
+            assert f_pipe.flush(timeout=2.0)
+        finally:
+            f_child.filters.clear()
+            root_logger.handlers = prev_root_handlers
+            root_logger.setLevel(prev_root_level)
+            assert f_pipe.close(timeout=2.0)
+        assert any("failed to emit sink.degraded to monitor: RuntimeError" in ln for ln in f_stream.lines)
+        assert sum(1 for ln in f_stream.lines if "console_sink_failed" in ln) == 1
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
