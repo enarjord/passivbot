@@ -154,13 +154,13 @@ def _market_snapshot_shutting_down(bot) -> bool:
 def _order_eligible_for_degraded_quote(bot, order: dict) -> bool:
     """Return True only for closes/reduces or held-position management orders.
 
-    Fresh initial entries on flat sides must always use a primary market quote.
+    Fresh initial entries on flat sides must always use a primary market quote,
+    whereas held-position completions (including ``entry_initial_partial_*``
+    emitted when an existing position is below 80% of initial qty) follow the
+    held-position management policy.
     """
     if bool(order.get("reduce_only")):
         return True
-    pb_order_type = str(order.get("pb_order_type") or order.get("order_type") or "").lower()
-    if pb_order_type.startswith("entry_initial_"):
-        return False
     symbol = str(order.get("symbol") or "")
     pside = str(order.get("position_side") or order.get("pside") or "").lower()
     if not symbol or pside not in ("long", "short"):
@@ -653,11 +653,10 @@ async def partition_market_quotes(
     from live.market_snapshot import is_owner_directed_backoff
 
     snapshots = {}
-    started_mono = time.monotonic()
-    deadline_mono = started_mono + max(0.01, float(max_age_ms) * 0.6 / 1000.0)
     try:
         return await read(symbols)
     except MarketSnapshotUnavailable as exc:
+        deadline_mono = time.monotonic() + max(0.01, float(max_age_ms) / 2000.0)
         if callable(partial_value):
             partial = getattr(exc, "partial_snapshots", None)
             if isinstance(partial, dict):

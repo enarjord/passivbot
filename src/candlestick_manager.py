@@ -1667,6 +1667,7 @@ class CandlestickManager:
         # disk or merged into completed-candle storage; used only as a bounded
         # degraded quote fallback during REST ticker outages.
         self._live_ws_last_price: Dict[str, Tuple[float, int, int]] = {}
+        self._live_ws_quote_observations: Dict[str, Dict[int, Tuple[float, ...]]] = {}
         self._index: Dict[str, dict] = {}
         self._index_mtime: Dict[str, Optional[Tuple[int, ...]]] = {}
         # Cache for EMA computations: per symbol -> {(metric, span, tf): (value, end_ts, computed_at_ms)}
@@ -6894,6 +6895,7 @@ class CandlestickManager:
         """Discard volatile CCXT-cache provenance without deleting candles."""
         self._live_ws_ohlcv_observations.pop(symbol, None)
         self._live_ws_last_price.pop(symbol, None)
+        self._live_ws_quote_observations.pop(symbol, None)
 
     def get_recent_live_ws_price(
         self,
@@ -7044,13 +7046,28 @@ class CandlestickManager:
             current[ts] = (values, successor_eligible)
         # Track RAM-only latest live WS 1m close for bounded degraded quote
         # fallback during REST ticker outages (never persisted to disk).
+        # Maintain bounded per-bucket observation state across single-row
+        # deliveries so alternating replays at minute rollover cannot overwrite
+        # a newer bucket or refresh the observation timestamp of an unchanged row.
+        quote_obs_map = self.__dict__.setdefault("_live_ws_quote_observations", {})
+        quote_obs = {
+            ts: vals
+            for ts, vals in quote_obs_map.get(symbol, {}).items()
+            if ts >= cutoff
+        }
         latest_row = arr[-1]
         latest_ts = int(latest_row["ts"])
+        latest_values = tuple(float(value) for value in latest_row.tolist())
         latest_close = float(latest_row["c"])
+        prior_quote_values = quote_obs.get(latest_ts)
+        quote_row_changed_or_new = prior_quote_values is None or prior_quote_values != latest_values
+        existing_quote = self._live_ws_last_price.get(symbol)
+        prev_quote_ts = int(existing_quote[2]) if existing_quote is not None else -1
         current_minute = int(latest_finalized + ONE_MIN_MS)
         if (
             session_primed
-            and latest_ts in changed_or_new
+            and quote_row_changed_or_new
+            and latest_ts >= prev_quote_ts
             and math.isfinite(latest_close)
             and latest_close > 0.0
             and (
@@ -7062,6 +7079,9 @@ class CandlestickManager:
             )
         ):
             self._live_ws_last_price[symbol] = (latest_close, now, latest_ts)
+        for ts, (vals, _eligible) in current.items():
+            quote_obs[ts] = vals
+        quote_obs_map[symbol] = quote_obs
         # The first non-empty snapshot of every watcher session establishes
         # provenance only. It may be a replay of a partial pre-disconnect row,
         # so reconnect recovery remains REST-owned.

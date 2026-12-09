@@ -1276,6 +1276,17 @@ class CCXTBot(Passivbot):
         has = getattr(cca, "has", None)
         return isinstance(has, dict) and has.get("fetchTicker") is True
 
+    _EXCHANGE_NATIVE_TICKER_ID_KEYS: dict[str, tuple[str, ...]] = {
+        "binance": ("symbol",),
+        "bybit": ("symbol",),
+        "bitget": ("symbol",),
+        "okx": ("instId",),
+        "gateio": ("contract", "currency_pair", "name"),
+        "gate": ("contract", "currency_pair", "name"),
+        "kucoin": ("symbol",),
+        "kucoinfutures": ("symbol",),
+    }
+
     def _fallback_ticker_matches_symbol(self, symbol: str, data: dict) -> bool:
         expected = {str(symbol)}
         sym_ids = getattr(self, "symbol_ids", None)
@@ -1292,19 +1303,26 @@ class CCXTBot(Passivbot):
             return False
         if "info" in data:
             info = data.get("info")
-            is_bybit = str(getattr(self, "exchange", "") or "").lower() == "bybit"
+            exchange_key = str(getattr(self, "exchange", "") or "").lower()
+            authoritative_keys = self._EXCHANGE_NATIVE_TICKER_ID_KEYS.get(exchange_key)
             if not isinstance(info, dict):
-                return not is_bybit
-            native_keys = ("symbol", "instId", "contract", "s", "market", "symbolName")
-            found_native = False
-            for key in native_keys:
-                if key in info:
-                    found_native = True
-                    val = info.get(key)
-                    if val is None or str(val) not in expected:
-                        return False
-            if is_bybit and not found_native:
-                return False
+                return authoritative_keys is None
+            if authoritative_keys is not None:
+                matched_native = False
+                for key in authoritative_keys:
+                    if key in info:
+                        val = info.get(key)
+                        if val is None or str(val) not in expected:
+                            return False
+                        matched_native = True
+                if not matched_native:
+                    return False
+            else:
+                for key in ("symbol", "instId", "contract", "currency_pair", "market", "symbolName"):
+                    if key in info:
+                        val = info.get(key)
+                        if val is None or str(val) not in expected:
+                            return False
         return True
 
     def _normalize_fallback_tickers(

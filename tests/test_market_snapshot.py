@@ -5021,3 +5021,184 @@ async def test_r15_bybit_native_parser_identity_and_same_ms_refresh_flight_order
     )
     fresh_res = await prov_fresh.get_snapshots([sym_btc], max_age_ms=5_000, refresh=True)
     assert sym_btc in fresh_res and fresh_res[sym_btc].bid == 101.0
+
+
+@pytest.mark.asyncio
+async def test_r16_venue_native_ticker_ids_bitunix_rollover_replay_and_connector_fixes(
+    tmp_path, monkeypatch
+):
+    """R16 regressions: venue-authoritative native ticker IDs across CCXT parsers, Bitunix single-row rollover replay, slow-cohort partition retry budget, and held entry_initial_partial degraded-quote eligibility."""
+    from types import SimpleNamespace
+    import ccxt
+    import candlestick_manager as cm_mod
+    import exchanges.ccxt_bot as ccxt_bot_mod
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+
+    sym_btc = "BTC/USDT:USDT"
+    sym_eth = "ETH/USDT:USDT"
+
+    # 1. Venue-authoritative native ticker IDs tested through CCXT 4.5.66's real parse_ticker
+    #    for Bybit (including spurious `s` without `symbol`), Bitget, OKX, Gate.io, and KuCoin Futures.
+    venue_specs = [
+        (
+            "bybit",
+            ccxt.bybit(),
+            "BTCUSDT",
+            "ETHUSDT",
+            {"symbol": "BTCUSDT", "bid1Price": "50000", "ask1Price": "50001", "lastPrice": "50000.5"},
+            {"s": "BTCUSDT", "bid1Price": "50000", "ask1Price": "50001", "lastPrice": "50000.5"},
+            {"symbol": "ETHUSDT", "bid1Price": "2000", "ask1Price": "2001", "lastPrice": "2000.5"},
+        ),
+        (
+            "bitget",
+            ccxt.bitget(),
+            "BTCUSDT",
+            "ETHUSDT",
+            {"symbol": "BTCUSDT", "bidPr": "50000", "askPr": "50001", "lastPr": "50000.5"},
+            {"bidPr": "50000", "askPr": "50001", "lastPr": "50000.5"},
+            {"symbol": "ETHUSDT", "bidPr": "2000", "askPr": "2001", "lastPr": "2000.5"},
+        ),
+        (
+            "okx",
+            ccxt.okx(),
+            "BTC-USDT-SWAP",
+            "ETH-USDT-SWAP",
+            {"instId": "BTC-USDT-SWAP", "bidPx": "50000", "askPx": "50001", "last": "50000.5"},
+            {"bidPx": "50000", "askPx": "50001", "last": "50000.5"},
+            {"instId": "ETH-USDT-SWAP", "bidPx": "2000", "askPx": "2001", "last": "2000.5"},
+        ),
+        (
+            "gateio",
+            ccxt.gate(),
+            "BTC_USDT",
+            "ETH_USDT",
+            {"contract": "BTC_USDT", "highest_bid": "50000", "lowest_ask": "50001", "last": "50000.5"},
+            {"highest_bid": "50000", "lowest_ask": "50001", "last": "50000.5"},
+            {"contract": "ETH_USDT", "highest_bid": "2000", "lowest_ask": "2001", "last": "2000.5"},
+        ),
+        (
+            "kucoinfutures",
+            ccxt.kucoinfutures(),
+            "XBTUSDTM",
+            "ETHUSDTM",
+            {"symbol": "XBTUSDTM", "bestBidPrice": "50000", "bestAskPrice": "50001", "price": "50000.5"},
+            {"bestBidPrice": "50000", "bestAskPrice": "50001", "price": "50000.5"},
+            {"symbol": "ETHUSDTM", "bestBidPrice": "2000", "bestAskPrice": "2001", "price": "2000.5"},
+        ),
+    ]
+    for ex_name, ex_client, btc_id, eth_id, ok_row, missing_row, wrong_row in venue_specs:
+        btc_mkt = {
+            "id": btc_id,
+            "symbol": sym_btc,
+            "base": "BTC",
+            "quote": "USDT",
+            "settle": "USDT",
+            "swap": True,
+            "linear": True,
+            "contract": True,
+        }
+        eth_mkt = {
+            "id": eth_id,
+            "symbol": sym_eth,
+            "base": "ETH",
+            "quote": "USDT",
+            "settle": "USDT",
+            "swap": True,
+            "linear": True,
+            "contract": True,
+        }
+        ex_client.markets = {sym_btc: btc_mkt, sym_eth: eth_mkt}
+        ex_client.markets_by_id = {btc_id: [btc_mkt], eth_id: [eth_mkt]}
+        for label, raw_row, expect_ok in (
+            ("matching", ok_row, True),
+            ("absent", missing_row, False),
+            ("conflicting", wrong_row, False),
+        ):
+            bot = ccxt_bot_mod.CCXTBot.__new__(ccxt_bot_mod.CCXTBot)
+            bot.exchange = ex_name
+            bot.symbol_ids = {sym_btc: btc_id, sym_eth: eth_id}
+            bot.markets_dict = {sym_btc: btc_mkt, sym_eth: eth_mkt}
+
+            async def _fetch_parsed(_sym, _ex=ex_client, _row=raw_row, _mkt=btc_mkt):
+                return _ex.parse_ticker(_row, _mkt)
+
+            bot.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_fetch_parsed)
+            res = await bot.fetch_fallback_tickers_for_symbols([sym_btc])
+            if expect_ok:
+                assert sym_btc in res and res[sym_btc]["bid"] == 50000.0, f"{ex_name}/{label}"
+            else:
+                assert sym_btc not in res, f"{ex_name}/{label} must be rejected"
+
+    # 2. Bitunix single-row WS rollover alternating replay MUST NOT move live WS quote backward
+    #    to the older bucket or renew the observation timestamp of an unchanged current row.
+    m1 = 1_700_000_040_000  # exact minute boundary
+    m2 = m1 + 60_000
+    now_box = [m1 + 59_000]
+    cm = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "cm_ws"),
+        archive_enabled=False,
+    )
+    cm._now_ms_callback = lambda: now_box[0]
+    # First snapshot primes the watcher session on M1.
+    await cm.ingest_live_ws_ohlcv(sym_btc, [[m1, 100.0, 101.0, 99.0, 100.0, 10.0]])
+    assert cm.get_recent_live_ws_price(sym_btc) is None
+    # Rollover: new minute M2 arrives at M2 + 1000ms with close=120.
+    now_box[0] = m2 + 1_000
+    await cm.ingest_live_ws_ohlcv(sym_btc, [[m2, 120.0, 121.0, 119.0, 120.0, 5.0]])
+    q1 = cm.get_recent_live_ws_price(sym_btc)
+    assert q1 == (120.0, m2 + 1_000, m2)
+    # +2s: unchanged single-row replay of previous minute M1 MUST NOT overwrite M2's 120 quote.
+    now_box[0] = m2 + 2_000
+    await cm.ingest_live_ws_ohlcv(sym_btc, [[m1, 100.0, 101.0, 99.0, 100.0, 10.0]])
+    assert cm.get_recent_live_ws_price(sym_btc) == (120.0, m2 + 1_000, m2)
+    # +3s: unchanged single-row replay of M2 MUST NOT renew its observation timestamp.
+    now_box[0] = m2 + 3_000
+    await cm.ingest_live_ws_ohlcv(sym_btc, [[m2, 120.0, 121.0, 119.0, 120.0, 5.0]])
+    assert cm.get_recent_live_ws_price(sym_btc) == (120.0, m2 + 1_000, m2)
+    # +4s: genuinely updated M2 close=125 MUST advance price and observation timestamp.
+    now_box[0] = m2 + 4_000
+    await cm.ingest_live_ws_ohlcv(sym_btc, [[m2, 120.0, 126.0, 119.0, 125.0, 8.0]])
+    assert cm.get_recent_live_ws_price(sym_btc) == (125.0, m2 + 4_000, m2)
+
+    # 3. Slow cohort failure (>60% of max_age_ms) MUST still reserve a retry window for healthy
+    #    per-symbol probes in partition_market_quotes.
+    probe_calls = []
+
+    async def _slow_cohort_fast_singletons(group):
+        if len(group) > 1:
+            await asyncio.sleep(0.08)
+            raise market_snapshot.MarketSnapshotUnavailable("cohort failed slowly")
+        probe_calls.append(group[0])
+        return {group[0]: 100.0 if group[0] == sym_btc else 200.0}
+
+    recovered = await market_data.partition_market_quotes(
+        [sym_btc, sym_eth],
+        _slow_cohort_fast_singletons,
+        max_age_ms=100,
+    )
+    assert recovered == {sym_btc: 100.0, sym_eth: 200.0}
+    assert set(probe_calls) == {sym_btc, sym_eth}
+
+    # 4. Held entry_initial_partial_long (position size > 0) MUST be eligible for degraded quotes,
+    #    while flat entry_initial_normal_long / entry_initial_partial_long (size == 0) MUST NOT.
+    bot_pos = SimpleNamespace(
+        positions={
+            sym_btc: {"long": {"size": 0.25}, "short": {"size": 0.0}},
+            sym_eth: {"long": {"size": 0.0}, "short": {"size": 0.0}},
+        }
+    )
+    assert market_data._order_eligible_for_degraded_quote(
+        bot_pos,
+        {"symbol": sym_btc, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_partial_long"},
+    ) is True
+    assert market_data._order_eligible_for_degraded_quote(
+        bot_pos,
+        {"symbol": sym_eth, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_partial_long"},
+    ) is False
+    assert market_data._order_eligible_for_degraded_quote(
+        bot_pos,
+        {"symbol": sym_eth, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_normal_long"},
+    ) is False
