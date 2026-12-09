@@ -653,7 +653,7 @@ async def partition_market_quotes(
     from live.market_snapshot import is_owner_directed_backoff
 
     snapshots = {}
-    harvested_snaps: dict[str, Any] = {}
+    harvested_snaps = {}
     try:
         return await read(symbols)
     except MarketSnapshotUnavailable as exc:
