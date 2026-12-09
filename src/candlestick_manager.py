@@ -2700,6 +2700,17 @@ class CandlestickManager:
             current_mtime = self._index_disk_revision(idx_path)
         except OSError:
             current_mtime = None
+        try:
+            dirty_rev = self._index_disk_revision(f"{idx_path}.dirty")
+        except OSError:
+            dirty_rev = None
+        dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+        if dirty_rev is not None and dirty_cache.get(key) != dirty_rev:
+            dirty_cache[key] = dirty_rev
+            self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+            if tf_norm == "1m":
+                self._cache.pop(symbol, None)
+            self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
 
         if existing is None or cached_mtime != current_mtime:
             idx = {"shards": {}, "meta": {}}
@@ -2866,6 +2877,20 @@ class CandlestickManager:
             return None
         return CandlestickManager._disk_stat_identity(stat)
 
+    @staticmethod
+    def _touch_index_dirty_marker(idx_path: str) -> None:
+        """Atomically bump a lock-free dirty marker when index publication is contended."""
+        dirty_path = f"{idx_path}.dirty"
+        tmp_path = f"{dirty_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(dirty_path), exist_ok=True)
+            with open(tmp_path, "wb") as f:
+                f.write(f"{time.time_ns()}\n".encode("ascii"))
+            os.replace(tmp_path, dirty_path)
+        except OSError:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+
     def _save_index(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
     ) -> bool:
@@ -2879,6 +2904,7 @@ class CandlestickManager:
         except _INDEX_LOCK_CONTENTION_ERRORS as exc:
             if not _is_index_lock_contention(exc):
                 raise
+            self._touch_index_dirty_marker(idx_path)
             err_type = bounded_exception_type(exc)
             self._emit_index_contention_observer(
                 {
@@ -12531,11 +12557,11 @@ class CandlestickManager:
         """Return sorted UTC YYYY-MM-DD keys for shards that can contribute to [start_ts, end_ts]."""
         tf_ms = max(ONE_MIN_MS, int(_tf_to_ms(tf)))
         earliest = max(0, int(start_ts) - tf_ms)
-        if tf == "1m":
-            for gap in self._get_known_gaps_in_range(symbol, start_ts, start_ts, index=index):
-                if gap.get("reason") == GAP_REASON_NO_TRADES:
-                    known_start = int(gap["start_ts"])
-                    earliest = min(earliest, max(0, known_start - ONE_MIN_MS))
+        if tf == "1m" and hasattr(self, "_index"):
+            for known_start, known_end in self._rms_no_trade_spans(symbol):
+                if known_start <= start_ts <= known_end:
+                    earliest = min(earliest, max(0, int(known_start) - ONE_MIN_MS))
+                    break
         return tuple(sorted(self._date_keys_between(earliest, max(earliest, int(end_ts)))))
 
     def _rms_shard_stat_fingerprint(
@@ -12546,6 +12572,8 @@ class CandlestickManager:
         day_keys: Optional[Iterable[str]] = None,
     ) -> Tuple[Tuple[str, int, int, int], ...]:
         """Return a stable (day, ino, mtime_ns, size) tuple for canonical disk shards in scope."""
+        if not getattr(self, "cache_dir", None):
+            return ()
         items: list[Tuple[str, int, int, int]] = []
         if day_keys is not None:
             for day in sorted(set(day_keys)):
@@ -12620,6 +12648,38 @@ class CandlestickManager:
         except OSError:
             return
         by_day[date_key] = (date_key, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+    def _invalidate_scalar_ema_cache(
+        self, symbol: str, *, timeframe: Optional[str] = None
+    ) -> None:
+        """Drop ordinary scalar EMA continuations for symbol without disturbing RMS memos."""
+        cache = self._ema_cache.get(symbol)
+        if not cache:
+            return
+        tf_ms = _tf_to_ms(timeframe) if timeframe is not None else None
+        retained = {}
+        for key, value in cache.items():
+            if isinstance(value, _RmsEmaMemo):
+                retained[key] = value
+                continue
+            if tf_ms is not None and isinstance(key, tuple) and len(key) >= 3 and int(key[2]) != tf_ms:
+                retained[key] = value
+                continue
+        if len(retained) == len(cache):
+            return
+        bias_state = getattr(self, "_ema_bias_state", None)
+        if bias_state is not None:
+            for key in cache.keys() - retained.keys():
+                bias_state.pop((symbol, key), None)
+        inputs = self._ema_inputs.get(symbol, {})
+        if retained:
+            self._ema_cache[symbol] = retained
+            self._ema_inputs[symbol] = {
+                key: value for key, value in inputs.items() if key in retained
+            }
+        else:
+            self._ema_cache.pop(symbol, None)
+            self._ema_inputs.pop(symbol, None)
 
     def _invalidate_rms_ema_cache(
         self, symbol: str, *, timeframe: Optional[str] = None
@@ -12726,10 +12786,12 @@ class CandlestickManager:
                         scoped_fps[tf] = fp
                 for entry in fp:
                     if entry[0] not in shards:
+                        self._invalidate_shard_paths_cache(symbol, tf=tf)
                         return False
                 if self._rms_shard_fingerprint_changed(
                     symbol, tf, day_keys=days, current_fp=fp
                 ):
+                    self._invalidate_shard_paths_cache(symbol, tf=tf)
                     return False
                 return True
             if self._get_legacy_shard_paths(symbol, tf, refresh=True):
@@ -12886,15 +12948,25 @@ class CandlestickManager:
         if fp_1m_initial is None:
             fp_1m_initial = self._rms_shard_stat_fingerprint(symbol, "1m", day_keys=days_1m)
             scoped_fps["1m"] = fp_1m_initial
+        index_map = getattr(self, "_index", None) or {}
         if self._rms_shard_fingerprint_changed(
             symbol, "1m", day_keys=days_1m, current_fp=fp_1m_initial
         ):
-            # Another writer replaced a canonical 1m shard in scope without updating
-            # index.json (e.g. under index lock contention); drop stale RAM/RMS memo
-            # state so get_candles() reloads the corrected shard without resetting
-            # unrelated ordinary scalar EMA continuations.
-            self._cache.pop(symbol, None)
+            # Another writer replaced or created a canonical 1m shard in scope without updating
+            # index.json (e.g. under index lock contention); drop stale RAM/RMS memo and
+            # shard listing state so get_candles() discovers and reloads the shard.
+            if hasattr(self, "_cache"):
+                self._cache.pop(symbol, None)
+            if hasattr(self, "_shard_paths_cache"):
+                self._invalidate_shard_paths_cache(symbol, tf="1m")
             self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+        else:
+            shards_1m_idx = (index or index_map.get(f"{symbol}::1m") or {}).get("shards") or {}
+            if any(entry[0] not in shards_1m_idx for entry in fp_1m_initial):
+                if hasattr(self, "_cache"):
+                    self._cache.pop(symbol, None)
+                if hasattr(self, "_shard_paths_cache"):
+                    self._invalidate_shard_paths_cache(symbol, tf="1m")
         for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
             c_days = day_keys_by_tf.get(coarse_tf)
             if c_days is None:
@@ -12904,6 +12976,8 @@ class CandlestickManager:
             if self._rms_shard_fingerprint_changed(
                 symbol, coarse_tf, day_keys=c_days, current_fp=c_fp
             ):
+                if hasattr(self, "_shard_paths_cache"):
+                    self._invalidate_shard_paths_cache(symbol, tf=coarse_tf)
                 self._invalidate_rms_ema_cache(symbol, timeframe=coarse_tf)
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
         remote_1m_remaining = bool(allow_remote_fetch)
@@ -12914,7 +12988,7 @@ class CandlestickManager:
             attempt_remote_1m = remote_1m_remaining
             remote_1m_remaining = False
             days_1m = self._rms_window_day_keys(
-                symbol, start_ts, end_ts, "1m", index=self._index.get(f"{symbol}::1m")
+                symbol, start_ts, end_ts, "1m", index=index_map.get(f"{symbol}::1m")
             )
             fp_1m_before = (
                 fp_1m_initial
@@ -12931,7 +13005,7 @@ class CandlestickManager:
                 # The deadline may have left enough completed history on disk.
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
             days_1m_after = self._rms_window_day_keys(
-                symbol, start_ts, end_ts, "1m", index=self._index.get(f"{symbol}::1m")
+                symbol, start_ts, end_ts, "1m", index=index_map.get(f"{symbol}::1m")
             )
             if days_1m_after != days_1m:
                 days_1m = days_1m_after
@@ -13360,7 +13434,7 @@ class CandlestickManager:
         }
         if preserve_failures:
             for timeframe, err_type in preserve_failures.items():
-                if timeframe not in new_failures and not ladder.source_counts.get(timeframe):
+                if timeframe not in new_failures:
                     new_failures[timeframe] = err_type
         failures = self.__dict__.setdefault("_rms_supplement_failures", {})
         failures[symbol] = new_failures

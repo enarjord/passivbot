@@ -120,7 +120,8 @@ _TRANSIENT_EXCHANGE_READ_MARKERS = (
 )
 _TRANSIENT_EXCHANGE_READ_HTTP_RE = re.compile(
     r"(?:\bhttp\s*50[0234]\b|\bstatus(?:\s*code)?\s*[:=]?\s*50[0234]\b|"
-    r'"code"\s*:\s*"?50[0234]"?|\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b)'
+    r'"code"\s*:\s*(?:"50[0234]"|50[0234](?!\d))|'
+    r"\b50[234]\s+(?:bad gateway|service unavailable|gateway timeout)\b)"
 )
 
 

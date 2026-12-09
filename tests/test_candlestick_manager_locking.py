@@ -1618,3 +1618,182 @@ async def test_rms_out_of_window_rewrite_ignored_and_coarse_failure_preserved_on
     )
     assert 200.0 in res_fail["current"]
     assert cm_fail.rms_supplement_failures(symbol) == {"15m": "OhlcvFetchError"}
+
+
+@pytest.mark.asyncio
+async def test_r8_midnight_new_shard_coalesced_seed_partial_15m_failure_and_scalar_ema(tmp_path):
+    import portalocker
+    from types import SimpleNamespace
+    from ccxt.base.errors import ExchangeError
+    from live import hsl_live
+
+    symbol = "BTC/USDT:USDT"
+    minute = 60_000
+    fifteen_min = 15 * minute
+    hour = 60 * minute
+    midnight_ts = 1_704_931_200_000  # 2024-01-11T00:00:00Z
+
+    # 1. Warm reader crossing UTC midnight MUST discover new 00:00 1m shard written under contention.
+    prev_day_rows = np.array(
+        [
+            (midnight_ts - (110 - i) * minute, 100.0, 101.0, 99.0, 100.0 + i * 0.2, 10.0)
+            for i in range(110)
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    row_0000 = np.array([(midnight_ts, 120.0, 122.0, 70.0, 72.0, 50.0)], dtype=CANDLE_DTYPE)
+    end_2359 = midnight_ts - minute
+
+    mw = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "mid"), archive_enabled=False)
+    mr = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "mid"), archive_enabled=False)
+    mf = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "mid"), archive_enabled=False)
+    for m in (mw, mr, mf):
+        m._now_ms_callback = lambda: midnight_ts + 2 * minute
+    async with mw._acquire_fetch_lock(symbol, "1m"):
+        mw._persist_rest_minute_batch(symbol, prev_day_rows, prev_day_rows, last_refresh_ms=end_2359, defer_index=False)
+    # Warm mr through 23:59 so its _shard_paths_cache only knows 2024-01-10.
+    warm_res = await mr.get_rms_emas(
+        symbol, {"forager": {5.0}}, end_ts=end_2359, forager_max_age_ms=10 * minute, allow_remote_fetch=False
+    )
+    assert warm_res["forager"][5.0][1] == end_2359
+    # Peer writes 00:00 (new day 2024-01-11) while index.json.lock is held.
+    idx_mid = mw._index_path(symbol, tf="1m")
+    h_mid = portalocker.Lock(idx_mid + ".lock", timeout=0, fail_when_locked=True)
+    h_mid.acquire()
+    try:
+        async with mw._acquire_fetch_lock(symbol, "1m"):
+            mw._persist_rest_minute_batch(symbol, row_0000, row_0000, last_refresh_ms=midnight_ts, defer_index=False)
+    finally:
+        h_mid.release()
+    res_warm_0000 = await mr.get_rms_emas(
+        symbol, {"forager": {5.0}}, end_ts=midnight_ts, forager_max_age_ms=10 * minute, allow_remote_fetch=False
+    )
+    res_fresh_0000 = await mf.get_rms_emas(
+        symbol, {"forager": {5.0}}, end_ts=midnight_ts, forager_max_age_ms=10 * minute, allow_remote_fetch=False
+    )
+    assert res_warm_0000["forager"][5.0][1] == midnight_ts
+    assert res_warm_0000["forager"][5.0][0] == pytest.approx(res_fresh_0000["forager"][5.0][0])
+
+    # 2. Split adjacent no-trade proofs across UTC midnight MUST certify the preceding seed day.
+    ms_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "seed"), archive_enabled=False)
+    ms_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "seed"), archive_enabled=False)
+    ms_f = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "seed"), archive_enabled=False)
+    end_seed = midnight_ts + 120 * minute
+    for m in (ms_w, ms_r, ms_f):
+        m._now_ms_callback = lambda: end_seed + 2 * minute
+    seed_ts = midnight_ts - 10 * minute  # 2024-01-10T23:50:00Z
+    seed_orig = np.array([(seed_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    seed_corr = np.array([(seed_ts, 100.0, 101.0, 99.0, 250.0, 10.0)], dtype=CANDLE_DTYPE)
+    post_rows = np.array(
+        [(midnight_ts + 60 * minute + i * minute, 150.0, 151.0, 149.0, 150.0, 10.0) for i in range(61)],
+        dtype=CANDLE_DTYPE,
+    )
+    async with ms_w._acquire_fetch_lock(symbol, "1m"):
+        ms_w._persist_rest_minute_batch(symbol, seed_orig, seed_orig, last_refresh_ms=seed_ts, defer_index=False)
+        ms_w._persist_rest_minute_batch(symbol, post_rows, post_rows, last_refresh_ms=end_seed, defer_index=False)
+    # Split no-trade proof from 23:51..00:59 into two adjacent records with distinct retry metadata.
+    ms_w._add_known_gap(symbol, seed_ts + minute, midnight_ts + 15 * minute, reason="no_trades", retry_count=1)
+    ms_w._add_known_gap(symbol, midnight_ts + 16 * minute, midnight_ts + 59 * minute, reason="no_trades", retry_count=2)
+    ms_w._save_index(symbol, tf="1m")
+    # Span 5.0 (101 candles -> start_ts = 00:20, inside the 2nd proof record!) needs seed at 23:50 on 2024-01-10!
+    r_seed_1 = await ms_r.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_seed, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+    # Peer corrects seed_ts on 2024-01-10 while holding index.json.lock.
+    idx_seed = ms_w._index_path(symbol, tf="1m")
+    h_seed = portalocker.Lock(idx_seed + ".lock", timeout=0, fail_when_locked=True)
+    h_seed.acquire()
+    try:
+        async with ms_w._acquire_fetch_lock(symbol, "1m"):
+            ms_w._persist_rest_minute_batch(symbol, seed_corr, seed_corr, last_refresh_ms=seed_ts, defer_index=False)
+    finally:
+        h_seed.release()
+    r_seed_2 = await ms_r.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_seed, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+    r_seed_fresh = await ms_f.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_seed, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+    assert r_seed_2["current"][5.0][0] != pytest.approx(r_seed_1["current"][5.0][0])
+    assert r_seed_2["current"][5.0][0] == pytest.approx(r_seed_fresh["current"][5.0][0])
+
+    # 3. Partial cached 15m bucket MUST still preserve OhlcvFetchError across 1h certification retry.
+    total_minutes = 1001
+    end_ts_p15 = midnight_ts + (total_minutes - 1) * minute
+    c1m = np.array(
+        [(end_ts_p15 - (59 - i) * minute, 100.0, 101.0, 99.0, 100.0 + (i % 2) * 0.5, 10.0) for i in range(60)],
+        dtype=CANDLE_DTYPE,
+    )
+    one_15m = np.array([(midnight_ts + 45 * fifteen_min, 100.0, 101.0, 99.0, 100.5, 100.0)], dtype=CANDLE_DTYPE)
+    bars_1h_p = [
+        [midnight_ts + i * hour, 100.0, 101.0, 99.0, 100.0 + (i % 2) * 0.3, 500.0]
+        for i in range((total_minutes // 60) + 2)
+        if midnight_ts + i * hour <= end_ts_p15
+    ]
+
+    class _Fail15mWithPartialCache(FakeExchange):
+        timeframes = {"1m": "1m", "15m": "15m", "1h": "1h"}
+
+        async def fetch_ohlcv(self, sym, timeframe="1m", since=None, limit=None, params=None):
+            if timeframe == "15m":
+                raise OhlcvFetchError("15m still failing")
+            if timeframe == "1h":
+                since_ms = int(since or 0)
+                return [b for b in bars_1h_p if b[0] >= since_ms][: int(limit or 1000)]
+            return []
+
+    cm_p15 = CandlestickManager(
+        exchange=_Fail15mWithPartialCache(),
+        exchange_name="fake",
+        cache_dir=str(tmp_path / "p15"),
+        archive_enabled=False,
+    )
+    cm_p15._now_ms_callback = lambda: end_ts_p15 + 2 * minute
+    async with cm_p15._acquire_fetch_lock(symbol, "1m"):
+        cm_p15._persist_rest_minute_batch(symbol, c1m, c1m, last_refresh_ms=end_ts_p15, defer_index=False)
+    cm_p15._save_shard(symbol, "2024-01-11", one_15m, tf="15m")
+    cm_p15._save_index(symbol, tf="15m")
+    await cm_p15.get_rms_emas(
+        symbol, {"current": {200.0}}, end_ts=end_ts_p15, forager_max_age_ms=0, allow_remote_fetch=True
+    )
+    assert cm_p15.rms_supplement_failures(symbol) == {"15m": "OhlcvFetchError"}
+
+    # 4. Ordinary scalar EMA MUST invalidate when peer corrects an older candle under index contention.
+    me_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "sema"), archive_enabled=False)
+    me_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "sema"), archive_enabled=False)
+    end_ema = midnight_ts + 24 * minute
+    for m in (me_w, me_r):
+        m._now_ms_callback = lambda: end_ema + minute + 1_000
+    rows_ema = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(25)],
+        dtype=CANDLE_DTYPE,
+    )
+    rows_ema[10]["c"] = 50_000.0
+    async with me_w._acquire_fetch_lock(symbol, "1m"):
+        me_w._persist_rest_minute_batch(symbol, rows_ema, rows_ema, last_refresh_ms=end_ema, defer_index=False)
+    ema_before = await me_r.get_latest_ema_close(symbol, 10.0, allow_remote_fetch=False)
+    assert ema_before > 500.0
+    # Peer corrects old candle back to 100.0 while holding index.json.lock.
+    rows_ema_fixed = rows_ema.copy()
+    rows_ema_fixed[10]["c"] = 100.0
+    idx_ema = me_w._index_path(symbol, tf="1m")
+    h_ema = portalocker.Lock(idx_ema + ".lock", timeout=0, fail_when_locked=True)
+    h_ema.acquire()
+    try:
+        async with me_w._acquire_fetch_lock(symbol, "1m"):
+            me_w._persist_rest_minute_batch(
+                symbol, rows_ema_fixed, rows_ema_fixed, last_refresh_ms=end_ema, defer_index=False
+            )
+    finally:
+        h_ema.release()
+    ema_after = await me_r.get_latest_ema_close(symbol, 10.0, allow_remote_fetch=False)
+    assert ema_after == pytest.approx(100.0)
+
+    # 5. Exchange business error code 50010 MUST NOT match transient HTTP 500/502/503/504 regex.
+    dummy_bot = SimpleNamespace()
+    assert hsl_live._is_transient_exchange_read_error(
+        dummy_bot, ExchangeError('bitget {"code":"50010","msg":"account abnormally frozen"}')
+    ) is False
+    assert hsl_live._is_transient_exchange_read_error(
+        dummy_bot, ExchangeError('bitget {"code":"503","msg":"edge unavailable"}')
+    ) is True
