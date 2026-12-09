@@ -5832,3 +5832,147 @@ async def test_r20_successor_only_preserves_rest_candle_and_recovered_priority_b
     assert sym_held in snaps and sym_flat not in snaps
     now_after = t0_wall + int((_time.monotonic() - t0_mono) * 1000)
     assert snaps[sym_held].is_fresh(now_after, 10_000)
+
+
+@pytest.mark.asyncio
+async def test_r21_ccxt_sliding_preboundary_and_protective_panic_ready_quote_budget(
+    tmp_path, monkeypatch
+):
+    """R21 regressions: clockless CCXT successor-only and sliding-cache unchanged-predecessor WS frames must not overwrite finalized REST candles; protective planner partition must bound sibling waits against ready WS quote remaining TTL."""
+    import time as _time
+    import numpy as np
+    import candlestick_manager as cm_mod
+    import live.market_snapshot as market_snapshot
+    import passivbot as pb_mod
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+
+    # 1. Both plain clockless CCXT successor-only AND sliding-cache unchanged-predecessor frames
+    #    after an in-progress +59s observation MUST NOT overwrite a finalized REST candle (120.0).
+    m_seed = 1_700_000_040_000
+    m1 = m_seed + 60_000
+    m2 = m1 + 60_000
+    for delivery_mode in ("successor_only", "sliding_cache_repeat"):
+        wall_ms = [m1 + 10_000]
+        cache_dir = str(tmp_path / f"cm_r21_{delivery_mode}")
+        cm = cm_mod.CandlestickManager(
+            exchange=None,
+            exchange_name="bybit",
+            cache_dir=cache_dir,
+            archive_enabled=False,
+        )
+        cm._now_ms_callback = lambda: wall_ms[0]
+        seed_row = np.array([(m_seed, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=cm_mod.CANDLE_DTYPE)
+        async with cm._acquire_fetch_lock(sym_a, "1m"):
+            cm._persist_rest_minute_batch(sym_a, seed_row, seed_row, last_refresh_ms=m_seed, defer_index=False)
+
+        # Prime session at +10s, then observe in-progress m1 close=110 at +59s (plain CCXT list, no transport clocks).
+        await cm.ingest_live_ws_ohlcv(sym_a, [[m1, 100.0, 106.0, 99.0, 105.0, 10.0]])
+        wall_ms[0] = m1 + 59_000
+        await cm.ingest_live_ws_ohlcv(sym_a, [[m1, 100.0, 111.0, 99.0, 110.0, 12.0]])
+
+        # Rollover: REST persists finalized canonical m1 close=120 at +60.2s.
+        wall_ms[0] = m2 + 200
+        rest_m1 = np.array([(m1, 100.0, 121.0, 99.0, 120.0, 20.0)], dtype=cm_mod.CANDLE_DTYPE)
+        async with cm._acquire_fetch_lock(sym_a, "1m"):
+            cm._persist_rest_minute_batch(sym_a, rest_m1, rest_m1, last_refresh_ms=m2 + 200, defer_index=False)
+
+        # Deliver successor at +61.5s either alone or alongside unchanged sliding-cache m1=110.
+        wall_ms[0] = m2 + 1_500
+        if delivery_mode == "successor_only":
+            payload = [[m2, 120.0, 122.0, 119.0, 121.0, 5.0]]
+        else:
+            payload = [
+                [m1, 100.0, 111.0, 99.0, 110.0, 12.0],
+                [m2, 120.0, 122.0, 119.0, 121.0, 5.0],
+            ]
+        assert await cm.ingest_live_ws_ohlcv(sym_a, payload) == 0
+        assert cm.get_recent_completed_1m_close(sym_a) == (120.0, m1)
+        cm_fresh = cm_mod.CandlestickManager(
+            exchange=None,
+            exchange_name="bybit",
+            cache_dir=cache_dir,
+            archive_enabled=False,
+        )
+        cm_fresh._now_ms_callback = lambda: m2 + 12_000
+        assert cm_fresh.get_recent_completed_1m_close(sym_a) == (120.0, m1)
+
+    # 2. Protective planner partition with 10s TTL: symbol A has an 8s-old live_ws_candle_fallback
+    #    (either harvested in cohort partials OR recovered by retry at 100ms) while symbol B stalls.
+    #    The planner MUST cap B's wait at ~1s (remaining/2) instead of 2.5s so A stays fresh (<10s)
+    #    and reaches Rust planning rather than expiring and deferring both panic symbols.
+    for ready_mode in ("partial", "retry"):
+        t0_wall = 1_700_000_600_000
+        t0_mono = _time.monotonic()
+        monkeypatch.setattr(
+            pb_mod,
+            "utc_ms",
+            lambda _w=t0_wall, _m=t0_mono: _w + int((_time.monotonic() - _m) * 1000),
+        )
+        release_b = asyncio.Event()
+        rust_seen_symbols = []
+
+        bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+        bot.exchange = "bybit"
+        bot._live_market_snapshot_max_age_ms = lambda: 10_000
+        bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+        bot.positions = {
+            sym_a: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+            sym_b: {"long": {"size": 1.0, "price": 2_000.0}, "short": {"size": 0.0, "price": 0.0}},
+        }
+        bot.open_orders = {}
+        bot._emit_live_event = lambda *a, **kw: False
+        bot._risk_input_structured_console_available = lambda: False
+
+        async def _orch_snapshots(group, **_kw):
+            if len(group) > 1:
+                err = market_snapshot.MarketSnapshotUnavailable("cohort incomplete")
+                if ready_mode == "partial":
+                    err.partial_snapshots = {
+                        sym_a: market_snapshot.MarketSnapshot(
+                            symbol=sym_a,
+                            bid=50_000.0,
+                            ask=50_000.0,
+                            last=50_000.0,
+                            fetched_ms=t0_wall - 8_000,
+                            source="live_ws_candle_fallback",
+                        )
+                    }
+                raise err
+            if group[0] == sym_a:
+                await asyncio.sleep(0.1)
+                return {
+                    sym_a: market_snapshot.MarketSnapshot(
+                        symbol=sym_a,
+                        bid=50_000.0,
+                        ask=50_000.0,
+                        last=50_000.0,
+                        fetched_ms=t0_wall - 8_000,
+                        source="live_ws_candle_fallback",
+                    )
+                }
+            await release_b.wait()
+            return {}
+
+        bot._get_orchestrator_market_snapshots = _orch_snapshots
+
+        class _ReachedPlanning(Exception):
+            pass
+
+        def _capture_surface(syms, snaps):
+            rust_seen_symbols.extend(syms)
+            assert sym_a in snaps and sym_b not in snaps
+            assert snaps[sym_a].is_fresh(pb_mod.utc_ms(), 10_000)
+            raise _ReachedPlanning()
+
+        bot._record_market_snapshot_surface = _capture_surface
+        started = _time.monotonic()
+        with pytest.raises(_ReachedPlanning):
+            await bot.calc_protective_panic_ideal_orders_orchestrator(
+                target_psides_by_symbol={sym_a: {"long"}, sym_b: {"long"}}
+            )
+        elapsed = _time.monotonic() - started
+        release_b.set()
+        assert elapsed < 1.8, f"{ready_mode}: protective partition waited {elapsed:.2f}s"
+        assert rust_seen_symbols == [sym_a]

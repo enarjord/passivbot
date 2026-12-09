@@ -7508,17 +7508,21 @@ class CandlestickManager:
         }
         for ts in rows_by_ts:
             bucket_close_ms = int(ts + ONE_MIN_MS)
-            if (
-                (update_ts_ms is not None and int(update_ts_ms) < bucket_close_ms)
+            is_pre_boundary = (
+                observed_ms < bucket_close_ms
+                or (update_ts_ms is not None and int(update_ts_ms) < bucket_close_ms)
                 or (
                     received_ms is not None
                     and int(received_ms) > 0
                     and int(received_ms) < bucket_close_ms
                 )
-                or (received_monotonic is not None and observed_ms < bucket_close_ms)
-            ):
+            )
+            if is_pre_boundary:
                 pre_boundary_state.add(int(ts))
-            else:
+            elif ts in changed_or_new:
+                # Only clear pre-boundary provenance when a post-boundary frame
+                # delivers a new or updated row for this timestamp — never when a
+                # sliding cache repeats an unchanged pre-boundary open bar.
                 pre_boundary_state.discard(int(ts))
         pre_boundary_map[symbol] = pre_boundary_state
         # The first non-empty snapshot of every watcher session establishes

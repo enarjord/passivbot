@@ -866,11 +866,21 @@ async def test_ws_refreshes_missing_legacy_discovery_before_verifying_correction
     np.save(legacy, canonical)
     original_bytes = legacy.read_bytes()
 
-    # A conflicting correction cannot become canonical in the running manager
-    # while a newly published legacy source wins on a fresh manager's read.
+    # A conflicting post-boundary correction cannot become canonical in the running
+    # manager while a newly published legacy source wins on a fresh manager's read.
+    assert (
+        await cm.ingest_live_ws_ohlcv(
+            symbol,
+            [[midnight, 90, 91, 89, 90, 2]],
+            now_ms=midnight + ONE_MIN_MS + 1_000,
+        )
+        == 0
+    )
     with pytest.raises(OSError, match="persistence verification failed"):
-        await _prime_and_finalize_ws_row(
-            cm, symbol, [midnight, 100, 101, 99, 100, 2]
+        await cm.ingest_live_ws_ohlcv(
+            symbol,
+            [[midnight, 100, 101, 99, 100, 2]],
+            now_ms=midnight + ONE_MIN_MS + 2_000,
         )
     assert legacy.read_bytes() == original_bytes
     np.testing.assert_array_equal(cm._ensure_symbol_cache(symbol)[-1:], canonical)

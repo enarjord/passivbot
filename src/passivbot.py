@@ -14553,8 +14553,10 @@ class Passivbot:
             harvested_partials = set(market_snapshots)
             remaining = [symbol for symbol in symbols if symbol not in market_snapshots]
             if remaining and len(symbols) > 1:
-                # Reserve half the fetch-to-hard-TTL headroom for planning.
-                # A stalled probe must not age out independently ready quotes.
+                # Reserve half the fetch-to-hard-TTL headroom for planning, and cap
+                # sibling waits against the actual remaining TTL of any ready quote
+                # (including WS fallbacks harvested in partials or recovered by retry)
+                # so a stalled probe cannot age out independently ready panic closes.
                 timeout = (
                     max(
                         0.0,
@@ -14563,7 +14565,25 @@ class Passivbot:
                     )
                     / 2000.0
                 )
-                deadline = asyncio.get_running_loop().time() + timeout
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
+
+                def _tighten_deadline_for_ready_quote(snap) -> None:
+                    nonlocal deadline
+                    fetched_ms = getattr(snap, "fetched_ms", None)
+                    source = getattr(snap, "source", None)
+                    if fetched_ms is None or source is None:
+                        return
+                    eff_ttl_ms = market_data.effective_snapshot_max_age_ms(
+                        source, max_age_ms
+                    )
+                    age_s = max(0.0, (utc_ms() - int(fetched_ms)) / 1000.0)
+                    rem_s = max(0.0, (float(eff_ttl_ms) / 1000.0) - age_s)
+                    deadline = min(deadline, loop.time() + rem_s * 0.5)
+
+                for snap in market_snapshots.values():
+                    _tighten_deadline_for_ready_quote(snap)
+
                 slots = asyncio.Semaphore(8)
                 abort_exc: BaseException | None = None
                 tasks: list[asyncio.Task] = []
@@ -14579,6 +14599,8 @@ class Passivbot:
 
                 async def fetch_one(symbol):
                     if abort_exc is not None:
+                        return {}
+                    if deadline - loop.time() <= 0.0:
                         return {}
                     try:
                         async with asyncio.timeout_at(deadline), slots:
@@ -14603,8 +14625,39 @@ class Passivbot:
                         raise
 
                 tasks = [asyncio.create_task(fetch_one(symbol)) for symbol in remaining]
+                deadline_cancelled: set[asyncio.Task] = set()
+                pending: set[asyncio.Task] = set(tasks)
                 try:
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                    while pending:
+                        wait_s = max(0.0, deadline - loop.time())
+                        if wait_s <= 0.0:
+                            for ptask in list(pending):
+                                deadline_cancelled.add(ptask)
+                                if not ptask.done():
+                                    ptask.cancel()
+                            done, pending = await asyncio.wait(pending)
+                        else:
+                            done, pending = await asyncio.wait(
+                                pending,
+                                timeout=wait_s,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if not done and pending:
+                                for ptask in list(pending):
+                                    deadline_cancelled.add(ptask)
+                                    if not ptask.done():
+                                        ptask.cancel()
+                                done, pending = await asyncio.wait(pending)
+                        for finished in done:
+                            if finished.cancelled():
+                                continue
+                            if finished.exception() is not None:
+                                continue
+                            res = finished.result()
+                            if isinstance(res, dict) and res:
+                                market_snapshots.update(res)
+                                for snap in res.values():
+                                    _tighten_deadline_for_ready_quote(snap)
                 except asyncio.CancelledError:
                     for task in tasks:
                         if not task.done():
@@ -14616,10 +14669,14 @@ class Passivbot:
                     # process their CancelledError before the caller observes backoff.
                     await asyncio.sleep(0)
                     raise abort_exc
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-                    market_snapshots.update(result)
+                for task in tasks:
+                    if task.cancelled():
+                        if task in deadline_cancelled:
+                            continue
+                        raise asyncio.CancelledError()
+                    task_exc = task.exception()
+                    if task_exc is not None:
+                        raise task_exc
             # Re-verify validity and source-specific age after probing so a harvested
             # partial that aged out during slow sibling probes excludes only itself
             # rather than deferring unrelated ready protective closes.
