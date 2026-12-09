@@ -508,8 +508,12 @@ class BinanceBot(CCXTBot):
                     raise
                 received_ms = int(utc_ms())
                 if isinstance(raw, list):
-                    raw = raw[0] if raw else None
+                    if len(raw) != 1:
+                        return
+                    raw = raw[0]
                 if not isinstance(raw, dict):
+                    return
+                if str(raw.get("symbol") or "") != str(market_id):
                     return
                 try:
                     bid = float(raw["bidPrice"])

@@ -134,6 +134,7 @@ class MarketSnapshotProvider:
         self._pending_failures: dict[asyncio.Task, Exception] = {}
         self._observed_tasks = weakref.WeakSet()
         self._active_readers: dict[asyncio.Task, int] = {}
+        self._cancelling_tasks: set[asyncio.Task] = set()
         self._backoff_abort_gen: int = 0
         self._last_failed_bulk_task_id: Optional[int] = None
         self._reported_bulk_failure_task_id: Optional[int] = None
@@ -397,7 +398,7 @@ class MarketSnapshotProvider:
                 else ("fallback_symbols", requested)
             )
         task = self._symbol_fetch_tasks.get(key)
-        if task is None or task.done():
+        if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(
                 self._fetch_fallback_validated(fetcher, list(requested), **options)
             )
@@ -502,7 +503,7 @@ class MarketSnapshotProvider:
         if self._fetch_tickers is None:
             return {}
         task = self._fetch_task
-        if task is None or task.done():
+        if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(self._fetch_validated(self._fetch_tickers))
             self._fetch_task = task
             def finished(done):
@@ -533,7 +534,7 @@ class MarketSnapshotProvider:
             options = dict(max_age_ms=max_age_ms)
             key = (requested, max_age_ms)
         task = self._symbol_fetch_tasks.get(key)
-        if task is None or task.done():
+        if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(self._fetch_validated(fetcher, list(requested), **options))
             self._symbol_fetch_tasks[key] = task
             def finished(done):
@@ -561,11 +562,22 @@ class MarketSnapshotProvider:
                 )
             self._pending_failures[task] = failure
 
+    def _retire_cancelled_symbol_task(self, task: asyncio.Task) -> None:
+        """Remove a cancelling symbol task from reader coalescing while keeping ownership."""
+        for key, existing in list(self._symbol_fetch_tasks.items()):
+            if existing is task:
+                self._symbol_fetch_tasks.pop(key, None)
+        if not task.done():
+            self._cancelling_tasks.add(task)
+            task.add_done_callback(self._cancelling_tasks.discard)
+            if not task.cancelling():
+                task.cancel()
+
     def _cancel_unwatched_symbol_tasks(self) -> None:
         """Cancel provider-owned symbol tasks that have no active readers remaining."""
         for task in list(self._symbol_fetch_tasks.values()):
             if not task.done() and self._active_readers.get(task, 0) <= 0:
-                task.cancel()
+                self._retire_cancelled_symbol_task(task)
 
     async def _await_shared(self, task: asyncio.Task) -> dict[str, Any]:
         enter_backoff_gen = self._backoff_abort_gen
@@ -594,11 +606,16 @@ class MarketSnapshotProvider:
                     and not task.done()
                     and task in self._symbol_fetch_tasks.values()
                 ):
-                    task.cancel()
+                    self._retire_cancelled_symbol_task(task)
 
     def raise_pending_failure(self) -> None:
         """Observe completed outcomes before callbacks, then deliver each failure once."""
-        for task in (self._fetch_task, *self._symbol_fetch_tasks.values(), *self._shutdown_tasks):
+        for task in (
+            self._fetch_task,
+            *self._symbol_fetch_tasks.values(),
+            *self._cancelling_tasks,
+            *self._shutdown_tasks,
+        ):
             if task is not None:
                 self._record_completed_failure(task)
         # Active waiters own their request's result. Only abandoned outcomes
@@ -627,16 +644,32 @@ class MarketSnapshotProvider:
         if not self._closing:
             # Retain even already-done tasks whose completion callbacks have not run yet.
             self._shutdown_tasks = tuple(
-                task for task in (self._fetch_task, *self._symbol_fetch_tasks.values())
-                if task is not None
+                dict.fromkeys(
+                    task
+                    for task in (
+                        self._fetch_task,
+                        *self._symbol_fetch_tasks.values(),
+                        *self._cancelling_tasks,
+                    )
+                    if task is not None
+                )
             )
             self._closing = True
         self.cancel_pending()
 
     def pending_tasks(self) -> tuple[asyncio.Task, ...]:
         """Expose owned I/O so lifecycle cleanup can wait before closing clients."""
-        return tuple(task for task in (self._fetch_task, *self._symbol_fetch_tasks.values())
-                     if task is not None and not task.done())
+        return tuple(
+            dict.fromkeys(
+                task
+                for task in (
+                    self._fetch_task,
+                    *self._symbol_fetch_tasks.values(),
+                    *self._cancelling_tasks,
+                )
+                if task is not None and not task.done()
+            )
+        )
 
     def cancel_pending(self) -> None:
         """Owner shutdown, unlike an individual read timeout, cancels shared I/O."""

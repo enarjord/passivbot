@@ -3006,3 +3006,226 @@ async def test_partition_market_quotes_retains_hyperliquid_partials_and_aborts_o
     assert binance_snaps[sym_a].bid == pytest.approx(100.0)
     assert binance_snaps[sym_a].ask == pytest.approx(100.4)
     assert binance_snaps[sym_a].last == pytest.approx(100.2)
+
+    # 4b. Binance fallback MUST reject mismatched response symbol and ambiguous multirow replies.
+    async def fake_binance_mismatched(params=None):
+        return {"symbol": "ETHUSDT", "bidPrice": "2000.0", "askPrice": "2001.0", "time": now}
+
+    binance.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=fake_binance_mismatched)
+    assert await binance.fetch_fallback_tickers_for_symbols([sym_a]) == {}
+
+    async def fake_binance_multirow(params=None):
+        return [
+            {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.4", "time": now},
+            {"symbol": "ETHUSDT", "bidPrice": "2000.0", "askPrice": "2001.0", "time": now},
+        ]
+
+    binance.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=fake_binance_multirow)
+    assert await binance.fetch_fallback_tickers_for_symbols([sym_a]) == {}
+
+
+@pytest.mark.asyncio
+async def test_r5_panic_backoff_unwinding_coalesce_and_pre_create_partial(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from ccxt.base.errors import RateLimitExceeded, RequestTimeout
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from exchanges import binance as binance_mod
+    from exchanges.binance import BinanceBot
+    from live import market_data, market_snapshot
+
+    base_minute = 1_800_000_000_000
+    last_final = base_minute - 60_000
+    now = base_minute + 15_000
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now)
+    monkeypatch.setattr(market_data, "_utc_ms", lambda: now)
+    monkeypatch.setattr(binance_mod, "utc_ms", lambda: now)
+
+    # 1. Panic-close 26-symbol Binance cohort MUST bound concurrency (<=8), cancel siblings
+    #    on first owner-directed backoff, and dispatch zero probes after throttle opens.
+    symbols_26 = [f"P{i}/USDT:USDT" for i in range(26)]
+    panic_calls = []
+    panic_after_throttle = []
+    panic_cancelled = []
+    panic_throttle_release = asyncio.Event()
+    panic_seven_waiting = asyncio.Event()
+    panic_waiting = 0
+    panic_rate_err = RateLimitExceeded("429 panic backoff")
+    panic_rate_err.retry_after_seconds = 30.0
+
+    async def fail_bulk(*_a, **_kw):
+        raise RequestTimeout("binance bulk timeout")
+
+    async def panic_bookticker(params=None):
+        nonlocal panic_waiting
+        mid = (params or {}).get("symbol", "")
+        panic_calls.append(mid)
+        if len(panic_calls) == 1:
+            await asyncio.wait_for(panic_seven_waiting.wait(), timeout=2.0)
+            raise panic_rate_err
+        panic_waiting += 1
+        if panic_waiting >= 7:
+            panic_seven_waiting.set()
+        try:
+            await panic_throttle_release.wait()
+        except asyncio.CancelledError:
+            panic_cancelled.append(mid)
+            raise
+        panic_after_throttle.append(mid)
+        return {"symbol": mid, "bidPrice": "10.0", "askPrice": "10.1", "time": now}
+
+    b_bot = BinanceBot.__new__(BinanceBot)
+    b_bot.exchange = "binance"
+    b_bot.config = {}
+    b_bot.stop_signal_received = False
+    b_bot.markets_dict = {s: {} for s in symbols_26}
+    b_bot.symbol_ids = {s: f"P{i}USDT" for i, s in enumerate(symbols_26)}
+    b_bot.positions = {s: {"long": {"size": 1.0}} for s in symbols_26}
+    b_bot.open_orders = {}
+    b_bot._hsl_protective_unavailable_symbols = set()
+    b_bot.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=panic_bookticker)
+    b_bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=b_bot.fetch_fallback_tickers_for_symbols,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    b_bot._protective_panic_target_psides_by_symbol = lambda: {s: {"long"} for s in symbols_26}
+    b_bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    b_bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+    b_bot._get_orchestrator_market_snapshots = (
+        lambda syms, prefer_symbols=False: market_data.get_orchestrator_market_snapshots(
+            b_bot, syms, prefer_symbols=prefer_symbols
+        )
+    )
+
+    with pytest.raises(RateLimitExceeded) as panic_exc_info:
+        await pb.Passivbot.calc_protective_panic_ideal_orders_orchestrator(
+            b_bot, target_psides_by_symbol={s: {"long"} for s in symbols_26}
+        )
+    assert panic_exc_info.value is panic_rate_err
+    assert len(panic_calls) <= 8
+    assert len(panic_cancelled) == 7
+    panic_throttle_release.set()
+    await asyncio.sleep(0.01)
+    assert panic_after_throttle == []
+
+    # 2. A new reader arriving while a backoff-cancelled symbol task is still unwinding
+    #    MUST NOT coalesce onto the cancelling task or receive bare CancelledError,
+    #    while provider.pending_tasks() retains teardown ownership of the unwinding task.
+    sym_unwind = "SOL/USDT:USDT"
+    sym_trigger = "AVAX/USDT:USDT"
+    unwind_entered = asyncio.Event()
+    unwind_release = asyncio.Event()
+    unwind_attempts = 0
+
+    async def slow_unwind_fetch(syms):
+        nonlocal unwind_attempts
+        if syms == [sym_trigger]:
+            err = RateLimitExceeded("trigger backoff")
+            err.retry_after_seconds = 30.0
+            raise err
+        unwind_attempts += 1
+        if unwind_attempts == 1:
+            unwind_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Hold in cleanup/finally while unwinding so a new reader arrives mid-cancel.
+                await unwind_release.wait()
+                raise
+        return {sym_unwind: {"bid": 50.0, "ask": 50.2, "last": 50.1}}
+
+    provider_unwind = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=slow_unwind_fetch,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    # Start first reader on sym_unwind and abandon it via reader timeout.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            provider_unwind.get_snapshots([sym_unwind], max_age_ms=10_000, prefer_symbols=True),
+            timeout=0.02,
+        )
+    await asyncio.wait_for(unwind_entered.wait(), timeout=1.0)
+    # Trigger owner-directed backoff on sym_trigger -> cancels unwatched sym_unwind task.
+    with pytest.raises(RateLimitExceeded):
+        await provider_unwind.get_snapshots([sym_trigger], max_age_ms=10_000, prefer_symbols=True)
+    # Unwinding task is still pending & owned by provider teardown, but excluded from coalescing.
+    assert len(provider_unwind.pending_tasks()) == 1
+    fresh_snaps = await provider_unwind.get_snapshots(
+        [sym_unwind], max_age_ms=10_000, prefer_symbols=True
+    )
+    assert fresh_snaps[sym_unwind].last == pytest.approx(50.1)
+    assert unwind_attempts == 2
+    unwind_release.set()
+    await provider_unwind.wait_pending(timeout_seconds=1.0)
+    assert provider_unwind.pending_tasks() == ()
+
+    # 3. Pre-create gate MUST preserve a fresh Hyperliquid partial (held BTC close passes
+    #    while missing flat ETH entry is skipped) when follow-up probes return empty.
+    sym_btc, sym_eth = "BTC/USDT:USDT", "ETH/USDT:USDT"
+    hl_calls = []
+
+    async def hl_once(_url, **_kw):
+        hl_calls.append(1)
+        return {"BTC": "125.0"} if len(hl_calls) == 1 else {}
+
+    cm_hl = CandlestickManager(exchange=None, exchange_name="hyperliquid", cache_dir=str(tmp_path / "pc"))
+    monkeypatch.setattr(cm_hl, "_now_ms", lambda: now)
+    cm_hl._cache[sym_btc] = np.array([(last_final, 100.0, 100.0, 100.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    hl_bot = pb.Passivbot.__new__(pb.Passivbot)
+    hl_bot.exchange = "hyperliquid"
+    hl_bot.config = {}
+    hl_bot.stop_signal_received = False
+    hl_bot.symbol_ids = {sym_btc: "BTC", sym_eth: "ETH"}
+    hl_bot.positions = {sym_btc: {"long": {"size": 1.0}}}
+    hl_bot.open_orders = {}
+    hl_bot.cm = cm_hl
+    hl_bot.cca = SimpleNamespace(fetch=hl_once)
+    hl_bot._hl_info_url = lambda: "https://example.invalid/info"
+    hl_bot.fetch_tickers_for_symbols = fail_bulk
+    hl_bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=fail_bulk,
+        fetch_tickers_for_symbols=fail_bulk,
+        ticker_strategy="symbols",
+    )
+    hl_bot._live_market_snapshot_max_age_ms = lambda: 10_000
+    hl_bot._get_live_market_snapshots = (
+        lambda syms, **kw: market_data.get_live_market_snapshots(hl_bot, syms, **kw)
+    )
+    hl_bot._ensure_freshness_ledger = lambda: SimpleNamespace(
+        stamp=lambda *a, **kw: None, surface_signature=lambda _n: None
+    )
+    ledger_sig = {}
+
+    def _rec_sig(syms, snaps):
+        ledger_sig["sig"] = market_data.market_snapshot_signature(hl_bot, syms, snaps)
+
+    hl_bot._record_market_snapshot_surface = _rec_sig
+    hl_bot._market_snapshot_signature = (
+        lambda syms, snaps: market_data.market_snapshot_signature(hl_bot, syms, snaps)
+    )
+    hl_bot._market_snapshot_signature_invalid = lambda syms: [
+        {"symbol": s, "reason": "missing"}
+        for s in syms
+        if s not in {item[0] for item in ledger_sig.get("sig", ())}
+    ]
+    hl_bot._log_symbols = lambda syms, limit=12: ",".join(list(syms)[:limit])
+    hl_bot._log_compact_symbol_payload = lambda payload: str(payload)
+    hl_bot._current_planning_snapshot_invalid_for_creations = lambda _syms: []
+    hl_bot._record_fresh_entry_blocks = lambda *a, **kw: None
+
+    orders_in = [
+        {"symbol": sym_btc, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 126.0},
+        {"symbol": sym_eth, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_normal_long", "side": "buy", "qty": 0.5, "price": 2000.0},
+    ]
+    admitted = await market_data.filter_fresh_market_snapshot_creations(hl_bot, orders_in)
+    assert [o["symbol"] for o in admitted] == [sym_btc]
+    assert len(hl_calls) <= 2

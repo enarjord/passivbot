@@ -14475,44 +14475,87 @@ class Passivbot:
             # A quote outage in one scope must not strand independently ready
             # exits. Partition inputs before Rust; never discard part of its output.
             market_snapshots = {}
-            if len(symbols) > 1:
-
-                async def fetch_one(symbol):
-                    try:
-                        options = {}
-                        if market_data._accepts_kwarg(
-                            self._get_orchestrator_market_snapshots, "prefer_symbols"
-                        ):
-                            options["prefer_symbols"] = True
-                        return await self._get_orchestrator_market_snapshots(
-                            [symbol], **options
+            max_age_ms = self._live_market_snapshot_max_age_ms()
+            partial = getattr(exc, "partial_snapshots", None)
+            if isinstance(partial, dict):
+                now_ms = utc_ms()
+                for symbol in symbols:
+                    snap = partial.get(symbol)
+                    if (
+                        snap is not None
+                        and snap.is_valid()
+                        and snap.is_fresh(
+                            now_ms,
+                            market_data.effective_snapshot_max_age_ms(snap.source, max_age_ms),
                         )
-                    except MarketSnapshotUnavailable:
-                        return {}
-
+                    ):
+                        market_snapshots[symbol] = snap
+            remaining = [symbol for symbol in symbols if symbol not in market_snapshots]
+            if remaining and len(symbols) > 1:
                 # Reserve half the fetch-to-hard-TTL headroom for planning.
                 # A stalled probe must not age out independently ready quotes.
                 timeout = (
                     max(
                         0.0,
-                        float(self._live_market_snapshot_max_age_ms())
+                        float(max_age_ms)
                         - float(self._live_market_snapshot_fetch_max_age_ms()),
                     )
                     / 2000.0
                 )
-                tasks = [asyncio.create_task(fetch_one(symbol)) for symbol in symbols]
+                deadline = asyncio.get_running_loop().time() + timeout
+                slots = asyncio.Semaphore(8)
+                abort_exc: BaseException | None = None
+                tasks: list[asyncio.Task] = []
+
+                def _abort_all(err: BaseException) -> None:
+                    nonlocal abort_exc
+                    if abort_exc is None:
+                        abort_exc = err
+                    current = asyncio.current_task()
+                    for task in tasks:
+                        if task is not current and not task.done():
+                            task.cancel()
+
+                async def fetch_one(symbol):
+                    if abort_exc is not None:
+                        return {}
+                    try:
+                        async with asyncio.timeout_at(deadline), slots:
+                            if abort_exc is not None:
+                                return {}
+                            options = {}
+                            if market_data._accepts_kwarg(
+                                self._get_orchestrator_market_snapshots, "prefer_symbols"
+                            ):
+                                options["prefer_symbols"] = True
+                            return await self._get_orchestrator_market_snapshots(
+                                [symbol], **options
+                            )
+                    except asyncio.CancelledError:
+                        if abort_exc is not None:
+                            return {}
+                        raise
+                    except (MarketSnapshotUnavailable, TimeoutError):
+                        return {}
+                    except Exception as probe_exc:
+                        _abort_all(probe_exc)
+                        raise
+
+                tasks = [asyncio.create_task(fetch_one(symbol)) for symbol in remaining]
                 try:
-                    await asyncio.wait(tasks, timeout=timeout)
-                finally:
-                    overdue = {task for task in tasks if not task.done()}
-                    for task in overdue:
-                        task.cancel()
-                    # Drain before planning or propagating structural failures:
-                    # no orphaned reader may later mutate the freshness ledger.
                     results = await asyncio.gather(*tasks, return_exceptions=True)
-                for task, result in zip(tasks, results):
-                    if task in overdue and isinstance(result, asyncio.CancelledError):
-                        continue
+                except asyncio.CancelledError:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+                if abort_exc is not None:
+                    # Yield once so newly cancelled unwatched provider-owned fallback tasks
+                    # process their CancelledError before the caller observes backoff.
+                    await asyncio.sleep(0)
+                    raise abort_exc
+                for result in results:
                     if isinstance(result, BaseException):
                         raise result
                     market_snapshots.update(result)

@@ -824,8 +824,11 @@ async def filter_fresh_market_snapshot_creations(
 
     try:
         snapshots = await partition_market_quotes(
-            symbols, read, max_age_ms=bot._live_market_snapshot_max_age_ms(),
+            symbols,
+            read,
+            max_age_ms=bot._live_market_snapshot_max_age_ms(),
             priority_symbols={order["symbol"] for order in orders if order.get("reduce_only")},
+            partial_value=lambda snap: snap,
         )
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
