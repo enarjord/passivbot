@@ -13,6 +13,7 @@ from typing import Any
 from live.event_bus import (
     EventTags,
     EventTypes,
+    FILLS_REFRESH_SLOW_WARNING_MS,
     LiveEvent,
     ReasonCodes,
     authoritative_reason_code,
@@ -4762,20 +4763,71 @@ def emit_held_entry_availability(
     )
 
 
+RESTING_CLOSE_PRESERVED_REMINDER_SECONDS = 30 * 60.0
+_RESTING_CLOSE_PRESERVED_THROTTLE_MAX_KEYS = 256
+
+
 def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
+    order_rows = [
+        {
+            "id": str(order["id"])[:96] if order.get("id") is not None else None,
+            "qty": order["qty"],
+            "price": order["price"],
+        }
+        for order in orders[:12]
+    ]
+    is_loss_gate = reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    if is_loss_gate:
+        now = monotonic()
+        signature = (
+            _safe_float(position_qty),
+            len(orders),
+            tuple(
+                (row["id"], _safe_float(row["qty"]), _safe_float(row["price"]))
+                for row in order_rows
+            ),
+        )
+        throttle_key = (str(symbol), str(pside), str(reason_code))
+        throttle_state = getattr(bot, "_resting_close_preserved_throttle", None)
+        if not isinstance(throttle_state, dict):
+            throttle_state = {}
+            try:
+                bot._resting_close_preserved_throttle = throttle_state
+            except (AttributeError, TypeError):
+                pass
+        previous = throttle_state.get(throttle_key)
+        if (
+            previous is not None
+            and previous[0] == signature
+            and (now - previous[1]) < RESTING_CLOSE_PRESERVED_REMINDER_SECONDS
+        ):
+            return
+        if len(throttle_state) >= _RESTING_CLOSE_PRESERVED_THROTTLE_MAX_KEYS:
+            for key in [
+                k
+                for k, (_, ts) in throttle_state.items()
+                if (now - ts) >= RESTING_CLOSE_PRESERVED_REMINDER_SECONDS
+            ]:
+                throttle_state.pop(key, None)
+            if len(throttle_state) >= _RESTING_CLOSE_PRESERVED_THROTTLE_MAX_KEYS:
+                oldest_key = min(throttle_state, key=lambda k: throttle_state[k][1])
+                throttle_state.pop(oldest_key, None)
+        throttle_state[throttle_key] = (signature, now)
     _safe_emit(
-        bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
-        component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
-        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        bot,
+        EventTypes.RESTING_CLOSE_PRESERVED,
+        level="info" if is_loss_gate else "warning",
+        component="order.reconciliation",
+        tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=symbol,
+        pside=pside,
         reason_code=reason_code,
         data={
-            "order_count": len(orders), "position_qty": position_qty,
+            "order_count": len(orders),
+            "position_qty": position_qty,
             "remaining_qty": sum(order["qty"] for order in orders),
-            "orders": [
-                {"id": str(order["id"])[:96] if order.get("id") is not None else None,
-                 "qty": order["qty"], "price": order["price"]}
-                for order in orders[:12]
-            ],
+            "orders": order_rows,
         },
     )
 
@@ -5584,6 +5636,9 @@ def emit_risk_mode_changed_event(
         )
 
 
+REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS = 30 * 60 * 1000
+
+
 def emit_realized_loss_gate_blocked_event(
     bot: Any,
     *,
@@ -6352,7 +6407,12 @@ def _emit_fills_refresh_summary_event_unchecked(
     _safe_emit(
         bot,
         EventTypes.FILLS_REFRESH_SUMMARY,
-        level="warning" if data["elapsed_ms"] >= 10_000 and str(level).lower() not in ("error", "critical") else str(level).lower(),
+        level=(
+            "warning"
+            if data["elapsed_ms"] >= FILLS_REFRESH_SLOW_WARNING_MS
+            and str(level).lower() not in ("error", "critical")
+            else str(level).lower()
+        ),
         component="fills.refresh",
         tags=(EventTags.FILLS, EventTags.REFRESH, EventTags.COVERAGE),
         cycle_id=current_live_event_cycle_id(bot),

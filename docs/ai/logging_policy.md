@@ -267,7 +267,7 @@ tracebacks. See `features/equity_hard_stop_loss.md` for the episode and terminal
 
 ## Console Health And Refresh Boundaries
 
-Fill refreshes lasting at least 10 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Order-wave summaries include bounded filter counts and symbol samples.
+Fill refreshes lasting at least 30 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Unchanged persistent `risk.realized_loss_gate_blocked` warnings repeat at most once every 30 minutes (emitting immediately on initial block or material policy change and resetting when cleared), and degraded realized-loss-gate resting-close preservations (`order.resting_close_preserved` with `reason_code=realized_loss_gate_blocked`) project at INFO with the same 30-minute unchanged-signature throttle. Order-wave summaries include bounded filter counts and symbol samples.
 
 The periodic heartbeat reports current open orders, last-loop duration, account observation age,
 and held close coverage (resting, waiting on a proven native trailing diagnostic, blocked by

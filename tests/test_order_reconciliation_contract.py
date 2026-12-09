@@ -1739,11 +1739,95 @@ def test_degraded_loss_gate_preserves_matching_resting_close_within_tolerance(
         assert to_cancel == []
         (preservation,) = events
         assert preservation.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+        assert preservation.level == "info"
         assert preservation.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
         assert "realized-loss budget degraded" in format_console_event(preservation)
     else:
         assert to_cancel == [resting]
         assert events == []
+
+
+def test_degraded_loss_gate_resting_close_preserved_throttles_unchanged_repeats_across_flaps(
+    monkeypatch,
+):
+    from live import event_emitters
+    from live.event_bus import EventTypes, LiveEvent, ReasonCodes
+
+    symbol = "BTC/USDT:USDT"
+    resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    bot = _SnapshotBot([resting])
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {symbol: {"long": {"size": 2.0}}}
+    bot.PB_modes = {"long": {symbol: "normal"}}
+    bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.002}[key]
+    events = []
+    bot._emit_live_event = lambda kind, **kwargs: events.append(LiveEvent(kind, **kwargs))
+
+    clock = [100.0]
+    monkeypatch.setattr(event_emitters, "monotonic", lambda: clock[0])
+    keys = (
+        "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
+    )
+
+    def _run_degraded(order, *, pos_size=2.0):
+        bot.positions[symbol]["long"]["size"] = pos_size
+        blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+            bot,
+            _degraded_loss_gate_out(price=order["price"], qty=-order["qty"]),
+            {0: symbol},
+            realized_loss_budget_degraded=True,
+        )
+        return reconciler.reconcile_symbol_orders(
+            bot,
+            symbol,
+            [order],
+            [],
+            keys,
+            apply_mode_filters=False,
+            degraded_loss_gate_blocked_closes=blocked[symbol],
+        )
+
+    def _run_recovered():
+        reconciler.observe_degraded_loss_gate_blocked_closes(
+            bot,
+            _degraded_loss_gate_out(price=95.0, qty=-2.0),
+            {0: symbol},
+            realized_loss_budget_degraded=False,
+        )
+
+    # 1. First preservation emits INFO.
+    assert _run_degraded(resting) == ([], [])
+    assert len(events) == 1
+    assert events[-1].level == "info"
+    assert events[-1].reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+
+    # 2. Brief recovery clears reconciler dedup, then degraded recurs 3m later on the exact
+    #    same resting order & position -> throttled (no repeat INFO/WARNING spam).
+    _run_recovered()
+    clock[0] += 180.0
+    assert _run_degraded(resting) == ([], [])
+    assert len(events) == 1
+
+    # 3. After 30m, an unchanged steady-state repeat emits one INFO reminder.
+    _run_recovered()
+    clock[0] += event_emitters.RESTING_CLOSE_PRESERVED_REMINDER_SECONDS
+    assert _run_degraded(resting) == ([], [])
+    assert len(events) == 2
+    assert events[-1].level == "info"
+
+    # 4. Material change (new resting order id / price) emits immediately without waiting 30m.
+    _run_recovered()
+    clock[0] += 60.0
+    replaced = _degraded_resting_close(symbol, order_id="close-2", price=96.0, qty=2.0)
+    assert _run_degraded(replaced) == ([], [])
+    assert len(events) == 3
+    assert events[-1].level == "info"
+    assert events[-1].data["orders"][0]["id"] == "close-2"
+
+    # 5. Non-loss-gate preservation (close_unavailable) retains WARNING level.
+    event_emitters.emit_resting_close_preserved(bot, symbol, "long", [replaced], 2.0)
+    assert events[-1].level == "warning"
+    assert events[-1].reason_code is None
 
 
 @pytest.mark.parametrize(

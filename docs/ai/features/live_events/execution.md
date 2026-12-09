@@ -22,7 +22,7 @@ count. An all-pending batch must not present its known PnL as zero. The legacy d
 fallback only when the structured live-event console is disabled or its pipeline is absent. Runtime
 sink degradation remains isolated by the event pipeline and must not activate dual writing.
 
-Refreshes lasting at least 10 seconds produce a console warning at most once per 15 minutes.
+Refreshes lasting at least 30 seconds produce a console warning at most once per 15 minutes.
 
 A completed fill refresh can attach `refresh_work` to its structured summary. It counts received
 rows, normalized duplicates, applied or ignored overlap rows, PnL observations, duplicate days
@@ -122,7 +122,10 @@ confirmation, reconciliation, and retry scheduling unchanged.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
   It includes held quantity, total remaining quantity, order count and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
-  project to operator console and text logs.
+  project to operator console and text logs. Degraded realized-loss-gate preservations
+  (`reason_code=realized_loss_gate_blocked`) emit at `INFO` and throttle unchanged repeats of
+  the same preserved order set and position size across transient degraded-budget flaps to 30
+  minutes; `close_unavailable` and degraded-unstuck preservations retain `WARNING`.
 
 ## Order-Replacement Churn
 
@@ -205,10 +208,12 @@ The event warns when a symbol is excluded for the same reason across ten consecu
 It also warns when a side with free slots and candidates has neither a working initial
 entry nor a newly opened position for `logging.forager_no_entries_warning_minutes`. This includes
 sides whose candidates are all excluded. Startup deferral, active cooldown on every selected
-candidate, and saturated effective TWEL entry headroom (exposure at or above the per-side native
+candidate, and saturated effective TWEL entry headroom—exposure at or above the per-side native
 `gate_entries_by_twel` cap `min(raw_twel, raw_twel * threshold_ratio)` when
-`risk_twel_enforcer_threshold_ratio > 0`, including when the TWEL reducer is disabled, or zero
-effective cap) reset the stall timer. The monitor snapshot exposes an active entry stall. These
+`risk_twel_enforcer_threshold_ratio > 0` (including when the TWEL reducer is disabled), zero
+effective cap, or remaining headroom (after held positions and any closer planned held-position
+entries) strictly below the smallest minimum executable entry exposure among selected (or flat
+tradable) candidates—reset the stall timer. The monitor snapshot exposes an active entry stall. These
 observations do not affect order permissions.
 
 Completed normal live plans emit `entry.initial_eligibility` to structured and monitor sinks. The

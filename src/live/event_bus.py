@@ -3026,12 +3026,15 @@ def _hsl_status_operator_visible(event: LiveEvent) -> bool:
     return str(data.get("tier") or "").lower() == "red"
 
 
+FILLS_REFRESH_SLOW_WARNING_MS = 30_000
+
+
 def _operator_sink_event_visible(event: LiveEvent) -> bool:
     data = event.data if isinstance(event.data, Mapping) else {}
     if data.get("operator_visible") is False:
         return False
     if event.event_type == EventTypes.FILLS_REFRESH_SUMMARY:
-        return (_data_int(data, "elapsed_ms") or 0) >= 10_000
+        return (_data_int(data, "elapsed_ms") or 0) >= FILLS_REFRESH_SLOW_WARNING_MS
     if event.event_type == EventTypes.STATE_REFRESH_TIMING:
         return (
             data.get("summary") is True or _state_refresh_timing_wall_ms(data) >= 10_000

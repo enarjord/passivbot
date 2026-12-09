@@ -48,8 +48,75 @@ def _bot_twel_enforcer_threshold(bot, pside: str) -> float | None:
     )
 
 
-def twel_saturated_from_orchestrator_input(orchestrator_input: dict | None) -> dict[str, bool]:
-    """Compute per-side effective TWEL entry-cap saturation from one orchestrator input cohort."""
+def _symbol_min_entry_cost(symbol_input: dict, pside: str) -> float | None:
+    """Return the minimum executable quote cost for an entry on ``symbol_input``."""
+    candidates: list[float] = []
+    effective_min_cost = _finite_number(symbol_input.get("effective_min_cost"))
+    if effective_min_cost is not None and effective_min_cost > 0.0:
+        candidates.append(effective_min_cost)
+    exchange = symbol_input.get("exchange")
+    if isinstance(exchange, dict):
+        min_cost = _finite_number(exchange.get("min_cost"))
+        if min_cost is not None and min_cost > 0.0:
+            candidates.append(min_cost)
+        min_qty = _finite_number(exchange.get("min_qty")) or 0.0
+        qty_step = _finite_number(exchange.get("qty_step")) or 0.0
+        c_mult = _finite_number(exchange.get("c_mult"))
+        min_qty_eff = max(min_qty, qty_step)
+        order_book = symbol_input.get("order_book")
+        price = (
+            _finite_number(order_book.get("bid" if pside == "long" else "ask"))
+            if isinstance(order_book, dict)
+            else None
+        )
+        if (
+            min_qty_eff > 0.0
+            and c_mult is not None
+            and c_mult > 0.0
+            and price is not None
+            and price > 0.0
+        ):
+            qty_cost = min_qty_eff * price * c_mult
+            if math.isfinite(qty_cost) and qty_cost > 0.0:
+                candidates.append(qty_cost)
+    return max(candidates) if candidates else None
+
+
+def _min_candidate_entry_exposure(
+    candidate_symbols: list[dict], pside: str, balance: float
+) -> float | None:
+    """Return the smallest minimum entry exposure across all candidate symbols.
+
+    Returns ``None`` if there are no candidates or any candidate lacks a known
+    positive minimum executable entry cost, so unknown inputs never over-suppress.
+    """
+    if not candidate_symbols or balance <= 0.0:
+        return None
+    exposures: list[float] = []
+    for symbol_input in candidate_symbols:
+        min_cost = _symbol_min_entry_cost(symbol_input, pside)
+        if min_cost is None:
+            return None
+        exposure = min_cost / balance
+        if not math.isfinite(exposure) or exposure <= 0.0:
+            return None
+        exposures.append(exposure)
+    return min(exposures) if exposures else None
+
+
+def twel_saturated_from_orchestrator_input(
+    orchestrator_input: dict | None,
+    *,
+    selected_symbol_indices: dict[str, list[int]] | None = None,
+    planned_orders: list[dict] | None = None,
+) -> dict[str, bool]:
+    """Compute per-side effective TWEL entry-cap saturation from one orchestrator input cohort.
+
+    A side is saturated when remaining effective TWEL headroom (after held
+    positions and any planned held-position entries from the same Rust pass) is
+    exhausted or strictly below the smallest minimum executable entry exposure
+    among the side's selected (or flat tradable) candidates.
+    """
     if not isinstance(orchestrator_input, dict):
         return {}
     balance = _finite_number(orchestrator_input.get("balance"))
@@ -73,21 +140,81 @@ def twel_saturated_from_orchestrator_input(orchestrator_input: dict | None) -> d
         if balance is None or balance <= 0.0:
             continue
         current_twe = 0.0
-        for symbol_input in symbols:
+        symbols_by_idx: dict[int, dict] = {}
+        held_indices: set[int] = set()
+        flat_tradable_symbols: list[dict] = []
+        for fallback_idx, symbol_input in enumerate(symbols):
             if not isinstance(symbol_input, dict):
                 continue
+            raw_idx = symbol_input.get("symbol_idx")
+            sym_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else fallback_idx
+            symbols_by_idx[sym_idx] = symbol_input
             pos = (symbol_input.get(pside) or {}).get("position") or {}
             size = _finite_number(pos.get("size", 0.0))
             price = _finite_number(pos.get("price", 0.0))
             c_mult = _finite_number((symbol_input.get("exchange") or {}).get("c_mult"))
-            if size is None or price is None or c_mult is None:
-                continue
-            if size == 0.0 or price <= 0.0 or c_mult <= 0.0:
-                continue
-            exposure = abs(size) * price * c_mult / balance
-            if math.isfinite(exposure):
-                current_twe += exposure
-        result[pside] = current_twe >= entry_cap - TWEL_SATURATION_EPS
+            if size is not None and size != 0.0:
+                held_indices.add(sym_idx)
+                if price is not None and price > 0.0 and c_mult is not None and c_mult > 0.0:
+                    exposure = abs(size) * price * c_mult / balance
+                    if math.isfinite(exposure):
+                        current_twe += exposure
+            elif symbol_input.get("tradable", True) is not False:
+                flat_tradable_symbols.append(symbol_input)
+        planned_held_entry_exposure = 0.0
+        if isinstance(planned_orders, (list, tuple)):
+            for order in planned_orders:
+                if not isinstance(order, dict):
+                    continue
+                if order.get("pside") != pside:
+                    continue
+                if not str(order.get("order_type") or "").startswith("entry_"):
+                    continue
+                sym_idx = order.get("symbol_idx")
+                if sym_idx not in held_indices or sym_idx not in symbols_by_idx:
+                    continue
+                qty = _finite_number(order.get("qty"))
+                price = _finite_number(order.get("price"))
+                c_mult = _finite_number(
+                    (symbols_by_idx[sym_idx].get("exchange") or {}).get("c_mult")
+                )
+                if (
+                    qty is None
+                    or price is None
+                    or c_mult is None
+                    or qty == 0.0
+                    or price <= 0.0
+                    or c_mult <= 0.0
+                ):
+                    continue
+                exposure = abs(qty) * price * c_mult / balance
+                if math.isfinite(exposure):
+                    planned_held_entry_exposure += exposure
+        remaining_headroom = entry_cap - (current_twe + planned_held_entry_exposure)
+        if remaining_headroom <= TWEL_SATURATION_EPS:
+            result[pside] = True
+            continue
+        selected = (
+            selected_symbol_indices.get(pside)
+            if isinstance(selected_symbol_indices, dict)
+            else None
+        )
+        if selected:
+            if all(idx in symbols_by_idx for idx in selected):
+                candidate_symbols = [
+                    symbols_by_idx[idx] for idx in selected if idx not in held_indices
+                ]
+            else:
+                candidate_symbols = []
+        else:
+            candidate_symbols = flat_tradable_symbols
+        min_entry_exposure = _min_candidate_entry_exposure(
+            candidate_symbols, pside, balance
+        )
+        result[pside] = (
+            min_entry_exposure is not None
+            and remaining_headroom < min_entry_exposure - TWEL_SATURATION_EPS
+        )
     return result
 
 
@@ -136,6 +263,7 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
     positions = getattr(bot, "positions", {})
     c_mults = getattr(bot, "c_mults", None)
     current_twe = 0.0
+    held_symbols: set[str] = set()
     for symbol, sides in positions.items():
         if not isinstance(sides, dict):
             continue
@@ -146,6 +274,7 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
         price = _finite_number(pos.get("price", 0.0))
         if size is None or price is None or size == 0.0 or price <= 0.0:
             continue
+        held_symbols.add(symbol)
         if isinstance(c_mults, dict):
             if symbol not in c_mults:
                 continue
@@ -157,7 +286,35 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
         exposure = abs(size) * price * c_mult / balance
         if math.isfinite(exposure):
             current_twe += exposure
-    return current_twe >= entry_cap - TWEL_SATURATION_EPS
+    remaining_headroom = entry_cap - current_twe
+    if remaining_headroom <= TWEL_SATURATION_EPS:
+        return True
+    effective_min_costs = getattr(bot, "effective_min_cost", None)
+    if isinstance(effective_min_costs, dict) and effective_min_costs:
+        raw_candidates = selection.get("selected_symbols")
+        if not raw_candidates:
+            approved = getattr(bot, "approved_coins_minus_ignored_coins", None)
+            raw_candidates = approved.get(pside) if isinstance(approved, dict) else None
+        candidate_symbols = [
+            sym
+            for sym in (raw_candidates or ())
+            if isinstance(sym, str) and sym not in held_symbols
+        ]
+        if candidate_symbols:
+            min_exposures: list[float] = []
+            for sym in candidate_symbols:
+                cost = _finite_number(effective_min_costs.get(sym))
+                if cost is None or cost <= 0.0:
+                    min_exposures = []
+                    break
+                exposure = cost / balance
+                if not math.isfinite(exposure) or exposure <= 0.0:
+                    min_exposures = []
+                    break
+                min_exposures.append(exposure)
+            if min_exposures and remaining_headroom < min(min_exposures) - TWEL_SATURATION_EPS:
+                return True
+    return False
 
 
 def observe(
