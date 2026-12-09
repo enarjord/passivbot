@@ -1716,6 +1716,7 @@ class CandlestickManager:
         self._live_ws_last_price: Dict[str, Tuple[float, int, int]] = {}
         self._live_ws_quote_observations: Dict[str, Dict[int, Tuple[float, ...]]] = {}
         self._live_ws_last_update_ts: Dict[str, int] = {}
+        self._live_ws_pre_boundary_ts: Dict[str, set[int]] = {}
         self._index: Dict[str, dict] = {}
         self._index_mtime: Dict[str, Optional[Tuple[int, ...]]] = {}
         # Cache for EMA computations: per symbol -> {(metric, span, tf): (value, end_ts, computed_at_ms)}
@@ -7271,6 +7272,7 @@ class CandlestickManager:
         self._live_ws_last_price.pop(symbol, None)
         self._live_ws_quote_observations.pop(symbol, None)
         self._live_ws_last_update_ts.pop(symbol, None)
+        self._live_ws_pre_boundary_ts.pop(symbol, None)
 
     def get_recent_live_ws_price(
         self,
@@ -7496,6 +7498,29 @@ class CandlestickManager:
         ):
             last_update_map[symbol] = int(update_ts_ms)
         quote_obs_map[symbol] = quote_obs
+        # Track which bucket timestamps currently held in watcher observations
+        # came from pre-boundary (in-progress bar) payloads so a later
+        # successor-only frame carries that provenance and never overwrites an
+        # already-canonical finalized candle.
+        pre_boundary_map = self.__dict__.setdefault("_live_ws_pre_boundary_ts", {})
+        pre_boundary_state = {
+            ts for ts in pre_boundary_map.get(symbol, set()) if ts >= cutoff
+        }
+        for ts in rows_by_ts:
+            bucket_close_ms = int(ts + ONE_MIN_MS)
+            if (
+                (update_ts_ms is not None and int(update_ts_ms) < bucket_close_ms)
+                or (
+                    received_ms is not None
+                    and int(received_ms) > 0
+                    and int(received_ms) < bucket_close_ms
+                )
+                or (received_monotonic is not None and observed_ms < bucket_close_ms)
+            ):
+                pre_boundary_state.add(int(ts))
+            else:
+                pre_boundary_state.discard(int(ts))
+        pre_boundary_map[symbol] = pre_boundary_state
         # The first non-empty snapshot of every watcher session establishes
         # provenance only. It may be a replay of a partial pre-disconnect row,
         # so reconnect recovery remains REST-owned.
@@ -7563,25 +7588,12 @@ class CandlestickManager:
             existing[existing] = canonical_ts[indices[existing]] == candidate_ts[existing]
             changed = np.zeros(len(candidates), dtype=bool)
             # A pre-boundary WS update (emitted or received before ts + ONE_MIN_MS)
-            # is an in-progress bar snapshot, never a finalized-row correction.
-            # Do not let a queued pre-boundary payload overwrite an already
-            # canonical finalized candle, while still allowing successor-based
-            # extension when the canonical row is absent.
-            pre_boundary_ts: set[int] = set()
-            for ts in rows_by_ts:
-                bucket_close_ms = int(ts + ONE_MIN_MS)
-                if (
-                    (update_ts_ms is not None and int(update_ts_ms) < bucket_close_ms)
-                    or (
-                        received_ms is not None
-                        and int(received_ms) > 0
-                        and int(received_ms) < bucket_close_ms
-                    )
-                    or (received_monotonic is not None and observed_ms < bucket_close_ms)
-                ):
-                    pre_boundary_ts.add(int(ts))
+            # is an in-progress bar snapshot, never a finalized-row correction —
+            # including when carried forward via a subsequent successor-only frame.
+            # Do not let it overwrite an already-canonical finalized candle, while
+            # still allowing successor-based extension when the canonical row is absent.
             changed[existing] = [
-                bool(canonical[idx] != cand) and int(ts) not in pre_boundary_ts
+                bool(canonical[idx] != cand) and int(ts) not in pre_boundary_state
                 for idx, cand, ts in zip(
                     indices[existing], candidates[existing], candidate_ts[existing]
                 )

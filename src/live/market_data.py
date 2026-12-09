@@ -759,19 +759,88 @@ async def partition_market_quotes(
                 _abort_all(exc)
             raise
 
+    def _tighten_optional_deadline_for_priority_value(val) -> None:
+        nonlocal optional_deadline_mono
+        fetched_ms = getattr(val, "fetched_ms", None)
+        source = getattr(val, "source", None)
+        if fetched_ms is None or source is None:
+            return
+        eff_ttl_ms = effective_snapshot_max_age_ms(source, max_age_ms)
+        snap_age_s = max(0.0, (_utc_ms() - int(fetched_ms)) / 1000.0)
+        snap_rem_s = max(0.0, (float(eff_ttl_ms) / 1000.0) - snap_age_s)
+        optional_deadline_mono = min(
+            optional_deadline_mono,
+            time.monotonic() + snap_rem_s * 0.5,
+        )
+
+    task_to_symbol: dict[asyncio.Task, str] = {}
+    optional_cancelled: set[asyncio.Task] = set()
     for symbol in ordered:
-        tasks.append(asyncio.create_task(probe(symbol)))
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+        t = asyncio.create_task(probe(symbol))
+        tasks.append(t)
+        task_to_symbol[t] = symbol
+
+    pending: set[asyncio.Task] = set(tasks)
+    try:
+        while pending:
+            has_pending_priority = any(
+                task_to_symbol[t] in priority_set for t in pending
+            )
+            if has_pending_priority:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+            else:
+                wait_s = max(0.0, optional_deadline_mono - time.monotonic())
+                if wait_s <= 0.0:
+                    for opt_task in list(pending):
+                        optional_cancelled.add(opt_task)
+                        if not opt_task.done():
+                            opt_task.cancel()
+                    done, pending = await asyncio.wait(pending)
+                else:
+                    done, pending = await asyncio.wait(
+                        pending,
+                        timeout=wait_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done and pending:
+                        for opt_task in list(pending):
+                            optional_cancelled.add(opt_task)
+                            if not opt_task.done():
+                                opt_task.cancel()
+                        done, pending = await asyncio.wait(pending)
+            for finished in done:
+                if finished.cancelled():
+                    continue
+                if finished.exception() is not None:
+                    continue
+                sym = task_to_symbol[finished]
+                res = finished.result()
+                if isinstance(res, dict) and sym in res:
+                    snapshots[sym] = res[sym]
+                    if sym in priority_set:
+                        _tighten_optional_deadline_for_priority_value(res[sym])
+    except asyncio.CancelledError:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
     if abort_exc is not None:
         # Yield once so newly cancelled unwatched provider-owned fallback tasks
         # process their CancelledError before the caller observes backoff.
         await asyncio.sleep(0)
         raise abort_exc
-    for symbol, result in zip(ordered, results):
-        if isinstance(result, BaseException):
-            raise result
-        if symbol in result:
-            snapshots[symbol] = result[symbol]
+    for t in tasks:
+        if t.cancelled():
+            if t in optional_cancelled:
+                continue
+            raise asyncio.CancelledError()
+        exc = t.exception()
+        if exc is not None:
+            raise exc
     if harvested_snaps:
         post_ms = _utc_ms()
         expired_harvested: set[str] = set()

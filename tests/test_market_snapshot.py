@@ -5694,3 +5694,141 @@ async def test_r19_optional_flat_retry_preserves_held_quote_and_preboundary_ws_p
     )
     cm_restarted._now_ms_callback = lambda: m2 + 12_000
     assert cm_restarted.get_recent_completed_1m_close(sym_held) == (120.0, m1)
+
+
+@pytest.mark.asyncio
+async def test_r20_successor_only_preserves_rest_candle_and_recovered_priority_bounds_flat_retry(
+    tmp_path, monkeypatch
+):
+    """R20 regressions: successor-only Bitunix frame after queued pre-boundary update must not overwrite finalized REST candle, and a priority quote recovered via singleton retry must dynamically tighten pending flat retries."""
+    import time as _time
+    import numpy as np
+    import candlestick_manager as cm_mod
+    import exchanges.bitunix as bitunix_mod
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import utils as utils_mod
+
+    sym_held = "BTC/USDT:USDT"
+    sym_flat = "ETH/USDT:USDT"
+
+    # 1. Successor-only Bitunix frame after queued +59s pre-boundary update MUST NOT overwrite
+    #    the finalized REST candle (120.0) via carried predecessor observation.
+    m_seed = 1_700_000_040_000
+    m1 = m_seed + 60_000
+    m2 = m1 + 60_000
+    wall_ms = [m1 + 10_000]
+    mono_s = [4000.0]
+    with monkeypatch.context() as mp:
+        mp.setattr(utils_mod, "utc_ms", lambda: wall_ms[0])
+        mp.setattr(bitunix_mod.time, "monotonic", lambda: mono_s[0])
+        mp.setattr(cm_mod.time, "monotonic", lambda: mono_s[0])
+
+        stream = bitunix_mod.BitunixOrderStream.__new__(bitunix_mod.BitunixOrderStream)
+        stream.rest = type(
+            "_Rest",
+            (),
+            {
+                "safe_symbol": staticmethod(lambda mid: sym_held if mid == "BTCUSDT" else mid),
+                "timeframe_milliseconds": {"1m": 60_000},
+            },
+        )()
+        stream._log_ohlc_envelope_repaired = lambda *a, **kw: None
+
+        cache_dir = str(tmp_path / "cm_r20_successor")
+        cm = cm_mod.CandlestickManager(
+            exchange=None,
+            exchange_name="bitunix",
+            cache_dir=cache_dir,
+            archive_enabled=False,
+        )
+        cm._now_ms_callback = lambda: wall_ms[0]
+        seed_row = np.array([(m_seed, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=cm_mod.CANDLE_DTYPE)
+        async with cm._acquire_fetch_lock(sym_held, "1m"):
+            cm._persist_rest_minute_batch(sym_held, seed_row, seed_row, last_refresh_ms=m_seed, defer_index=False)
+
+        def _frame(ts_ms: int, close_px: float):
+            return {
+                "ch": stream.KLINE_CHANNELS["1m"],
+                "symbol": "BTCUSDT",
+                "ts": ts_ms,
+                "data": {"o": "100", "h": str(max(100.0, close_px)), "l": "99", "c": str(close_px), "b": "10"},
+            }
+
+        # Prime session at +10s
+        sym, r_prime = stream._normalize_ohlcv_payload(_frame(m1 + 10_000, 105.0))
+        await cm.ingest_live_ws_ohlcv(sym, r_prime)
+
+        # In-progress frame received at +59s with close=110 (queued before rollover)
+        wall_ms[0], mono_s[0] = m1 + 59_000, 4049.0
+        _, r_queued_59s = stream._normalize_ohlcv_payload(_frame(m1 + 59_000, 110.0))
+
+        # REST persists canonical finalized m1 with close=120 at +60.2s
+        wall_ms[0], mono_s[0] = m2 + 200, 4050.2
+        rest_m1 = np.array([(m1, 100.0, 121.0, 99.0, 120.0, 20.0)], dtype=cm_mod.CANDLE_DTYPE)
+        async with cm._acquire_fetch_lock(sym_held, "1m"):
+            cm._persist_rest_minute_batch(sym_held, rest_m1, rest_m1, last_refresh_ms=m2 + 200, defer_index=False)
+
+        # Queued +59s frame processed at +60.5s (0 rows written, saved in observations)
+        wall_ms[0], mono_s[0] = m2 + 500, 4050.5
+        assert await cm.ingest_live_ws_ohlcv(sym, r_queued_59s) == 0
+
+        # Next single-row successor m2 arrives at +61.5s: MUST NOT overwrite finalized m1 (120.0) with 110.0!
+        wall_ms[0], mono_s[0] = m2 + 1_500, 4051.5
+        _, r_succ = stream._normalize_ohlcv_payload(_frame(m2 + 1_500, 121.0))
+        assert await cm.ingest_live_ws_ohlcv(sym, r_succ) == 0
+
+        assert cm.get_recent_completed_1m_close(sym_held) == (120.0, m1)
+        cm_fresh = cm_mod.CandlestickManager(
+            exchange=None,
+            exchange_name="bitunix",
+            cache_dir=cache_dir,
+            archive_enabled=False,
+        )
+        cm_fresh._now_ms_callback = lambda: m2 + 12_000
+        assert cm_fresh.get_recent_completed_1m_close(sym_held) == (120.0, m1)
+
+    # 2. Cohort fails with NO partials; held symbol recovers via singleton retry after 100ms with an
+    #    8s-old live_ws_candle_fallback (10s TTL) while flat symbol hangs: partition_market_quotes MUST
+    #    dynamically tighten and cancel the pending flat retry within ~1.1s so the held quote stays fresh.
+    t0_wall = 1_700_000_500_000
+    t0_mono = _time.monotonic()
+    monkeypatch.setattr(
+        market_data,
+        "_utc_ms",
+        lambda: t0_wall + int((_time.monotonic() - t0_mono) * 1000),
+    )
+    release_flat = asyncio.Event()
+
+    async def _no_partials_then_priority_recovers_8s_quote(group):
+        if len(group) > 1:
+            raise market_snapshot.MarketSnapshotUnavailable("cohort failed with no partials")
+        if group[0] == sym_held:
+            await asyncio.sleep(0.1)
+            return {
+                sym_held: market_snapshot.MarketSnapshot(
+                    symbol=sym_held,
+                    bid=50_000.0,
+                    ask=50_000.0,
+                    last=50_000.0,
+                    fetched_ms=t0_wall - 8_000,
+                    source="live_ws_candle_fallback",
+                )
+            }
+        await release_flat.wait()
+        return {}
+
+    started = _time.monotonic()
+    snaps = await market_data.partition_market_quotes(
+        [sym_held, sym_flat],
+        _no_partials_then_priority_recovers_8s_quote,
+        max_age_ms=10_000,
+        priority_symbols={sym_held},
+        partial_value=lambda s: s,
+    )
+    elapsed = _time.monotonic() - started
+    release_flat.set()
+    assert elapsed < 1.8, f"hanging flat retry waited {elapsed:.2f}s after priority recovered 8s quote"
+    assert sym_held in snaps and sym_flat not in snaps
+    now_after = t0_wall + int((_time.monotonic() - t0_mono) * 1000)
+    assert snaps[sym_held].is_fresh(now_after, 10_000)
