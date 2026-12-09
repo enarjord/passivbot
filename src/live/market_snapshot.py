@@ -230,10 +230,20 @@ class MarketSnapshotProvider:
                 raise
             error_type = (MarketSnapshotUnavailable if isinstance(exc, (MarketSnapshotUnavailable, NetworkError, OSError))
                           else RuntimeError)
-            raise error_type(
+            err = error_type(
                 f"[market] ticker snapshot fetch failed for {self.exchange_name}; "
                 f"missing={len(missing)}"
-            ) from exc
+            )
+            if isinstance(err, MarketSnapshotUnavailable) and out:
+                now_fail = int(utc_ms())
+                fresh_partial = {
+                    symbol: snap
+                    for symbol, snap in out.items()
+                    if snap is not None and snap.is_valid() and snap.is_fresh(now_fail, max_age_ms)
+                }
+                if fresh_partial:
+                    err.partial_snapshots = fresh_partial
+            raise err from exc
 
         self._ensure_open()
         fetched_ms = int(utc_ms())
@@ -319,10 +329,18 @@ class MarketSnapshotProvider:
             if symbol not in out or not out[symbol].is_fresh(now, max_age_ms)
         ]
         if missing_after:
-            raise MarketSnapshotUnavailable(
+            err = MarketSnapshotUnavailable(
                 f"[market] ticker snapshots incomplete | exchange={self.exchange_name} "
                 f"missing={len(missing_after)} symbols={','.join(missing_after[:12])}"
             )
+            fresh_partial = {
+                symbol: snap
+                for symbol, snap in out.items()
+                if snap is not None and snap.is_valid() and snap.is_fresh(now, max_age_ms)
+            }
+            if fresh_partial:
+                err.partial_snapshots = fresh_partial
+            raise err
         self._ensure_open()
         return out
 
@@ -389,15 +407,21 @@ class MarketSnapshotProvider:
         if self._fetch_fallback_tickers_for_symbols is not None:
             fetcher = self._fetch_fallback_tickers_for_symbols
             accepts_max_age = False
+            accepts_retired_cb = False
             try:
                 sig = inspect.signature(fetcher)
-                accepts_max_age = any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "max_age_ms"
-                    for p in sig.parameters.values()
-                )
+                params = sig.parameters.values()
+                has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+                accepts_max_age = has_var_kw or any(p.name == "max_age_ms" for p in params)
+                accepts_retired_cb = has_var_kw or any(p.name == "on_retired_task" for p in params)
             except (TypeError, ValueError):
                 accepts_max_age = False
-            options: dict[str, Any] = {"max_age_ms": max_age_ms} if accepts_max_age else {}
+                accepts_retired_cb = False
+            options: dict[str, Any] = {}
+            if accepts_max_age:
+                options["max_age_ms"] = max_age_ms
+            if accepts_retired_cb:
+                options["on_retired_task"] = self._register_retired_connector_task
             key: tuple[Any, ...] = (
                 ("fallback", requested, max_age_ms) if accepts_max_age else ("fallback", requested)
             )
@@ -591,6 +615,19 @@ class MarketSnapshotProvider:
                     bounded_exception_type(failure),
                 )
             self._pending_failures[task] = failure
+
+    def _register_retired_connector_task(self, task: asyncio.Task) -> None:
+        """Retain ownership of a retired connector child task so late backoff/structural errors reach the owner."""
+        if task.done():
+            self._record_completed_failure(task)
+            return
+        self._cancelling_tasks.add(task)
+
+        def _done(done_task: asyncio.Task) -> None:
+            self._cancelling_tasks.discard(done_task)
+            self._record_completed_failure(done_task)
+
+        task.add_done_callback(_done)
 
     def _retire_cancelled_symbol_task(self, task: asyncio.Task) -> None:
         """Remove a cancelling symbol task from reader coalescing while keeping ownership."""

@@ -450,7 +450,11 @@ class BinanceBot(CCXTBot):
         )
 
     async def fetch_fallback_tickers_for_symbols(
-        self, symbols: list[str], *, max_age_ms: int | None = None
+        self,
+        symbols: list[str],
+        *,
+        max_age_ms: int | None = None,
+        on_retired_task=None,
     ) -> dict:
         """Fetch per-symbol bookTicker quotes when bulk bookTicker fails transiently."""
         from ccxt.base.errors import NetworkError, NotSupported
@@ -541,6 +545,9 @@ class BinanceBot(CCXTBot):
                 tickers[symbol] = entry
 
         def _retire_fallback_task(task: asyncio.Task) -> None:
+            if callable(on_retired_task):
+                on_retired_task(task)
+                return
             retiring = getattr(self, "_retiring_fallback_tasks", None)
             if retiring is None:
                 retiring = set()
@@ -566,7 +573,11 @@ class BinanceBot(CCXTBot):
                 else 5.0
             )
             if len(ordered) > 1
-            else None
+            else (
+                max(0.05, float(max_age_ms) / 1000.0)
+                if max_age_ms is not None and float(max_age_ms) > 0.0
+                else 5.0
+            )
         )
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)

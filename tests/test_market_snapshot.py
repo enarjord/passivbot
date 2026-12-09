@@ -3809,8 +3809,10 @@ async def test_r8_end_to_end_budget_hsl_startup_mixed_precreate_and_split_teleme
         )
     assert any(isinstance(e, RateLimitExceeded) for e in eg_info.value.exceptions)
 
-    # 4. Ordinary mixed cohort [held A, held B, flat C]: split singleton A succeeding via degraded
-    #    candle fallback while held B fails MUST NOT emit degraded telemetry or mutate state.
+    # 4. Ordinary mixed cohort [held A, held B, flat C]: split singleton A succeeding via REAL
+    #    resolver degraded 1m fallback while held B fails MUST NOT emit degraded telemetry or
+    #    mutate state; when held B also has a degraded fallback (accepted cohort), telemetry MUST
+    #    emit once at admission.
     split_events: list = []
     now_ms_val = int(utc_ms())
     split_bot = Passivbot.__new__(Passivbot)
@@ -3824,7 +3826,7 @@ async def test_r8_end_to_end_budget_hsl_startup_mixed_precreate_and_split_teleme
     split_bot._live_market_snapshot_max_age_ms = lambda: 10_000
     split_bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
     split_bot._log_symbols = lambda syms, limit=12: ",".join(syms[:limit])
-    split_bot._emit_event = lambda *a, **kw: split_events.append((a, kw))
+    split_bot._emit_live_event = lambda *a, **kw: (split_events.append((a, kw)) or True)
     split_bot._record_market_snapshot_surface = lambda *_a, **_kw: None
 
     async def _fail_provider(syms, **_kw):
@@ -3833,19 +3835,29 @@ async def test_r8_end_to_end_budget_hsl_startup_mixed_precreate_and_split_teleme
     split_bot.market_snapshot_provider = SimpleNamespace(
         _closing=False, get_snapshots=_fail_provider
     )
-    # Give ONLY sym_a a valid recent 1m candle; sym_b has none.
+    available_1m = {sym_a: (100.5, now_ms_val - 65_000)}
     split_bot.cm = SimpleNamespace(
-        get_latest_cached_live_candle=lambda _s: None,
-        get_latest_cached_1m_candle=lambda s: (
-            {"ts": now_ms_val - 5_000, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 10.0}
-            if s == sym_a
-            else None
-        ),
+        get_recent_live_ws_price=lambda _s, **_kw: None,
+        get_recent_completed_1m_close=lambda s, **_kw: available_1m.get(s),
     )
+    # 4a. Rejected cohort (held B missing): singleton A succeeded internally but MUST NOT emit telemetry.
     with pytest.raises(market_snapshot.MarketSnapshotUnavailable):
         await split_bot._get_ordinary_market_snapshots([sym_a, sym_b, sym_c])
     assert split_bot._degraded_market_quote_state == {}
     assert split_events == []
+
+    # 4b. Accepted cohort (both held A and held B resolve via 1m fallback, flat C missing):
+    #     telemetry MUST emit at admission for both A and B.
+    available_1m[sym_b] = (200.5, now_ms_val - 65_000)
+    accepted_quotes = await split_bot._get_ordinary_market_snapshots([sym_a, sym_b, sym_c])
+    assert set(accepted_quotes) == {sym_a, sym_b}
+    assert set(split_bot._degraded_market_quote_state) == {sym_a, sym_b}
+    degraded_evts = [
+        kw
+        for _, kw in split_events
+        if kw.get("reason_code") == ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK
+    ]
+    assert {kw.get("symbol") for kw in degraded_evts} == {sym_a, sym_b}
 
     # 5. Aborting on RateLimitExceeded in CCXTBot and BinanceBot MUST NOT leave unretrieved task exceptions.
     loop = asyncio.get_running_loop()
@@ -3882,3 +3894,157 @@ async def test_r8_end_to_end_budget_hsl_startup_mixed_precreate_and_split_teleme
         assert unhandled == [], f"Unexpected unhandled task exceptions: {unhandled}"
     finally:
         loop.set_exception_handler(prev_handler)
+
+    # 6. Mixed pre-create batch (held A close + flat B entry) when bulk fails AFTER spending
+    #    the 60% partition budget MUST still admit fresh held A via provider partial_snapshots,
+    #    AND a late 42s RateLimitExceeded from a retired cancellation-resistant child MUST reach
+    #    provider.raise_pending_failure(), AND a stalled singleton MUST terminate within its finite deadline.
+    for kind in ("ccxt", "binance"):
+        if kind == "ccxt":
+            ad6 = CCXTBot.__new__(CCXTBot)
+            ad6.exchange = "bybit"
+            ad6.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+            async def _t6(sym):
+                if sym == sym_a:
+                    return {"bid": 100.0, "ask": 100.2, "last": 100.1}
+                raise NetworkError("flat B unavailable")
+
+            ad6.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_t6)
+        else:
+            ad6 = BinanceBot.__new__(BinanceBot)
+            ad6.exchange = "binanceusdm"
+            ad6.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+            ad6.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+            async def _b6(params):
+                if params.get("symbol") == "BTCUSDT":
+                    return {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+                raise NetworkError("flat B unavailable")
+
+            ad6.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_b6)
+
+        async def _slow_bulk_fail():
+            await asyncio.sleep(0.15)  # spends >60% of 200ms TTL before fallback runs
+            raise NetworkError("slow bulk fail")
+
+        prov6 = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad6.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_slow_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad6.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        rec6: dict = {}
+        bot6 = SimpleNamespace(
+            exchange=ad6.exchange,
+            config={},
+            positions={sym_a: {"long": {"size": 1.0}}},
+            open_orders={},
+            market_snapshot_provider=prov6,
+            _degraded_market_quote_state={},
+            _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+            _live_market_snapshot_max_age_ms=lambda: 200,
+            _record_market_snapshot_surface=lambda syms, snaps: rec6.update(snaps),
+            _market_snapshot_signature_invalid=lambda syms: [
+                {"symbol": s, "reason": "stale_or_missing"}
+                for s in syms
+                if s not in rec6 or not rec6[s].is_fresh(int(utc_ms()), 200)
+            ],
+            _emit_execution_create_filter_event=lambda **_kw: True,
+            _fresh_entry_eligibility_trace=None,
+            _log_symbols=lambda syms, limit=12: ",".join(syms[:limit]),
+            _log_compact_symbol_payload=lambda d: str(d),
+        )
+
+        async def _get_live6(group, *, max_age_ms=200, prefer_symbols=False, allow_managed_candle_fallback=False, **_kw):
+            return await market_data.get_live_market_snapshots(
+                bot6,
+                group,
+                max_age_ms=max_age_ms,
+                context="pre_create",
+                allow_completed_candle_fallback=False,
+                allow_managed_candle_fallback=allow_managed_candle_fallback,
+                prefer_symbols=prefer_symbols,
+            )
+
+        bot6._get_live_market_snapshots = _get_live6
+        mixed_orders = [
+            {"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 101.0},
+            {"symbol": sym_b, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_normal_long", "side": "buy", "qty": 0.5, "price": 200.0},
+        ]
+        admitted6 = await market_data.filter_fresh_market_snapshot_creations(bot6, mixed_orders)
+        assert [o["symbol"] for o in admitted6] == [sym_a], f"{kind}: held A must survive spent bulk budget"
+
+        # 6b. Late 42s RateLimitExceeded from a retired cancellation-resistant child MUST reach provider.raise_pending_failure().
+        late_rl = RateLimitExceeded("42s late backoff")
+        late_rl.retry_after_seconds = 42.0
+        if kind == "ccxt":
+            async def _late_rl_ccxt(sym):
+                if sym == sym_a:
+                    return {"bid": 100.0, "ask": 100.2, "last": 100.1}
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.08)
+                    raise late_rl
+
+            ad6.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_late_rl_ccxt)
+        else:
+            async def _late_rl_bin(params):
+                if params.get("symbol") == "BTCUSDT":
+                    return {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.08)
+                    raise late_rl
+
+            ad6.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_late_rl_bin)
+
+        async def _fast_bulk_fail():
+            raise NetworkError("bulk fail")
+
+        prov_late = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad6.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_fast_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad6.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable) as partial_exc:
+            await prov_late.get_snapshots([sym_a, sym_b], max_age_ms=90)
+        assert sym_a in getattr(partial_exc.value, "partial_snapshots", {})
+        await asyncio.sleep(0.12)
+        with pytest.raises(RateLimitExceeded) as rl_exc:
+            prov_late.raise_pending_failure()
+        assert getattr(rl_exc.value, "retry_after_seconds", 0.0) == pytest.approx(42.0)
+
+        # 6c. Stalled cooperative singleton MUST terminate within its finite connector deadline (not linger in provider).
+        if kind == "ccxt":
+            async def _stall_ccxt(_s):
+                await asyncio.sleep(5.0)
+                return {"bid": 100.0, "ask": 100.2, "last": 100.1}
+
+            ad6.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_stall_ccxt)
+        else:
+            async def _stall_bin(_p):
+                await asyncio.sleep(5.0)
+                return {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+
+            ad6.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_stall_bin)
+
+        prov_stall = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad6.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_fast_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad6.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                prov_stall.get_snapshots([sym_a], max_age_ms=50, prefer_symbols=True),
+                timeout=0.02,
+            )
+        await asyncio.sleep(0.08)
+        assert not prov_stall._symbol_fetch_tasks, f"{kind}: stalled singleton must finish within finite deadline"
