@@ -4893,3 +4893,131 @@ async def test_r14_ccxt_symbol_validation_bitunix_ws_refresh_and_emulated_route(
     with pytest.raises(market_snapshot.MarketSnapshotUnavailable):
         await prov_emul.get_snapshots([sym_btc, sym_eth, "SOL/USDT:USDT"], max_age_ms=5_000)
     assert calls == [], f"emulated fetchTicker must not fan out per-symbol fallback calls: {calls}"
+
+
+@pytest.mark.asyncio
+async def test_r15_bybit_native_parser_identity_and_same_ms_refresh_flight_order(monkeypatch):
+    """R15 regressions: validate Bybit native ticker identity through CCXT's real parser and distinguish preexisting vs new refresh flights in the same millisecond."""
+    from types import SimpleNamespace
+    import ccxt
+    import exchanges.ccxt_bot as ccxt_bot_mod
+    import live.market_snapshot as market_snapshot
+    import utils as utils_mod
+
+    sym_btc = "BTC/USDT:USDT"
+    sym_eth = "ETH/USDT:USDT"
+
+    # 1. Mocked REST responses routed through the pinned CCXT Bybit parse_ticker:
+    #    matching native symbol -> accepted; unknown, missing, and known-wrong native symbols -> rejected.
+    real_bybit = ccxt.bybit()
+    btc_market = {
+        "id": "BTCUSDT",
+        "symbol": sym_btc,
+        "base": "BTC",
+        "quote": "USDT",
+        "settle": "USDT",
+        "swap": True,
+        "linear": True,
+        "contract": True,
+    }
+    eth_market = {
+        "id": "ETHUSDT",
+        "symbol": sym_eth,
+        "base": "ETH",
+        "quote": "USDT",
+        "settle": "USDT",
+        "swap": True,
+        "linear": True,
+        "contract": True,
+    }
+    real_bybit.markets = {sym_btc: btc_market, sym_eth: eth_market}
+    real_bybit.markets_by_id = {"BTCUSDT": [btc_market], "ETHUSDT": [eth_market]}
+
+    cases = [
+        ("matching", {"symbol": "BTCUSDT", "bid1Price": "50000", "ask1Price": "50001", "lastPrice": "50000.5"}, True),
+        ("unknown", {"symbol": "MYSTERYUSDT", "bid1Price": "200", "ask1Price": "201", "lastPrice": "200.5"}, False),
+        ("missing", {"bid1Price": "300", "ask1Price": "301", "lastPrice": "300.5"}, False),
+        ("known_wrong", {"symbol": "ETHUSDT", "bid1Price": "2000", "ask1Price": "2001", "lastPrice": "2000.5"}, False),
+    ]
+    for label, raw_row, expect_accepted in cases:
+        bot = ccxt_bot_mod.CCXTBot.__new__(ccxt_bot_mod.CCXTBot)
+        bot.exchange = "bybit"
+        bot.symbol_ids = {sym_btc: "BTCUSDT", sym_eth: "ETHUSDT"}
+        bot.markets_dict = {sym_btc: btc_market, sym_eth: eth_market}
+
+        async def _fetch_ticker_parsed(_sym, _row=raw_row):
+            return real_bybit.parse_ticker(_row, btc_market)
+
+        bot.cca = SimpleNamespace(
+            has={"fetchTicker": True},
+            fetch_ticker=_fetch_ticker_parsed,
+        )
+        res = await bot.fetch_fallback_tickers_for_symbols([sym_btc])
+        if expect_accepted:
+            assert sym_btc in res and res[sym_btc]["bid"] == 50000.0, f"{label} should be accepted"
+        else:
+            assert sym_btc not in res, f"{label} must be rejected despite CCXT unified symbol substitution"
+
+    # 2. Same-millisecond refresh joining a preexisting targeted flight MUST enforce the receipt
+    #    cutoff identically to a 1ms-later join, while a fresh refresh flight accepts a valid
+    #    100ms-old WS observation within TTL.
+    clock = [1_700_000_020_000]
+    monkeypatch.setattr(utils_mod, "utc_ms", lambda: clock[0])
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: clock[0])
+
+    for delay_ms in (0, 1):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _targeted_flight(symbols, *, max_age_ms, _s=started, _r=release):
+            _s.set()
+            await _r.wait()
+            return {
+                sym: {
+                    "bid": 100.0,
+                    "ask": 100.2,
+                    "last": 100.1,
+                    "snapshot_received_ms": clock[0] - 100,
+                    "snapshot_source": "ws_ticker",
+                }
+                for sym in symbols
+            }
+
+        prov = market_snapshot.MarketSnapshotProvider(
+            exchange_name="bitunix",
+            ticker_strategy="symbols",
+            fetch_tickers=None,
+            fetch_market_tickers_for_symbols=_targeted_flight,
+        )
+        normal = asyncio.create_task(prov.get_snapshots([sym_btc], max_age_ms=5_000))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        clock[0] += delay_ms
+        forced = asyncio.create_task(prov.get_snapshots([sym_btc], max_age_ms=5_000, refresh=True))
+        await asyncio.sleep(0.01)
+        release.set()
+        normal_res = await normal
+        assert sym_btc in normal_res and normal_res[sym_btc].bid == 100.0
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable):
+            await forced
+
+    # Fresh forced refresh flight (no preexisting flight) MUST accept the 100ms-old WS observation.
+    async def _fresh_targeted(symbols, *, max_age_ms):
+        return {
+            sym: {
+                "bid": 101.0,
+                "ask": 101.2,
+                "last": 101.1,
+                "snapshot_received_ms": clock[0] - 100,
+                "snapshot_source": "ws_ticker",
+            }
+            for sym in symbols
+        }
+
+    prov_fresh = market_snapshot.MarketSnapshotProvider(
+        exchange_name="bitunix",
+        ticker_strategy="symbols",
+        fetch_tickers=None,
+        fetch_market_tickers_for_symbols=_fresh_targeted,
+    )
+    fresh_res = await prov_fresh.get_snapshots([sym_btc], max_age_ms=5_000, refresh=True)
+    assert sym_btc in fresh_res and fresh_res[sym_btc].bid == 101.0

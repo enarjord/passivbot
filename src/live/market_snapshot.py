@@ -192,6 +192,7 @@ class MarketSnapshotProvider:
 
         now = int(utc_ms())
         refresh_started_ms = now
+        refresh_seq = self._next_flight_seq()
         out: dict[str, MarketSnapshot] = {}
         if not refresh:
             for symbol in ordered_symbols:
@@ -260,8 +261,8 @@ class MarketSnapshotProvider:
         received = self._remember_tickers(fetched, fetched_ms, source)
         joined_pre_refresh = bool(
             refresh
-            and flight_meta.get("task_started_ms") is not None
-            and int(flight_meta["task_started_ms"]) < refresh_started_ms
+            and flight_meta.get("task_seq") is not None
+            and int(flight_meta["task_seq"]) < refresh_seq
         )
         refreshed_snapshots: dict[str, MarketSnapshot] = {
             symbol: snap
@@ -342,8 +343,8 @@ class MarketSnapshotProvider:
             )
             retry_joined_pre_refresh = bool(
                 refresh
-                and retry_meta.get("task_started_ms") is not None
-                and int(retry_meta["task_started_ms"]) < refresh_started_ms
+                and retry_meta.get("task_seq") is not None
+                and int(retry_meta["task_seq"]) < refresh_seq
             )
             for symbol, snap in retry_received.items():
                 if snap.is_valid() and (
@@ -404,6 +405,11 @@ class MarketSnapshotProvider:
             raise err
         self._ensure_open()
         return out
+
+    def _next_flight_seq(self) -> int:
+        seq = int(self.__dict__.get("_flight_seq", 0)) + 1
+        self.__dict__["_flight_seq"] = seq
+        return seq
 
     def _has_symbol_fetcher(self) -> bool:
         return (
@@ -505,23 +511,23 @@ class MarketSnapshotProvider:
                 else ("fallback_symbols", requested)
             )
         task = self._symbol_fetch_tasks.get(key)
-        task_started = self.__dict__.setdefault("_task_started_ms", {})
+        task_seqs = self.__dict__.setdefault("_task_seqs", {})
         if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(
                 self._fetch_fallback_validated(fetcher, list(requested), **options)
             )
             self._symbol_fetch_tasks[key] = task
-            task_started[task] = int(utc_ms())
+            task_seqs[task] = self._next_flight_seq()
 
             def finished(done):
                 if self._symbol_fetch_tasks.get(key) is done:
                     self._symbol_fetch_tasks.pop(key, None)
-                task_started.pop(done, None)
+                task_seqs.pop(done, None)
                 self._record_completed_failure(done)
 
             task.add_done_callback(finished)
         if flight_meta is not None:
-            flight_meta["task_started_ms"] = task_started.get(task)
+            flight_meta["task_seq"] = task_seqs.get(task)
         return await self._await_shared(task)
 
     async def _fetch_tickers_for_missing(
@@ -618,19 +624,19 @@ class MarketSnapshotProvider:
         if self._fetch_tickers is None:
             return {}
         task = self._fetch_task
-        task_started = self.__dict__.setdefault("_task_started_ms", {})
+        task_seqs = self.__dict__.setdefault("_task_seqs", {})
         if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(self._fetch_validated(self._fetch_tickers))
             self._fetch_task = task
-            task_started[task] = int(utc_ms())
+            task_seqs[task] = self._next_flight_seq()
             def finished(done):
                 if self._fetch_task is done:
                     self._fetch_task = None
-                task_started.pop(done, None)
+                task_seqs.pop(done, None)
                 self._record_completed_failure(done)
             task.add_done_callback(finished)
         if flight_meta is not None:
-            flight_meta["task_started_ms"] = task_started.get(task)
+            flight_meta["task_seq"] = task_seqs.get(task)
         # A protection reader's deadline belongs to that reader, not to another
         # planning reader sharing the same underlying exchange request.
         try:
@@ -658,19 +664,19 @@ class MarketSnapshotProvider:
             options = dict(max_age_ms=max_age_ms)
             key = (requested, max_age_ms)
         task = self._symbol_fetch_tasks.get(key)
-        task_started = self.__dict__.setdefault("_task_started_ms", {})
+        task_seqs = self.__dict__.setdefault("_task_seqs", {})
         if task is None or task.done() or task.cancelling():
             task = asyncio.create_task(self._fetch_validated(fetcher, list(requested), **options))
             self._symbol_fetch_tasks[key] = task
-            task_started[task] = int(utc_ms())
+            task_seqs[task] = self._next_flight_seq()
             def finished(done):
                 if self._symbol_fetch_tasks.get(key) is done:
                     self._symbol_fetch_tasks.pop(key, None)
-                task_started.pop(done, None)
+                task_seqs.pop(done, None)
                 self._record_completed_failure(done)
             task.add_done_callback(finished)
         if flight_meta is not None:
-            flight_meta["task_started_ms"] = task_started.get(task)
+            flight_meta["task_seq"] = task_seqs.get(task)
         return await self._await_shared(task)
 
     def _record_completed_failure(self, task: asyncio.Task) -> None:

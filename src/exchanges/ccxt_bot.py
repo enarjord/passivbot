@@ -1277,9 +1277,6 @@ class CCXTBot(Passivbot):
         return isinstance(has, dict) and has.get("fetchTicker") is True
 
     def _fallback_ticker_matches_symbol(self, symbol: str, data: dict) -> bool:
-        raw_symbol = data.get("symbol")
-        if raw_symbol is None:
-            return True
         expected = {str(symbol)}
         sym_ids = getattr(self, "symbol_ids", None)
         if isinstance(sym_ids, dict) and sym_ids.get(symbol):
@@ -1290,7 +1287,25 @@ class CCXTBot(Passivbot):
                 val = mkt.get(field)
                 if val:
                     expected.add(str(val))
-        return str(raw_symbol) in expected
+        raw_symbol = data.get("symbol")
+        if raw_symbol is not None and str(raw_symbol) not in expected:
+            return False
+        if "info" in data:
+            info = data.get("info")
+            is_bybit = str(getattr(self, "exchange", "") or "").lower() == "bybit"
+            if not isinstance(info, dict):
+                return not is_bybit
+            native_keys = ("symbol", "instId", "contract", "s", "market", "symbolName")
+            found_native = False
+            for key in native_keys:
+                if key in info:
+                    found_native = True
+                    val = info.get(key)
+                    if val is None or str(val) not in expected:
+                        return False
+            if is_bybit and not found_native:
+                return False
+        return True
 
     def _normalize_fallback_tickers(
         self, fetched: dict[str, dict], received_ms_by_symbol: dict[str, int]
