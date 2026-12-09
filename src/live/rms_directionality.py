@@ -192,6 +192,7 @@ def _record_degraded_inputs(
     pending_unavailable = dict(state.get("pending_unavailable", {}))
     pending_bridged = state.get("pending_bridged", {})
     pending_bridged_unavailable = state.get("pending_bridged_unavailable", {})
+    visible_pending_bridged = set(state.get("visible_pending_bridged", ()))
     warned_at = state.get("warned_at")
     now = time.monotonic()
     complete_set = set(complete)
@@ -239,11 +240,15 @@ def _record_degraded_inputs(
             if first_unavail_at is None:
                 pending_unavailable[key] = now
                 held_previous[key] = prev_kinds
+                if key in pending_bridged:
+                    next_pending_bridged[key] = pending_bridged[key]
             elif now - first_unavail_at >= DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS:
                 pending_unavailable.pop(key, None)
                 lost_availability.append(key)
             else:
                 held_previous[key] = prev_kinds
+                if key in pending_bridged:
+                    next_pending_bridged[key] = pending_bridged[key]
         else:
             pending_unavailable.pop(key, None)
             dropped.append(key)
@@ -266,6 +271,11 @@ def _record_degraded_inputs(
                 next_pending_bridged_unavailable[key] = pending_entry
         else:
             pending_unavailable.pop(key, None)
+            if key in visible_pending_bridged:
+                if key in complete_set:
+                    recovered.append(key)
+                else:
+                    dropped.append(key)
     pending_unavailable = {
         key: ts
         for key, ts in pending_unavailable.items()
@@ -285,11 +295,27 @@ def _record_degraded_inputs(
         for key in current:
             next_kinds[key] = observed_kinds[key]
             next_pending_bridged.pop(key, None)
+    pending_bridged_only = {
+        key: entry
+        for key, entry in next_pending_bridged.items()
+        if key not in current and key not in held_previous
+    }
+    next_visible_pending_bridged = {
+        key
+        for key in visible_pending_bridged
+        if key in pending_bridged_only or key in next_pending_bridged_unavailable
+    }
+    if should_emit and not current and not lost_availability and (
+        held_previous or pending_bridged_only or next_pending_bridged_unavailable
+    ):
+        next_visible_pending_bridged.update(pending_bridged_only)
+        next_visible_pending_bridged.update(next_pending_bridged_unavailable)
     bot._rms_degraded_input_state = {
         "kinds": next_kinds,
         "pending_unavailable": pending_unavailable,
         "pending_bridged": next_pending_bridged,
         "pending_bridged_unavailable": next_pending_bridged_unavailable,
+        "visible_pending_bridged": next_visible_pending_bridged,
         "warned_at": warned_at,
     }
     if not should_emit:
@@ -303,11 +329,6 @@ def _record_degraded_inputs(
         )
         for key in sample_keys[:_DEGRADED_SAMPLE_LIMIT]
     ]
-    pending_bridged_only = {
-        key: entry
-        for key, entry in next_pending_bridged.items()
-        if key not in current
-    }
     pending_unavailable_count = len(held_previous) + len(
         next_pending_bridged_unavailable
     )
