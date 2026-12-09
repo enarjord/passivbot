@@ -784,3 +784,30 @@ async def test_ordinary_account_io_failure_does_not_skip_next_protective_pass(mo
         fixture.owner.cancel_inputs()
         if fixture.owner._ordinary is not None:
             await asyncio.gather(fixture.owner._ordinary, return_exceptions=True)
+
+
+def test_hsl_capture_candle_fallback_enforces_native_10s_bound_without_invalid_hsl_output(
+    monkeypatch,
+):
+    from live.market_snapshot import DEGRADED_QUOTE_SOURCE_RECENT_1M
+
+    fixture = planning_bot(monkeypatch)
+    owner = fixture.owner
+
+    # 9,999 ms old recent_1m_candle_fallback is accepted cleanly by both Python and native HSL.
+    quote_fresh = MarketSnapshot(
+        SYMBOL, 100.0, 100.0, 100.0, NOW - 9_999, DEGRADED_QUOTE_SOURCE_RECENT_1M
+    )
+    decision_fresh = owner.capture({SYMBOL: quote_fresh})
+    assert decision_fresh.permission(SYMBOL, "long")[0] != "unavailable"
+
+    # Past native max_current_age_ms (10,001 ms, 79,999 ms, 80,001 ms): Python returns clean
+    # scoped mark unavailability without raising InvalidHslOutput from native hsl_snapshot::prepare.
+    for age_ms in (10_001, 79_999, 80_001):
+        quote_stale = MarketSnapshot(
+            SYMBOL, 100.0, 100.0, 100.0, NOW - age_ms, DEGRADED_QUOTE_SOURCE_RECENT_1M
+        )
+        decision_stale = owner.capture({SYMBOL: quote_stale})
+        status, _ = decision_stale.permission(SYMBOL, "long")
+        assert status == "unavailable"
+        assert "current_mark_unavailable" in str(decision_stale.unavailable)

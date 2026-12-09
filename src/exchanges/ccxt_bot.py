@@ -1276,6 +1276,33 @@ class CCXTBot(Passivbot):
         has = getattr(cca, "has", None)
         return bool(isinstance(has, dict) and has.get("fetchTicker"))
 
+    def _normalize_fallback_tickers(
+        self, fetched: dict[str, dict], received_ms_by_symbol: dict[str, int]
+    ) -> dict:
+        """Normalize unified CCXT ``fetch_ticker(symbol)`` responses with per-symbol receipt timestamps."""
+        tickers = {}
+        for symbol, data in fetched.items():
+            if symbol not in self.markets_dict or not isinstance(data, dict):
+                continue
+            bid = float(data.get("bid") or 0)
+            ask = float(data.get("ask") or 0)
+            last = float(data.get("last") or data.get("close") or data.get("bid") or 0)
+            entry = {
+                "bid": bid,
+                "ask": ask,
+                "last": last,
+            }
+            if data.get("timestamp") is not None:
+                try:
+                    entry["timestamp"] = int(data["timestamp"])
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            received_ms = received_ms_by_symbol.get(symbol)
+            if received_ms is not None:
+                entry["snapshot_received_ms"] = int(received_ms)
+            tickers[symbol] = entry
+        return tickers
+
     async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
         """Fetch tickers using genuinely symbol-scoped ``fetch_ticker(symbol)`` calls.
 
@@ -1286,6 +1313,7 @@ class CCXTBot(Passivbot):
         """
         from ccxt.base.errors import NetworkError, NotSupported
         from live.market_snapshot import is_owner_directed_backoff
+        from utils import utc_ms
 
         if not self._supports_distinct_symbol_ticker_fallback():
             raise NotSupported(f"{self.exchange}: single-symbol fetch_ticker fallback unsupported")
@@ -1298,31 +1326,59 @@ class CCXTBot(Passivbot):
             )
         sem = asyncio.Semaphore(4)
         fetched: dict[str, dict] = {}
+        received_ms_by_symbol: dict[str, int] = {}
         first_transient: Exception | None = None
+        abort_exc: BaseException | None = None
+        tasks: list[asyncio.Task] = []
+
+        def _abort_all(exc: BaseException) -> None:
+            nonlocal abort_exc
+            if abort_exc is None:
+                abort_exc = exc
+            current = asyncio.current_task()
+            for task in tasks:
+                if task is not current and not task.done():
+                    task.cancel()
 
         async def _fetch_one(symbol: str) -> None:
             nonlocal first_transient
+            if abort_exc is not None:
+                return
             async with sem:
+                if abort_exc is not None:
+                    return
                 try:
                     raw = await self.cca.fetch_ticker(symbol)
+                except asyncio.CancelledError:
+                    if abort_exc is not None:
+                        return
+                    raise
                 except Exception as exc:
                     if is_owner_directed_backoff(exc):
+                        _abort_all(exc)
                         raise
                     if isinstance(exc, (NetworkError, OSError)):
                         if first_transient is None:
                             first_transient = exc
                         return
+                    _abort_all(exc)
                     raise
+                received_ms = int(utc_ms())
                 if isinstance(raw, dict):
                     fetched[symbol] = raw
+                    received_ms_by_symbol[symbol] = received_ms
 
-        results = await asyncio.gather(*(_fetch_one(sym) for sym in ordered), return_exceptions=True)
+        for sym in ordered:
+            tasks.append(asyncio.create_task(_fetch_one(sym)))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if abort_exc is not None:
+            raise abort_exc
         for result in results:
             if isinstance(result, BaseException):
                 raise result
         if not fetched and first_transient is not None:
             raise first_transient
-        return self._normalize_tickers(fetched)
+        return self._normalize_fallback_tickers(fetched, received_ms_by_symbol)
 
     def _normalize_tickers(self, fetched: dict) -> dict:
         """Hook: Transform to {symbol: {bid, ask, last}} format.

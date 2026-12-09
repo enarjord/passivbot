@@ -1822,6 +1822,7 @@ class Passivbot:
             tail_slack_hours = 0.0
         self.candle_disk_check_tail_slack_hour_ms = int(tail_slack_hours * 60 * 60_000)
         self._candle_disk_check_last_ms = 0
+        self._candle_disk_coverage_unhealthy_state: dict[tuple[str, str], dict[str, Any]] = {}
         disapproved_mode = self.live_value("disapproved_position_mode")
         self.PB_mode_stop = {"long": disapproved_mode, "short": disapproved_mode}
 
@@ -5457,6 +5458,157 @@ class Passivbot:
                 )
                 self.first_timestamps[symbol] = None
 
+    @staticmethod
+    def _normalize_coverage_missing_spans(
+        spans: Any,
+        *,
+        step_ms: int,
+    ) -> tuple[tuple[int, int], ...]:
+        step = max(1, int(step_ms or ONE_MIN_MS))
+        parsed: list[tuple[int, int]] = []
+        try:
+            iterable = list(spans or [])
+        except TypeError:
+            iterable = []
+        for item in iterable:
+            try:
+                lo_raw, hi_raw = item
+                lo = int(lo_raw)
+                hi = int(hi_raw)
+            except Exception:
+                continue
+            if hi < lo:
+                lo, hi = hi, lo
+            parsed.append((lo, hi))
+        if not parsed:
+            return ()
+        parsed.sort()
+        merged: list[tuple[int, int]] = [parsed[0]]
+        for lo, hi in parsed[1:]:
+            prev_lo, prev_hi = merged[-1]
+            if lo <= prev_hi + step:
+                merged[-1] = (prev_lo, max(prev_hi, hi))
+            else:
+                merged.append((lo, hi))
+        return tuple(merged)
+
+    @staticmethod
+    def _coverage_spans_covered_by(
+        current_spans: tuple[tuple[int, int], ...],
+        previous_spans: tuple[tuple[int, int], ...],
+    ) -> bool:
+        if not current_spans or not previous_spans:
+            return False
+        prev_idx = 0
+        prev_len = len(previous_spans)
+        for lo, hi in current_spans:
+            while prev_idx < prev_len and previous_spans[prev_idx][1] < lo:
+                prev_idx += 1
+            if prev_idx >= prev_len:
+                return False
+            prev_lo, prev_hi = previous_spans[prev_idx]
+            if not (prev_lo <= lo and hi <= prev_hi):
+                return False
+        return True
+
+    def _emit_candle_coverage_audit_result(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        step_ms: int,
+        start_ts: int,
+        end_ts: int,
+        report: Optional[Dict[str, Any]],
+        unhealthy_state: Dict[tuple[str, str], Dict[str, Any]],
+        audited_scopes: set[tuple[str, str]],
+    ) -> None:
+        scope_key = (str(symbol), str(timeframe))
+        audited_scopes.add(scope_key)
+        report_in = dict(report or {})
+        ok = bool(report_in.get("ok", False))
+        prev = unhealthy_state.get(scope_key)
+        if ok:
+            if prev is not None:
+                unhealthy_state.pop(scope_key, None)
+                self._emit_candle_coverage_checked_event(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    report=report,
+                    context="required_disk_audit",
+                    required=True,
+                    level_override="info",
+                    status_override="recovered",
+                    transition="cleared",
+                    suppressed_audits=int(prev.get("suppressed_audits", 0) or 0),
+                )
+            else:
+                self._emit_candle_coverage_checked_event(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    report=report,
+                    context="required_disk_audit",
+                    required=True,
+                )
+            return
+
+        step = max(1, int(step_ms or ONE_MIN_MS))
+        aligned_end_ts = (int(end_ts) // step) * step
+        normalized_spans = Passivbot._normalize_coverage_missing_spans(
+            report_in.get("missing_spans"),
+            step_ms=step,
+        )
+        touches_tail = any(hi >= aligned_end_ts for _lo, hi in normalized_spans)
+        unchanged_historical = (
+            prev is not None
+            and bool(normalized_spans)
+            and not touches_tail
+            and Passivbot._coverage_spans_covered_by(
+                normalized_spans,
+                tuple(prev.get("spans") or ()),
+            )
+        )
+        if unchanged_historical:
+            suppressed = int(prev.get("suppressed_audits", 0) or 0) + 1
+            unhealthy_state[scope_key] = {
+                "spans": normalized_spans,
+                "suppressed_audits": suppressed,
+            }
+            self._emit_candle_coverage_checked_event(
+                symbol=symbol,
+                timeframe=timeframe,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                report=report,
+                context="required_disk_audit",
+                required=True,
+                level_override="debug",
+                status_override="degraded",
+                transition="unchanged",
+                suppressed_audits=suppressed,
+            )
+            return
+
+        transition = "entered" if prev is None else "changed"
+        unhealthy_state[scope_key] = {
+            "spans": normalized_spans,
+            "suppressed_audits": 0,
+        }
+        self._emit_candle_coverage_checked_event(
+            symbol=symbol,
+            timeframe=timeframe,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            report=report,
+            context="required_disk_audit",
+            required=True,
+            transition=transition,
+        )
+
     async def audit_required_candle_disk_coverage(
         self, symbols: Optional[Iterable[str]] = None
     ) -> None:
@@ -5466,6 +5618,11 @@ class Passivbot:
                 return
         except Exception:
             return
+
+        unhealthy_state = getattr(self, "_candle_disk_coverage_unhealthy_state", None)
+        if not isinstance(unhealthy_state, dict):
+            unhealthy_state = {}
+            self._candle_disk_coverage_unhealthy_state = unhealthy_state
 
         # Only log for symbols that are actively relevant to the live bot.
         def _should_log_symbol(sym: str) -> bool:
@@ -5512,6 +5669,8 @@ class Passivbot:
             symbols_by_side[pside] = syms
         symbol_list = sorted(set().union(*symbols_by_side.values()))
         if not symbol_list:
+            if symbol_filter is None:
+                unhealthy_state.clear()
             return
 
         forager_enabled = {
@@ -5556,6 +5715,7 @@ class Passivbot:
         )
         end_final = max(0, int(end_final) - tail_slack_ms)
         end_final_hour = max(0, int(end_final_hour) - tail_slack_hour_ms)
+        audited_scopes: set[tuple[str, str]] = set()
 
         for sym in symbol_list:
             win = int(per_symbol_win.get(sym, 0) or 0)
@@ -5569,14 +5729,15 @@ class Passivbot:
                     timeframe="1m",
                     log_level=log_level,
                 )
-                self._emit_candle_coverage_checked_event(
+                self._emit_candle_coverage_audit_result(
                     symbol=sym,
                     timeframe="1m",
+                    step_ms=ONE_MIN_MS,
                     start_ts=start_ts,
                     end_ts=int(end_final),
                     report=report,
-                    context="required_disk_audit",
-                    required=True,
+                    unhealthy_state=unhealthy_state,
+                    audited_scopes=audited_scopes,
                 )
             warm_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
             if warm_hours > 0 and end_final_hour > 0:
@@ -5589,15 +5750,21 @@ class Passivbot:
                     timeframe="1h",
                     log_level=log_level,
                 )
-                self._emit_candle_coverage_checked_event(
+                self._emit_candle_coverage_audit_result(
                     symbol=sym,
                     timeframe="1h",
+                    step_ms=60 * ONE_MIN_MS,
                     start_ts=start_ts,
                     end_ts=int(end_final_hour),
                     report=report,
-                    context="required_disk_audit",
-                    required=True,
+                    unhealthy_state=unhealthy_state,
+                    audited_scopes=audited_scopes,
                 )
+
+        if symbol_filter is None:
+            for stale_key in list(unhealthy_state):
+                if stale_key not in audited_scopes:
+                    unhealthy_state.pop(stale_key, None)
 
     def _required_candle_windows_by_symbol(
         self, symbols: Optional[Iterable[str]] = None
@@ -18507,7 +18674,7 @@ class Passivbot:
                 )
                 # Fresh initial entries on flat sides always require a primary quote;
                 # degraded candle fallback quotes are strictly for held-position management.
-                if degraded_quote and float(pos["size"]) == 0.0 and mode == "normal":
+                if degraded_quote and float(pos["size"]) == 0.0 and mode in (None, "normal"):
                     mode = "graceful_stop"
                 trailing, trailing_available = _orchestrator_trailing_input(
                     self, symbol, pside

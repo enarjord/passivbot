@@ -226,6 +226,7 @@ class MarketSnapshotProvider:
                 f"missing={len(missing)}"
             ) from exc
 
+        self._ensure_open()
         fetched_ms = int(utc_ms())
         received = self._remember_tickers(fetched, fetched_ms, source)
         require_returned_quote = refresh and self._fetch_market_tickers_for_symbols is not None
@@ -251,6 +252,8 @@ class MarketSnapshotProvider:
                     missing_after, max_age_ms=max_age_ms
                 )
             except Exception as exc:
+                if is_owner_directed_backoff(exc):
+                    raise
                 self._log.warning(
                     "[market] ticker missing-symbol retry failed | exchange=%s symbols=%s "
                     "error_type=%s action=propagate",
@@ -268,6 +271,7 @@ class MarketSnapshotProvider:
                     f"[market] ticker missing-symbol retry failed for {self.exchange_name}; "
                     f"missing={len(missing_after)}"
                 ) from exc
+            self._ensure_open()
             retry_ms = int(utc_ms())
             requested = set(missing_after)
             retry_received = self._remember_tickers(
@@ -310,6 +314,7 @@ class MarketSnapshotProvider:
                 f"[market] ticker snapshots incomplete | exchange={self.exchange_name} "
                 f"missing={len(missing_after)} symbols={','.join(missing_after[:12])}"
             )
+        self._ensure_open()
         return out
 
     def _has_symbol_fetcher(self) -> bool:
@@ -398,6 +403,7 @@ class MarketSnapshotProvider:
                 fetched = await self._fetch_fallback_tickers_for_symbols_shared(
                     missing, max_age_ms=max_age_ms
                 )
+                self._ensure_open()
                 return fetched, "fetch_tickers_symbols"
             except NotSupported as exc:
                 self._log.debug(
@@ -412,6 +418,7 @@ class MarketSnapshotProvider:
         if self._fetch_tickers is not None:
             try:
                 fetched = await self._fetch_tickers_shared()
+                self._ensure_open()
                 return fetched, "fetch_tickers"
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
                 if (
@@ -425,6 +432,7 @@ class MarketSnapshotProvider:
                     fetched = await self._fetch_fallback_tickers_for_symbols_shared(
                         missing, max_age_ms=max_age_ms
                     )
+                    self._ensure_open()
                     return fetched, "fetch_tickers_symbols"
                 except NotSupported:
                     self._log.debug(
@@ -437,6 +445,7 @@ class MarketSnapshotProvider:
         fetched = await self._fetch_tickers_for_symbols_shared(
             missing, max_age_ms=max_age_ms
         )
+        self._ensure_open()
         return fetched, "fetch_tickers_symbols"
 
     async def _fetch_validated(self, fetcher, *args, **kwargs) -> dict[str, Any]:

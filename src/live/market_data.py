@@ -1097,9 +1097,11 @@ async def get_live_market_snapshots(
         for symbol in ordered_symbols
         if symbol not in snapshots or not snapshots[symbol].is_valid()
     ]
+    hyperliquid_all_mids_attempted = False
     if missing and is_hyperliquid:
         if _market_snapshot_shutting_down(bot):
             raise MarketSnapshotUnavailable("market snapshot provider closing")
+        hyperliquid_all_mids_attempted = True
         await _populate_hyperliquid_primary_fallback_quotes(
             bot, missing, snapshots, context=context
         )
@@ -1157,6 +1159,15 @@ async def get_live_market_snapshots(
         err = MarketSnapshotUnavailable(
             f"missing live market snapshots for {context}: {bot._log_symbols(missing, limit=12)}"
         )
+        valid_partial = {
+            symbol: snap
+            for symbol, snap in snapshots.items()
+            if snap is not None and snap.is_valid()
+        }
+        if valid_partial:
+            err.partial_snapshots = valid_partial
+        if hyperliquid_all_mids_attempted:
+            err.hyperliquid_all_mids_attempted = True
         if primary_exc is not None:
             raise err from primary_exc
         raise err
@@ -1269,9 +1280,21 @@ async def get_orchestrator_market_snapshots(
                 primary_exc = exc
                 if _market_snapshot_shutting_down(bot):
                     raise
-                await _populate_hyperliquid_primary_fallback_quotes(
-                    bot, invalid, snapshots, context="orchestrator"
-                )
+                partial = getattr(exc, "partial_snapshots", None)
+                if isinstance(partial, dict):
+                    for sym, snap in partial.items():
+                        if snap is not None and snap.is_valid() and sym not in snapshots:
+                            snapshots[sym] = snap
+                if not getattr(exc, "hyperliquid_all_mids_attempted", False):
+                    remaining_hl = [
+                        sym
+                        for sym in invalid
+                        if sym not in snapshots or not snapshots[sym].is_valid()
+                    ]
+                    if remaining_hl:
+                        await _populate_hyperliquid_primary_fallback_quotes(
+                            bot, remaining_hl, snapshots, context="orchestrator"
+                        )
             if _market_snapshot_shutting_down(bot):
                 raise MarketSnapshotUnavailable("market snapshot provider closing")
             invalid = [

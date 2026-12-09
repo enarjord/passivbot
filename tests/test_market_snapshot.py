@@ -2602,8 +2602,13 @@ async def test_hyperliquid_partial_allmids_retains_primary_price_and_respects_sh
     async def fail_primary(*_args):
         raise RequestTimeout("primary timeout")
 
+    hl_calls = 0
+
     async def hl_fetch(_url, **_kwargs):
-        return {"BTC": "120.0"}  # A has valid allMids=120, B is missing
+        nonlocal hl_calls
+        hl_calls += 1
+        # First response contains A=120; a redundant second call returns empty.
+        return {"BTC": "120.0"} if hl_calls == 1 else {}
 
     bot = pb.Passivbot.__new__(pb.Passivbot)
     bot.exchange = "hyperliquid"
@@ -2627,7 +2632,8 @@ async def test_hyperliquid_partial_allmids_retains_primary_price_and_respects_sh
     )
 
     snaps = await market_data.get_orchestrator_market_snapshots(bot, [sym_a, sym_b])
-    # A MUST retain its primary allMids price of 120.0 (NOT overwritten with candle 100.0)!
+    # Must issue ONLY ONE allMids request and retain A's primary allMids price of 120.0!
+    assert hl_calls == 1
     assert snaps[sym_a].source == "hyperliquid_all_mids"
     assert snaps[sym_a].last == pytest.approx(120.0)
     # Only B uses degraded candle fallback.
@@ -2642,3 +2648,153 @@ async def test_hyperliquid_partial_allmids_retains_primary_price_and_respects_sh
     bot.cca = SimpleNamespace(fetch=hl_fetch_then_close)
     with pytest.raises(MarketSnapshotUnavailable):
         await market_data.get_orchestrator_market_snapshots(bot, [sym_a, sym_b])
+
+
+@pytest.mark.asyncio
+async def test_provider_shutdown_during_successful_scoped_fallback_never_caches_or_returns():
+    from ccxt.base.errors import RequestTimeout
+
+    async def fail_bulk():
+        raise RequestTimeout("bulk down")
+
+    provider = None
+
+    async def fallback_returning_during_shutdown(symbols):
+        provider._closing = True
+        return {
+            sym: {"bid": 100.0, "ask": 100.5, "last": 100.2}
+            for sym in symbols
+        }
+
+    provider = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=fallback_returning_during_shutdown,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await provider.get_snapshots(["BTC/USDT:USDT"], max_age_ms=10_000)
+    assert provider._cache == {}
+
+
+@pytest.mark.asyncio
+async def test_incomplete_bulk_missing_symbol_retry_preserves_owner_backoff():
+    from ccxt.base.errors import RateLimitExceeded
+
+    async def partial_bulk():
+        return {"BTC/USDT:USDT": {"bid": 100.0, "ask": 100.5, "last": 100.2}}
+
+    rate_err = RateLimitExceeded("429 too many requests")
+    rate_err.retry_after_seconds = 30.0
+
+    async def fail_missing_symbols(symbols):
+        raise rate_err
+
+    provider = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=partial_bulk,
+        fetch_tickers_for_symbols=fail_missing_symbols,
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(RateLimitExceeded) as raised:
+        await provider.get_snapshots(
+            ["BTC/USDT:USDT", "ETH/USDT:USDT"], max_age_ms=10_000
+        )
+    assert raised.value is rate_err
+    assert getattr(raised.value, "retry_after_seconds", None) == 30.0
+
+
+@pytest.mark.asyncio
+async def test_ccxt_fallback_stops_queued_reads_on_backoff_and_preserves_per_symbol_receipt_and_weex(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from ccxt.base.errors import RateLimitExceeded
+    from exchanges.ccxt_bot import CCXTBot
+    from exchanges.weex import WeexBot
+    from live import market_snapshot
+    import utils as pb_utils
+
+    # 1. Owner-directed backoff on first symbol must stop launching queued calls in a 25-symbol cohort.
+    calls = []
+    rate_err = RateLimitExceeded("429 rate limited")
+    rate_err.retry_after_seconds = 30.0
+
+    async def fetch_ticker_rate_limited(sym):
+        calls.append(sym)
+        if len(calls) == 1:
+            raise rate_err
+        await asyncio.sleep(0.05)
+        return {"bid": 10.0, "ask": 10.1, "last": 10.05}
+
+    bot = CCXTBot.__new__(CCXTBot)
+    bot.exchange = "bybit"
+    bot.markets_dict = {f"C{i}/USDT:USDT": {} for i in range(25)}
+    bot.cca = SimpleNamespace(
+        has={"fetchTicker": True}, fetch_ticker=fetch_ticker_rate_limited
+    )
+    with pytest.raises(RateLimitExceeded) as raised:
+        await bot.fetch_fallback_tickers_for_symbols(list(bot.markets_dict.keys()))
+    assert raised.value is rate_err
+    assert len(calls) <= 4
+
+    # 2. Per-symbol local receipt timestamp prevents slow sibling B from renewing fast quote A.
+    clock = [1_800_000_001_000]
+    monkeypatch.setattr(pb_utils, "utc_ms", lambda: clock[0])
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: clock[0])
+    sym_a, sym_b = "BTC/USDT:USDT", "ETH/USDT:USDT"
+
+    async def fetch_ticker_staggered(sym):
+        if sym == sym_a:
+            return {"bid": 100.0, "ask": 100.5, "last": 100.2}
+        await asyncio.sleep(0.01)
+        clock[0] += 20_000  # B arrives 20 seconds after A
+        return {"bid": 50.0, "ask": 50.5, "last": 50.2}
+
+    bot2 = CCXTBot.__new__(CCXTBot)
+    bot2.exchange = "bybit"
+    bot2.markets_dict = {sym_a: {}, sym_b: {}}
+    bot2.cca = SimpleNamespace(
+        has={"fetchTicker": True}, fetch_ticker=fetch_ticker_staggered
+    )
+
+    async def fail_bulk():
+        from ccxt.base.errors import RequestTimeout
+        raise RequestTimeout("bulk failed")
+
+    provider = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=fail_bulk,
+        fetch_fallback_tickers_for_symbols=bot2.fetch_fallback_tickers_for_symbols,
+        supports_distinct_symbol_fallback=True,
+        ticker_strategy="bulk",
+    )
+    # At t=21s, A's true age is 20s > 10s TTL -> must fail completeness instead of renewing A to t=21s!
+    with pytest.raises(MarketSnapshotUnavailable):
+        await provider.get_snapshots([sym_a, sym_b], max_age_ms=10_000)
+    assert provider._cache[sym_a].fetched_ms == 1_800_000_001_000
+    assert provider._cache[sym_b].fetched_ms == 1_800_000_021_000
+
+    # 3. Real WeexBot normalizes unified CCXT fetch_ticker fallback cleanly (not raw book-ticker rows).
+    weex = WeexBot.__new__(WeexBot)
+    weex.exchange = "weex"
+    weex.markets_dict = {sym_a: {}}
+    weex.symbol_ids_inv = {"cmt_btcusdt": sym_a}
+
+    async def weex_fetch_ticker(sym):
+        return {
+            "symbol": sym,
+            "bid": 100.0,
+            "ask": 100.5,
+            "last": 100.2,
+            "timestamp": 1_800_000_020_000,
+        }
+
+    weex.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=weex_fetch_ticker)
+    out = await weex.fetch_fallback_tickers_for_symbols([sym_a])
+    assert sym_a in out
+    assert out[sym_a]["bid"] == pytest.approx(100.0)
+    assert out[sym_a]["ask"] == pytest.approx(100.5)
+    assert out[sym_a]["last"] == pytest.approx(100.2)
+    assert out[sym_a]["snapshot_received_ms"] == 1_800_000_021_000

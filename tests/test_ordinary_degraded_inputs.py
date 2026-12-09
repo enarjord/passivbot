@@ -289,6 +289,10 @@ async def test_held_position_close_executes_during_rest_ticker_outage_via_degrad
     for side in ("long", "short"):
         cfg["bot"][side]["risk"]["hsl"]["enabled"] = False
     cfg["bot"]["long"]["universe"]["approved_coins"] = ["BTC", "ETH"]
+    cfg["bot"]["short"]["enabled"] = True
+    cfg["bot"]["short"]["universe"]["approved_coins"] = ["BTC", "ETH"]
+    cfg["bot"]["short"]["risk"]["max_positions"] = 1
+    cfg["bot"]["short"]["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
     cfg["live"]["execution"]["time_in_force"] = "post_only"
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}))
@@ -372,6 +376,48 @@ async def test_held_position_close_executes_during_rest_ticker_outage_via_degrad
         ]
         assert degraded_events
         assert degraded_events[0]["data"]["source"] == market_data.DEGRADED_QUOTE_SOURCE_RECENT_1M
+
+        # Verify default mode (None -> Rust Normal) on BOTH a flat symbol with a resting order
+        # AND the flat short side of the held hedge symbol clamps to graceful_stop during planning
+        # so Rust NEVER emits an initial entry from a degraded candle quote.
+        await bot.refresh_protective_authoritative_state(require_balance=True)
+        bot.open_orders[flat] = [
+            {
+                "id": "resting-flat-entry",
+                "symbol": flat,
+                "side": "buy",
+                "position_side": "long",
+                "qty": 1.0,
+                "price": 90.0,
+                "reduce_only": False,
+                "type": "limit",
+                "custom_id": "0x0001flat",
+            }
+        ]
+        bot.PB_modes["long"].pop(flat, None)
+        bot.PB_modes["short"].pop(symbol, None)
+        bot.PB_modes["short"].pop(flat, None)
+        prepared_with_resting = await owner._acquire_ordinary_inputs()
+        assert prepared_with_resting is not None
+        assert set(prepared_with_resting.quotes) == {symbol, flat}
+        assert prepared_with_resting.quotes[flat].source == market_data.DEGRADED_QUOTE_SOURCE_RECENT_1M
+        _cancels2, creates2, _snap2, _wave2 = await owner._plan_with_current_account(
+            prepared_with_resting, owner._ordinary_account_cohort()
+        )
+        assert not any(
+            not order["reduce_only"]
+            and (
+                order["symbol"] == flat
+                or (order["symbol"] == symbol and order["position_side"] == "short")
+            )
+            for order in creates2
+        )
+        # Resting flat entry on ETH is cancelled under graceful_stop, while BTC's resting long close is preserved.
+        assert any(order.get("id") == "resting-flat-entry" for order in _cancels2)
+        assert not any(
+            order["symbol"] == symbol and order["position_side"] == "long" and order["reduce_only"]
+            for order in _cancels2
+        )
         completed.append(True)
         return {}
 

@@ -283,8 +283,10 @@ actively updated live WebSocket 1m candle close observed within the live quote s
 then an authoritative non-synthetic recent completed 1m candle close from local
 `CandlestickManager` memory or disk storage within 80 seconds of bar close (one 1m interval plus
 the 20-second minute-rollover grace, `source=recent_1m_candle_fallback`, carrying the factual bar
-close time as `fetched_ms` and enforcing the 80-second ceiling across planning, pre-create, and
-HSL admission), with `bid = ask = last = close`. Flat symbols without positions or resting orders
+close time as `fetched_ms` and enforcing the 80-second ceiling across planning and pre-create
+admission, while HSL mark capture continues to enforce its native `max_current_age_ms` (10s) bound
+and returns scoped `current_mark_unavailable` cleanly beyond 10s), with `bid = ask = last = close`.
+Flat symbols without positions or resting orders
 never use this degraded fallback, and fresh initial entries on any flat side (including a flat side
 of a held hedge symbol or a flat symbol with only a resting order) always require a primary quote
 at both planning and pre-create. Degraded fallback snapshots are never cached in
@@ -384,7 +386,10 @@ bit-identical to Rust. Backtests are unchanged. Best-effort and provisional scor
 1m repair and coarse supplementation eligible, canonical 1m and coarse updates invalidate affected
 degraded scores (and concurrent 1m repairs prevent publishing stale pre-await snapshots), and the
 event stream reports each degraded window's source breakdown and lookback (debouncing brief
-`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability).
+`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability, and
+bridged-only kind flaps—including sole-`bridged` blips and `bridged` additions/clearances on degraded
+windows—for 90 seconds while preserving immediate reporting for non-bridged kind transitions and full
+recoveries from reported degradation).
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
