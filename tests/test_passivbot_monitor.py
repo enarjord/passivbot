@@ -3108,8 +3108,302 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
     assert events[0].data["missing_spans_preview"] == [
         {"start_ts": 180_000, "end_ts": 240_000, "candles": 2}
     ]
+    assert events[0].data["transition"] == "entered"
     assert events[1].data["timeframe"] == "1h"
     assert events[1].data["coverage_ok"] is True
+    assert "transition" not in events[1].data
+
+
+@pytest.mark.asyncio
+async def test_audit_required_candle_disk_coverage_deduplicates_unchanged_persistent_gaps(
+    monkeypatch,
+):
+    import passivbot as pb_mod
+
+    sink = ListEventSink()
+    hour_ms = 60 * 60_000
+    now = {"ms": 7_500_000}
+    next_1m_report = {
+        "value": {
+            "ok": False,
+            "timeframe": "1m",
+            "missing_spans": [(180_000, 240_000)],
+            "missing_candles": 2,
+            "loaded_rows": 100,
+        }
+    }
+
+    class FakeCandleManager:
+        def check_disk_coverage(
+            self,
+            symbol,
+            start_ts,
+            end_ts,
+            *,
+            timeframe="1m",
+            log_level="info",
+        ):
+            if timeframe == "1m":
+                return dict(next_1m_report["value"])
+            return {
+                "ok": True,
+                "timeframe": "1h",
+                "missing_spans": [],
+                "missing_candles": 0,
+                "loaded_rows": 4,
+            }
+
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.exchange = "okx"
+    bot.user = "okx_01"
+    bot.bot_id = "bot_1"
+    bot.cm = FakeCandleManager()
+    bot.config = {"live": {}, "bot": {"portfolio": {"warmup": {"max_minutes": None}}}}
+    bot.active_symbols = ["BTC/USDT:USDT"]
+    bot.open_orders = {}
+    bot.positions = {}
+    bot._live_event_current_cycle_id = "cy_20"
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink],
+        monitor_sinks=[],
+    )
+    bot.get_max_n_positions = lambda pside: 1
+    bot.get_current_n_positions = lambda pside: 1 if pside == "long" else 0
+    bot.get_symbols_with_pos = lambda pside: (
+        {"BTC/USDT:USDT"} if pside == "long" else set()
+    )
+    bot.get_symbols_approved_or_has_pos = lambda pside: {"BTC/USDT:USDT"}
+    bot.is_forager_mode = lambda pside=None: False
+    bot.has_position = lambda symbol: symbol == "BTC/USDT:USDT"
+
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now["ms"])
+    monkeypatch.setattr(
+        pb_mod,
+        "compute_live_warmup_windows",
+        lambda *args, **kwargs: (
+            {"BTC/USDT:USDT": 200},
+            {"BTC/USDT:USDT": 1},
+            {},
+        ),
+    )
+
+    def _m1_events():
+        return [
+            event
+            for event in sink.events
+            if event.event_type == EventTypes.CANDLE_COVERAGE_CHECKED
+            and event.data.get("timeframe") == "1m"
+        ]
+
+    # Hour 1: first observation -> WARNING / entered
+    await bot.audit_required_candle_disk_coverage()
+
+    # Hour 2: unchanged historical gap -> DEBUG / unchanged (suppressed_audits=1)
+    now["ms"] += hour_ms
+    await bot.audit_required_candle_disk_coverage()
+
+    # Hour 3: leading edge narrowed (subset of prior span) -> DEBUG / unchanged (suppressed_audits=2)
+    now["ms"] += hour_ms
+    next_1m_report["value"] = {
+        "ok": False,
+        "timeframe": "1m",
+        "missing_spans": [(240_000, 240_000)],
+        "missing_candles": 1,
+        "loaded_rows": 199,
+    }
+    await bot.audit_required_candle_disk_coverage()
+
+    # Hour 4: new historical gap appears -> immediate WARNING / changed
+    now["ms"] += hour_ms
+    next_1m_report["value"] = {
+        "ok": False,
+        "timeframe": "1m",
+        "missing_spans": [(240_000, 240_000), (9_000_000, 9_060_000)],
+        "missing_candles": 3,
+        "loaded_rows": 197,
+    }
+    await bot.audit_required_candle_disk_coverage()
+
+    # Hour 5: new tail gap touching end_ts -> immediate WARNING / changed
+    now["ms"] += hour_ms
+    end_final_h5 = (now["ms"] // 60_000) * 60_000 - 60_000
+    next_1m_report["value"] = {
+        "ok": False,
+        "timeframe": "1m",
+        "missing_spans": [(240_000, 240_000), (end_final_h5 - 60_000, end_final_h5)],
+        "missing_candles": 3,
+        "loaded_rows": 197,
+    }
+    await bot.audit_required_candle_disk_coverage()
+
+    # Hour 6: full recovery -> INFO / recovered / cleared, clears unhealthy state
+    now["ms"] += hour_ms
+    next_1m_report["value"] = {
+        "ok": True,
+        "timeframe": "1m",
+        "missing_spans": [],
+        "missing_candles": 0,
+        "loaded_rows": 200,
+    }
+    await bot.audit_required_candle_disk_coverage()
+    assert ("BTC/USDT:USDT", "1m") not in bot._candle_disk_coverage_unhealthy_state
+
+    # Hour 7: continues healthy -> normal DEBUG / succeeded without transition
+    now["ms"] += hour_ms
+    await bot.audit_required_candle_disk_coverage()
+
+    # Hour 8: gap reappears after full recovery -> immediate WARNING / entered
+    now["ms"] += hour_ms
+    next_1m_report["value"] = {
+        "ok": False,
+        "timeframe": "1m",
+        "missing_spans": [(180_000, 240_000)],
+        "missing_candles": 2,
+        "loaded_rows": 198,
+    }
+    await bot.audit_required_candle_disk_coverage()
+
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+    m1 = _m1_events()
+    assert len(m1) == 8
+    assert [(ev.level, ev.status, ev.data.get("transition")) for ev in m1] == [
+        ("warning", "degraded", "entered"),
+        ("debug", "degraded", "unchanged"),
+        ("debug", "degraded", "unchanged"),
+        ("warning", "degraded", "changed"),
+        ("warning", "degraded", "changed"),
+        ("info", "recovered", "cleared"),
+        ("debug", "succeeded", None),
+        ("warning", "degraded", "entered"),
+    ]
+    assert m1[1].data["suppressed_audits"] == 1
+    assert m1[2].data["suppressed_audits"] == 2
+    assert m1[5].data["suppressed_audits"] == 0
+
+
+@pytest.mark.asyncio
+async def test_audit_required_candle_disk_coverage_slides_leading_h1_gap_and_prunes_removed_scopes(
+    monkeypatch,
+):
+    import passivbot as pb_mod
+
+    sink = ListEventSink()
+    hour_ms = 60 * 60_000
+    now = {"ms": 48 * hour_ms + 30_000}
+    listing_ts = 30 * hour_ms
+    active_set = {"syms": {"NEW/USDT:USDT"}}
+
+    class FakeCandleManager:
+        def check_disk_coverage(
+            self,
+            symbol,
+            start_ts,
+            end_ts,
+            *,
+            timeframe="1m",
+            log_level="info",
+        ):
+            if timeframe == "1h":
+                if start_ts < listing_ts:
+                    return {
+                        "ok": False,
+                        "timeframe": "1h",
+                        "missing_spans": [(start_ts, listing_ts - hour_ms)],
+                        "missing_candles": int((listing_ts - start_ts) // hour_ms),
+                        "loaded_rows": 10,
+                    }
+                return {
+                    "ok": True,
+                    "timeframe": "1h",
+                    "missing_spans": [],
+                    "missing_candles": 0,
+                    "loaded_rows": 24,
+                }
+            # Persistent tail gap touching end_ts on 1m should stay warning
+            return {
+                "ok": False,
+                "timeframe": "1m",
+                "missing_spans": [(end_ts - 60_000, end_ts)],
+                "missing_candles": 2,
+                "loaded_rows": 10,
+            }
+
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.exchange = "okx"
+    bot.user = "okx_01"
+    bot.bot_id = "bot_1"
+    bot.cm = FakeCandleManager()
+    bot.config = {"live": {}, "bot": {"portfolio": {"warmup": {"max_minutes": None}}}}
+    bot.active_symbols = ["NEW/USDT:USDT"]
+    bot.open_orders = {}
+    bot.positions = {}
+    bot._live_event_current_cycle_id = "cy_21"
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink],
+        monitor_sinks=[],
+    )
+    bot.get_max_n_positions = lambda pside: 1
+    bot.get_current_n_positions = lambda pside: 1 if pside == "long" else 0
+    bot.get_symbols_with_pos = lambda pside: (
+        set(active_set["syms"]) if pside == "long" else set()
+    )
+    bot.get_symbols_approved_or_has_pos = lambda pside: set(active_set["syms"])
+    bot.is_forager_mode = lambda pside=None: False
+    bot.has_position = lambda symbol: symbol in active_set["syms"]
+
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now["ms"])
+    monkeypatch.setattr(
+        pb_mod,
+        "compute_live_warmup_windows",
+        lambda *args, **kwargs: (
+            {sym: 20 for sym in active_set["syms"]},
+            {sym: 24 for sym in active_set["syms"]},
+            {},
+        ),
+    )
+
+    # Hour 1: 1h leading-prefix gap -> warning/entered; 1m tail gap -> warning/entered
+    await bot.audit_required_candle_disk_coverage()
+    # Hour 2: window slides +1h: 1h leading-prefix shrinks -> debug/unchanged; 1m tail gap -> warning/changed
+    now["ms"] += hour_ms
+    await bot.audit_required_candle_disk_coverage()
+    # Symbol leaves audited universe -> full audit prunes state
+    active_set["syms"] = set()
+    now["ms"] += hour_ms
+    await bot.audit_required_candle_disk_coverage()
+    assert bot._candle_disk_coverage_unhealthy_state == {}
+    # Symbol re-enters universe -> warns fresh as entered
+    active_set["syms"] = {"NEW/USDT:USDT"}
+    now["ms"] += hour_ms
+    await bot.audit_required_candle_disk_coverage()
+
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+    h1_events = [
+        ev
+        for ev in sink.events
+        if ev.event_type == EventTypes.CANDLE_COVERAGE_CHECKED
+        and ev.data.get("timeframe") == "1h"
+    ]
+    m1_events = [
+        ev
+        for ev in sink.events
+        if ev.event_type == EventTypes.CANDLE_COVERAGE_CHECKED
+        and ev.data.get("timeframe") == "1m"
+    ]
+    assert [(ev.level, ev.data.get("transition")) for ev in h1_events] == [
+        ("warning", "entered"),
+        ("debug", "unchanged"),
+        ("warning", "entered"),
+    ]
+    assert [(ev.level, ev.data.get("transition")) for ev in m1_events] == [
+        ("warning", "entered"),
+        ("warning", "changed"),
+        ("warning", "entered"),
+    ]
 
 
 def test_candle_disk_load_handler_throttles_repeated_symbol_timeframe_events():
@@ -3702,6 +3996,79 @@ def test_candle_remote_fetch_throttled_stage_emits_throttled_event():
     assert throttled.status == "deferred"
     assert throttled.remote_call_id == started.remote_call_id
     assert throttled.remote_call_group_id == started.remote_call_group_id
+    assert bot._live_event_remote_call_ids == {}
+
+
+@pytest.mark.asyncio
+async def test_candle_remote_fetch_budget_expired_emits_debug_throttled_not_failed_warning(
+    tmp_path,
+):
+    from candlestick_manager import CandlestickManager, OhlcvFetchError
+
+    class SlowOrTimeoutExchange:
+        id = "okx"
+
+        def __init__(self):
+            self.mode = "sleep"
+
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            if self.mode == "sleep":
+                await asyncio.sleep(10.0)
+                return []
+            raise TimeoutError("real exchange timeout")
+
+    sink = ListEventSink()
+    bot = _make_remote_fetch_event_bot(sink, debug_profiles=("remote_calls",))
+    exchange = SlowOrTimeoutExchange()
+    cm = CandlestickManager(
+        exchange=exchange,
+        exchange_name="okx",
+        cache_dir=str(tmp_path),
+        archive_enabled=False,
+        remote_fetch_callback=bot._handle_candle_remote_fetch_event,
+    )
+    try:
+        # 1. Local caller-budget expiry -> REMOTE_CALL_THROTTLED at DEBUG (NOT failed WARNING)
+        with cm.remote_fetch_budget(0.02):
+            with pytest.raises(TimeoutError, match="budget expired"):
+                await cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 995 * 60_000, 5)
+
+        # 2. Genuine exchange transport TimeoutError within budget -> REMOTE_CALL_FAILED at WARNING
+        exchange.mode = "timeout"
+        with cm.remote_fetch_budget(5.0):
+            with pytest.raises(OhlcvFetchError):
+                await cm._ccxt_fetch_ohlcv_once(
+                    "BTC/USDT:USDT", 995 * 60_000, 5, retry=False
+                )
+    finally:
+        cm.close()
+
+    assert bot._live_event_pipeline.flush(timeout=2.0) is True
+    assert bot._live_event_pipeline.close(timeout=2.0) is True
+    assert [ev.event_type for ev in sink.events] == [
+        EventTypes.REMOTE_CALL_STARTED,
+        EventTypes.REMOTE_CALL_THROTTLED,
+        EventTypes.REMOTE_CALL_STARTED,
+        EventTypes.REMOTE_CALL_FAILED,
+    ]
+    start_budget, throttled_budget, start_real, failed_real = sink.events
+    assert throttled_budget.level == "debug"
+    assert throttled_budget.status == "deferred"
+    assert throttled_budget.remote_call_id == start_budget.remote_call_id
+    assert throttled_budget.remote_call_group_id == start_budget.remote_call_group_id
+    assert throttled_budget.data["stage"] == "budget_expired"
+    assert throttled_budget.data["budget_expired"] is True
+    assert throttled_budget.data["error_type"] == "TimeoutError"
+    assert throttled_budget.data["debug"]["budget_expired"] is True
+    assert throttled_budget.data["debug"]["stage"] == "budget_expired"
+
+    assert failed_real.level == "warning"
+    assert failed_real.status == "failed"
+    assert failed_real.remote_call_id == start_real.remote_call_id
+    assert failed_real.remote_call_group_id == start_real.remote_call_group_id
+    assert failed_real.data["stage"] == "error"
+    assert "budget_expired" not in failed_real.data
+    assert failed_real.data["error_type"] == "TimeoutError"
     assert bot._live_event_remote_call_ids == {}
 
 

@@ -14,7 +14,7 @@ from typing import List
 import numpy as np
 import pytest
 
-from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+from candlestick_manager import CANDLE_DTYPE, CandlestickManager, OhlcvFetchError
 
 
 @pytest.mark.asyncio
@@ -693,13 +693,110 @@ async def test_budget_timeout_emits_terminal_remote_fetch_diagnostic_without_ret
         with pytest.raises(TimeoutError, match="budget expired"):
             await cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 995 * 60_000, 5)
     requests = [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"]
-    assert [event["stage"] for event in requests] == ["start", "error"]
+    assert [event["stage"] for event in requests] == ["start", "budget_expired"]
+    assert requests[1]["budget_expired"] is True
     assert requests[1]["attempt"] == 1
     assert requests[1]["error_type"] == "TimeoutError"
     assert requests[1]["elapsed_ms"] >= 0
     assert requests[0]["symbol"] == requests[1]["symbol"] == "BTC/USDT:USDT"
     assert requests[0]["tf"] == requests[1]["tf"] == "1m"
     assert requests[0]["since_ts"] == requests[1]["since_ts"]
+    assert cm._rest_failure_deadlines == {}
+
+
+@pytest.mark.asyncio
+async def test_genuine_transport_timeout_within_budget_still_emits_error_stage(tmp_path):
+    class TransportTimeoutExchange(FakeExchange):
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            raise TimeoutError("exchange socket timed out")
+
+    events = []
+    cm = CandlestickManager(
+        exchange=TransportTimeoutExchange(),
+        exchange_name="fake",
+        cache_dir=str(tmp_path),
+        archive_enabled=False,
+        remote_fetch_callback=events.append,
+    )
+    with cm.remote_fetch_budget(5.0):
+        with pytest.raises(OhlcvFetchError):
+            await cm._ccxt_fetch_ohlcv_once(
+                "BTC/USDT:USDT", 995 * 60_000, 5, retry=False
+            )
+    requests = [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"]
+    assert [event["stage"] for event in requests] == ["start", "error"]
+    assert "budget_expired" not in requests[1]
+    assert requests[1]["attempt"] == 1
+    assert requests[1]["error_type"] == "TimeoutError"
+    assert requests[1]["elapsed_ms"] >= 0
+    assert cm._rest_failure_deadlines != {}
+
+
+@pytest.mark.asyncio
+async def test_budget_expiry_during_spacing_wait_does_not_emit_orphan_error(tmp_path):
+    events = []
+    cm = CandlestickManager(
+        exchange=FakeExchange(),
+        cache_dir=str(tmp_path),
+        archive_enabled=False,
+        remote_fetch_min_interval_ms=1.0,
+        remote_fetch_callback=events.append,
+    )
+    acquired, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_spacing_lock():
+        async with cm._remote_fetch_spacing_lock:
+            acquired.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_spacing_lock())
+    await acquired.wait()
+    try:
+        with cm.remote_fetch_budget(0.02):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 60_000, 2), timeout=0.3
+                )
+    finally:
+        release.set()
+        await holder
+    assert [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"] == []
+
+
+@pytest.mark.asyncio
+async def test_budget_expiry_during_start_callback_skips_exchange_and_emits_paired_terminal(
+    tmp_path,
+):
+    fetch_calls = []
+
+    class CountingExchange(FakeExchange):
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            fetch_calls.append((symbol, timeframe, since, limit))
+            return [[int(since or 0), 1.0, 1.0, 1.0, 1.0, 1.0]]
+
+    events = []
+
+    def slow_start_callback(event):
+        events.append(event)
+        if event.get("kind") == "ccxt_fetch_ohlcv" and event.get("stage") == "start":
+            time.sleep(0.08)
+
+    cm = CandlestickManager(
+        exchange=CountingExchange(),
+        exchange_name="fake",
+        cache_dir=str(tmp_path),
+        archive_enabled=False,
+        remote_fetch_callback=slow_start_callback,
+    )
+    with cm.remote_fetch_budget(0.03):
+        with pytest.raises(TimeoutError, match="budget expired"):
+            await cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 995 * 60_000, 5)
+    assert fetch_calls == []
+    requests = [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"]
+    assert [event["stage"] for event in requests] == ["start", "budget_expired"]
+    assert requests[1]["budget_expired"] is True
+    assert requests[1]["error_type"] == "TimeoutError"
+    assert cm._rest_failure_deadlines == {}
 
 
 @pytest.mark.asyncio
@@ -1034,3 +1131,69 @@ def test_cache_warmup_accumulator_excludes_contended_index_skips_from_completed_
     assert group["flush"]["contended_index_skips"] == 1
     assert group["flush"]["latest"]["data"]["persisted_rows"] == 10
     assert group["flush"]["latest"]["ts"] == 1_700_000_000_000
+
+
+@pytest.mark.asyncio
+async def test_rms_memo_revalidates_canonical_shard_rewritten_under_index_contention(tmp_path):
+    import portalocker
+
+    symbol = "BTC/USDT:USDT"
+    minute = 60_000
+    base_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+    span = 5.0
+    n_rows = 40
+    end_ts = base_ts + (n_rows - 1) * minute
+
+    orig_rows = np.array(
+        [(base_ts + i * minute, 100.0, 101.0, 99.0, 100.0 + (i % 2) * 0.5, 10.0) for i in range(n_rows)],
+        dtype=CANDLE_DTYPE,
+    )
+    corrected_rows = orig_rows.copy()
+    corrected_rows[-1]["c"] = 180.0
+    corrected_rows[-1]["h"] = 181.0
+
+    mgr_a = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    mgr_b = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    mgr_a._now_ms_callback = lambda: end_ts + minute + 1_000
+    mgr_b._now_ms_callback = lambda: end_ts + minute + 1_000
+
+    # 1. Manager A persists initial canonical shard and publishes index.
+    async with mgr_a._acquire_fetch_lock(symbol, "1m"):
+        mgr_a._persist_rest_minute_batch(
+            symbol, orig_rows, orig_rows, last_refresh_ms=end_ts, defer_index=False
+        )
+
+    # 2. Manager B computes and caches a complete exact RMS memo at end_ts.
+    first = await mgr_b.get_rms_emas(
+        symbol,
+        {"current": {span}},
+        end_ts=end_ts,
+        forager_max_age_ms=0,
+        allow_remote_fetch=False,
+    )
+    score_before = first["current"][span][0]
+
+    # 3. Hold the index lock so Manager A corrects the canonical .npy shard without updating index.json.
+    idx_path = mgr_a._index_path(symbol, tf="1m")
+    holder = portalocker.Lock(idx_path + ".lock", timeout=0, fail_when_locked=True)
+    holder.acquire()
+    try:
+        async with mgr_a._acquire_fetch_lock(symbol, "1m"):
+            mgr_a._persist_rest_minute_batch(
+                symbol, corrected_rows, corrected_rows, last_refresh_ms=end_ts, defer_index=False
+            )
+    finally:
+        holder.release()
+
+    # 4. Manager B queries the exact same cutoff end_ts; it MUST detect the rewritten shard
+    #    and recompute the updated RMS score rather than returning its stale memo.
+    second = await mgr_b.get_rms_emas(
+        symbol,
+        {"current": {span}},
+        end_ts=end_ts,
+        forager_max_age_ms=0,
+        allow_remote_fetch=False,
+    )
+    score_after = second["current"][span][0]
+    assert score_after != pytest.approx(score_before)
+    assert score_after > score_before

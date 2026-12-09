@@ -445,6 +445,7 @@ def _remote_call_debug_payload(
         "state_epoch",
         "url_hash",
         "error_type",
+        "budget_expired",
     ):
         if key in data:
             debug[key] = data.get(key)
@@ -655,11 +656,13 @@ def emit_candle_remote_fetch_event(bot: Any, payload: dict[str, Any]) -> Any:
             call_map, key
         )
         cycle_id = current_live_event_cycle_id(bot)
-        if stage == "error":
+        if stage == "error" and data.get("budget_expired") is not True:
             event_type = EventTypes.REMOTE_CALL_FAILED
             status = "failed"
             level = "warning"
-        elif stage in {"throttled", "rate_limited"}:
+        elif stage in {"throttled", "rate_limited", "budget_expired"} or (
+            stage == "error" and data.get("budget_expired") is True
+        ):
             event_type = EventTypes.REMOTE_CALL_THROTTLED
             status = "deferred"
             level = "debug"
@@ -3296,6 +3299,10 @@ def _emit_candle_coverage_checked_event_unchecked(
     report: dict[str, Any] | None,
     context: str = "required_disk_audit",
     required: bool = True,
+    level_override: str | None = None,
+    status_override: str | None = None,
+    transition: str | None = None,
+    suppressed_audits: int | None = None,
 ) -> None:
     report_in = dict(report or {})
     tf = str(report_in.get("timeframe") or timeframe or "1m")
@@ -3317,6 +3324,12 @@ def _emit_candle_coverage_checked_event_unchecked(
             timeframe_ms=tf_ms,
         ),
     }
+    if transition is not None:
+        data["transition"] = str(transition)
+    if suppressed_audits is not None:
+        safe_suppressed = _safe_int(suppressed_audits)
+        if safe_suppressed is not None:
+            data["suppressed_audits"] = int(max(0, safe_suppressed))
     for key, value in (
         ("start_ts", start_ts),
         ("end_ts", end_ts),
@@ -3333,15 +3346,25 @@ def _emit_candle_coverage_checked_event_unchecked(
             report=report_in,
             timeframe_ms=tf_ms,
         )
+    level = (
+        level_override
+        if level_override in _LIVE_EVENT_LEVELS
+        else ("debug" if ok or not required else "warning")
+    )
+    status = (
+        status_override
+        if status_override is not None
+        else ("succeeded" if ok else ("degraded" if required else "skipped"))
+    )
     _safe_emit(
         bot,
         EventTypes.CANDLE_COVERAGE_CHECKED,
-        level="debug" if ok or not required else "warning",
+        level=level,
         component="candle.coverage",
         tags=(EventTags.CANDLE, EventTags.COVERAGE, EventTags.CACHE),
         cycle_id=current_live_event_cycle_id(bot),
         symbol=str(symbol),
-        status="succeeded" if ok else ("degraded" if required else "skipped"),
+        status=status,
         reason_code=ReasonCodes.REQUIRED_CANDLE_DISK_COVERAGE,
         data=data,
     )

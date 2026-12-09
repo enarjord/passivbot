@@ -745,7 +745,7 @@ async def test_ordinary_preparation_retry_after_escalates_through_owner_run_and_
     slept = []
     clock = [100.0]
     final_exc = ExchangeError("503 service unavailable")
-    final_exc.retry_after_seconds = 3.0
+    final_exc.retry_after_seconds = 600.0
 
     async def fake_sleep(delay, **_kwargs):
         slept.append(delay)
@@ -778,8 +778,11 @@ async def test_ordinary_preparation_retry_after_escalates_through_owner_run_and_
         nonlocal calls
         calls += 1
         fut = asyncio.get_running_loop().create_future()
-        exc = final_exc if calls == total else ExchangeError("502 Bad Gateway")
-        exc.retry_after_seconds = 3.0
+        if calls == total:
+            exc = final_exc
+        else:
+            exc = ExchangeError("502 Bad Gateway")
+            exc.retry_after_seconds = 3.0
         fut.set_exception(exc)
         owner._ordinary = fut
 
@@ -797,6 +800,8 @@ async def test_ordinary_preparation_retry_after_escalates_through_owner_run_and_
     assert calls == total
     assert len(slept) == hsl_live._TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES
     assert all(delay >= 3.0 for delay in slept)
+    # Sixth failure's 600s Retry-After MUST persist in shared CurrentIoRetry for restart cooldown.
+    assert owner._current_io_retry.retry_at - owner._schedule_clock() >= 600.0
     escalated = [
         e
         for e in structured.events

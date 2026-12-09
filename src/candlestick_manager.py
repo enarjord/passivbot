@@ -295,6 +295,8 @@ def sanitize_remote_fetch_diagnostic(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if "error_type" in data:
         data["error_type"] = _bounded_remote_fetch_error_type(data["error_type"])
+    if "budget_expired" in data and not isinstance(data["budget_expired"], bool):
+        data.pop("budget_expired", None)
     return data
 
 
@@ -6538,6 +6540,8 @@ class CandlestickManager:
             # Wait for global rate limit backoff if one is active
             await self._apply_rate_limit_backoff()
             request_timeout = None
+            start_emitted = False
+            entered_exchange_fetch = False
             try:
                 params: Dict[str, Any] = {}
                 request_limit = int(limit)
@@ -6576,6 +6580,7 @@ class CandlestickManager:
                     params.setdefault("category", "linear")
 
                 await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
+                remaining_budget = self._remote_fetch_time_remaining()
                 t0 = time.monotonic()
                 self._emit_remote_fetch(
                     {
@@ -6590,6 +6595,7 @@ class CandlestickManager:
                         "params": dict(params),
                     }
                 )
+                start_emitted = True
                 self._log(
                     "debug",
                     "ccxt_fetch_ohlcv",
@@ -6610,6 +6616,7 @@ class CandlestickManager:
                             # global backoff; honour it now instead of firing
                             # immediately after the semaphore unblocks.
                             await self._apply_rate_limit_backoff()
+                            entered_exchange_fetch = True
                             res = await ex.fetch_ohlcv(
                                 symbol,
                                 timeframe=tf_norm,
@@ -6618,6 +6625,7 @@ class CandlestickManager:
                                 params=params,
                             )
                     else:
+                        entered_exchange_fetch = True
                         res = await ex.fetch_ohlcv(
                             symbol,
                             timeframe=tf_norm,
@@ -6667,20 +6675,50 @@ class CandlestickManager:
                 raw_err_type = type(e).__name__
                 err_type = bounded_exception_type(e)
                 elapsed_ms = int((time.monotonic() - t0) * 1000) if "t0" in locals() else None
-                self._emit_remote_fetch(
-                    {
-                        "kind": "ccxt_fetch_ohlcv",
-                        "stage": "error",
-                        "exchange": str(self._ex_id),
-                        "symbol": symbol,
-                        "tf": tf_norm,
-                        "since_ts": int(since_ms),
-                        "attempt": int(attempt + 1),
-                        "elapsed_ms": elapsed_ms,
-                        "params": dict(params) if "params" in locals() else None,
-                        "error_type": err_type,
-                    }
+                budget_expired = bool(
+                    request_timeout is not None and request_timeout.expired()
                 )
+                if (
+                    not budget_expired
+                    and not entered_exchange_fetch
+                    and isinstance(e, TimeoutError)
+                ):
+                    try:
+                        self._remote_fetch_time_remaining()
+                    except TimeoutError:
+                        budget_expired = True
+                if start_emitted:
+                    if budget_expired:
+                        self._emit_remote_fetch(
+                            {
+                                "kind": "ccxt_fetch_ohlcv",
+                                "stage": "budget_expired",
+                                "budget_expired": True,
+                                "exchange": str(self._ex_id),
+                                "symbol": symbol,
+                                "tf": tf_norm,
+                                "since_ts": int(since_ms),
+                                "attempt": int(attempt + 1),
+                                "elapsed_ms": elapsed_ms,
+                                "params": dict(params) if "params" in locals() else None,
+                                "error_type": err_type,
+                            }
+                        )
+                    else:
+                        self._emit_remote_fetch(
+                            {
+                                "kind": "ccxt_fetch_ohlcv",
+                                "stage": "error",
+                                "exchange": str(self._ex_id),
+                                "symbol": symbol,
+                                "tf": tf_norm,
+                                "since_ts": int(since_ms),
+                                "attempt": int(attempt + 1),
+                                "elapsed_ms": elapsed_ms,
+                                "params": dict(params) if "params" in locals() else None,
+                                "error_type": err_type,
+                            }
+                        )
                 msg_l = str(e).lower()
                 is_rate_limit = isinstance(e, RateLimitExceeded) or any(
                     marker in msg_l for marker in ("rate limit", "too many", "429", "10006")
@@ -6701,9 +6739,11 @@ class CandlestickManager:
                 except TimeoutError:
                     # Cancellation by this caller's timeout yielded no transport
                     # result. An actual connector failure still starts cooldown.
-                    if request_timeout is not None and not request_timeout.expired():
+                    if not budget_expired and request_timeout is not None and not request_timeout.expired():
                         self._defer_rest_failure(fetch_range)
                     raise
+                if budget_expired:
+                    raise TimeoutError("live candle acquisition budget expired") from e
                 if exhausted:
                     self._defer_rest_failure(fetch_range)
                 action = "exhausted" if exhausted else "retry"
@@ -12479,10 +12519,39 @@ class CandlestickManager:
             _synthesized_ts_out=synthesized_ts,
         ), synthesized_ts
 
+    def _rms_shard_stat_fingerprint(
+        self, symbol: str, tf: str
+    ) -> Tuple[Tuple[str, int, int, int], ...]:
+        """Return a stable (day, ino, mtime_ns, size) tuple for canonical disk shards."""
+        paths = self._iter_shard_paths(symbol, tf=tf, refresh=True)
+        if not paths:
+            return ()
+        items: list[Tuple[str, int, int, int]] = []
+        for day in sorted(paths):
+            try:
+                st = os.stat(paths[day])
+            except OSError:
+                continue
+            items.append((day, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+        return tuple(items)
+
+    def _record_rms_shard_fingerprint(self, symbol: str, tf: str) -> None:
+        fps = getattr(self, "_rms_shard_fingerprints", None)
+        if fps is None:
+            fps = {}
+            self._rms_shard_fingerprints = fps
+        fps[(symbol, tf)] = self._rms_shard_stat_fingerprint(symbol, tf)
+
+    def _rms_shard_fingerprint_changed(self, symbol: str, tf: str) -> bool:
+        fps = getattr(self, "_rms_shard_fingerprints", None)
+        if not fps or (symbol, tf) not in fps:
+            return False
+        return self._rms_shard_stat_fingerprint(symbol, tf) != fps[(symbol, tf)]
+
     def _rms_physical_sources_clean(
         self, symbol: str, index: Optional[dict], *, check_coarse: bool = False
     ) -> bool:
-        """Check whether disk contains unindexed or legacy shards outside index metadata."""
+        """Check whether disk contains unindexed, legacy, or rewritten shards outside index metadata."""
         if not hasattr(self, "_shard_paths_cache") or not hasattr(
             self, "_legacy_shard_paths_cache"
         ):
@@ -12494,6 +12563,8 @@ class CandlestickManager:
             return False
         if self._iter_shard_paths(symbol, tf="1m", refresh=True).keys() - shards_1m.keys():
             return False
+        if self._rms_shard_fingerprint_changed(symbol, "1m"):
+            return False
         if check_coarse:
             for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
                 coarse_index = self._ensure_symbol_index(symbol, tf=coarse_tf)
@@ -12504,6 +12575,8 @@ class CandlestickManager:
                     self._iter_shard_paths(symbol, tf=coarse_tf, refresh=True).keys()
                     - coarse_shards.keys()
                 ):
+                    return False
+                if self._rms_shard_fingerprint_changed(symbol, coarse_tf):
                     return False
         return True
 
@@ -12588,13 +12661,12 @@ class CandlestickManager:
                 continue
             previous_end = memo[2]
             if previous_end == end_ts:
-                if is_degraded or memo[1] < end_ts:
-                    if is_coarse_dependent not in physical_clean:
-                        physical_clean[is_coarse_dependent] = self._rms_physical_sources_clean(
-                            symbol, index, check_coarse=is_coarse_dependent
-                        )
-                    if not physical_clean[is_coarse_dependent]:
-                        continue
+                if is_coarse_dependent not in physical_clean:
+                    physical_clean[is_coarse_dependent] = self._rms_physical_sources_clean(
+                        symbol, index, check_coarse=is_coarse_dependent
+                    )
+                if not physical_clean[is_coarse_dependent]:
+                    continue
                 result[scope][span] = memo[:2]
             elif scope == "forager" and not allow_remote_fetch and previous_end < end_ts:
                 cache_check_key = (previous_end, is_coarse_dependent)
@@ -12612,6 +12684,15 @@ class CandlestickManager:
                     result[scope][span] = memo[:2]
         if all(span in result[scope] for scope, span in requests):
             return result
+        if self._rms_shard_fingerprint_changed(symbol, "1m"):
+            # Another writer replaced a canonical 1m shard on disk without updating
+            # index.json (e.g. under index lock contention); drop stale RAM/EMA state
+            # so get_candles() reloads the corrected canonical shard from disk.
+            self._cache.pop(symbol, None)
+            self._invalidate_ema_cache(symbol, timeframe="1m")
+        for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
+            if self._rms_shard_fingerprint_changed(symbol, coarse_tf):
+                self._invalidate_ema_cache(symbol, timeframe=coarse_tf)
         counts = {span: self.rms_history_candle_count(span) for _, span in requests}
         lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
         start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
@@ -12657,6 +12738,7 @@ class CandlestickManager:
             if not any(
                 self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
             ):
+                self._record_rms_shard_fingerprint(symbol, "1m")
                 for scope, span, window in completed_1m:
                     self._store_rms_window(
                         symbol,
@@ -12689,6 +12771,11 @@ class CandlestickManager:
                 continue
             publish_1m = not stale_1m
             publish_coarse = not (stale_1m or stale_coarse)
+            if publish_1m:
+                self._record_rms_shard_fingerprint(symbol, "1m")
+            if publish_coarse:
+                for coarse_tf in coarse_gens:
+                    self._record_rms_shard_fingerprint(symbol, coarse_tf)
             for scope, span, window in completed_1m:
                 self._store_rms_window(
                     symbol,

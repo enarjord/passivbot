@@ -3448,12 +3448,17 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
         recovered_windows = _data_int(data, "recovered_windows") or 0
         dropped_windows = _data_int(data, "dropped_windows") or 0
         pending_unavailable_windows = _data_int(data, "pending_unavailable_windows") or 0
+        pending_bridged_windows = _data_int(data, "pending_bridged_windows") or 0
         if transition == "unavailable" or (unavailable_windows > 0 and recovered_windows == 0):
             return (
                 f"[ema] RMS directionality best-effort windows now unavailable | "
                 f"unavailable={unavailable_windows or cleared} sample={symbol}"
             )
-        if transition == "partial_cleared" or pending_unavailable_windows > 0:
+        if (
+            transition == "partial_cleared"
+            or pending_unavailable_windows > 0
+            or pending_bridged_windows > 0
+        ):
             parts = []
             if recovered_windows:
                 parts.append(f"recovered={recovered_windows}")
@@ -3463,6 +3468,8 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
                 parts.append(f"cleared={cleared}")
             if pending_unavailable_windows:
                 parts.append(f"pending_unavailable={pending_unavailable_windows}")
+            if pending_bridged_windows:
+                parts.append(f"pending_bridged={pending_bridged_windows}")
             parts.append(f"sample={symbol}")
             return (
                 "[ema] RMS directionality best-effort windows partially cleared | "

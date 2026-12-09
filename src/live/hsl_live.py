@@ -3045,22 +3045,43 @@ class Owner:
             if not _is_transient_exchange_read_error(self.bot, exc):
                 raise
             self._ordinary_prep_transient_exchange_error_failures += 1
+            retry_after = getattr(exc, "retry_after_seconds", 0.0)
+            valid_retry_after = (
+                float(retry_after)
+                if isinstance(retry_after, (int, float))
+                and isfinite(retry_after)
+                and retry_after > 0.0
+                else 0.0
+            )
             if (
                 self._ordinary_prep_transient_exchange_error_failures
                 > _TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES
             ):
                 count = self._ordinary_prep_transient_exchange_error_failures
                 self._ordinary_prep_transient_exchange_error_failures = 0
+                if valid_retry_after > 0.0:
+                    live_value = getattr(self.bot, "live_value", None)
+                    execution_delay = (
+                        float(live_value("execution_delay_seconds"))
+                        if callable(live_value)
+                        else 0.0
+                    )
+                    self._current_io_retry.record_failure(
+                        now=self._schedule_clock(),
+                        category="exchange_error",
+                        error_type=type(exc).__name__,
+                        retry_after=valid_retry_after,
+                        execution_delay=execution_delay,
+                    )
                 self._emit_transient_exchange_error_escalated(
                     surface="ordinary_preparation",
                     error_type=type(exc).__name__,
                     retry_count=count,
                 )
                 raise
-            retry_after = getattr(exc, "retry_after_seconds", 0.0)
-            if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0.0:
+            if valid_retry_after > 0.0:
                 raise _TransientReadExchangeError(
-                    exc, retry_after, surface="ordinary_preparation"
+                    exc, valid_retry_after, surface="ordinary_preparation"
                 ) from exc
             self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
             return None, elapsed_ms
