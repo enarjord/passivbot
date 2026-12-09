@@ -13,7 +13,7 @@ from typing import List
 import numpy as np
 import pytest
 
-from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+from candlestick_manager import CANDLE_DTYPE, CandlestickManager, OhlcvFetchError
 
 
 @pytest.mark.asyncio
@@ -638,13 +638,74 @@ async def test_budget_timeout_emits_terminal_remote_fetch_diagnostic_without_ret
         with pytest.raises(TimeoutError, match="budget expired"):
             await cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 995 * 60_000, 5)
     requests = [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"]
-    assert [event["stage"] for event in requests] == ["start", "error"]
+    assert [event["stage"] for event in requests] == ["start", "budget_expired"]
+    assert requests[1]["budget_expired"] is True
     assert requests[1]["attempt"] == 1
     assert requests[1]["error_type"] == "TimeoutError"
     assert requests[1]["elapsed_ms"] >= 0
     assert requests[0]["symbol"] == requests[1]["symbol"] == "BTC/USDT:USDT"
     assert requests[0]["tf"] == requests[1]["tf"] == "1m"
     assert requests[0]["since_ts"] == requests[1]["since_ts"]
+    assert cm._rest_failure_deadlines == {}
+
+
+@pytest.mark.asyncio
+async def test_genuine_transport_timeout_within_budget_still_emits_error_stage(tmp_path):
+    class TransportTimeoutExchange(FakeExchange):
+        async def fetch_ohlcv(self, symbol, timeframe="1m", since=None, limit=None, params=None):
+            raise TimeoutError("exchange socket timed out")
+
+    events = []
+    cm = CandlestickManager(
+        exchange=TransportTimeoutExchange(),
+        exchange_name="fake",
+        cache_dir=str(tmp_path),
+        archive_enabled=False,
+        remote_fetch_callback=events.append,
+    )
+    with cm.remote_fetch_budget(5.0):
+        with pytest.raises(OhlcvFetchError):
+            await cm._ccxt_fetch_ohlcv_once(
+                "BTC/USDT:USDT", 995 * 60_000, 5, retry=False
+            )
+    requests = [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"]
+    assert [event["stage"] for event in requests] == ["start", "error"]
+    assert "budget_expired" not in requests[1]
+    assert requests[1]["attempt"] == 1
+    assert requests[1]["error_type"] == "TimeoutError"
+    assert requests[1]["elapsed_ms"] >= 0
+    assert cm._rest_failure_deadlines != {}
+
+
+@pytest.mark.asyncio
+async def test_budget_expiry_during_spacing_wait_does_not_emit_orphan_error(tmp_path):
+    events = []
+    cm = CandlestickManager(
+        exchange=FakeExchange(),
+        cache_dir=str(tmp_path),
+        archive_enabled=False,
+        remote_fetch_min_interval_ms=1.0,
+        remote_fetch_callback=events.append,
+    )
+    acquired, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_spacing_lock():
+        async with cm._remote_fetch_spacing_lock:
+            acquired.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_spacing_lock())
+    await acquired.wait()
+    try:
+        with cm.remote_fetch_budget(0.02):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    cm._ccxt_fetch_ohlcv_once("BTC/USDT:USDT", 60_000, 2), timeout=0.3
+                )
+    finally:
+        release.set()
+        await holder
+    assert [event for event in events if event.get("kind") == "ccxt_fetch_ohlcv"] == []
 
 
 @pytest.mark.asyncio

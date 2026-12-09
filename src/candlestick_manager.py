@@ -294,6 +294,8 @@ def sanitize_remote_fetch_diagnostic(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if "error_type" in data:
         data["error_type"] = _bounded_remote_fetch_error_type(data["error_type"])
+    if "budget_expired" in data and not isinstance(data["budget_expired"], bool):
+        data.pop("budget_expired", None)
     return data
 
 
@@ -6405,6 +6407,8 @@ class CandlestickManager:
             # Wait for global rate limit backoff if one is active
             await self._apply_rate_limit_backoff()
             request_timeout = None
+            start_emitted = False
+            entered_exchange_fetch = False
             try:
                 params: Dict[str, Any] = {}
                 request_limit = int(limit)
@@ -6443,6 +6447,7 @@ class CandlestickManager:
                     params.setdefault("category", "linear")
 
                 await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
+                remaining_budget = self._remote_fetch_time_remaining()
                 t0 = time.monotonic()
                 self._emit_remote_fetch(
                     {
@@ -6457,6 +6462,7 @@ class CandlestickManager:
                         "params": dict(params),
                     }
                 )
+                start_emitted = True
                 self._log(
                     "debug",
                     "ccxt_fetch_ohlcv",
@@ -6467,7 +6473,6 @@ class CandlestickManager:
                     attempt=attempt + 1,
                     param_keys=_bounded_remote_fetch_param_keys(params),
                 )
-                remaining_budget = self._remote_fetch_time_remaining()
                 request_timeout = asyncio.timeout(remaining_budget)
                 async with request_timeout:
                     if getattr(self, "_net_sem", None) is not None:
@@ -6477,6 +6482,7 @@ class CandlestickManager:
                             # global backoff; honour it now instead of firing
                             # immediately after the semaphore unblocks.
                             await self._apply_rate_limit_backoff()
+                            entered_exchange_fetch = True
                             res = await ex.fetch_ohlcv(
                                 symbol,
                                 timeframe=tf_norm,
@@ -6485,6 +6491,7 @@ class CandlestickManager:
                                 params=params,
                             )
                     else:
+                        entered_exchange_fetch = True
                         res = await ex.fetch_ohlcv(
                             symbol,
                             timeframe=tf_norm,
@@ -6534,20 +6541,50 @@ class CandlestickManager:
                 raw_err_type = type(e).__name__
                 err_type = bounded_exception_type(e)
                 elapsed_ms = int((time.monotonic() - t0) * 1000) if "t0" in locals() else None
-                self._emit_remote_fetch(
-                    {
-                        "kind": "ccxt_fetch_ohlcv",
-                        "stage": "error",
-                        "exchange": str(self._ex_id),
-                        "symbol": symbol,
-                        "tf": tf_norm,
-                        "since_ts": int(since_ms),
-                        "attempt": int(attempt + 1),
-                        "elapsed_ms": elapsed_ms,
-                        "params": dict(params) if "params" in locals() else None,
-                        "error_type": err_type,
-                    }
+                budget_expired = bool(
+                    request_timeout is not None and request_timeout.expired()
                 )
+                if (
+                    not budget_expired
+                    and not entered_exchange_fetch
+                    and isinstance(e, TimeoutError)
+                ):
+                    try:
+                        self._remote_fetch_time_remaining()
+                    except TimeoutError:
+                        budget_expired = True
+                if start_emitted:
+                    if budget_expired:
+                        self._emit_remote_fetch(
+                            {
+                                "kind": "ccxt_fetch_ohlcv",
+                                "stage": "budget_expired",
+                                "budget_expired": True,
+                                "exchange": str(self._ex_id),
+                                "symbol": symbol,
+                                "tf": tf_norm,
+                                "since_ts": int(since_ms),
+                                "attempt": int(attempt + 1),
+                                "elapsed_ms": elapsed_ms,
+                                "params": dict(params) if "params" in locals() else None,
+                                "error_type": err_type,
+                            }
+                        )
+                    else:
+                        self._emit_remote_fetch(
+                            {
+                                "kind": "ccxt_fetch_ohlcv",
+                                "stage": "error",
+                                "exchange": str(self._ex_id),
+                                "symbol": symbol,
+                                "tf": tf_norm,
+                                "since_ts": int(since_ms),
+                                "attempt": int(attempt + 1),
+                                "elapsed_ms": elapsed_ms,
+                                "params": dict(params) if "params" in locals() else None,
+                                "error_type": err_type,
+                            }
+                        )
                 msg_l = str(e).lower()
                 is_rate_limit = isinstance(e, RateLimitExceeded) or any(
                     marker in msg_l for marker in ("rate limit", "too many", "429", "10006")
@@ -6568,9 +6605,11 @@ class CandlestickManager:
                 except TimeoutError:
                     # Cancellation by this caller's timeout yielded no transport
                     # result. An actual connector failure still starts cooldown.
-                    if request_timeout is not None and not request_timeout.expired():
+                    if not budget_expired and request_timeout is not None and not request_timeout.expired():
                         self._defer_rest_failure(fetch_range)
                     raise
+                if budget_expired:
+                    raise TimeoutError("live candle acquisition budget expired") from e
                 if exhausted:
                     self._defer_rest_failure(fetch_range)
                 action = "exhausted" if exhausted else "retry"
