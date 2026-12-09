@@ -1811,6 +1811,25 @@ class BitunixClient:
                 await self._session.close()
 
 
+class _BitunixOhlcvBatch(list):
+    """List of normalized OHLCV rows carrying native update order and local receipt age."""
+
+    __slots__ = ("update_ts_ms", "received_ms", "received_monotonic")
+
+    def __init__(
+        self,
+        rows: list[list[float]],
+        *,
+        update_ts_ms: int,
+        received_ms: int,
+        received_monotonic: float,
+    ) -> None:
+        super().__init__(rows)
+        self.update_ts_ms = int(update_ts_ms)
+        self.received_ms = int(received_ms)
+        self.received_monotonic = float(received_monotonic)
+
+
 class BitunixOrderStream:
     """Native private-order and multiplexed public-candle WebSocket boundary."""
 
@@ -2056,9 +2075,14 @@ class BitunixOrderStream:
         if repaired:
             self._log_ohlc_envelope_repaired(symbol, rel_diff)
         bucket_timestamp = timestamp - timestamp % self.rest.timeframe_milliseconds["1m"]
-        return symbol, [
-            [bucket_timestamp, open_price, high, low, close, base_volume]
-        ]
+        from utils import utc_ms as _utc_ms
+
+        return symbol, _BitunixOhlcvBatch(
+            [[bucket_timestamp, open_price, high, low, close, base_volume]],
+            update_ts_ms=timestamp,
+            received_ms=int(_utc_ms()),
+            received_monotonic=time.monotonic(),
+        )
 
     @staticmethod
     def _queue_latest(queue: asyncio.Queue, item: Any, *, clear: bool = False) -> None:

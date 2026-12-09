@@ -5202,3 +5202,182 @@ async def test_r16_venue_native_ticker_ids_bitunix_rollover_replay_and_connector
         bot_pos,
         {"symbol": sym_eth, "position_side": "long", "reduce_only": False, "pb_order_type": "entry_initial_normal_long"},
     ) is False
+
+
+@pytest.mark.asyncio
+async def test_r17_aging_sibling_partial_retry_window_and_bitunix_update_order_queue_age(
+    tmp_path, monkeypatch
+):
+    """R17 regressions: an 8s-old sibling partial must not starve another symbol's retry; Bitunix same-minute replays and 20s queue delays must not roll back quotes or recreate freshness."""
+    import candlestick_manager as cm_mod
+    import exchanges.bitunix as bitunix_mod
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import utils as utils_mod
+
+    sym_btc = "BTC/USDT:USDT"
+    sym_eth = "ETH/USDT:USDT"
+
+    # 1. With a 10s TTL and an 8s-old harvested sibling partial (80% of TTL), partition_market_quotes
+    #    MUST still give the missing symbol a finite retry window so its close recovers, AND must
+    #    revalidate harvested partials after probing so an expired partial is dropped cleanly.
+    now_ms = [1_700_000_100_000]
+    monkeypatch.setattr(market_data, "_utc_ms", lambda: now_ms[0])
+    probe_attempts = []
+
+    async def _cohort_with_8s_partial_then_recover(group):
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("eth missing on cohort")
+            err.partial_snapshots = {
+                sym_btc: market_snapshot.MarketSnapshot(
+                    symbol=sym_btc,
+                    bid=50_000.0,
+                    ask=50_001.0,
+                    last=50_000.5,
+                    fetched_ms=now_ms[0] - 8_000,
+                    source="fetch_tickers",
+                )
+            }
+            raise err
+        probe_attempts.append(group[0])
+        return {
+            group[0]: market_snapshot.MarketSnapshot(
+                symbol=group[0],
+                bid=2_000.0,
+                ask=2_001.0,
+                last=2_000.5,
+                fetched_ms=now_ms[0],
+                source="fetch_tickers_symbols",
+            )
+        }
+
+    partial_meta = {}
+    snaps = await market_data.partition_market_quotes(
+        [sym_btc, sym_eth],
+        _cohort_with_8s_partial_then_recover,
+        max_age_ms=10_000,
+        partial_value=lambda s: s,
+        partial_meta_out=partial_meta,
+    )
+    assert probe_attempts == [sym_eth], "8s sibling partial must not starve missing symbol retry"
+    assert sym_btc in snaps and sym_eth in snaps
+
+    # If the aging 9.9s partial crosses the 10s TTL during the missing-symbol probe, post-probe
+    # revalidation MUST drop the expired sibling while keeping the newly recovered symbol.
+    async def _cohort_with_expiring_partial(group):
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("eth missing")
+            err.partial_snapshots = {
+                sym_btc: market_snapshot.MarketSnapshot(
+                    symbol=sym_btc,
+                    bid=50_000.0,
+                    ask=50_001.0,
+                    last=50_000.5,
+                    fetched_ms=now_ms[0] - 9_900,
+                    source="fetch_tickers",
+                )
+            }
+            raise err
+        now_ms[0] += 200  # sibling is now 10.1s old (> 10s TTL)
+        return {
+            group[0]: market_snapshot.MarketSnapshot(
+                symbol=group[0],
+                bid=2_000.0,
+                ask=2_001.0,
+                last=2_000.5,
+                fetched_ms=now_ms[0],
+                source="fetch_tickers_symbols",
+            )
+        }
+
+    partial_meta2 = {}
+    snaps2 = await market_data.partition_market_quotes(
+        [sym_btc, sym_eth],
+        _cohort_with_expiring_partial,
+        max_age_ms=10_000,
+        partial_value=lambda s: s,
+        partial_meta_out=partial_meta2,
+    )
+    assert sym_eth in snaps2 and sym_btc not in snaps2
+    assert sym_btc not in partial_meta2.get("symbols", set())
+
+    # 2. Bitunix native kline parser + CandlestickManager quote admission:
+    #    (a) Same-minute updates at +1s (110) and +2s (120) must reject re-delivery of +1s at +3s
+    #        and re-delivery of +2s at +4s without rolling back price or renewing observed_ms.
+    #    (b) A 20s-old queued update must retain its original local receipt time and fail a 10s TTL.
+    m0 = 1_700_000_040_000
+    wall_ms = [m0 + 500]
+    mono_s = [1000.0]
+    monkeypatch.setattr(utils_mod, "utc_ms", lambda: wall_ms[0])
+    monkeypatch.setattr(bitunix_mod.time, "monotonic", lambda: mono_s[0])
+    monkeypatch.setattr(cm_mod.time, "monotonic", lambda: mono_s[0])
+
+    stream = bitunix_mod.BitunixOrderStream.__new__(bitunix_mod.BitunixOrderStream)
+    stream.rest = type(
+        "_Rest",
+        (),
+        {
+            "safe_symbol": staticmethod(lambda mid: sym_btc if mid == "BTCUSDT" else mid),
+            "timeframe_milliseconds": {"1m": 60_000},
+        },
+    )()
+    stream._log_ohlc_envelope_repaired = lambda *a, **kw: None
+
+    cm = cm_mod.CandlestickManager(
+        exchange=None,
+        exchange_name="bitunix",
+        cache_dir=str(tmp_path / "cm_r17"),
+        archive_enabled=False,
+    )
+    cm._now_ms_callback = lambda: wall_ms[0]
+
+    def _frame(ts_ms: int, close_px: float):
+        return {
+            "ch": stream.KLINE_CHANNELS["1m"],
+            "symbol": "BTCUSDT",
+            "ts": ts_ms,
+            "data": {"o": "100", "h": str(max(100.0, close_px)), "l": "99", "c": str(close_px), "b": "10"},
+        }
+
+    # Prime session at +0.5s
+    sym, rows0 = stream._normalize_ohlcv_payload(_frame(m0 + 500, 100.0))
+    await cm.ingest_live_ws_ohlcv(sym, rows0)
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=10_000) is None
+
+    # +1s -> 110
+    wall_ms[0] = m0 + 1_000
+    mono_s[0] = 1000.5
+    _, rows1 = stream._normalize_ohlcv_payload(_frame(m0 + 1_000, 110.0))
+    await cm.ingest_live_ws_ohlcv(sym, rows1)
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=10_000) == (110.0, m0 + 1_000, m0)
+
+    # +2s -> 120
+    wall_ms[0] = m0 + 2_000
+    mono_s[0] = 1001.5
+    _, rows2 = stream._normalize_ohlcv_payload(_frame(m0 + 2_000, 120.0))
+    await cm.ingest_live_ws_ohlcv(sym, rows2)
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=10_000) == (120.0, m0 + 2_000, m0)
+
+    # +3s: re-delivery of +1s frame (110) must NOT roll back price or renew observed_ms
+    wall_ms[0] = m0 + 3_000
+    mono_s[0] = 1002.5
+    _, replay1 = stream._normalize_ohlcv_payload(_frame(m0 + 1_000, 110.0))
+    await cm.ingest_live_ws_ohlcv(sym, replay1)
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=10_000) == (120.0, m0 + 2_000, m0)
+
+    # +4s: re-delivery of +2s frame (120) must NOT renew observed_ms
+    wall_ms[0] = m0 + 4_000
+    mono_s[0] = 1003.5
+    _, replay2 = stream._normalize_ohlcv_payload(_frame(m0 + 2_000, 120.0))
+    await cm.ingest_live_ws_ohlcv(sym, replay2)
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=10_000) == (120.0, m0 + 2_000, m0)
+
+    # Queue-delay test: frame arrives at +5s (130), sits queued for 20s, ingested at +25s -> MUST fail 10s TTL.
+    wall_ms[0] = m0 + 5_000
+    mono_s[0] = 1004.5
+    _, queued_rows = stream._normalize_ohlcv_payload(_frame(m0 + 5_000, 130.0))
+    wall_ms[0] = m0 + 25_000
+    mono_s[0] = 1024.5
+    await cm.ingest_live_ws_ohlcv(sym, queued_rows)
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=10_000) is None
+    assert cm.get_recent_live_ws_price(sym, max_age_ms=30_000) == (130.0, m0 + 5_000, m0)

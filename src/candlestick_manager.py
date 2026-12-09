@@ -1668,6 +1668,7 @@ class CandlestickManager:
         # degraded quote fallback during REST ticker outages.
         self._live_ws_last_price: Dict[str, Tuple[float, int, int]] = {}
         self._live_ws_quote_observations: Dict[str, Dict[int, Tuple[float, ...]]] = {}
+        self._live_ws_last_update_ts: Dict[str, int] = {}
         self._index: Dict[str, dict] = {}
         self._index_mtime: Dict[str, Optional[Tuple[int, ...]]] = {}
         # Cache for EMA computations: per symbol -> {(metric, span, tf): (value, end_ts, computed_at_ms)}
@@ -6896,6 +6897,7 @@ class CandlestickManager:
         self._live_ws_ohlcv_observations.pop(symbol, None)
         self._live_ws_last_price.pop(symbol, None)
         self._live_ws_quote_observations.pop(symbol, None)
+        self._live_ws_last_update_ts.pop(symbol, None)
 
     def get_recent_live_ws_price(
         self,
@@ -6990,6 +6992,9 @@ class CandlestickManager:
         rows: list,
         *,
         now_ms: Optional[int] = None,
+        update_ts_ms: Optional[int] = None,
+        received_ms: Optional[int] = None,
+        received_monotonic: Optional[float] = None,
     ) -> int:
         """Persist proven-final public WS rows through the canonical 1m path.
 
@@ -7047,14 +7052,40 @@ class CandlestickManager:
         # Track RAM-only latest live WS 1m close for bounded degraded quote
         # fallback during REST ticker outages (never persisted to disk).
         # Maintain bounded per-bucket observation state across single-row
-        # deliveries so alternating replays at minute rollover cannot overwrite
-        # a newer bucket or refresh the observation timestamp of an unchanged row.
+        # deliveries and respect native update order + original local receipt
+        # age so replays and queue delays cannot roll back quotes or recreate
+        # freshness.
+        if update_ts_ms is None:
+            raw_update_ts = getattr(rows, "update_ts_ms", None)
+            if raw_update_ts is not None:
+                update_ts_ms = int(raw_update_ts)
+        if received_ms is None:
+            raw_received_ms = getattr(rows, "received_ms", None)
+            if raw_received_ms is not None:
+                received_ms = int(raw_received_ms)
+        if received_monotonic is None:
+            raw_received_mono = getattr(rows, "received_monotonic", None)
+            if raw_received_mono is not None:
+                received_monotonic = float(raw_received_mono)
         quote_obs_map = self.__dict__.setdefault("_live_ws_quote_observations", {})
+        last_update_map = self.__dict__.setdefault("_live_ws_last_update_ts", {})
         quote_obs = {
             ts: vals
             for ts, vals in quote_obs_map.get(symbol, {}).items()
             if ts >= cutoff
         }
+        prev_update_ts = last_update_map.get(symbol)
+        stale_update_order = (
+            update_ts_ms is not None
+            and prev_update_ts is not None
+            and int(update_ts_ms) < int(prev_update_ts)
+        )
+        observed_ms = now
+        if received_ms is not None and int(received_ms) > 0:
+            observed_ms = min(observed_ms, int(received_ms))
+        if received_monotonic is not None:
+            queue_delay_ms = max(0, int((time.monotonic() - float(received_monotonic)) * 1000))
+            observed_ms = min(observed_ms, now - queue_delay_ms)
         latest_row = arr[-1]
         latest_ts = int(latest_row["ts"])
         latest_values = tuple(float(value) for value in latest_row.tolist())
@@ -7066,8 +7097,10 @@ class CandlestickManager:
         current_minute = int(latest_finalized + ONE_MIN_MS)
         if (
             session_primed
+            and not stale_update_order
             and quote_row_changed_or_new
             and latest_ts >= prev_quote_ts
+            and observed_ms > 0
             and math.isfinite(latest_close)
             and latest_close > 0.0
             and (
@@ -7078,9 +7111,14 @@ class CandlestickManager:
                 or latest_ts == latest_finalized
             )
         ):
-            self._live_ws_last_price[symbol] = (latest_close, now, latest_ts)
-        for ts, (vals, _eligible) in current.items():
-            quote_obs[ts] = vals
+            self._live_ws_last_price[symbol] = (latest_close, observed_ms, latest_ts)
+        if not stale_update_order:
+            for ts, (vals, _eligible) in current.items():
+                quote_obs[ts] = vals
+            if update_ts_ms is not None and (
+                prev_update_ts is None or int(update_ts_ms) > int(prev_update_ts)
+            ):
+                last_update_map[symbol] = int(update_ts_ms)
         quote_obs_map[symbol] = quote_obs
         # The first non-empty snapshot of every watcher session establishes
         # provenance only. It may be a replay of a partial pre-disconnect row,

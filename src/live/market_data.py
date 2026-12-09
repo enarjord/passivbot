@@ -653,10 +653,12 @@ async def partition_market_quotes(
     from live.market_snapshot import is_owner_directed_backoff
 
     snapshots = {}
+    harvested_snaps: dict[str, Any] = {}
     try:
         return await read(symbols)
     except MarketSnapshotUnavailable as exc:
-        deadline_mono = time.monotonic() + max(0.01, float(max_age_ms) / 2000.0)
+        probe_cap_s = max(0.01, float(max_age_ms) / 2000.0)
+        deadline_mono = time.monotonic() + probe_cap_s
         if callable(partial_value):
             partial = getattr(exc, "partial_snapshots", None)
             if isinstance(partial, dict):
@@ -676,6 +678,7 @@ async def partition_market_quotes(
                         projected = partial_value(snap)
                         if projected is not None:
                             snapshots[symbol] = projected
+                            harvested_snaps[symbol] = snap
                             harvested_symbols.add(symbol)
                             if (
                                 snap.source not in DEGRADED_QUOTE_SOURCES
@@ -695,7 +698,13 @@ async def partition_market_quotes(
                     partial_meta_out["error_type"] = getattr(exc, "primary_error_type", None)
                 if earliest_primary_fetched_ms is not None:
                     harvested_age_s = max(0.0, (now_ms - earliest_primary_fetched_ms) / 1000.0)
-                    max_wait_s = max(0.0, (float(max_age_ms) * 0.75 / 1000.0) - harvested_age_s)
+                    harvested_remaining_s = max(
+                        0.0, (float(max_age_ms) / 1000.0) - harvested_age_s
+                    )
+                    min_retry_s = min(0.25, probe_cap_s)
+                    max_wait_s = min(
+                        probe_cap_s, max(min_retry_s, harvested_remaining_s * 0.5)
+                    )
                     deadline_mono = min(deadline_mono, time.monotonic() + max_wait_s)
         remaining = [symbol for symbol in symbols if symbol not in snapshots]
         if not remaining:
@@ -755,6 +764,20 @@ async def partition_market_quotes(
             raise result
         if symbol in result:
             snapshots[symbol] = result[symbol]
+    if harvested_snaps:
+        post_ms = _utc_ms()
+        expired_harvested: set[str] = set()
+        for sym, snap in harvested_snaps.items():
+            if not snap.is_fresh(
+                post_ms,
+                effective_snapshot_max_age_ms(snap.source, max_age_ms),
+            ):
+                snapshots.pop(sym, None)
+                expired_harvested.add(sym)
+        if expired_harvested and isinstance(partial_meta_out, dict):
+            meta_syms = partial_meta_out.get("symbols")
+            if isinstance(meta_syms, set):
+                meta_syms.difference_update(expired_harvested)
     return snapshots
 
 

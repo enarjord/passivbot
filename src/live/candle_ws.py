@@ -336,7 +336,21 @@ async def watch_forager_ws_symbol(bot: Any, symbol: str) -> None:
                     # to canonical ingestion; reconnect gaps deliberately use
                     # REST instead of replaying a large WS snapshot.
                     tail_rows = rows[-3:] if isinstance(rows, list) else rows
-                    result = ingest(symbol, tail_rows)
+                    ingest_kwargs = {}
+                    update_ts_ms = getattr(rows, "update_ts_ms", None)
+                    received_ms = getattr(rows, "received_ms", None)
+                    received_monotonic = getattr(rows, "received_monotonic", None)
+                    if update_ts_ms is not None:
+                        ingest_kwargs["update_ts_ms"] = int(update_ts_ms)
+                    if received_ms is not None:
+                        ingest_kwargs["received_ms"] = int(received_ms)
+                    if received_monotonic is not None:
+                        ingest_kwargs["received_monotonic"] = float(received_monotonic)
+                    result = (
+                        ingest(symbol, tail_rows, **ingest_kwargs)
+                        if ingest_kwargs
+                        else ingest(symbol, tail_rows)
+                    )
                     if inspect.isawaitable(result):
                         await result
                 consecutive_failures = 0
