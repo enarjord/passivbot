@@ -48,53 +48,35 @@ def _bot_twel_enforcer_threshold(bot, pside: str) -> float | None:
     )
 
 
-def _symbol_min_entry_cost(symbol_input: dict, pside: str) -> float | None:
-    """Return the minimum executable quote cost for an entry on ``symbol_input``."""
-    candidates: list[float] = []
-    effective_min_cost = _finite_number(symbol_input.get("effective_min_cost"))
-    if effective_min_cost is not None and effective_min_cost > 0.0:
-        candidates.append(effective_min_cost)
+def _symbol_min_entry_cost(symbol_input: dict) -> float | None:
+    """Return the price-independent minimum quote notional for an entry on ``symbol_input``.
+
+    Only ``exchange.min_cost`` is used here because passive entries can execute
+    below the current bid (long) and exchange minimum-quantity floors depend on
+    the candidate's actual execution price rather than a proxy touch price.
+    """
     exchange = symbol_input.get("exchange")
     if isinstance(exchange, dict):
         min_cost = _finite_number(exchange.get("min_cost"))
         if min_cost is not None and min_cost > 0.0:
-            candidates.append(min_cost)
-        min_qty = _finite_number(exchange.get("min_qty")) or 0.0
-        qty_step = _finite_number(exchange.get("qty_step")) or 0.0
-        c_mult = _finite_number(exchange.get("c_mult"))
-        min_qty_eff = max(min_qty, qty_step)
-        order_book = symbol_input.get("order_book")
-        price = (
-            _finite_number(order_book.get("bid" if pside == "long" else "ask"))
-            if isinstance(order_book, dict)
-            else None
-        )
-        if (
-            min_qty_eff > 0.0
-            and c_mult is not None
-            and c_mult > 0.0
-            and price is not None
-            and price > 0.0
-        ):
-            qty_cost = min_qty_eff * price * c_mult
-            if math.isfinite(qty_cost) and qty_cost > 0.0:
-                candidates.append(qty_cost)
-    return max(candidates) if candidates else None
+            return min_cost
+    return None
 
 
 def _min_candidate_entry_exposure(
-    candidate_symbols: list[dict], pside: str, balance: float
+    candidate_symbols: list[dict], balance: float
 ) -> float | None:
-    """Return the smallest minimum entry exposure across all candidate symbols.
+    """Return the smallest price-independent minimum entry exposure across candidates.
 
     Returns ``None`` if there are no candidates or any candidate lacks a known
-    positive minimum executable entry cost, so unknown inputs never over-suppress.
+    positive exchange ``min_cost``, so unknown or quantity-floored inputs never
+    over-suppress genuine entry stalls.
     """
     if not candidate_symbols or balance <= 0.0:
         return None
     exposures: list[float] = []
     for symbol_input in candidate_symbols:
-        min_cost = _symbol_min_entry_cost(symbol_input, pside)
+        min_cost = _symbol_min_entry_cost(symbol_input)
         if min_cost is None:
             return None
         exposure = min_cost / balance
@@ -162,6 +144,7 @@ def twel_saturated_from_orchestrator_input(
             elif symbol_input.get("tradable", True) is not False:
                 flat_tradable_symbols.append(symbol_input)
         planned_held_entry_exposure = 0.0
+        has_planned_flat_entry = False
         if isinstance(planned_orders, (list, tuple)):
             for order in planned_orders:
                 if not isinstance(order, dict):
@@ -171,25 +154,26 @@ def twel_saturated_from_orchestrator_input(
                 if not str(order.get("order_type") or "").startswith("entry_"):
                     continue
                 sym_idx = order.get("symbol_idx")
-                if sym_idx not in held_indices or sym_idx not in symbols_by_idx:
-                    continue
                 qty = _finite_number(order.get("qty"))
                 price = _finite_number(order.get("price"))
+                if qty is None or price is None or qty == 0.0 or price <= 0.0:
+                    continue
+                if sym_idx not in held_indices:
+                    has_planned_flat_entry = True
+                    continue
+                if sym_idx not in symbols_by_idx:
+                    continue
                 c_mult = _finite_number(
                     (symbols_by_idx[sym_idx].get("exchange") or {}).get("c_mult")
                 )
-                if (
-                    qty is None
-                    or price is None
-                    or c_mult is None
-                    or qty == 0.0
-                    or price <= 0.0
-                    or c_mult <= 0.0
-                ):
+                if c_mult is None or c_mult <= 0.0:
                     continue
                 exposure = abs(qty) * price * c_mult / balance
                 if math.isfinite(exposure):
                     planned_held_entry_exposure += exposure
+        if has_planned_flat_entry:
+            result[pside] = False
+            continue
         remaining_headroom = entry_cap - (current_twe + planned_held_entry_exposure)
         if remaining_headroom <= TWEL_SATURATION_EPS:
             result[pside] = True
@@ -208,9 +192,7 @@ def twel_saturated_from_orchestrator_input(
                 candidate_symbols = []
         else:
             candidate_symbols = flat_tradable_symbols
-        min_entry_exposure = _min_candidate_entry_exposure(
-            candidate_symbols, pside, balance
-        )
+        min_entry_exposure = _min_candidate_entry_exposure(candidate_symbols, balance)
         result[pside] = (
             min_entry_exposure is not None
             and remaining_headroom < min_entry_exposure - TWEL_SATURATION_EPS
@@ -289,8 +271,8 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
     remaining_headroom = entry_cap - current_twe
     if remaining_headroom <= TWEL_SATURATION_EPS:
         return True
-    effective_min_costs = getattr(bot, "effective_min_cost", None)
-    if isinstance(effective_min_costs, dict) and effective_min_costs:
+    min_costs = getattr(bot, "min_costs", None)
+    if isinstance(min_costs, dict) and min_costs:
         raw_candidates = selection.get("selected_symbols")
         if not raw_candidates:
             approved = getattr(bot, "approved_coins_minus_ignored_coins", None)
@@ -303,7 +285,7 @@ def _twel_saturated(bot, pside: str, selection: dict) -> bool:
         if candidate_symbols:
             min_exposures: list[float] = []
             for sym in candidate_symbols:
-                cost = _finite_number(effective_min_costs.get(sym))
+                cost = _finite_number(min_costs.get(sym))
                 if cost is None or cost <= 0.0:
                     min_exposures = []
                     break

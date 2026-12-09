@@ -120,12 +120,14 @@ confirmation, reconciliation, and retry scheduling unchanged.
   (`close_suppressed`), or the position closes, with the suppressed duration. Observation never
   changes the plan.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
-  It includes held quantity, total remaining quantity, order count and up to 12 resting orders
+  It includes held quantity, total remaining quantity, order count, and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
   project to operator console and text logs. Degraded realized-loss-gate preservations
-  (`reason_code=realized_loss_gate_blocked`) emit at `INFO` and throttle unchanged repeats of
-  the same preserved order set and position size across transient degraded-budget flaps to 30
-  minutes; `close_unavailable` and degraded-unstuck preservations retain `WARNING`.
+  (`reason_code=realized_loss_gate_blocked`) emit at `INFO` to structured and monitor sinks on
+  every decision with a bounded digest of the full preserved order set (`orders_digest`), while
+  console and text projection throttle unchanged full-set signatures across transient
+  degraded-budget flaps to 30 minutes; `close_unavailable` and degraded-unstuck preservations
+  retain `WARNING`.
 
 ## Order-Replacement Churn
 
@@ -211,10 +213,11 @@ sides whose candidates are all excluded. Startup deferral, active cooldown on ev
 candidate, and saturated effective TWEL entry headroom—exposure at or above the per-side native
 `gate_entries_by_twel` cap `min(raw_twel, raw_twel * threshold_ratio)` when
 `risk_twel_enforcer_threshold_ratio > 0` (including when the TWEL reducer is disabled), zero
-effective cap, or remaining headroom (after held positions and any closer planned held-position
-entries) strictly below the smallest minimum executable entry exposure among selected (or flat
-tradable) candidates—reset the stall timer. The monitor snapshot exposes an active entry stall. These
-observations do not affect order permissions.
+effective cap, or (when Rust planned no flat-symbol entry for that side) remaining headroom
+(after held positions and any closer planned held-position entries) strictly below the smallest
+price-independent exchange minimum notional exposure (`exchange.min_cost / balance`) among
+selected (or flat tradable) candidates—reset the stall timer. The monitor snapshot exposes an
+active entry stall. These observations do not affect order permissions.
 
 Completed normal live plans emit `entry.initial_eligibility` to structured and monitor sinks. The
 producer observes the existing Rust plan, reconciliation, and local pre-connector filters; it does

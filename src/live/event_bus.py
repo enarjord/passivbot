@@ -3027,6 +3027,8 @@ def _hsl_status_operator_visible(event: LiveEvent) -> bool:
 
 
 FILLS_REFRESH_SLOW_WARNING_MS = 30_000
+RESTING_CLOSE_PRESERVED_REMINDER_MS = 30 * 60 * 1000
+_THROTTLE_STATE_MAX_KEYS = 512
 
 
 def _operator_sink_event_visible(event: LiveEvent) -> bool:
@@ -5110,6 +5112,12 @@ class LiveEventPipeline:
         interval_ms = int(route.throttle_interval_ms or 0)
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
             interval_ms = 900_000
+        is_loss_gate_resting_close = bool(
+            event.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+            and event.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+        )
+        if is_loss_gate_resting_close:
+            interval_ms = RESTING_CLOSE_PRESERVED_REMINDER_MS
         is_ema_managed_or_held = bool(
             event.event_type == EventTypes.EMA_UNAVAILABLE
             and (
@@ -5145,13 +5153,39 @@ class LiveEventPipeline:
             # These observers already limit warnings by episode or condition,
             # and error-level Rust orchestrator failures must never be hidden.
             return True
-        ema_change_sig: Any = None
+        change_sig: Any = None
         if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
             key = (
                 str(sink_name),
                 event.event_type,
                 event.level,
                 str(event.data.get("action") or ""),
+            )
+        elif is_loss_gate_resting_close:
+            key = (
+                str(sink_name),
+                event.event_type,
+                str(event.symbol or ""),
+                str(event.pside or ""),
+                str(event.reason_code or ""),
+            )
+            if "orders_digest" in event.data:
+                orders_sig: Any = str(event.data.get("orders_digest") or "")
+            else:
+                orders_sig = tuple(
+                    (
+                        row.get("id"),
+                        _data_number(row, "qty"),
+                        _data_number(row, "price"),
+                    )
+                    for row in (event.data.get("orders") or ())
+                    if isinstance(row, Mapping)
+                )
+            change_sig = (
+                _data_number(event.data, "position_qty"),
+                _data_int(event.data, "order_count"),
+                _data_number(event.data, "remaining_qty"),
+                orders_sig,
             )
         elif event.event_type == EventTypes.EMA_UNAVAILABLE:
             primary_group = _ema_unavailable_console_group(event.data)
@@ -5164,7 +5198,7 @@ class LiveEventPipeline:
             if is_ema_managed_or_held:
                 cand = event.data.get("candidate_unavailable")
                 if isinstance(cand, Mapping):
-                    ema_change_sig = (
+                    change_sig = (
                         int(cand.get("count") or 0),
                         tuple(str(s) for s in (cand.get("sample") or ())[:12]),
                     )
@@ -5179,27 +5213,38 @@ class LiveEventPipeline:
                 "reminder",
             }:
                 self._throttle_last_emit_ms[key] = now_ms
-                if ema_change_sig is not None:
+                if change_sig is not None:
                     self._throttle_last_signature[key] = (
                         "transition_changed",
-                        ema_change_sig[0],
+                        change_sig[0],
                     )
                 return True
             last_ms = self._throttle_last_emit_ms.get(key)
             if last_ms is not None and now_ms - int(last_ms) < interval_ms:
                 prev_sig = self._throttle_last_signature.get(key)
-                if ema_change_sig is None or prev_sig == ema_change_sig:
+                if change_sig is None or prev_sig == change_sig:
                     return False
                 if (
-                    isinstance(prev_sig, tuple)
+                    is_ema_managed_or_held
+                    and isinstance(prev_sig, tuple)
                     and len(prev_sig) == 2
                     and prev_sig[0] == "transition_changed"
-                    and prev_sig[1] == ema_change_sig[0]
+                    and prev_sig[1] == change_sig[0]
                 ):
                     return False
+            if (
+                key not in self._throttle_last_emit_ms
+                and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
+            ):
+                oldest_key = min(
+                    self._throttle_last_emit_ms,
+                    key=lambda k: self._throttle_last_emit_ms[k],
+                )
+                self._throttle_last_emit_ms.pop(oldest_key, None)
+                self._throttle_last_signature.pop(oldest_key, None)
             self._throttle_last_emit_ms[key] = now_ms
-            if ema_change_sig is not None:
-                self._throttle_last_signature[key] = ema_change_sig
+            if change_sig is not None:
+                self._throttle_last_signature[key] = change_sig
         return True
 
     def flush(self, timeout: float = 2.0) -> bool:

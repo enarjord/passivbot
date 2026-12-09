@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import logging
 import hashlib
+import json
+import logging
 import math
 import re
 from collections import Counter
@@ -4763,56 +4764,38 @@ def emit_held_entry_availability(
     )
 
 
-RESTING_CLOSE_PRESERVED_REMINDER_SECONDS = 30 * 60.0
-_RESTING_CLOSE_PRESERVED_THROTTLE_MAX_KEYS = 256
+def _resting_close_orders_digest(orders: Iterable[Mapping[str, Any]]) -> str:
+    canonical = [
+        [
+            str(order["id"]) if order.get("id") is not None else None,
+            _safe_float(order.get("qty")),
+            _safe_float(order.get("price")),
+        ]
+        for order in orders
+    ]
+    payload = json.dumps(canonical, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
 
 
 def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
+    order_list = list(orders)
     order_rows = [
         {
             "id": str(order["id"])[:96] if order.get("id") is not None else None,
             "qty": order["qty"],
             "price": order["price"],
         }
-        for order in orders[:12]
+        for order in order_list[:12]
     ]
     is_loss_gate = reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    data: dict[str, Any] = {
+        "order_count": len(order_list),
+        "position_qty": position_qty,
+        "remaining_qty": sum(order["qty"] for order in order_list),
+        "orders": order_rows,
+    }
     if is_loss_gate:
-        now = monotonic()
-        signature = (
-            _safe_float(position_qty),
-            len(orders),
-            tuple(
-                (row["id"], _safe_float(row["qty"]), _safe_float(row["price"]))
-                for row in order_rows
-            ),
-        )
-        throttle_key = (str(symbol), str(pside), str(reason_code))
-        throttle_state = getattr(bot, "_resting_close_preserved_throttle", None)
-        if not isinstance(throttle_state, dict):
-            throttle_state = {}
-            try:
-                bot._resting_close_preserved_throttle = throttle_state
-            except (AttributeError, TypeError):
-                pass
-        previous = throttle_state.get(throttle_key)
-        if (
-            previous is not None
-            and previous[0] == signature
-            and (now - previous[1]) < RESTING_CLOSE_PRESERVED_REMINDER_SECONDS
-        ):
-            return
-        if len(throttle_state) >= _RESTING_CLOSE_PRESERVED_THROTTLE_MAX_KEYS:
-            for key in [
-                k
-                for k, (_, ts) in throttle_state.items()
-                if (now - ts) >= RESTING_CLOSE_PRESERVED_REMINDER_SECONDS
-            ]:
-                throttle_state.pop(key, None)
-            if len(throttle_state) >= _RESTING_CLOSE_PRESERVED_THROTTLE_MAX_KEYS:
-                oldest_key = min(throttle_state, key=lambda k: throttle_state[k][1])
-                throttle_state.pop(oldest_key, None)
-        throttle_state[throttle_key] = (signature, now)
+        data["orders_digest"] = _resting_close_orders_digest(order_list)
     _safe_emit(
         bot,
         EventTypes.RESTING_CLOSE_PRESERVED,
@@ -4823,12 +4806,7 @@ def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, re
         symbol=symbol,
         pside=pside,
         reason_code=reason_code,
-        data={
-            "order_count": len(orders),
-            "position_qty": position_qty,
-            "remaining_qty": sum(order["qty"] for order in orders),
-            "orders": order_rows,
-        },
+        data=data,
     )
 
 

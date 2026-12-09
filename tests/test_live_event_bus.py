@@ -4870,7 +4870,7 @@ def test_emit_fills_refresh_summary_slow_warning_threshold_aligned_to_30s():
     pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
     bot = SimpleNamespace(
         exchange="binance",
-        user="binance_01",
+        user="test_user",
         bot_id="bot_fills",
         _live_event_current_cycle_id="cy_fills",
         _live_event_pipeline=pipeline,

@@ -1747,24 +1747,41 @@ def test_degraded_loss_gate_preserves_matching_resting_close_within_tolerance(
         assert events == []
 
 
-def test_degraded_loss_gate_resting_close_preserved_throttles_unchanged_repeats_across_flaps(
-    monkeypatch,
-):
+def test_degraded_loss_gate_resting_close_preserved_throttles_console_only_and_hashes_all_orders():
     from live import event_emitters
-    from live.event_bus import EventTypes, LiveEvent, ReasonCodes
+    from live.event_bus import (
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        RESTING_CLOSE_PRESERVED_REMINDER_MS,
+        ReasonCodes,
+    )
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
 
     symbol = "BTC/USDT:USDT"
     resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    structured = _ListSink()
+    console = _ListSink()
+    text = _ListSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console, text_sink=text
+    )
+    now_ms = [1_000_000]
     bot = _SnapshotBot([resting])
     bot._loss_gate_enabled = lambda: True
     bot.positions = {symbol: {"long": {"size": 2.0}}}
     bot.PB_modes = {"long": {symbol: "normal"}}
     bot.live_value = lambda key: {"order_match_tolerance_fraction": 0.002}[key]
-    events = []
-    bot._emit_live_event = lambda kind, **kwargs: events.append(LiveEvent(kind, **kwargs))
-
-    clock = [100.0]
-    monkeypatch.setattr(event_emitters, "monotonic", lambda: clock[0])
+    bot._live_event_pipeline = pipeline
+    bot._emit_live_event = lambda kind, **kwargs: pipeline.emit(
+        LiveEvent(kind, ts_ms=now_ms[0], **kwargs)
+    )
     keys = (
         "symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price",
     )
@@ -1795,39 +1812,100 @@ def test_degraded_loss_gate_resting_close_preserved_throttles_unchanged_repeats_
             realized_loss_budget_degraded=False,
         )
 
-    # 1. First preservation emits INFO.
-    assert _run_degraded(resting) == ([], [])
-    assert len(events) == 1
-    assert events[-1].level == "info"
-    assert events[-1].reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    try:
+        # 1. First preservation emits INFO to structured, console, and text sinks.
+        assert _run_degraded(resting) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 1
+        assert len(console.events) == 1
+        assert len(text.events) == 1
+        assert structured.events[-1].level == "info"
+        assert structured.events[-1].reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
 
-    # 2. Brief recovery clears reconciler dedup, then degraded recurs 3m later on the exact
-    #    same resting order & position -> throttled (no repeat INFO/WARNING spam).
-    _run_recovered()
-    clock[0] += 180.0
-    assert _run_degraded(resting) == ([], [])
-    assert len(events) == 1
+        # 2. Brief recovery clears reconciler dedup, then degraded recurs 3m later on the exact
+        #    same resting order & position -> structured still records the transition (Event Stream
+        #    First) at INFO while console and text throttle the unchanged repeat.
+        _run_recovered()
+        now_ms[0] += 180_000
+        assert _run_degraded(resting) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 2
+        assert len(console.events) == 1
+        assert len(text.events) == 1
 
-    # 3. After 30m, an unchanged steady-state repeat emits one INFO reminder.
-    _run_recovered()
-    clock[0] += event_emitters.RESTING_CLOSE_PRESERVED_REMINDER_SECONDS
-    assert _run_degraded(resting) == ([], [])
-    assert len(events) == 2
-    assert events[-1].level == "info"
+        # 3. After 30m, an unchanged repeat projects one INFO reminder to console and text.
+        _run_recovered()
+        now_ms[0] += RESTING_CLOSE_PRESERVED_REMINDER_MS
+        assert _run_degraded(resting) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 3
+        assert len(console.events) == 2
+        assert len(text.events) == 2
 
-    # 4. Material change (new resting order id / price) emits immediately without waiting 30m.
-    _run_recovered()
-    clock[0] += 60.0
-    replaced = _degraded_resting_close(symbol, order_id="close-2", price=96.0, qty=2.0)
-    assert _run_degraded(replaced) == ([], [])
-    assert len(events) == 3
-    assert events[-1].level == "info"
-    assert events[-1].data["orders"][0]["id"] == "close-2"
+        # 4. Material change (new resting order id / price) projects immediately without waiting 30m.
+        _run_recovered()
+        now_ms[0] += 60_000
+        replaced = _degraded_resting_close(symbol, order_id="close-2", price=96.0, qty=2.0)
+        assert _run_degraded(replaced) == ([], [])
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 4
+        assert len(console.events) == 3
+        assert len(text.events) == 3
+        assert console.events[-1].data["orders"][0]["id"] == "close-2"
 
-    # 5. Non-loss-gate preservation (close_unavailable) retains WARNING level.
-    event_emitters.emit_resting_close_preserved(bot, symbol, "long", [replaced], 2.0)
-    assert events[-1].level == "warning"
-    assert events[-1].reason_code is None
+        # 5. Changing only the 13th preserved order (beyond the 12-row payload cap) changes
+        #    orders_digest and remaining_qty and projects immediately to console and text.
+        thirteen_orders = [
+            _degraded_resting_close(symbol, order_id=f"c-{i}", price=95.0 + i * 0.1, qty=1.0)
+            for i in range(13)
+        ]
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot,
+            symbol,
+            "long",
+            thirteen_orders,
+            13.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(console.events) == 4
+        assert len(console.events[-1].data["orders"]) == 12
+        first_digest = console.events[-1].data["orders_digest"]
+
+        mutated_thirteen = list(thirteen_orders)
+        mutated_thirteen[12] = _degraded_resting_close(
+            symbol, order_id="c-12", price=95.0 + 12 * 0.1, qty=2.0
+        )
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot,
+            symbol,
+            "long",
+            mutated_thirteen,
+            13.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(structured.events) == 6
+        assert len(console.events) == 5
+        assert len(text.events) == 5
+        assert len(console.events[-1].data["orders"]) == 12
+        assert console.events[-1].data["remaining_qty"] == pytest.approx(14.0)
+        assert console.events[-1].data["orders_digest"] != first_digest
+
+        # 6. Non-loss-gate preservation (close_unavailable) retains WARNING level and is never throttled.
+        now_ms[0] += 1_000
+        event_emitters.emit_resting_close_preserved(bot, symbol, "long", [replaced], 2.0)
+        now_ms[0] += 1_000
+        event_emitters.emit_resting_close_preserved(bot, symbol, "long", [replaced], 2.0)
+        assert pipeline.flush(timeout=2.0)
+        assert console.events[-1].level == "warning"
+        assert console.events[-1].reason_code is None
+        assert len(console.events) == 7
+        assert len(text.events) == 7
+    finally:
+        assert pipeline.close(timeout=2.0)
 
 
 @pytest.mark.parametrize(
