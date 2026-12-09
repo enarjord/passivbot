@@ -4797,14 +4797,24 @@ def _resting_close_order_qty(order: Mapping[str, Any]) -> float:
 
 
 def _resting_close_orders_digest(orders: Iterable[Mapping[str, Any]]) -> str:
-    canonical = [
-        [
-            str(order["id"]) if order.get("id") is not None else None,
-            _safe_float(_resting_close_order_qty(order)),
-            _safe_float(order.get("price")),
-        ]
-        for order in orders
-    ]
+    canonical = sorted(
+        (
+            [
+                str(order["id"]) if order.get("id") is not None else None,
+                _safe_float(_resting_close_order_qty(order)),
+                _safe_float(order.get("price")),
+            ]
+            for order in orders
+        ),
+        key=lambda row: (
+            row[0] is None,
+            "" if row[0] is None else row[0],
+            row[1] is None,
+            0.0 if row[1] is None else row[1],
+            row[2] is None,
+            0.0 if row[2] is None else row[2],
+        ),
+    )
     payload = json.dumps(canonical, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
@@ -4824,7 +4834,7 @@ def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, re
     data: dict[str, Any] = {
         "order_count": len(order_list),
         "position_qty": position_qty,
-        "remaining_qty": sum(qtys),
+        "remaining_qty": math.fsum(sorted(qtys)),
         "orders": order_rows,
     }
     if is_loss_gate:

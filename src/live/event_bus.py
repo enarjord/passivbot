@@ -5614,15 +5614,25 @@ class LiveEventPipeline:
             if "orders_digest" in event.data:
                 orders_sig: Any = str(event.data.get("orders_digest") or "")
             else:
-                orders_sig = tuple(
+                orders_sig = tuple(sorted(
                     (
-                        row.get("id"),
-                        _data_number(row, "qty"),
-                        _data_number(row, "price"),
-                    )
-                    for row in (event.data.get("orders") or ())
-                    if isinstance(row, Mapping)
-                )
+                        (
+                            row.get("id"),
+                            _data_number(row, "qty"),
+                            _data_number(row, "price"),
+                        )
+                        for row in (event.data.get("orders") or ())
+                        if isinstance(row, Mapping)
+                    ),
+                    key=lambda r: (
+                        r[0] is None,
+                        "" if r[0] is None else str(r[0]),
+                        r[1] is None,
+                        0.0 if r[1] is None else float(r[1]),
+                        r[2] is None,
+                        0.0 if r[2] is None else float(r[2]),
+                    ),
+                ))
             change_sig = (
                 _data_number(event.data, "position_qty"),
                 _data_int(event.data, "order_count"),

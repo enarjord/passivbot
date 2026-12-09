@@ -2908,6 +2908,106 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
         assert pc_structured.events[0].data["orders_digest"] != pc_structured.events[1].data["orders_digest"]
         assert len(pc_console.events) == 2
         assert len(pc_text.events) == 2
+
+        # 1g. Reordering unchanged equal-price resting closes (A/B -> B/A -> A/B) MUST keep
+        #     the same digest, remaining_qty, producer dedup key, and 30m throttle suppression.
+        from live import event_emitters as _ee
+
+        perm_structured = _ListSink()
+        perm_console = _ListSink()
+        perm_text = _ListSink()
+        perm_pipeline = LiveEventPipeline(
+            structured_sinks=[perm_structured],
+            console_sink=perm_console,
+            text_sink=perm_text,
+        )
+        perm_bot = SimpleNamespace(
+            exchange="binance",
+            user="u1",
+            bot_id="b1",
+            positions={"BTC/USDT:USDT": {"long": {"size": 2.0, "price": 100.0}}},
+            _live_event_pipeline=perm_pipeline,
+            _emit_live_event=lambda kind, **kw: perm_pipeline.emit(LiveEvent(kind, **kw)),
+            get_order_qty_tolerance=lambda _s: 0.0,
+            get_order_price_tolerance=lambda _s: 0.0,
+            c_mults={"BTC/USDT:USDT": 1.0},
+            qty_steps={"BTC/USDT:USDT": 0.1},
+            price_steps={"BTC/USDT:USDT": 0.1},
+            config={},
+        )
+        order_a = {
+            "id": "ord-tied-a",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 0.7,
+            "amount": 0.7,
+            "remaining": 0.7,
+            "filled": 0.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        order_b = {
+            "id": "ord-tied-b",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 0.3,
+            "amount": 0.3,
+            "remaining": 0.3,
+            "filled": 0.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        ideals_ab = [
+            {
+                "symbol": "BTC/USDT:USDT",
+                "side": "sell",
+                "position_side": "long",
+                "type": "limit",
+                "qty": 0.7,
+                "price": 105.0,
+                "reduce_only": True,
+                "pb_order_type": "close_grid_long",
+            },
+            {
+                "symbol": "BTC/USDT:USDT",
+                "side": "sell",
+                "position_side": "long",
+                "type": "limit",
+                "qty": 0.3,
+                "price": 105.0,
+                "reduce_only": True,
+                "pb_order_type": "close_grid_long",
+            },
+        ]
+        try:
+            for seq in ([order_a, order_b], [order_b, order_a], [order_a, order_b]):
+                reconciler.preserve_degraded_loss_gate_resting_closes(
+                    perm_bot, "BTC/USDT:USDT", [], seq, ideals_ab
+                )
+            # Also verify emitter digest + pipeline 30m throttle directly under permutation.
+            _ee.emit_resting_close_preserved(
+                perm_bot,
+                "BTC/USDT:USDT",
+                "long",
+                [order_b, order_a],
+                2.0,
+                reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            )
+            assert perm_pipeline.flush(timeout=2.0)
+        finally:
+            assert perm_pipeline.close(timeout=2.0)
+        # Reconciler emitted only once across A/B -> B/A -> A/B, plus 1 direct permuted emit.
+        assert len(perm_structured.events) == 2
+        assert perm_structured.events[0].data["orders_digest"] == perm_structured.events[1].data["orders_digest"]
+        assert perm_structured.events[0].data["remaining_qty"] == perm_structured.events[1].data["remaining_qty"]
+        assert len(perm_console.events) == 1
+        assert len(perm_text.events) == 1
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
