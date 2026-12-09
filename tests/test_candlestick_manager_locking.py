@@ -1197,3 +1197,128 @@ async def test_rms_memo_revalidates_canonical_shard_rewritten_under_index_conten
     score_after = second["current"][span][0]
     assert score_after != pytest.approx(score_before)
     assert score_after > score_before
+
+
+@pytest.mark.asyncio
+async def test_rms_concurrent_shard_rewrite_during_coarse_await_and_ordinary_ema_continuation(
+    tmp_path, monkeypatch
+):
+    import portalocker
+
+    symbol = "BTC/USDT:USDT"
+    minute = 60_000
+    base_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+
+    # 1. Concurrent 1m canonical shard rewrite landing during awaited coarse supplementation
+    #    (with unchanged index.json) MUST force reload rather than caching stale score under new fp.
+    short_rows = np.array(
+        [(base_ts + i * minute, 100.0, 101.0, 99.0, 100.0 + (i % 2) * 0.5, 10.0) for i in range(10)],
+        dtype=CANDLE_DTYPE,
+    )
+    end_ts_short = base_ts + 9 * minute
+    rewritten_short = short_rows.copy()
+    rewritten_short[-1]["c"] = 190.0
+    rewritten_short[-1]["h"] = 191.0
+
+    mgr_writer = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c1"), archive_enabled=False)
+    mgr_reader = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c1"), archive_enabled=False)
+    mgr_fresh = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c1"), archive_enabled=False)
+    for m in (mgr_writer, mgr_reader, mgr_fresh):
+        m._now_ms_callback = lambda: end_ts_short + minute + 1_000
+
+    async with mgr_writer._acquire_fetch_lock(symbol, "1m"):
+        mgr_writer._persist_rest_minute_batch(
+            symbol, short_rows, short_rows, last_refresh_ms=end_ts_short, defer_index=False
+        )
+
+    orig_supplement = mgr_reader._rms_supplemented_series
+    rewrote_once = False
+
+    async def rewrite_during_coarse_await(*args, **kwargs):
+        nonlocal rewrote_once
+        result = await orig_supplement(*args, **kwargs)
+        if not rewrote_once:
+            rewrote_once = True
+            idx_path = mgr_writer._index_path(symbol, tf="1m")
+            holder = portalocker.Lock(idx_path + ".lock", timeout=0, fail_when_locked=True)
+            holder.acquire()
+            try:
+                async with mgr_writer._acquire_fetch_lock(symbol, "1m"):
+                    mgr_writer._persist_rest_minute_batch(
+                        symbol,
+                        rewritten_short,
+                        rewritten_short,
+                        last_refresh_ms=end_ts_short,
+                        defer_index=False,
+                    )
+            finally:
+                holder.release()
+        return result
+
+    monkeypatch.setattr(mgr_reader, "_rms_supplemented_series", rewrite_during_coarse_await)
+    span_long = 5.0  # requires > 10 candles, triggering coarse supplementation
+    res_reader = await mgr_reader.get_rms_emas(
+        symbol,
+        {"current": {span_long}},
+        end_ts=end_ts_short,
+        forager_max_age_ms=0,
+        allow_remote_fetch=False,
+    )
+    res_followup = await mgr_reader.get_rms_emas(
+        symbol,
+        {"current": {span_long}},
+        end_ts=end_ts_short,
+        forager_max_age_ms=0,
+        allow_remote_fetch=False,
+    )
+    res_fresh = await mgr_fresh.get_rms_emas(
+        symbol,
+        {"current": {span_long}},
+        end_ts=end_ts_short,
+        forager_max_age_ms=0,
+        allow_remote_fetch=False,
+    )
+    assert rewrote_once is True
+    assert res_reader["current"][span_long][0] == pytest.approx(res_fresh["current"][span_long][0])
+    assert res_followup["current"][span_long][0] == pytest.approx(res_fresh["current"][span_long][0])
+
+    # 2. Normal local candle append + intervening RMS read MUST preserve ordinary scalar EMA continuation.
+    mgr_local = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c2"), archive_enabled=False)
+    mgr_ref = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c3"), archive_enabled=False)
+    base_rows = np.array(
+        [(base_ts + i * minute, 100.0, 101.0, 99.0, 100.0 + i * 0.5, 10.0) for i in range(40)],
+        dtype=CANDLE_DTYPE,
+    )
+    next_row = np.array(
+        [(base_ts + 40 * minute, 100.0, 101.0, 99.0, 100.0, 10.0)],
+        dtype=CANDLE_DTYPE,
+    )
+    t_first = base_ts + 39 * minute
+    t_next = base_ts + 40 * minute
+    for m in (mgr_local, mgr_ref):
+        m._now_ms_callback = lambda: t_first + minute + 1_000
+        async with m._acquire_fetch_lock(symbol, "1m"):
+            m._persist_rest_minute_batch(
+                symbol, base_rows, base_rows, last_refresh_ms=t_first, defer_index=False
+            )
+    # Prime ordinary span-3 close EMA on both managers at t_first, plus RMS memo on mgr_local.
+    ema_local_1 = await mgr_local.get_latest_ema_close(symbol, 3.0, allow_remote_fetch=False)
+    ema_ref_1 = await mgr_ref.get_latest_ema_close(symbol, 3.0, allow_remote_fetch=False)
+    assert ema_local_1 == pytest.approx(ema_ref_1)
+    await mgr_local.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+
+    # Local append on both managers at t_next, then an intervening RMS read on mgr_local.
+    for m in (mgr_local, mgr_ref):
+        m._now_ms_callback = lambda: t_next + minute + 1_000
+        async with m._acquire_fetch_lock(symbol, "1m"):
+            m._persist_rest_minute_batch(
+                symbol, next_row, next_row, last_refresh_ms=t_next, defer_index=False
+            )
+    await mgr_local.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=t_next, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+    ema_local_2 = await mgr_local.get_latest_ema_close(symbol, 3.0, allow_remote_fetch=False)
+    ema_ref_2 = await mgr_ref.get_latest_ema_close(symbol, 3.0, allow_remote_fetch=False)
+    assert ema_local_2 == pytest.approx(ema_ref_2)

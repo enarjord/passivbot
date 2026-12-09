@@ -12535,12 +12535,69 @@ class CandlestickManager:
             items.append((day, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
         return tuple(items)
 
-    def _record_rms_shard_fingerprint(self, symbol: str, tf: str) -> None:
+    def _record_rms_shard_fingerprint(
+        self,
+        symbol: str,
+        tf: str,
+        *,
+        fp: Optional[Tuple[Tuple[str, int, int, int], ...]] = None,
+    ) -> None:
         fps = getattr(self, "_rms_shard_fingerprints", None)
         if fps is None:
             fps = {}
             self._rms_shard_fingerprints = fps
-        fps[(symbol, tf)] = self._rms_shard_stat_fingerprint(symbol, tf)
+        fps[(symbol, tf)] = (
+            fp if fp is not None else self._rms_shard_stat_fingerprint(symbol, tf)
+        )
+
+    def _update_local_rms_shard_fingerprint(
+        self, symbol: str, tf: str, date_key: str, shard_path: str
+    ) -> None:
+        """Advance only the locally written day entry so normal local appends are not mistaken for peer rewrites."""
+        fps = getattr(self, "_rms_shard_fingerprints", None)
+        if not fps or (symbol, tf) not in fps:
+            return
+        try:
+            st = os.stat(shard_path)
+        except OSError:
+            return
+        updated_entry = (date_key, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        by_day = {entry[0]: entry for entry in fps[(symbol, tf)]}
+        by_day[date_key] = updated_entry
+        fps[(symbol, tf)] = tuple(by_day[day] for day in sorted(by_day))
+
+    def _invalidate_rms_ema_cache(
+        self, symbol: str, *, timeframe: Optional[str] = None
+    ) -> None:
+        """Drop affected _RmsEmaMemo entries without disturbing ordinary scalar EMA continuations."""
+        cache = self._ema_cache.get(symbol)
+        if not cache:
+            return
+        tf_ms = _tf_to_ms(timeframe) if timeframe is not None else None
+        is_rms_coarse = tf_ms in _RMS_SUPPLEMENT_COARSE_TF_MS
+        retained = {}
+        for key, value in cache.items():
+            if not isinstance(value, _RmsEmaMemo):
+                retained[key] = value
+                continue
+            if is_rms_coarse and not value.coarse_dependent:
+                retained[key] = value
+                continue
+        if len(retained) == len(cache):
+            return
+        bias_state = getattr(self, "_ema_bias_state", None)
+        if bias_state is not None:
+            for key in cache.keys() - retained.keys():
+                bias_state.pop((symbol, key), None)
+        inputs = self._ema_inputs.get(symbol, {})
+        if retained:
+            self._ema_cache[symbol] = retained
+            self._ema_inputs[symbol] = {
+                key: value for key, value in inputs.items() if key in retained
+            }
+        else:
+            self._ema_cache.pop(symbol, None)
+            self._ema_inputs.pop(symbol, None)
 
     def _rms_shard_fingerprint_changed(self, symbol: str, tf: str) -> bool:
         fps = getattr(self, "_rms_shard_fingerprints", None)
@@ -12686,19 +12743,21 @@ class CandlestickManager:
             return result
         if self._rms_shard_fingerprint_changed(symbol, "1m"):
             # Another writer replaced a canonical 1m shard on disk without updating
-            # index.json (e.g. under index lock contention); drop stale RAM/EMA state
-            # so get_candles() reloads the corrected canonical shard from disk.
+            # index.json (e.g. under index lock contention); drop stale RAM/RMS memo
+            # state so get_candles() reloads the corrected shard without resetting
+            # unrelated ordinary scalar EMA continuations.
             self._cache.pop(symbol, None)
-            self._invalidate_ema_cache(symbol, timeframe="1m")
+            self._invalidate_rms_ema_cache(symbol, timeframe="1m")
         for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
             if self._rms_shard_fingerprint_changed(symbol, coarse_tf):
-                self._invalidate_ema_cache(symbol, timeframe=coarse_tf)
+                self._invalidate_rms_ema_cache(symbol, timeframe=coarse_tf)
         counts = {span: self.rms_history_candle_count(span) for _, span in requests}
         lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
         start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
         for attempt in range(3):
             attempt_remote = allow_remote_fetch and attempt == 0
+            fp_1m_before = self._rms_shard_stat_fingerprint(symbol, "1m")
             try:
                 rows = await self.get_candles(
                     symbol, allow_remote_fetch=attempt_remote, **read_args
@@ -12708,6 +12767,12 @@ class CandlestickManager:
                     raise
                 # The deadline may have left enough completed history on disk.
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
+            fp_1m_after_read = self._rms_shard_stat_fingerprint(symbol, "1m")
+            if not attempt_remote and fp_1m_after_read != fp_1m_before:
+                self._cache.pop(symbol, None)
+                self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+                if attempt < 2:
+                    continue
             gen_1m = self._ema_generation(symbol, "1m")
             series = self._rms_series(symbol, rows, start_ts, end_ts)
             scores: dict = {}
@@ -12738,7 +12803,22 @@ class CandlestickManager:
             if not any(
                 self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
             ):
-                self._record_rms_shard_fingerprint(symbol, "1m")
+                current_fp_1m = self._rms_shard_stat_fingerprint(symbol, "1m")
+                stale_1m = (
+                    self._ema_generation(symbol, "1m") != gen_1m
+                    or current_fp_1m != fp_1m_after_read
+                    or (not attempt_remote and fp_1m_after_read != fp_1m_before)
+                )
+                if current_fp_1m != fp_1m_after_read:
+                    self._cache.pop(symbol, None)
+                    self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+                if stale_1m and attempt < 2:
+                    continue
+                publish_1m = not stale_1m
+                if publish_1m:
+                    self._record_rms_shard_fingerprint(
+                        symbol, "1m", fp=fp_1m_after_read
+                    )
                 for scope, span, window in completed_1m:
                     self._store_rms_window(
                         symbol,
@@ -12751,28 +12831,46 @@ class CandlestickManager:
                         result,
                         scores,
                         remote_attempted=allow_remote_fetch,
+                        publish_memo=publish_1m,
                     )
                 return result
+            coarse_fps_before = {
+                coarse_tf: self._rms_shard_stat_fingerprint(symbol, coarse_tf)
+                for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS
+            }
             supplemented, coarse_gens = await self._rms_supplemented_series(
                 symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
             )
-            # Recheck indexes and source generations after awaiting coarse I/O so
-            # a concurrent 1m repair or coarse correction is never overwritten by
-            # a stale pre-await snapshot.
+            # Recheck indexes, source generations, and canonical shard identities
+            # after awaiting coarse I/O so a concurrent 1m rewrite (even with an
+            # unchanged index) or coarse correction is never paired with stale rows.
             self._ensure_symbol_index(symbol)
             for coarse_tf in coarse_gens:
                 self._ensure_symbol_index(symbol, tf=coarse_tf)
-            stale_1m = self._ema_generation(symbol, "1m") != gen_1m
+            current_fp_1m = self._rms_shard_stat_fingerprint(symbol, "1m")
+            stale_1m = (
+                self._ema_generation(symbol, "1m") != gen_1m
+                or current_fp_1m != fp_1m_after_read
+                or (not attempt_remote and fp_1m_after_read != fp_1m_before)
+            )
             stale_coarse = any(
                 self._ema_generation(symbol, coarse_tf) != gen
+                or (
+                    not attempt_remote
+                    and self._rms_shard_stat_fingerprint(symbol, coarse_tf)
+                    != coarse_fps_before.get(coarse_tf)
+                )
                 for coarse_tf, gen in coarse_gens.items()
             )
+            if current_fp_1m != fp_1m_after_read:
+                self._cache.pop(symbol, None)
+                self._invalidate_rms_ema_cache(symbol, timeframe="1m")
             if (stale_1m or stale_coarse) and attempt < 2:
                 continue
             publish_1m = not stale_1m
             publish_coarse = not (stale_1m or stale_coarse)
             if publish_1m:
-                self._record_rms_shard_fingerprint(symbol, "1m")
+                self._record_rms_shard_fingerprint(symbol, "1m", fp=fp_1m_after_read)
             if publish_coarse:
                 for coarse_tf in coarse_gens:
                     self._record_rms_shard_fingerprint(symbol, coarse_tf)
@@ -13603,6 +13701,7 @@ class CandlestickManager:
         cache_key = (symbol, tf_norm)
         if cache_key in self._shard_paths_cache:
             self._shard_paths_cache[cache_key][date_key] = shard_path
+        self._update_local_rms_shard_fingerprint(symbol, tf_norm, date_key, shard_path)
 
         # Update in-memory index
         idx = self._ensure_symbol_index(symbol, tf=tf_norm)
