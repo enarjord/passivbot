@@ -2764,6 +2764,150 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             edge_logger.handlers.clear()
             edge_logger.filters.clear()
             assert edge_pipeline.close(timeout=2.0)
+
+        # 1e. Exception in replacement-detail DEBUG filter MUST NOT rollback primary warning
+        #     admission on handler 1 or abort fan-out to handler 2.
+        aux_clock = [100.0]
+        aux_stream_1 = _FailOnceStream()
+        aux_stream_1.fail_next = False
+        aux_stream_2 = _FailOnceStream()
+        aux_stream_2.fail_next = False
+        h_aux_1 = logging.StreamHandler(aux_stream_1)
+        h_aux_1.setLevel(logging.DEBUG)
+        h_aux_1.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+
+        class _BoomOnAuxDebugFilter(logging.Filter):
+            def filter(self, record):
+                if "prior observations replaced;" in record.getMessage():
+                    raise RuntimeError("aux debug filter failed")
+                return True
+
+        h_aux_1.addFilter(_BoomOnAuxDebugFilter())
+        h_aux_2 = logging.StreamHandler(aux_stream_2)
+        h_aux_2.setLevel(logging.DEBUG)
+        h_aux_2.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        aux_logger = logging.getLogger("test.hsl_aux_debug_filter_isolation")
+        aux_logger.handlers.clear()
+        aux_logger.filters.clear()
+        aux_logger.propagate = False
+        aux_logger.setLevel(logging.DEBUG)
+        aux_logger.addHandler(h_aux_1)
+        aux_logger.addHandler(h_aux_2)
+        aux_pipeline = LiveEventPipeline(
+            structured_sinks=[],
+            console_sink=ConsoleSummarySink(
+                logger=aux_logger,
+                admission=ConsoleAdmission(clock=lambda: aux_clock[0]),
+            ),
+        )
+        try:
+            aux_pipeline.emit(ev_hsl_superseded)
+            assert aux_pipeline.flush(timeout=2.0)
+            aux_pipeline.emit(ev_hsl_1)
+            assert aux_pipeline.flush(timeout=2.0)
+            assert sum(1 for ln in aux_stream_1.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in aux_stream_2.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in aux_stream_2.lines if "prior observations replaced;" in ln) == 1
+
+            # 1 second later, unchanged warning MUST stay suppressed on both handlers.
+            aux_clock[0] = 101.0
+            aux_pipeline.emit(ev_hsl_2)
+            assert aux_pipeline.flush(timeout=2.0)
+            assert sum(1 for ln in aux_stream_1.lines if ln.startswith("WARNING ")) == 1
+            assert sum(1 for ln in aux_stream_2.lines if ln.startswith("WARNING ")) == 1
+        finally:
+            aux_logger.handlers.clear()
+            aux_logger.filters.clear()
+            assert aux_pipeline.close(timeout=2.0)
+
+        # 1f. Partial fill reducing open remainder (2 -> 1 while original qty/amount stays 2)
+        #     MUST update resting_close_preserved remaining_qty, digest, and bypass 30m throttle.
+        from types import SimpleNamespace
+        from live import reconciler
+
+        pc_structured = _ListSink()
+        pc_console = _ListSink()
+        pc_text = _ListSink()
+        pc_pipeline = LiveEventPipeline(
+            structured_sinks=[pc_structured],
+            console_sink=pc_console,
+            text_sink=pc_text,
+        )
+        pc_bot = SimpleNamespace(
+            exchange="binance",
+            user="u1",
+            bot_id="b1",
+            positions={"BTC/USDT:USDT": {"long": {"size": 2.0, "price": 100.0}}},
+            _live_event_pipeline=pc_pipeline,
+            _emit_live_event=lambda kind, **kw: pc_pipeline.emit(LiveEvent(kind, **kw)),
+            get_order_qty_tolerance=lambda _s: 0.0,
+            get_order_price_tolerance=lambda _s: 0.0,
+            c_mults={"BTC/USDT:USDT": 1.0},
+            qty_steps={"BTC/USDT:USDT": 0.1},
+            price_steps={"BTC/USDT:USDT": 0.1},
+            config={},
+        )
+        ideal_close = {
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "qty": 2.0,
+            "price": 105.0,
+            "reduce_only": True,
+            "pb_order_type": "close_grid_long",
+        }
+        order_before_fill = {
+            "id": "ord-partial-1",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 2.0,
+            "amount": 2.0,
+            "remaining": 2.0,
+            "filled": 0.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        order_after_fill = {
+            "id": "ord-partial-1",
+            "symbol": "BTC/USDT:USDT",
+            "side": "sell",
+            "position_side": "long",
+            "type": "limit",
+            "pb_order_type": "close_grid_long",
+            "qty": 2.0,
+            "amount": 2.0,
+            "remaining": 1.0,
+            "filled": 1.0,
+            "price": 105.0,
+            "reduce_only": True,
+        }
+        try:
+            reconciler.preserve_degraded_loss_gate_resting_closes(
+                pc_bot,
+                "BTC/USDT:USDT",
+                [],
+                [order_before_fill],
+                [ideal_close],
+            )
+            reconciler.preserve_degraded_loss_gate_resting_closes(
+                pc_bot,
+                "BTC/USDT:USDT",
+                [],
+                [order_after_fill],
+                [ideal_close],
+            )
+            assert pc_pipeline.flush(timeout=2.0)
+        finally:
+            assert pc_pipeline.close(timeout=2.0)
+        assert [e.data["remaining_qty"] for e in pc_structured.events] == [2.0, 1.0]
+        assert [e.data["orders"][0]["qty"] for e in pc_structured.events] == [2.0, 1.0]
+        assert pc_structured.events[0].data["orders_digest"] != pc_structured.events[1].data["orders_digest"]
+        assert len(pc_console.events) == 2
+        assert len(pc_text.events) == 2
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)

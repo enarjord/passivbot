@@ -4787,11 +4787,20 @@ def emit_held_entry_availability(
     )
 
 
+def _resting_close_order_qty(order: Mapping[str, Any]) -> float:
+    from live.reconciler import extract_order_remaining_qty
+
+    remaining = extract_order_remaining_qty(order) if isinstance(order, dict) else None
+    if remaining is not None:
+        return abs(float(remaining))
+    return abs(float(order["qty"]))
+
+
 def _resting_close_orders_digest(orders: Iterable[Mapping[str, Any]]) -> str:
     canonical = [
         [
             str(order["id"]) if order.get("id") is not None else None,
-            _safe_float(order.get("qty")),
+            _safe_float(_resting_close_order_qty(order)),
             _safe_float(order.get("price")),
         ]
         for order in orders
@@ -4802,19 +4811,20 @@ def _resting_close_orders_digest(orders: Iterable[Mapping[str, Any]]) -> str:
 
 def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
     order_list = list(orders)
+    qtys = [_resting_close_order_qty(order) for order in order_list]
     order_rows = [
         {
             "id": str(order["id"])[:96] if order.get("id") is not None else None,
-            "qty": order["qty"],
+            "qty": qty,
             "price": order["price"],
         }
-        for order in order_list[:12]
+        for order, qty in zip(order_list[:12], qtys[:12])
     ]
     is_loss_gate = reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
     data: dict[str, Any] = {
         "order_count": len(order_list),
         "position_qty": position_qty,
-        "remaining_qty": sum(order["qty"] for order in order_list),
+        "remaining_qty": sum(qtys),
         "orders": order_rows,
     }
     if is_loss_gate:

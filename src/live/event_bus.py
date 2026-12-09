@@ -4256,12 +4256,20 @@ class ConsoleSummarySink:
             logger = self.logger
             if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
                 return
-            prepared = [_prepare_line(level, line) for level, line in lines]
+            prepared: list[logging.LogRecord | None] = []
+            for level, line in lines:
+                try:
+                    prepared.append(_prepare_line(level, line))
+                except Exception:
+                    prepared.append(None)
             for handler in handlers:
                 for filtered in prepared:
                     if filtered is None or filtered.levelno < handler.level:
                         continue
-                    self._emit_record_to_handler(handler, filtered)
+                    try:
+                        self._emit_record_to_handler(handler, filtered)
+                    except Exception:
+                        continue
 
         if (
             state is not None
@@ -4348,8 +4356,8 @@ class ConsoleSummarySink:
         def emit(text):
             if state is not None:
                 # Equivalent historical replacement churn remains durable detail.
-                # Keep reminder repeat suffixes on the primary line and emit
-                # prior-replacement counts independently at DEBUG after delivery.
+                # Keep reminder repeat suffixes on the primary line; auxiliary
+                # replacement counts are emitted after admission commits.
                 lines = [
                     (_logging_level(event.level), line)
                     for line in split_health_console(text, '[risk]')
@@ -4357,13 +4365,6 @@ class ConsoleSummarySink:
                 any_delivered = _deliver_lines(lines)
                 if not any_delivered:
                     raise _ConsoleDeliveryFailed()
-                replaced = self._replaced_hsl.pop(key, None)
-                if replaced is not None:
-                    count, age = replaced
-                    self.logger.log(
-                        logging.DEBUG,
-                        f"[risk] prior observations replaced; count={count} max_sample_age={age / 1000.:.1f}s",
-                    )
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
@@ -4383,25 +4384,13 @@ class ConsoleSummarySink:
                     hid = id(handler)
                     h_key = (*key, hid)
 
-                    def _emit_for_handler(text, _handler=handler, _h_key=h_key):
+                    def _emit_for_handler(text, _handler=handler):
                         lines = [
                             (_logging_level(event.level), line)
                             for line in split_health_console(text, "[risk]")
                         ]
                         if not _deliver_lines(lines, handlers_override=(_handler,)):
                             raise _ConsoleDeliveryFailed()
-                        replaced = self._replaced_hsl.pop(_h_key, None)
-                        if replaced is not None:
-                            count, age = replaced
-                            _deliver_aux_lines(
-                                [
-                                    (
-                                        logging.DEBUG,
-                                        f"[risk] prior observations replaced; count={count} max_sample_age={age / 1000.:.1f}s",
-                                    )
-                                ],
-                                (_handler,),
-                            )
 
                     try:
                         written = self.admission.write(
@@ -4417,6 +4406,18 @@ class ConsoleSummarySink:
                         written = None
                     if written is not None and hid in delivered_seqs:
                         any_written = True
+                        replaced = self._replaced_hsl.pop(h_key, None)
+                        if replaced is not None:
+                            count, age = replaced
+                            _deliver_aux_lines(
+                                [
+                                    (
+                                        logging.DEBUG,
+                                        f"[risk] prior observations replaced; count={count} max_sample_age={age / 1000.:.1f}s",
+                                    )
+                                ],
+                                (handler,),
+                            )
                     elif on_handler_done is not None:
                         on_handler_done(hid, False, 0)
                 return (message if delivered_ok and any_written else None), delivered_seqs
@@ -4434,6 +4435,17 @@ class ConsoleSummarySink:
                 )
             except _ConsoleDeliveryFailed:
                 return None, {}
+            if written is not None:
+                replaced = self._replaced_hsl.pop(key, None)
+                if replaced is not None:
+                    count, age = replaced
+                    try:
+                        self.logger.log(
+                            logging.DEBUG,
+                            f"[risk] prior observations replaced; count={count} max_sample_age={age / 1000.:.1f}s",
+                        )
+                    except Exception:
+                        pass
             return (written if delivered_ok else None), (delivered_seqs if written is not None else {})
         counts = event.data.get("filter_counts")
         cancel_first_only = (

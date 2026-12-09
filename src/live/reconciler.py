@@ -4747,7 +4747,12 @@ def preserve_close_unavailable_resting_closes(
         if kept:
             log_key = (symbol, pside)
             log_value = (abs(size), tuple(
-                (order.get("id"), float(order["qty"]), float(order["price"])) for order in kept
+                (
+                    order.get("id"),
+                    abs(float(extract_order_remaining_qty(order) if extract_order_remaining_qty(order) is not None else order["qty"])),
+                    float(order["price"]),
+                )
+                for order in kept
             ))
             log_state = getattr(bot, "_close_unavailable_preserved_log", None)
             if not isinstance(log_state, dict):
@@ -4909,7 +4914,11 @@ def preserve_degraded_loss_gate_resting_closes(
             log_value = (
                 abs(size),
                 tuple(
-                    (order.get("id"), float(order["qty"]), float(order["price"]))
+                    (
+                        order.get("id"),
+                        abs(float(extract_order_remaining_qty(order) if extract_order_remaining_qty(order) is not None else order["qty"])),
+                        float(order["price"]),
+                    )
                     for order in kept
                 ),
             )
@@ -5150,7 +5159,11 @@ def preserve_degraded_unstuck_resting_closes(
             log_value = (
                 abs(size),
                 tuple(
-                    (order.get("id"), float(order["qty"]), float(order["price"]))
+                    (
+                        order.get("id"),
+                        abs(float(extract_order_remaining_qty(order) if extract_order_remaining_qty(order) is not None else order["qty"])),
+                        float(order["price"]),
+                    )
                     for order in kept
                 ),
             )
