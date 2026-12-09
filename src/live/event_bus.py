@@ -4252,11 +4252,18 @@ class ConsoleSummarySink:
         delivered_ok = True
         delivered_seqs: dict[int, int] = {}
 
-        def _deliver_lines(lines: list[tuple[int, str]]) -> bool:
+        def _deliver_lines(
+            lines: list[tuple[int, str]],
+            *,
+            handlers_override: Sequence[logging.Handler] | None = None,
+        ) -> bool:
             nonlocal delivered_ok
             if not lines:
                 return False
-            if target_handlers is None:
+            effective_handlers = (
+                handlers_override if handlers_override is not None else target_handlers
+            )
+            if effective_handlers is None:
                 all_ok = True
                 for level, line in lines:
                     if not self._log_checked(level, line):
@@ -4279,7 +4286,7 @@ class ConsoleSummarySink:
                 )
                 prepared.append(self._apply_filter_record(logger, record))
             any_handler_delivered = False
-            for handler in target_handlers:
+            for handler in effective_handlers:
                 hid = id(handler)
                 handler_ok = True
                 last_seq = 0
@@ -4328,6 +4335,50 @@ class ConsoleSummarySink:
 
         if state is not None:
             key = (event.exchange, event.user, event.bot_id, event.event_type)
+            if target_handlers is not None:
+                any_written = False
+                for handler in target_handlers:
+                    hid = id(handler)
+                    h_key = (*key, hid)
+
+                    def _emit_for_handler(text, _handler=handler):
+                        main, separator, detail = text.partition(" replaced_samples=")
+                        lines = [
+                            (_logging_level(event.level), line)
+                            for line in split_health_console(main, "[risk]")
+                        ]
+                        if not _deliver_lines(lines, handlers_override=(_handler,)):
+                            raise _ConsoleDeliveryFailed()
+                        if separator:
+                            _deliver_lines(
+                                [
+                                    (
+                                        logging.DEBUG,
+                                        "[risk] prior observations replaced; count=" + detail,
+                                    )
+                                ],
+                                handlers_override=(_handler,),
+                            )
+
+                    try:
+                        written = self.admission.write(
+                            h_key,
+                            state,
+                            message,
+                            _emit_for_handler,
+                            reminder_seconds=(
+                                300.0 if event.status == "degraded" else None
+                            ),
+                        )
+                    except _ConsoleDeliveryFailed:
+                        written = None
+                    if written is not None and hid in delivered_seqs:
+                        any_written = True
+                    elif on_handler_done is not None:
+                        on_handler_done(hid, False, 0)
+                if any_written and len(delivered_seqs) == len(target_handlers):
+                    self._replaced_hsl.pop(key, None)
+                return (message if delivered_ok and any_written else None), delivered_seqs
             try:
                 written = self.admission.write(
                     key,
@@ -5366,7 +5417,7 @@ class LiveEventPipeline:
                 if use_per_handler
                 else ()
             )
-            if len(attached_handlers) > 1:
+            if attached_handlers:
                 allowed_entries: list[
                     tuple[logging.Handler, Callable[..., None] | None]
                 ] = []

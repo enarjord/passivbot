@@ -2543,6 +2543,63 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
         assert hsl_pipeline.flush(timeout=2.0)
         assert len(hsl_stream.lines) == 1
         assert len(hsl_structured.events) == 3
+        # 1b. Split-handler HSL delivery (stderr + rotating file): stderr fails while rotating
+        #     file succeeds -> file advances its admission checkpoint (suppressing repeats),
+        #     while stderr retries immediately on recovery and suppresses the 3rd warning.
+        hsl_split_log = tmp_path / "hsl_split.log"
+        hsl_split_stream = _FailOnceStream()
+        h_hsl_stderr = logging.StreamHandler(hsl_split_stream)
+        h_hsl_stderr.handleError = lambda _r: None
+        h_hsl_file = RotatingFileHandler(
+            str(hsl_split_log), maxBytes=1_000_000, backupCount=1, encoding="utf-8"
+        )
+        hsl_split_logger = logging.getLogger("test.hsl_split_handler_retry")
+        hsl_split_logger.handlers.clear()
+        hsl_split_logger.propagate = False
+        hsl_split_logger.setLevel(logging.INFO)
+        hsl_split_logger.addHandler(h_hsl_stderr)
+        hsl_split_logger.addHandler(h_hsl_file)
+
+        hsl_split_structured = _ListSink()
+        hsl_split_pipeline = LiveEventPipeline(
+            structured_sinks=[hsl_split_structured],
+            console_sink=ConsoleSummarySink(logger=hsl_split_logger),
+        )
+        try:
+            # Event 1: stderr fails, rotating file succeeds.
+            hsl_split_pipeline.emit(ev_hsl_1)
+            assert hsl_split_pipeline.flush(timeout=2.0)
+            h_hsl_file.flush()
+            file_lines_1 = [
+                ln for ln in hsl_split_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+            ]
+            assert len(hsl_split_stream.lines) == 0
+            assert len(file_lines_1) == 1
+
+            # Event 2: stderr recovered -> retries immediately on stderr; file stays suppressed.
+            hsl_split_pipeline.emit(ev_hsl_2)
+            assert hsl_split_pipeline.flush(timeout=2.0)
+            h_hsl_file.flush()
+            file_lines_2 = [
+                ln for ln in hsl_split_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+            ]
+            assert len(hsl_split_stream.lines) == 1
+            assert len(file_lines_2) == 1
+
+            # Event 3: both handlers admitted -> both suppress; structured records all 3.
+            hsl_split_pipeline.emit(ev_hsl_3)
+            assert hsl_split_pipeline.flush(timeout=2.0)
+            h_hsl_file.flush()
+            file_lines_3 = [
+                ln for ln in hsl_split_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+            ]
+            assert len(hsl_split_stream.lines) == 1
+            assert len(file_lines_3) == 1
+            assert len(hsl_split_structured.events) == 3
+        finally:
+            hsl_split_logger.handlers.clear()
+            h_hsl_file.close()
+            assert hsl_split_pipeline.close(timeout=2.0)
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
@@ -2838,6 +2895,64 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
         seq_logger.handlers.clear()
         seq_file.close()
         assert seq_pipeline.close(timeout=2.0)
+
+    # 5. Single-handler stderr-only logging MUST also enforce lock-ordered write_seq checkpoints
+    #    when A finishes after B has already committed.
+    single_stream = _FailOnceStream()
+    single_stream.fail_next = False
+    single_stderr = logging.StreamHandler(single_stream)
+    single_logger = logging.getLogger("test.single_handler_lock_ordered_seq")
+    single_logger.handlers.clear()
+    single_logger.propagate = False
+    single_logger.setLevel(logging.INFO)
+    single_logger.addHandler(single_stderr)
+
+    single_sink = ConsoleSummarySink(logger=single_logger)
+    single_pipeline = LiveEventPipeline(
+        structured_sinks=[],
+        console_sink=single_sink,
+    )
+    a_paused_post_write = threading.Event()
+    a_resume_post_write = threading.Event()
+    orig_write_to_handlers = single_sink.write_to_handlers
+    delayed_once = [False]
+
+    def _delayed_first_finalize(event, handlers, *, on_handler_done=None):
+        if not delayed_once[0]:
+            delayed_once[0] = True
+            captured = []
+
+            def _capture(hid, delivered, seq):
+                captured.append((hid, delivered, seq))
+
+            seqs = orig_write_to_handlers(event, handlers, on_handler_done=_capture)
+            a_paused_post_write.set()
+            assert a_resume_post_write.wait(timeout=2.0)
+            if on_handler_done is not None:
+                for hid, delivered, seq in captured:
+                    on_handler_done(hid, delivered, seq)
+            return seqs
+        return orig_write_to_handlers(event, handlers, on_handler_done=on_handler_done)
+
+    single_sink.write_to_handlers = _delayed_first_finalize
+    try:
+        t_single_a = threading.Thread(target=single_pipeline.emit, args=(ev_seq_a,))
+        t_single_a.start()
+        assert a_paused_post_write.wait(timeout=2.0)
+        # B writes and commits while A is delayed after releasing stderr lock.
+        single_pipeline.emit(ev_seq_b)
+        a_resume_post_write.set()
+        t_single_a.join(timeout=2.0)
+        assert len(single_stream.lines) == 2
+
+        # Unchanged repeat of B MUST be suppressed; material return to A MUST print immediately.
+        single_pipeline.emit(ev_seq_b2)
+        assert len(single_stream.lines) == 2
+        single_pipeline.emit(ev_seq_a2)
+        assert len(single_stream.lines) == 3
+    finally:
+        single_logger.handlers.clear()
+        assert single_pipeline.close(timeout=2.0)
 
 
 @pytest.mark.parametrize(
