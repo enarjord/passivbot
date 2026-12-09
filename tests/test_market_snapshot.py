@@ -6756,3 +6756,163 @@ async def test_r26_post_drain_yield_cancel_and_immediate_optional_retirement(mon
             with pytest.raises(RateLimitExceeded) as opt_rl:
                 provider_opt.raise_pending_failure()
             assert getattr(opt_rl.value, "retry_after_seconds", None) == 42.0
+
+
+@pytest.mark.asyncio
+async def test_r27_protective_immediate_deadline_retirement_and_post_slot_deadline_recheck(
+    monkeypatch,
+):
+    """R27 regressions: protective panic retires overdue siblings immediately at cutoff (no 50ms stall expiring a 65ms-remaining held quote or aborting via cutoff-triggered backoff), and queued flat probes recheck their current deadline after acquiring the concurrency semaphore."""
+    import time as _time
+    from ccxt.base.errors import RateLimitExceeded
+    import live.market_data as market_data
+    import live.market_snapshot as market_snapshot
+    import passivbot as pb_mod
+
+    sym_held = "BTC/USDT:USDT"
+    sym_other = "ETH/USDT:USDT"
+
+    # 1. Protective panic with 65ms-remaining held quote (~32.5ms cutoff):
+    #    (a) Cancellation-resistant sibling cleanup must NOT add a 50ms stall expiring the held quote.
+    #    (b) Sibling raising 42s backoff during cutoff cancellation must NOT abort the ready panic close
+    #        (instead retiring to provider so provider surfaces 42s on the next boundary).
+    for sib_mode in ("slow_cleanup", "backoff_on_cancel"):
+        t0_wall = 1_700_001_100_000
+        t0_mono = _time.monotonic()
+        monkeypatch.setattr(
+            pb_mod,
+            "utc_ms",
+            lambda _w=t0_wall, _m=t0_mono: _w + int((_time.monotonic() - _m) * 1000),
+        )
+        provider = market_snapshot.MarketSnapshotProvider(
+            exchange_name="hyperliquid",
+            fetch_tickers=None,
+        )
+        release_sib = asyncio.Event()
+        bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+        bot.exchange = "hyperliquid"
+        bot.market_snapshot_provider = provider
+        bot._live_market_snapshot_max_age_ms = lambda: 10_000
+        bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
+        bot.positions = {
+            sym_held: {"long": {"size": 1.0, "price": 50_000.0}, "short": {"size": 0.0, "price": 0.0}},
+            sym_other: {"long": {"size": 1.0, "price": 2_000.0}, "short": {"size": 0.0, "price": 0.0}},
+        }
+        bot.open_orders = {}
+        bot._emit_live_event = lambda *a, **kw: False
+        bot._risk_input_structured_console_available = lambda: False
+
+        async def _orch_65ms(group, _mode=sib_mode, _rel=release_sib, _w=t0_wall, **_kw):
+            if len(group) > 1:
+                err = market_snapshot.MarketSnapshotUnavailable("cohort partial")
+                err.partial_snapshots = {
+                    sym_held: market_snapshot.MarketSnapshot(
+                        symbol=sym_held,
+                        bid=50_000.0,
+                        ask=50_000.0,
+                        last=50_000.0,
+                        fetched_ms=_w - 9_935,  # 65ms remaining -> ~32.5ms cutoff
+                        source="live_ws_candle_fallback",
+                    )
+                }
+                raise err
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                if _mode == "slow_cleanup":
+                    while not _rel.is_set():
+                        try:
+                            await _rel.wait()
+                        except asyncio.CancelledError:
+                            continue
+                    raise
+                rl42 = RateLimitExceeded("protective cutoff 42s")
+                rl42.retry_after_seconds = 42.0
+                raise rl42
+            return {}
+
+        bot._get_orchestrator_market_snapshots = _orch_65ms
+        seen = []
+
+        class _Reached(Exception):
+            pass
+
+        def _capture(syms, snaps):
+            seen.extend(syms)
+            assert sym_held in snaps and snaps[sym_held].is_fresh(pb_mod.utc_ms(), 10_000)
+            raise _Reached()
+
+        bot._record_market_snapshot_surface = _capture
+        started = _time.monotonic()
+        try:
+            with pytest.raises(_Reached):
+                await bot.calc_protective_panic_ideal_orders_orchestrator(
+                    target_psides_by_symbol={sym_held: {"long"}, sym_other: {"long"}}
+                )
+            elapsed = _time.monotonic() - started
+            assert elapsed < 0.058, f"{sib_mode}: waited {elapsed:.3f}s past 32.5ms cutoff"
+            assert seen == [sym_held]
+        finally:
+            release_sib.set()
+        if sib_mode == "backoff_on_cancel":
+            await asyncio.sleep(0.02)
+            with pytest.raises(RateLimitExceeded) as p_rl:
+                provider.raise_pending_failure()
+            assert getattr(p_rl.value, "retry_after_seconds", None) == 42.0
+
+    # 2. Queued 9th flat probe (semaphore=8) wakes up AFTER optional cutoff (32.5ms) when a slot
+    #    releases at 35ms: MUST recheck current deadline inside `async with slots:` and skip calling read().
+    t1_wall = 1_700_001_200_000
+    t1_mono = _time.monotonic()
+    monkeypatch.setattr(
+        market_data,
+        "_utc_ms",
+        lambda: t1_wall + int((_time.monotonic() - t1_mono) * 1000),
+    )
+    flats = [f"FLAT{i}/USDT:USDT" for i in range(9)]
+    started_reads: list[str] = []
+    ninth_called = False
+    provider_q = market_snapshot.MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=None,
+    )
+
+    async def _read_nine_flats(group):
+        nonlocal ninth_called
+        if len(group) > 1:
+            err = market_snapshot.MarketSnapshotUnavailable("flats missing")
+            err.partial_snapshots = {
+                sym_held: market_snapshot.MarketSnapshot(
+                    symbol=sym_held,
+                    bid=50_000.0,
+                    ask=50_000.0,
+                    last=50_000.0,
+                    fetched_ms=t1_wall - 9_935,  # 65ms remaining -> ~32.5ms cutoff
+                    source="live_ws_candle_fallback",
+                )
+            }
+            raise err
+        sym = group[0]
+        started_reads.append(sym)
+        if len(started_reads) > 8:
+            ninth_called = True
+            rl42 = RateLimitExceeded("ninth flat after cutoff")
+            rl42.retry_after_seconds = 42.0
+            raise rl42
+        if len(started_reads) == 1:
+            # Release one slot right around cutoff (35ms) before exiting
+            await asyncio.sleep(0.035)
+            return {}
+        await asyncio.sleep(5.0)
+        return {}
+
+    snaps_q = await market_data.partition_market_quotes(
+        [sym_held, *flats],
+        _read_nine_flats,
+        max_age_ms=10_000,
+        priority_symbols={sym_held},
+        partial_value=lambda s: s,
+        on_retired_task=provider_q._register_retired_connector_task,
+    )
+    assert sym_held in snaps_q
+    assert not ninth_called, "9th queued flat probe must not start read() after optional cutoff"

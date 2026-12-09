@@ -14622,7 +14622,11 @@ class Passivbot:
                         return {}
                     try:
                         async with slots:
-                            if abort_exc is not None:
+                            if (
+                                abort_exc is not None
+                                or deadline - loop.time() <= 0.0
+                                or asyncio.current_task() in retired_tasks
+                            ):
                                 return {}
                             options = {}
                             if market_data._accepts_kwarg(
@@ -14674,26 +14678,21 @@ class Passivbot:
                             for ptask in list(pending):
                                 deadline_cancelled.add(ptask)
                                 _cancel_once(ptask)
-                            done, still_pending = await asyncio.wait(pending, timeout=0.05)
-                            if still_pending:
-                                _retire_stalled_tasks(still_pending)
+                            _retire_stalled_tasks(pending)
                             pending = set()
-                        else:
-                            done, pending = await asyncio.wait(
-                                pending,
-                                timeout=wait_s,
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            if not done and pending:
-                                for ptask in list(pending):
-                                    deadline_cancelled.add(ptask)
-                                    _cancel_once(ptask)
-                                done, still_pending = await asyncio.wait(
-                                    pending, timeout=0.05
-                                )
-                                if still_pending:
-                                    _retire_stalled_tasks(still_pending)
-                                pending = set()
+                            break
+                        done, pending = await asyncio.wait(
+                            pending,
+                            timeout=wait_s,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done and pending:
+                            for ptask in list(pending):
+                                deadline_cancelled.add(ptask)
+                                _cancel_once(ptask)
+                            _retire_stalled_tasks(pending)
+                            pending = set()
+                            break
                         for finished in done:
                             if finished.cancelled():
                                 continue
@@ -14704,6 +14703,8 @@ class Passivbot:
                                 market_snapshots.update(res)
                                 for snap in res.values():
                                     _tighten_deadline_for_ready_quote(snap)
+                    if deadline_cancelled and abort_exc is None:
+                        await asyncio.sleep(0)
                 except asyncio.CancelledError:
                     for task in tasks:
                         _cancel_once(task)
@@ -14717,6 +14718,8 @@ class Passivbot:
                 completed_failures: list[BaseException] = []
                 seen_failure_ids: set[int] = set()
                 for task in tasks:
+                    if task in retired_tasks:
+                        continue
                     if task.done() and not task.cancelled():
                         task_exc = task.exception()
                         if task_exc is not None and id(task_exc) not in seen_failure_ids:
@@ -14741,6 +14744,8 @@ class Passivbot:
 
                     raise combine_quote_failures(completed_failures)
                 for task in tasks:
+                    if task in retired_tasks:
+                        continue
                     if not task.done():
                         if task in deadline_cancelled:
                             continue

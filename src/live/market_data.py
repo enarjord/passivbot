@@ -752,7 +752,16 @@ async def partition_market_quotes(
             return {}
         try:
             async with slots:
-                if abort_exc is not None:
+                sym_deadline_now = (
+                    priority_deadline_mono
+                    if symbol in priority_set
+                    else optional_deadline_mono
+                )
+                if (
+                    abort_exc is not None
+                    or sym_deadline_now - time.monotonic() <= 0.0
+                    or asyncio.current_task() in retired_tasks
+                ):
                     return {}
                 return await read([symbol])
         except asyncio.CancelledError:
@@ -828,9 +837,7 @@ async def partition_market_quotes(
                 for ptask in list(pending):
                     deadline_cancelled.add(ptask)
                     _cancel_once(ptask)
-                done, still_pending = await asyncio.wait(pending, timeout=0.05)
-                if still_pending:
-                    _retire_stalled(still_pending)
+                _retire_stalled(pending)
                 pending = set()
                 break
             deadlines = []
@@ -855,6 +862,8 @@ async def partition_market_quotes(
                     snapshots[sym] = res[sym]
                     if sym in priority_set:
                         _tighten_optional_deadline_for_priority_value(res[sym])
+        if deadline_cancelled and abort_exc is None:
+            await asyncio.sleep(0)
     except asyncio.CancelledError:
         for t in tasks:
             _cancel_once(t)
