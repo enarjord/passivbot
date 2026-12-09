@@ -1322,3 +1322,101 @@ async def test_rms_concurrent_shard_rewrite_during_coarse_await_and_ordinary_ema
     ema_local_2 = await mgr_local.get_latest_ema_close(symbol, 3.0, allow_remote_fetch=False)
     ema_ref_2 = await mgr_ref.get_latest_ema_close(symbol, 3.0, allow_remote_fetch=False)
     assert ema_local_2 == pytest.approx(ema_ref_2)
+
+    # 3. Same-day peer correction under index contention followed by a local same-day append
+    #    MUST NOT mask the peer correction at the original cutoff (nor on an unchanged tail refresh).
+    mgr_peer = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c4"), archive_enabled=False)
+    mgr_orig = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c4"), archive_enabled=False)
+    mgr_check = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c4"), archive_enabled=False)
+    for m in (mgr_peer, mgr_orig, mgr_check):
+        m._now_ms_callback = lambda: t_next + minute + 1_000
+    async with mgr_peer._acquire_fetch_lock(symbol, "1m"):
+        mgr_peer._persist_rest_minute_batch(
+            symbol, base_rows, base_rows, last_refresh_ms=t_first, defer_index=False
+        )
+    score_orig_before = (
+        await mgr_orig.get_rms_emas(
+            symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=False
+        )
+    )["current"][5.0][0]
+
+    corrected_base = base_rows.copy()
+    corrected_base[-1]["c"] = 195.0
+    corrected_base[-1]["h"] = 196.0
+    idx_path_4 = mgr_peer._index_path(symbol, tf="1m")
+    holder_4 = portalocker.Lock(idx_path_4 + ".lock", timeout=0, fail_when_locked=True)
+    holder_4.acquire()
+    try:
+        async with mgr_peer._acquire_fetch_lock(symbol, "1m"):
+            mgr_peer._persist_rest_minute_batch(
+                symbol, corrected_base, corrected_base, last_refresh_ms=t_first, defer_index=False
+            )
+    finally:
+        holder_4.release()
+
+    # Local same-day append on mgr_orig (appending t_next) must NOT bless the peer-corrected shard.
+    async with mgr_orig._acquire_fetch_lock(symbol, "1m"):
+        mgr_orig._persist_rest_minute_batch(
+            symbol, next_row, next_row, last_refresh_ms=t_next, defer_index=False
+        )
+    score_orig_after = (
+        await mgr_orig.get_rms_emas(
+            symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=False
+        )
+    )["current"][5.0][0]
+    score_fresh = (
+        await mgr_check.get_rms_emas(
+            symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=False
+        )
+    )["current"][5.0][0]
+    assert score_orig_after != pytest.approx(score_orig_before)
+    assert score_orig_after == pytest.approx(score_fresh)
+
+    # 4. Remote-enabled RMS read (allow_remote_fetch=True) MUST also detect a peer 1m rewrite
+    #    landing during get_candles and retry cache-only to match a fresh reader.
+    mgr_rw_peer = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c5"), archive_enabled=False)
+    mgr_rw_reader = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c5"), archive_enabled=False)
+    mgr_rw_fresh = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "c5"), archive_enabled=False)
+    for m in (mgr_rw_peer, mgr_rw_reader, mgr_rw_fresh):
+        m._now_ms_callback = lambda: t_first + minute + 1_000
+    async with mgr_rw_peer._acquire_fetch_lock(symbol, "1m"):
+        mgr_rw_peer._persist_rest_minute_batch(
+            symbol, base_rows, base_rows, last_refresh_ms=t_first, defer_index=False
+        )
+    orig_get_candles = mgr_rw_reader.get_candles
+    rewrote_remote = False
+
+    async def get_candles_then_peer_rewrite(*args, **kwargs):
+        nonlocal rewrote_remote
+        out = await orig_get_candles(*args, **kwargs)
+        if not rewrote_remote:
+            rewrote_remote = True
+            idx_path_5 = mgr_rw_peer._index_path(symbol, tf="1m")
+            holder_5 = portalocker.Lock(idx_path_5 + ".lock", timeout=0, fail_when_locked=True)
+            holder_5.acquire()
+            try:
+                async with mgr_rw_peer._acquire_fetch_lock(symbol, "1m"):
+                    mgr_rw_peer._persist_rest_minute_batch(
+                        symbol,
+                        corrected_base,
+                        corrected_base,
+                        last_refresh_ms=t_first,
+                        defer_index=False,
+                    )
+            finally:
+                holder_5.release()
+        return out
+
+    monkeypatch.setattr(mgr_rw_reader, "get_candles", get_candles_then_peer_rewrite)
+    res_remote_1 = await mgr_rw_reader.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=True
+    )
+    res_remote_2 = await mgr_rw_reader.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=True
+    )
+    res_rw_fresh = await mgr_rw_fresh.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=t_first, forager_max_age_ms=0, allow_remote_fetch=False
+    )
+    assert rewrote_remote is True
+    assert res_remote_1["current"][5.0][0] == pytest.approx(res_rw_fresh["current"][5.0][0])
+    assert res_remote_2["current"][5.0][0] == pytest.approx(res_rw_fresh["current"][5.0][0])
