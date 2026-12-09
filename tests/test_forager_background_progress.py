@@ -579,10 +579,14 @@ async def test_rms_bridged_window_preserves_tail_age_limits(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rms_provisional_memos_replay_after_shared_disk_repair(tmp_path):
+async def test_rms_provisional_memos_replay_after_shared_disk_repair(tmp_path, monkeypatch):
     import passivbot_rust as pbr
+    from live import rms_directionality
     from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
     from live.rms_directionality import read_required
+
+    mono = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: mono[0])
 
     symbol = "APT/USDT:USDT"
     span = 4.0
@@ -632,11 +636,21 @@ async def test_rms_provisional_memos_replay_after_shared_disk_repair(tmp_path):
                 assert current == ranking == {symbol: {span: initial["current"][span][0]}}
                 assert not unavailable
             assert pipeline.flush()
+            # Sole-bridged degradation is debounced until sustained past the bridged window,
+            # while provisional-gap telemetry still records immediately.
+            assert [e.event_type for e in event_sink.events] == [
+                EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED,
+            ]
+            mono[0] += rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+            current, ranking, unavailable = await read_required(bot, [symbol], {symbol})
+            assert current == ranking == {symbol: {span: initial["current"][span][0]}}
+            assert not unavailable
+            assert pipeline.flush()
         finally:
             pipeline.close()
         telemetry, degraded = event_sink.events
         assert telemetry.event_type == EventTypes.EMA_RMS_PROVISIONAL_GAPS_USED
-        # Bridged windows are also degraded inputs, reported once on entry.
+        # Sustained bridged windows are also degraded inputs, reported once past debounce.
         assert degraded.event_type == EventTypes.EMA_RMS_DEGRADED_INPUTS
         assert degraded.level == "warning"
         assert degraded.data["kinds"] == ["bridged"]
