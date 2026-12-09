@@ -2784,9 +2784,27 @@ class CandlestickManager:
             if cached_mtime != current_mtime or removed or (existing is None and idx.get("shards")):
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
             if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
-                # Another writer changed or removed historical source content.
-                # Its continuation cannot be proven from our bounded EMA window.
-                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                old_shards, old_gaps = self._ema_index_content(existing)
+                new_shards, new_gaps = self._ema_index_content(idx)
+                idx_rewrite_ns = int((idx.get("meta") or {}).get("dirty_rewrite_ns") or 0)
+                state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                prev_a, prev_r = state_cache.get(key, (0, 0))
+                if idx_rewrite_ns > prev_r:
+                    state_cache[key] = (prev_a, idx_rewrite_ns)
+                already_consumed_rewrite = (
+                    not removed
+                    and old_gaps == new_gaps
+                    and idx_rewrite_ns > 0
+                    and idx_rewrite_ns <= prev_r
+                )
+                if already_consumed_rewrite:
+                    if tf_norm == "1m":
+                        self._cache.pop(symbol, None)
+                    self._invalidate_rms_ema_cache(symbol, timeframe=tf_norm)
+                else:
+                    # Another writer changed or removed historical source content.
+                    # Its continuation cannot be proven from our bounded EMA window.
+                    self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             elif existing is None and idx.get("shards") and symbol in self._ema_cache:
                 self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._index[key] = idx
@@ -2938,13 +2956,28 @@ class CandlestickManager:
                 os.unlink(tmp_path)
             return None
 
+    @staticmethod
+    def _read_index_dirty_marker_if_exists(idx_path: str) -> Tuple[int, int]:
+        """Read ``(append_ns, rewrite_ns)`` if ``index.json.dirty`` exists, else ``(0, 0)``."""
+        dirty_path = f"{idx_path}.dirty"
+        try:
+            with open(dirty_path, "r", encoding="ascii") as f:
+                parts = f.read().strip().split()
+            if len(parts) >= 2:
+                return int(parts[0]), int(parts[1])
+            if len(parts) == 1:
+                val = int(parts[0])
+                return val, val
+        except (OSError, ValueError):
+            pass
+        return (0, 0)
+
     def _save_index(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
     ) -> bool:
         tf_norm = self._normalize_timeframe_arg(timeframe, tf)
         key = f"{symbol}::{tf_norm}"
         idx_path = self._index_path(symbol, timeframe=timeframe, tf=tf_norm)
-        payload = json.dumps(self._index[key], sort_keys=True).encode("utf-8")
         lock = self._index_write_lock(idx_path)
         pending_dirty = self.__dict__.setdefault("_pending_dirty_kind", {})
         try:
@@ -2985,8 +3018,22 @@ class CandlestickManager:
             return False
         exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
+            idx_obj = self._index[key]
+            meta = idx_obj.setdefault("meta", {})
+            pending_kind = pending_dirty.pop(key, None)
+            _disk_a, disk_r = self._read_index_dirty_marker_if_exists(idx_path)
+            existing_r = int(meta.get("dirty_rewrite_ns") or 0)
+            if pending_kind == "rewrite":
+                new_r = max(time.time_ns(), disk_r + 1, existing_r + 1)
+                meta["dirty_rewrite_ns"] = new_r
+            elif disk_r > existing_r:
+                meta["dirty_rewrite_ns"] = disk_r
+            payload = json.dumps(idx_obj, sort_keys=True).encode("utf-8")
             self._atomic_write_bytes(idx_path, payload)
-            pending_dirty.pop(key, None)
+            if meta.get("dirty_rewrite_ns"):
+                state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                prev_a, prev_r = state_cache.get(key, (0, 0))
+                state_cache[key] = (prev_a, max(prev_r, int(meta["dirty_rewrite_ns"])))
             self._index_mtime[key] = None
             with suppress(OSError):
                 self._index_mtime[key] = self._index_disk_revision(idx_path)
@@ -3905,6 +3952,7 @@ class CandlestickManager:
             return False
         arr = np.sort(_ensure_dtype(arr), order="ts")
         tf_norm = self._normalize_timeframe_arg(timeframe, tf)
+        self._ensure_symbol_index(symbol, tf=tf_norm)
         shard_paths = self._iter_shard_paths(symbol, tf=tf_norm)
         shards_saved = []
 

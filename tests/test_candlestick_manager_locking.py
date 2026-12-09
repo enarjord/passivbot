@@ -1948,6 +1948,92 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
     finally:
         h_lock.release()
 
+    # 1g. After releasing the index lock, a metadata-only save catching up to the already-consumed
+    #     correction MUST preserve peer EMA continuation, while a subsequent non-contended rewrite
+    #     MUST still invalidate it.
+    mc_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "catchup"), archive_enabled=False)
+    mc_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "catchup"), archive_enabled=False)
+    c_rows = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(42)],
+        dtype=CANDLE_DTYPE,
+    )
+    c_rows[0]["c"] = 50_000.0
+    async with mc_w._acquire_fetch_lock(symbol, "1m"):
+        mc_w._persist_rest_minute_batch(
+            symbol, c_rows[:20], c_rows[:20], last_refresh_ms=midnight_ts + 19 * minute, defer_index=False
+        )
+    idx_c = mc_w._index_path(symbol, tf="1m")
+    h_c = portalocker.Lock(idx_c + ".lock", timeout=0, fail_when_locked=True)
+    h_c.acquire()
+    try:
+        # Contended correction of bar 0 + append spike at bar 20 + 21 flat bars so bar 20 is beyond 2*span.
+        c_fix0 = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        c_spike20 = np.array([(midnight_ts + 20 * minute, 100.0, 5000.0, 99.0, 5000.0, 10.0)], dtype=CANDLE_DTYPE)
+        c_flats = np.array(
+            [(midnight_ts + (21 + i) * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(21)],
+            dtype=CANDLE_DTYPE,
+        )
+        async with mc_w._acquire_fetch_lock(symbol, "1m"):
+            mc_w._persist_rest_minute_batch(symbol, c_fix0, c_fix0, last_refresh_ms=midnight_ts + 19 * minute, defer_index=False)
+            mc_w._persist_rest_minute_batch(symbol, c_spike20, c_spike20, last_refresh_ms=midnight_ts + 20 * minute, defer_index=False)
+            mc_w._persist_rest_minute_batch(symbol, c_flats, c_flats, last_refresh_ms=midnight_ts + 41 * minute, defer_index=False)
+        for step in (20, 31, 41):
+            mc_r._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+            ema_pre_release = await mc_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_pre_release > 110.0
+    finally:
+        h_c.release()
+    # Lock cleared: metadata-only save publishes the already-consumed shard CRC to index.json.
+    mc_w._ensure_symbol_index(symbol, tf="1m")["meta"]["last_refresh_ms"] = midnight_ts + 41 * minute + 500
+    assert mc_w._save_index(symbol, tf="1m") is True
+    ema_post_catchup = await mc_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_post_catchup == pytest.approx(ema_pre_release)
+    # Subsequent non-contended rewrite of bar 20 MUST still invalidate mc_r back to 100.0.
+    c_unspike20 = np.array([(midnight_ts + 20 * minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    async with mc_w._acquire_fetch_lock(symbol, "1m"):
+        mc_w._persist_rest_minute_batch(symbol, c_unspike20, c_unspike20, last_refresh_ms=midnight_ts + 41 * minute, defer_index=False)
+    assert await mc_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+
+    # 1h. Three-manager stale-listing fixture: manager A writes new UTC day under contention while
+    #     manager B (holding pre-midnight shard listing) repairs previous day's 23:59 -> MUST
+    #     refresh shard discovery before classifying and publish a rewrite so reader C rebuilds.
+    m3_a = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "three"), archive_enabled=False)
+    m3_b = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "three"), archive_enabled=False)
+    m3_c = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "three"), archive_enabled=False)
+    prev_bars = np.array(
+        [(midnight_ts - (22 - i) * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(21)],
+        dtype=CANDLE_DTYPE,
+    )  # 23:38..23:58 (23:59 missing!)
+    prev_bars[0]["c"] = 50_000.0
+    async with m3_a._acquire_fetch_lock(symbol, "1m"):
+        m3_a._persist_rest_minute_batch(symbol, prev_bars, prev_bars, last_refresh_ms=midnight_ts - 2 * minute, defer_index=False)
+    # Prime m3_b's shard listing cache BEFORE midnight shard exists.
+    assert "2024-01-10" in m3_b._iter_shard_paths(symbol, tf="1m")
+    assert "2024-01-11" not in m3_b._iter_shard_paths(symbol, tf="1m")
+    idx_3 = m3_a._index_path(symbol, tf="1m")
+    h_3 = portalocker.Lock(idx_3 + ".lock", timeout=0, fail_when_locked=True)
+    h_3.acquire()
+    try:
+        new_day_bars = np.array(
+            [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(25)],
+            dtype=CANDLE_DTYPE,
+        )
+        new_day_bars[0]["c"] = 50_000.0
+        async with m3_a._acquire_fetch_lock(symbol, "1m"):
+            m3_a._persist_rest_minute_batch(symbol, new_day_bars, new_day_bars, last_refresh_ms=midnight_ts + 24 * minute, defer_index=False)
+        for step in (0, 12, 24):
+            m3_c._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+            ema_c_before = await m3_c.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_c_before > 110.0
+        # Manager B (with pre-midnight cached shard listing!) repairs 23:59 under contention.
+        bar_2359 = np.array([(midnight_ts - minute, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with m3_b._acquire_fetch_lock(symbol, "1m"):
+            m3_b._persist_rest_minute_batch(symbol, bar_2359, bar_2359, last_refresh_ms=midnight_ts - minute, defer_index=False)
+        ema_c_after = await m3_c.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_c_after == pytest.approx(100.0)
+    finally:
+        h_3.release()
+
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
     #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).
     prev_day = np.array(
