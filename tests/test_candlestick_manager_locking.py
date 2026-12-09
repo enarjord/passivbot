@@ -2034,6 +2034,106 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
     finally:
         h_3.release()
 
+    # 1i. Disk retention removing an older day shard MUST invalidate peer scalar EMA even after
+    #     an earlier consumed contended correction.
+    mret_w = CandlestickManager(
+        exchange=FakeExchange(),
+        cache_dir=str(tmp_path / "ret"),
+        archive_enabled=False,
+        max_disk_candles_per_symbol_per_tf=30,
+    )
+    mret_r = CandlestickManager(
+        exchange=FakeExchange(),
+        cache_dir=str(tmp_path / "ret"),
+        archive_enabled=False,
+        max_disk_candles_per_symbol_per_tf=30,
+    )
+    day1_rows = np.array(
+        [(midnight_ts - (20 - i) * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(20)],
+        dtype=CANDLE_DTYPE,
+    )
+    day1_rows[0]["c"] = 50_000.0
+    day2_rows = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(25)],
+        dtype=CANDLE_DTYPE,
+    )
+    # Persist day1 with high limit first so retention doesn't prune yet.
+    mret_w.max_disk_candles_per_symbol_per_tf = 1000
+    async with mret_w._acquire_fetch_lock(symbol, "1m"):
+        mret_w._persist_rest_minute_batch(symbol, day1_rows, day1_rows, last_refresh_ms=midnight_ts - minute, defer_index=False)
+        mret_w._persist_rest_minute_batch(symbol, day2_rows, day2_rows, last_refresh_ms=midnight_ts + 24 * minute, defer_index=False)
+    # Seed a consumed contended rewrite so dirty_rewrite_ns > 0 is active on mret_r.
+    idx_ret = mret_w._index_path(symbol, tf="1m")
+    h_ret = portalocker.Lock(idx_ret + ".lock", timeout=0, fail_when_locked=True)
+    h_ret.acquire()
+    try:
+        tweak = np.array([(midnight_ts - 20 * minute, 100.0, 101.0, 99.0, 49_000.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mret_w._acquire_fetch_lock(symbol, "1m"):
+            mret_w._persist_rest_minute_batch(symbol, tweak, tweak, last_refresh_ms=midnight_ts + 24 * minute, defer_index=False)
+    finally:
+        h_ret.release()
+    for step in (-1, 10, 24):
+        mret_r._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+        ema_ret_before = await mret_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_ret_before > 101.0
+    # Now enforce retention to prune day1 -> peer MUST rebuild without removed day1 candles.
+    mret_w.max_disk_candles_per_symbol_per_tf = 25
+    mret_w._enforce_disk_retention(symbol, tf="1m")
+    ema_ret_after = await mret_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_ret_after == pytest.approx(100.0)
+
+    # 1j. Failed _atomic_write_bytes during _save_index MUST preserve _pending_dirty_kind so a
+    #     contended retry still publishes the dirty marker and invalidates peers.
+    mfail_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "failwrite"), archive_enabled=False)
+    mfail_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "failwrite"), archive_enabled=False)
+    fw_rows = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(40)],
+        dtype=CANDLE_DTYPE,
+    )
+    fw_rows[0]["c"] = 50_000.0
+    async with mfail_w._acquire_fetch_lock(symbol, "1m"):
+        mfail_w._persist_rest_minute_batch(symbol, fw_rows, fw_rows, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    for step in (19, 29, 39):
+        mfail_r._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+        ema_fw_before = await mfail_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_fw_before > 103.0
+    orig_atomic = mfail_w._atomic_write_bytes
+
+    def _fail_once_atomic(path, data):
+        mfail_w._atomic_write_bytes = orig_atomic
+        raise OSError("transient disk error")
+
+    mfail_w._atomic_write_bytes = _fail_once_atomic
+    fw_fix0 = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    with pytest.raises(OSError, match="transient disk error"):
+        async with mfail_w._acquire_fetch_lock(symbol, "1m"):
+            mfail_w._persist_rest_minute_batch(symbol, fw_fix0, fw_fix0, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    # Retry encounters index-lock contention -> MUST still publish rewrite dirty marker!
+    idx_fw = mfail_w._index_path(symbol, tf="1m")
+    h_fw = portalocker.Lock(idx_fw + ".lock", timeout=0, fail_when_locked=True)
+    h_fw.acquire()
+    try:
+        assert mfail_w._save_index(symbol, tf="1m") is False
+    finally:
+        h_fw.release()
+    assert await mfail_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+
+    # 1k. Real filesystem error (EIO) while writing dirty marker MUST clean up temp file and propagate.
+    import errno as _errno
+    orig_replace = os.replace
+
+    def _fail_replace_dirty(src, dst):
+        if str(dst).endswith(".dirty"):
+            raise OSError(_errno.EIO, "dirty marker EIO")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_replace_dirty)
+    with pytest.raises(OSError) as eio_exc:
+        mfail_w._touch_index_dirty_marker(idx_fw, kind="rewrite")
+    assert eio_exc.value.errno == _errno.EIO
+    monkeypatch.setattr(os, "replace", orig_replace)
+    assert not [p for p in os.listdir(os.path.dirname(idx_fw)) if p.endswith(".tmp")]
+
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
     #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).
     prev_day = np.array(

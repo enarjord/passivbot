@@ -2336,6 +2336,7 @@ class CandlestickManager:
             idx["shards"] = shards
             key = f"{symbol}::{tf_norm}"
             self._index[key] = idx
+            self.__dict__.setdefault("_pending_dirty_kind", {})[key] = "rewrite"
             self._save_index(symbol, tf=tf_norm)
         except Exception:
             return
@@ -2794,6 +2795,7 @@ class CandlestickManager:
                 already_consumed_rewrite = (
                     not removed
                     and old_gaps == new_gaps
+                    and set(existing.get("shards") or {}).issubset(idx.get("shards") or {})
                     and idx_rewrite_ns > 0
                     and idx_rewrite_ns <= prev_r
                 )
@@ -2954,7 +2956,7 @@ class CandlestickManager:
         except OSError:
             with suppress(OSError):
                 os.unlink(tmp_path)
-            return None
+            raise
 
     @staticmethod
     def _read_index_dirty_marker_if_exists(idx_path: str) -> Tuple[int, int]:
@@ -3020,16 +3022,26 @@ class CandlestickManager:
         try:
             idx_obj = self._index[key]
             meta = idx_obj.setdefault("meta", {})
-            pending_kind = pending_dirty.pop(key, None)
+            pending_kind = pending_dirty.get(key)
             _disk_a, disk_r = self._read_index_dirty_marker_if_exists(idx_path)
-            existing_r = int(meta.get("dirty_rewrite_ns") or 0)
+            had_meta_r = "dirty_rewrite_ns" in meta
+            prev_meta_r = meta.get("dirty_rewrite_ns")
+            existing_r = int(prev_meta_r or 0)
             if pending_kind == "rewrite":
                 new_r = max(time.time_ns(), disk_r + 1, existing_r + 1)
                 meta["dirty_rewrite_ns"] = new_r
             elif disk_r > existing_r:
                 meta["dirty_rewrite_ns"] = disk_r
             payload = json.dumps(idx_obj, sort_keys=True).encode("utf-8")
-            self._atomic_write_bytes(idx_path, payload)
+            try:
+                self._atomic_write_bytes(idx_path, payload)
+            except BaseException:
+                if had_meta_r:
+                    meta["dirty_rewrite_ns"] = prev_meta_r
+                else:
+                    meta.pop("dirty_rewrite_ns", None)
+                raise
+            pending_dirty.pop(key, None)
             if meta.get("dirty_rewrite_ns"):
                 state_cache = self.__dict__.setdefault("_index_dirty_state", {})
                 prev_a, prev_r = state_cache.get(key, (0, 0))
