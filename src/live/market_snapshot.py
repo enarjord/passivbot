@@ -237,6 +237,11 @@ class MarketSnapshotProvider:
                 f"[market] ticker snapshot fetch failed for {self.exchange_name}; "
                 f"missing={len(missing)}"
             )
+            if error_type is RuntimeError:
+                try:
+                    setattr(err, "_market_snapshot_retained_structural", True)
+                except Exception:
+                    pass
             if isinstance(err, MarketSnapshotUnavailable) and out:
                 now_fail = int(utc_ms())
                 fresh_partial = {
@@ -256,13 +261,13 @@ class MarketSnapshotProvider:
             for symbol, snap in received.items()
             if snap.is_valid() and int(snap.fetched_ms) >= refresh_started_ms
         }
-        require_returned_quote = refresh and self._fetch_market_tickers_for_symbols is not None
-
         for symbol in missing:
-            if require_returned_quote:
-                returned = received.get(symbol)
+            if refresh:
+                returned = refreshed_snapshots.get(symbol)
                 if returned is None or not returned.is_fresh(fetched_ms, max_age_ms):
                     continue
+                out[symbol] = returned
+                continue
             snap = self.get_cached(symbol, now_ms=fetched_ms, max_age_ms=max_age_ms)
             if snap is None:
                 continue
@@ -300,6 +305,11 @@ class MarketSnapshotProvider:
                     f"[market] ticker missing-symbol retry failed for {self.exchange_name}; "
                     f"missing={len(missing_after)}"
                 )
+                if error_type is RuntimeError:
+                    try:
+                        setattr(err, "_market_snapshot_retained_structural", True)
+                    except Exception:
+                        pass
                 if isinstance(err, MarketSnapshotUnavailable) and (refreshed_snapshots if refresh else out):
                     now_fail = int(utc_ms())
                     partial_pool = refreshed_snapshots if refresh else out
@@ -325,6 +335,12 @@ class MarketSnapshotProvider:
                 if snap.is_valid() and int(snap.fetched_ms) >= refresh_started_ms:
                     refreshed_snapshots[symbol] = snap
             for symbol in missing_after:
+                if refresh:
+                    returned = refreshed_snapshots.get(symbol)
+                    if returned is None or not returned.is_fresh(retry_ms, max_age_ms):
+                        continue
+                    out[symbol] = returned
+                    continue
                 snap = self.get_cached(symbol, now_ms=retry_ms, max_age_ms=max_age_ms)
                 if snap is None:
                     continue

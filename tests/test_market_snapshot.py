@@ -4114,7 +4114,7 @@ async def test_r10_parent_cancel_failures_structural_precreate_refresh_partials_
                 fetch_fallback_tickers_for_symbols=ad.fetch_fallback_tickers_for_symbols,
                 supports_distinct_symbol_fallback=True,
             )
-            t = asyncio.create_task(prov.get_snapshots([sym_a, sym_b], max_age_ms=1000))
+            t = asyncio.create_task(prov.get_snapshots([sym_a], max_age_ms=1000, prefer_symbols=True))
             await asyncio.wait_for(entered.wait(), timeout=1.0)
             t.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -4715,3 +4715,77 @@ async def test_r12_cancel_once_inflight_retained_runtime_and_forced_refresh_prov
         assert sym_a not in getattr(forced_exc.value, "partial_snapshots", {}), (
             f"{kind}: pre-refresh A from joined fallback must not leak into refresh=True partials"
         )
+
+        # 3b. Forced refresh (refresh=True) joining an earlier fallback where A arrived at t+0 and B
+        #     SUCCEEDS at t+120 MUST NOT return pre-refresh A as a complete refreshed cohort (must
+        #     preserve only fresh B in partial_snapshots while keeping A in cache for non-refresh reads).
+        a_done_ok = asyncio.Event()
+        release_b_ok = asyncio.Event()
+        clock[0] = 1_700_000_002_000
+
+        async def _prov_complete(sym):
+            if sym in (sym_a, "BTCUSDT"):
+                a_done_ok.set()
+                return (
+                    {"bid": 100.0, "ask": 100.2, "last": 100.1}
+                    if kind == "ccxt"
+                    else {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.2"}
+                )
+            await release_b_ok.wait()
+            return (
+                {"bid": 200.0, "ask": 200.2, "last": 200.1}
+                if kind == "ccxt"
+                else {"symbol": "ETHUSDT", "bidPrice": "200.0", "askPrice": "200.2"}
+            )
+
+        ad_pc = _make_adapter(_prov_complete, lambda p: _prov_complete(p["symbol"]))
+        prov_pc = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad_pc.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad_pc.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        first_ok = asyncio.create_task(prov_pc.get_snapshots([sym_a, sym_b], max_age_ms=5_000, prefer_symbols=True))
+        await asyncio.wait_for(a_done_ok.wait(), timeout=1.0)
+        await asyncio.sleep(0.01)
+        clock[0] += 100
+        forced_ok = asyncio.create_task(
+            prov_pc.get_snapshots([sym_a, sym_b], max_age_ms=5_000, refresh=True, prefer_symbols=True)
+        )
+        await asyncio.sleep(0.01)
+        clock[0] += 20
+        release_b_ok.set()
+        res_first = await first_ok
+        assert set(res_first) == {sym_a, sym_b}
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable) as forced_ok_exc:
+            await forced_ok
+        p_ok = getattr(forced_ok_exc.value, "partial_snapshots", {})
+        assert sym_b in p_ok and int(p_ok[sym_b].fetched_ms) >= 1_700_000_002_100
+        assert sym_a not in p_ok
+
+        # 4. Active single-symbol fallback raising a plain structural RuntimeError MUST propagate
+        #    out of pre-create to the owner rather than returning an empty create batch.
+        async def _active_rt(_sym):
+            raise RuntimeError("active fallback connector defect")
+
+        ad_act = _make_adapter(_active_rt, lambda p: _active_rt(p["symbol"]))
+        prov_act = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad_act.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad_act.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        bot_act = SimpleNamespace(
+            _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+            _live_market_snapshot_max_age_ms=lambda: 10_000,
+            _get_live_market_snapshots=lambda group, **_kw: prov_act.get_snapshots(group, max_age_ms=10_000),
+            positions={sym_a: {"long": {"size": 1.0}}},
+            open_orders={},
+        )
+        with pytest.raises(RuntimeError):
+            await market_data.filter_fresh_market_snapshot_creations(
+                bot_act,
+                [{"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 100.0}],
+            )
