@@ -7009,18 +7009,16 @@ class CandlestickManager:
         latest_close = float(latest_row["c"])
         current_minute = int(latest_finalized + ONE_MIN_MS)
         if (
-            math.isfinite(latest_close)
+            session_primed
+            and latest_ts in changed_or_new
+            and math.isfinite(latest_close)
             and latest_close > 0.0
             and (
                 (
                     latest_ts == current_minute
                     and latest_ts <= now < latest_ts + ONE_MIN_MS
                 )
-                or (
-                    session_primed
-                    and latest_ts == latest_finalized
-                    and latest_ts in changed_or_new
-                )
+                or latest_ts == latest_finalized
             )
         ):
             self._live_ws_last_price[symbol] = (latest_close, now, latest_ts)

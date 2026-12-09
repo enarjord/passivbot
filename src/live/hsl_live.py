@@ -1228,8 +1228,7 @@ class Owner:
         return (
             quote is not None
             and quote.is_valid()
-            and 0 < quote.fetched_ms <= now
-            and now - quote.fetched_ms <= self.bot._live_market_snapshot_max_age_ms()
+            and quote.is_fresh(now, self.bot._live_market_snapshot_max_age_ms())
         )
 
     def _scoped_closes(self, wave, orders, now):
@@ -2532,9 +2531,7 @@ class Owner:
                 or symbol in resting_symbols
             }
         return required <= quotes.keys() <= symbols and all(
-            0 < snap.fetched_ms <= now
-            and now - snap.fetched_ms <= max_age_ms
-            and snap.is_valid()
+            snap.is_fresh(now, max_age_ms) and snap.is_valid()
             for snap in quotes.values()
         )
 

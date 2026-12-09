@@ -7,7 +7,14 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
-from ccxt.base.errors import NetworkError, NotSupported
+from ccxt.base.errors import (
+    DDoSProtection,
+    InvalidNonce,
+    NetworkError,
+    NotSupported,
+    OnMaintenance,
+    RateLimitExceeded,
+)
 
 from live.diagnostic_safety import bounded_exception_type
 from utils import utc_ms
@@ -15,6 +22,42 @@ from utils import utc_ms
 
 SHARED_QUOTE_CLEANUP_SECONDS = 10.0
 SHARED_QUOTE_CANCEL_GRACE_SECONDS = 1.0
+DEGRADED_QUOTE_SOURCE_LIVE_WS = "live_ws_candle_fallback"
+DEGRADED_QUOTE_SOURCE_RECENT_1M = "recent_1m_candle_fallback"
+DEGRADED_QUOTE_SOURCES = frozenset(
+    {
+        DEGRADED_QUOTE_SOURCE_LIVE_WS,
+        DEGRADED_QUOTE_SOURCE_RECENT_1M,
+    }
+)
+# One completed 1m candle period (60s) plus the canonical 20s minute-rollover grace.
+RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS = 80_000
+_OWNER_DIRECTED_BACKOFF_ERRORS = (
+    DDoSProtection,
+    InvalidNonce,
+    OnMaintenance,
+    RateLimitExceeded,
+)
+
+
+def is_owner_directed_backoff(exc: BaseException) -> bool:
+    """Return True when an exception requires owner-level backoff or time-sync recovery."""
+    if isinstance(exc, _OWNER_DIRECTED_BACKOFF_ERRORS):
+        return True
+    retry_after = getattr(exc, "retry_after_seconds", 0.0)
+    return (
+        isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and math.isfinite(float(retry_after))
+        and float(retry_after) > 0.0
+    )
+
+
+def effective_snapshot_max_age_ms(source: Optional[str], default_max_age_ms: int) -> int:
+    """Return the authoritative freshness ceiling for a market snapshot source."""
+    if source == DEGRADED_QUOTE_SOURCE_RECENT_1M:
+        return RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS
+    return int(default_max_age_ms)
 
 
 class MarketSnapshotPayloadError(RuntimeError):
@@ -46,7 +89,8 @@ class MarketSnapshot:
         )
 
     def is_fresh(self, now_ms: int, max_age_ms: int) -> bool:
-        return 0 < self.fetched_ms <= now_ms and now_ms - self.fetched_ms <= max_age_ms
+        limit_ms = effective_snapshot_max_age_ms(self.source, max_age_ms)
+        return 0 < self.fetched_ms <= now_ms and now_ms - self.fetched_ms <= limit_ms
 
 
 TickerFetcher = Callable[[], Awaitable[dict[str, Any]]]
@@ -65,18 +109,24 @@ class MarketSnapshotProvider:
         fetch_tickers: Optional[TickerFetcher],
         fetch_tickers_for_symbols: Optional[SymbolTickerFetcher] = None,
         fetch_market_tickers_for_symbols: Optional[MarketTickerFetcher] = None,
+        fetch_fallback_tickers_for_symbols: Optional[SymbolTickerFetcher] = None,
+        supports_distinct_symbol_fallback: Optional[bool] = None,
         ticker_strategy: str = "bulk",
         cache_sink: Optional[CacheSink] = None,
+        fallback_observer: Optional[Callable[[dict[str, Any]], None]] = None,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self.exchange_name = str(exchange_name or "").lower()
         self._fetch_tickers = fetch_tickers
         self._fetch_tickers_for_symbols = fetch_tickers_for_symbols
         self._fetch_market_tickers_for_symbols = fetch_market_tickers_for_symbols
+        self._fetch_fallback_tickers_for_symbols = fetch_fallback_tickers_for_symbols
+        self._supports_distinct_symbol_fallback = supports_distinct_symbol_fallback
         self._ticker_strategy = str(ticker_strategy or "bulk").lower()
         if self._ticker_strategy not in {"bulk", "symbols"}:
             self._ticker_strategy = "bulk"
         self._cache_sink = cache_sink
+        self._fallback_observer = fallback_observer
         self._log = logger or logging.getLogger("passivbot.market_snapshot")
         self._cache: dict[str, MarketSnapshot] = {}
         self._fetch_task: Optional[asyncio.Task] = None
@@ -84,6 +134,8 @@ class MarketSnapshotProvider:
         self._pending_failures: dict[asyncio.Task, Exception] = {}
         self._observed_tasks = weakref.WeakSet()
         self._active_readers: dict[asyncio.Task, int] = {}
+        self._last_failed_bulk_task_id: Optional[int] = None
+        self._reported_bulk_failure_task_id: Optional[int] = None
         self._closing = False
         self._shutdown_tasks: tuple[asyncio.Task, ...] = ()
 
@@ -154,6 +206,8 @@ class MarketSnapshotProvider:
                 prefer_symbols=prefer_symbols,
             )
         except Exception as exc:
+            if is_owner_directed_backoff(exc):
+                raise
             self._log.warning(
                 "[market] ticker snapshot fetch failed | exchange=%s symbols=%s "
                 "error_type=%s action=propagate",
@@ -264,6 +318,67 @@ class MarketSnapshotProvider:
             or self._fetch_tickers_for_symbols is not None
         )
 
+    def _has_distinct_symbol_fallback(self) -> bool:
+        if self._fetch_fallback_tickers_for_symbols is not None:
+            return True
+        if self._fetch_market_tickers_for_symbols is not None:
+            return True
+        if self._supports_distinct_symbol_fallback is not None:
+            return bool(self._supports_distinct_symbol_fallback) and self._has_symbol_fetcher()
+        return self._fetch_tickers_for_symbols is not None
+
+    def _emit_bulk_fallback_diagnostic(self, *, symbol_count: int, exc: BaseException) -> None:
+        flight_id = self._last_failed_bulk_task_id
+        if flight_id is not None and flight_id == self._reported_bulk_failure_task_id:
+            return
+        self._reported_bulk_failure_task_id = flight_id
+        err_type = bounded_exception_type(exc)
+        observer = self._fallback_observer
+        if callable(observer):
+            try:
+                observer(
+                    {
+                        "exchange": self.exchange_name,
+                        "symbols": int(symbol_count),
+                        "error_type": err_type,
+                        "action": "fallback_symbols",
+                    }
+                )
+                return
+            except Exception:
+                pass
+        self._log.warning(
+            "[market] bulk ticker snapshot fetch failed; falling back to per-symbol tickers | "
+            "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
+            self.exchange_name,
+            symbol_count,
+            err_type,
+        )
+
+    async def _fetch_fallback_tickers_for_symbols_shared(
+        self, symbols: list[str], *, max_age_ms: int
+    ) -> dict[str, Any]:
+        if self._fetch_fallback_tickers_for_symbols is not None:
+            self._ensure_open()
+            self.raise_pending_failure()
+            requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
+            key = ("fallback", requested)
+            task = self._symbol_fetch_tasks.get(key)
+            if task is None or task.done():
+                task = asyncio.create_task(
+                    self._fetch_validated(self._fetch_fallback_tickers_for_symbols, list(requested))
+                )
+                self._symbol_fetch_tasks[key] = task
+
+                def finished(done):
+                    if self._symbol_fetch_tasks.get(key) is done:
+                        self._symbol_fetch_tasks.pop(key, None)
+                    self._record_completed_failure(done)
+
+                task.add_done_callback(finished)
+            return await self._await_shared(task)
+        return await self._fetch_tickers_for_symbols_shared(symbols, max_age_ms=max_age_ms)
+
     async def _fetch_tickers_for_missing(
         self,
         missing: list[str],
@@ -273,31 +388,41 @@ class MarketSnapshotProvider:
         prefer_symbols: bool = False,
     ) -> tuple[dict[str, Any], str]:
         targeted_refresh = refresh and self._fetch_market_tickers_for_symbols is not None
-        if (
-            self._ticker_strategy == "symbols"
-            or targeted_refresh
-            or prefer_symbols
-        ) and self._has_symbol_fetcher():
+        if (self._ticker_strategy == "symbols" or targeted_refresh) and self._has_symbol_fetcher():
             fetched = await self._fetch_tickers_for_symbols_shared(
                 missing, max_age_ms=max_age_ms
             )
             return fetched, "fetch_tickers_symbols"
+        if prefer_symbols and self._has_distinct_symbol_fallback():
+            try:
+                fetched = await self._fetch_fallback_tickers_for_symbols_shared(
+                    missing, max_age_ms=max_age_ms
+                )
+                return fetched, "fetch_tickers_symbols"
+            except NotSupported as exc:
+                self._log.debug(
+                    "[market] per-symbol ticker probe unsupported; returning unavailable | "
+                    "exchange=%s symbols=%s action=propagate_unavailable",
+                    self.exchange_name,
+                    len(missing),
+                )
+                raise MarketSnapshotUnavailable(
+                    f"[market] per-symbol ticker fallback unsupported | exchange={self.exchange_name}"
+                ) from exc
         if self._fetch_tickers is not None:
             try:
                 fetched = await self._fetch_tickers_shared()
                 return fetched, "fetch_tickers"
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
-                if self._closing or not self._has_symbol_fetcher():
+                if (
+                    self._closing
+                    or is_owner_directed_backoff(exc)
+                    or not self._has_distinct_symbol_fallback()
+                ):
                     raise
-                self._log.warning(
-                    "[market] bulk ticker snapshot fetch failed; falling back to per-symbol tickers | "
-                    "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
-                    self.exchange_name,
-                    len(missing),
-                    bounded_exception_type(exc),
-                )
+                self._emit_bulk_fallback_diagnostic(symbol_count=len(missing), exc=exc)
                 try:
-                    fetched = await self._fetch_tickers_for_symbols_shared(
+                    fetched = await self._fetch_fallback_tickers_for_symbols_shared(
                         missing, max_age_ms=max_age_ms
                     )
                     return fetched, "fetch_tickers_symbols"
@@ -341,7 +466,11 @@ class MarketSnapshotProvider:
             task.add_done_callback(finished)
         # A protection reader's deadline belongs to that reader, not to another
         # planning reader sharing the same underlying exchange request.
-        return await self._await_shared(task)
+        try:
+            return await self._await_shared(task)
+        except Exception:
+            self._last_failed_bulk_task_id = id(task)
+            raise
 
     async def _fetch_tickers_for_symbols_shared(
         self, symbols: list[str], *, max_age_ms: int

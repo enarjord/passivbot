@@ -1268,6 +1268,62 @@ class CCXTBot(Passivbot):
         )
         return result
 
+    def _supports_distinct_symbol_ticker_fallback(self) -> bool:
+        """Return True when the adapter has a genuinely single-symbol ticker route."""
+        cca = getattr(self, "cca", None)
+        if cca is None or not callable(getattr(cca, "fetch_ticker", None)):
+            return False
+        has = getattr(cca, "has", None)
+        return bool(isinstance(has, dict) and has.get("fetchTicker"))
+
+    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        """Fetch tickers using genuinely symbol-scoped ``fetch_ticker(symbol)`` calls.
+
+        Used only as a bounded fallback when bulk ``fetch_tickers()`` fails or during
+        targeted partition probes, so exchanges whose CCXT ``fetch_tickers(symbols)``
+        still calls the bulk market-wide route (such as Bybit linear) actually hit a
+        distinct single-symbol endpoint.
+        """
+        from ccxt.base.errors import NetworkError, NotSupported
+        from live.market_snapshot import is_owner_directed_backoff
+
+        if not self._supports_distinct_symbol_ticker_fallback():
+            raise NotSupported(f"{self.exchange}: single-symbol fetch_ticker fallback unsupported")
+        ordered = list(dict.fromkeys(str(s) for s in (symbols or []) if s))
+        if not ordered:
+            return {}
+        if len(ordered) > 25:
+            raise NotSupported(
+                f"{self.exchange}: refusing single-symbol fallback fan-out for {len(ordered)} symbols"
+            )
+        sem = asyncio.Semaphore(4)
+        fetched: dict[str, dict] = {}
+        first_transient: Exception | None = None
+
+        async def _fetch_one(symbol: str) -> None:
+            nonlocal first_transient
+            async with sem:
+                try:
+                    raw = await self.cca.fetch_ticker(symbol)
+                except Exception as exc:
+                    if is_owner_directed_backoff(exc):
+                        raise
+                    if isinstance(exc, (NetworkError, OSError)):
+                        if first_transient is None:
+                            first_transient = exc
+                        return
+                    raise
+                if isinstance(raw, dict):
+                    fetched[symbol] = raw
+
+        results = await asyncio.gather(*(_fetch_one(sym) for sym in ordered), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if not fetched and first_transient is not None:
+            raise first_transient
+        return self._normalize_tickers(fetched)
+
     def _normalize_tickers(self, fetched: dict) -> dict:
         """Hook: Transform to {symbol: {bid, ask, last}} format.
 

@@ -723,13 +723,28 @@ def capture(
                 and quote.is_valid()
                 and 0 < quote.fetched_ms <= utc_now_ms
             )
-            if quote_valid and (size == 0 or fresh(quote.fetched_ms)):
+            from live.market_snapshot import effective_snapshot_max_age_ms
+
+            quote_max_age_ms = (
+                effective_snapshot_max_age_ms(quote.source, max_current_age_ms)
+                if quote is not None
+                else max_current_age_ms
+            )
+            quote_fresh = (
+                quote_valid
+                and (
+                    quote.is_fresh(utc_now_ms, max_current_age_ms)
+                    if quote.source == "recent_1m_candle_fallback"
+                    else fresh(quote.fetched_ms)
+                )
+            )
+            if quote_valid and (size == 0 or quote_fresh):
                 mark, mark_at = quote.last, fact_time("quote", quote, quote.fetched_ms)
                 # A held mark must still be current at the native capture time.
                 if (
                     size != 0
                     and check_native_mark_age
-                    and not 0 <= now_ms - mark_at <= max_current_age_ms
+                    and not 0 <= now_ms - mark_at <= quote_max_age_ms
                 ):
                     pair_problems[key] = "current_mark_unavailable"
                     continue

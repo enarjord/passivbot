@@ -324,6 +324,7 @@ async def test_held_position_close_executes_during_rest_ticker_outage_via_degrad
 
         monkeypatch.setattr(provider, "_fetch_tickers", fail_rest)
         monkeypatch.setattr(provider, "_fetch_tickers_for_symbols", fail_rest)
+        monkeypatch.setattr(provider, "_fetch_fallback_tickers_for_symbols", fail_rest)
         monkeypatch.setattr(provider, "_fetch_market_tickers_for_symbols", None)
         monkeypatch.setattr(pb, "utc_ms", lambda: now_ms)
         monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now_ms)
@@ -367,9 +368,9 @@ async def test_held_position_close_executes_during_rest_ticker_outage_via_degrad
             for event_type, kwargs in emitted_events
             if event_type == EventTypes.RISK_INPUT_STATUS
             and kwargs.get("reason_code") == ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK
+            and kwargs.get("symbol") == symbol
         ]
         assert degraded_events
-        assert degraded_events[0]["symbol"] == symbol
         assert degraded_events[0]["data"]["source"] == market_data.DEGRADED_QUOTE_SOURCE_RECENT_1M
         completed.append(True)
         return {}

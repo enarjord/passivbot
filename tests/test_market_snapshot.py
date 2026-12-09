@@ -1983,6 +1983,11 @@ async def test_cross_venue_managed_live_ws_candle_fallback_and_recovery(
     ws_observed_ms = now - 2_000
     await cm.ingest_live_ws_ohlcv(
         held,
+        [[current_minute, 99.0, 101.0, 98.5, 100.0, 10.0]],
+        now_ms=ws_observed_ms - 1_000,
+    )
+    await cm.ingest_live_ws_ohlcv(
+        held,
         [[current_minute, 99.0, 102.0, 98.5, 101.25, 12.0]],
         now_ms=ws_observed_ms,
     )
@@ -2121,7 +2126,7 @@ async def test_cross_venue_managed_recent_1m_candle_fallback_bounds_and_fail_clo
     assert snaps[held].bid == 250.5
     assert snaps[held].ask == 250.5
     assert snaps[held].last == 250.5
-    assert snaps[held].fetched_ms == clock[0]
+    assert snaps[held].fetched_ms == base_minute
     assert snaps[held].exchange_timestamp_ms == last_final
 
     # 2. Flat symbol with no position or open orders must NOT use degraded candle fallback.
@@ -2270,3 +2275,370 @@ async def test_pre_create_filter_allows_managed_degraded_fallback_and_blocks_fla
         bot, [orders[0]], planning_snapshot=planning_snap
     )
     assert kept_without_candles == []
+
+
+@pytest.mark.asyncio
+async def test_degraded_candle_fallback_blocks_fresh_entries_on_flat_sides_and_resting_only_symbols(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+    from ccxt.base.errors import RequestTimeout
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from live import market_data, market_snapshot
+    from live.freshness import FreshnessLedger
+    from live.planning_snapshot import PlanningSnapshot
+
+    base_minute = 1_800_000_000_000
+    last_final = base_minute - 60_000
+    now = base_minute + 15_000
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now)
+
+    hedge_sym = "BTC/USDT:USDT"  # long held, short flat
+    resting_only_sym = "ETH/USDT:USDT"  # flat on both sides, only has a resting entry order
+    cm = CandlestickManager(exchange=None, exchange_name="bybit", cache_dir=str(tmp_path / "c"))
+    monkeypatch.setattr(cm, "_now_ms", lambda: now)
+    row = np.array([(last_final, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    cm._cache[hedge_sym] = row.copy()
+    cm._cache[resting_only_sym] = row.copy()
+
+    async def always_fail(*_args):
+        raise RequestTimeout("rest outage")
+
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "bybit"
+    bot.config = {}
+    bot.positions = {
+        hedge_sym: {"long": {"size": 1.0}, "short": {"size": 0.0}},
+        resting_only_sym: {"long": {"size": 0.0}, "short": {"size": 0.0}},
+    }
+    bot.open_orders = {
+        resting_only_sym: [{"id": "ord-1", "symbol": resting_only_sym, "side": "buy"}]
+    }
+    bot.cm = cm
+    bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=always_fail,
+        fetch_tickers_for_symbols=always_fail,
+        ticker_strategy="bulk",
+    )
+    ledger = FreshnessLedger(now_ms=now)
+    ledger.begin_epoch(now_ms=now)
+    for surface in ("balance", "positions", "open_orders", "market_snapshot"):
+        ledger.stamp(surface, now_ms=now)
+    bot._freshness_ledger = ledger
+    bar_close = last_final + 60_000
+    initial_snaps = {
+        hedge_sym: market_snapshot.MarketSnapshot(
+            hedge_sym, 100.0, 100.0, 100.0, bar_close, "recent_1m_candle_fallback"
+        ),
+        resting_only_sym: market_snapshot.MarketSnapshot(
+            resting_only_sym, 100.0, 100.0, 100.0, bar_close, "recent_1m_candle_fallback"
+        ),
+    }
+    planning_snap = PlanningSnapshot.capture(
+        ts_ms=now,
+        exchange="bybit",
+        user="unit",
+        ledger=ledger,
+        required_surfaces=("balance", "positions", "open_orders", "market_snapshot"),
+        min_epochs={"balance": 1, "positions": 1, "open_orders": 1, "market_snapshot": 1},
+        symbols=(hedge_sym, resting_only_sym),
+        market_snapshots=initial_snaps,
+        market_snapshot_max_age_ms=10_000,
+    )
+    orders = [
+        # Allowed: reduce-only close on held long side.
+        {
+            "symbol": hedge_sym,
+            "side": "sell",
+            "position_side": "long",
+            "price": 102.0,
+            "qty": 1.0,
+            "reduce_only": True,
+            "type": "limit",
+        },
+        # Blocked: fresh entry on flat short side of a held hedge symbol.
+        {
+            "symbol": hedge_sym,
+            "side": "sell",
+            "position_side": "short",
+            "price": 101.0,
+            "qty": 1.0,
+            "reduce_only": False,
+            "pb_order_type": "entry_initial_normal_short",
+            "type": "limit",
+        },
+        # Blocked: fresh entry on flat symbol whose only managed fact is a resting order.
+        {
+            "symbol": resting_only_sym,
+            "side": "buy",
+            "position_side": "long",
+            "price": 98.0,
+            "qty": 1.0,
+            "reduce_only": False,
+            "pb_order_type": "entry_initial_normal_long",
+            "type": "limit",
+        },
+    ]
+
+    kept = await market_data.filter_fresh_market_snapshot_creations(
+        bot, orders, planning_snapshot=planning_snap
+    )
+    assert len(kept) == 1
+    assert kept[0]["symbol"] == hedge_sym and kept[0]["reduce_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_recent_1m_candle_fallback_carries_factual_bar_close_and_expires_at_80s(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import numpy as np
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from live import market_data, market_snapshot
+    from live.freshness import FreshnessLedger
+    from live.planning_snapshot import PlanningSnapshot
+
+    bar_ts = 1_800_000_000_000
+    bar_close = bar_ts + 60_000
+    cm = CandlestickManager(exchange=None, exchange_name="bybit", cache_dir=str(tmp_path / "c"))
+    sym = "BTC/USDT:USDT"
+    cm._cache[sym] = np.array([(bar_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    bot = SimpleNamespace(cm=cm, _live_market_snapshot_max_age_ms=lambda: 10_000)
+
+    # At 79,999ms after bar close: admitted with factual fetched_ms == bar_close.
+    t_valid = bar_close + 79_999
+    monkeypatch.setattr(cm, "_now_ms", lambda: t_valid)
+    snaps, _ = market_data._resolve_degraded_managed_quote_fallbacks(bot, [sym], now_ms=t_valid)
+    snap = snaps[sym]
+    assert snap.fetched_ms == bar_close
+    assert snap.is_fresh(t_valid, 10_000) is True
+    # 2ms later (80,001ms after bar close): MUST expire, never extended to 88,999ms!
+    assert snap.is_fresh(bar_close + 80_001, 10_000) is False
+
+    ledger = FreshnessLedger(now_ms=t_valid)
+    ledger.begin_epoch(now_ms=t_valid)
+    ledger.stamp("market_snapshot", now_ms=t_valid)
+    psnap = PlanningSnapshot.capture(
+        ts_ms=t_valid,
+        exchange="bybit",
+        user="unit",
+        ledger=ledger,
+        required_surfaces=("market_snapshot",),
+        min_epochs={"market_snapshot": 1},
+        symbols=(sym,),
+        market_snapshots={sym: snap},
+        market_snapshot_max_age_ms=10_000,
+    )
+    assert psnap.invalid_details(now_ms=t_valid) == []
+    assert any(
+        row["reason"] == "snapshot_too_old"
+        for row in psnap.invalid_details(now_ms=bar_close + 80_001)
+    )
+
+
+@pytest.mark.asyncio
+async def test_replayed_ws_cache_row_does_not_refresh_live_ws_quote_clock(tmp_path, monkeypatch):
+    from candlestick_manager import CandlestickManager
+
+    base_minute = 1_800_000_000_000
+    now = [base_minute + 1_000]
+    cm = CandlestickManager(exchange=None, exchange_name="bybit", cache_dir=str(tmp_path / "c"))
+    monkeypatch.setattr(cm, "_now_ms", lambda: now[0])
+    sym = "BTC/USDT:USDT"
+
+    # 1. Reconnect priming (first snapshot) must NOT populate _live_ws_last_price.
+    await cm.ingest_live_ws_ohlcv(
+        sym, [[base_minute, 100.0, 101.0, 99.0, 100.0, 5.0]]
+    )
+    assert cm.get_recent_live_ws_price(sym, now_ms=now[0], max_age_ms=10_000) is None
+
+    # 2. Fresh update on current minute at second 2 sets observed_ms = base_minute + 2_000.
+    now[0] = base_minute + 2_000
+    await cm.ingest_live_ws_ohlcv(
+        sym, [[base_minute, 100.0, 102.0, 99.0, 101.5, 6.0]]
+    )
+    obs = cm.get_recent_live_ws_price(sym, now_ms=now[0], max_age_ms=10_000)
+    assert obs == (101.5, base_minute + 2_000, base_minute)
+
+    # 3. At second 50, replaying the UNCHANGED current-minute row alongside a correction to a
+    #    historical bucket must NOT renew observed_ms; the quote stays expired past 10s!
+    now[0] = base_minute + 50_000
+    await cm.ingest_live_ws_ohlcv(
+        sym,
+        [
+            [base_minute - 60_000, 99.0, 100.0, 98.0, 99.5, 4.0],
+            [base_minute, 100.0, 102.0, 99.0, 101.5, 6.0],
+        ],
+    )
+    assert cm.get_recent_live_ws_price(sym, now_ms=now[0], max_age_ms=10_000) is None
+
+
+@pytest.mark.asyncio
+async def test_bulk_fallback_preserves_backoff_handles_prefer_symbols_not_supported_and_dedups_diagnostic():
+    from ccxt.base.errors import NotSupported, RateLimitExceeded, RequestTimeout
+
+    # 1. Owner-directed backoff (RateLimitExceeded / Retry-After) must propagate immediately
+    #    without invoking symbol fallback.
+    symbol_calls = 0
+
+    async def bulk_rate_limited():
+        err = RateLimitExceeded("429 too many requests")
+        err.retry_after_seconds = 30.0
+        raise err
+
+    async def sym_fetch(symbols):
+        nonlocal symbol_calls
+        symbol_calls += 1
+        return {s: {"bid": 100.0, "ask": 100.0, "last": 100.0} for s in symbols}
+
+    provider = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=bulk_rate_limited,
+        fetch_fallback_tickers_for_symbols=sym_fetch,
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(RateLimitExceeded) as raised:
+        await provider.get_snapshots(["BTC/USDT:USDT"])
+    assert getattr(raised.value, "retry_after_seconds", 0.0) == 30.0
+    assert symbol_calls == 0
+
+    # 2. prefer_symbols=True on a bulk-strategy venue whose symbol fallback raises NotSupported
+    #    raises MarketSnapshotUnavailable (not raw NotSupported) so partition retries can continue.
+    async def sym_unsupported(_symbols):
+        raise NotSupported("no single ticker")
+
+    provider_unsup = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=bulk_rate_limited,
+        fetch_fallback_tickers_for_symbols=sym_unsupported,
+        ticker_strategy="bulk",
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await provider_unsup.get_snapshots(["BTC/USDT:USDT"], prefer_symbols=True)
+
+    # 3. Multiple concurrent readers sharing one failed bulk flight emit ONE fallback diagnostic.
+    gate = asyncio.Event()
+    diagnostics = []
+
+    async def slow_bulk_fail():
+        await gate.wait()
+        raise RequestTimeout("bulk timeout")
+
+    provider_dedup = MarketSnapshotProvider(
+        exchange_name="bybit",
+        fetch_tickers=slow_bulk_fail,
+        fetch_fallback_tickers_for_symbols=sym_fetch,
+        ticker_strategy="bulk",
+        fallback_observer=diagnostics.append,
+    )
+    t1 = asyncio.create_task(provider_dedup.get_snapshots(["BTC/USDT:USDT"]))
+    t2 = asyncio.create_task(provider_dedup.get_snapshots(["ETH/USDT:USDT"]))
+    await asyncio.sleep(0)
+    gate.set()
+    res1, res2 = await asyncio.gather(t1, t2)
+    assert "BTC/USDT:USDT" in res1 and "ETH/USDT:USDT" in res2
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["action"] == "fallback_symbols"
+
+
+@pytest.mark.asyncio
+async def test_ccxt_bot_fallback_tickers_uses_genuinely_symbol_scoped_fetch_ticker():
+    from exchanges.ccxt_bot import CCXTBot
+
+    calls = []
+
+    class FakeCCA:
+        has = {"fetchTicker": True, "fetchTickers": True}
+
+        async def fetch_ticker(self, symbol):
+            calls.append(("fetch_ticker", symbol))
+            return {"bid": 100.0, "ask": 101.0, "last": 100.5}
+
+        async def fetch_tickers(self, symbols=None):
+            calls.append(("fetch_tickers", symbols))
+            raise AssertionError("must not call bulk fetch_tickers during single-symbol fallback")
+
+    bot = CCXTBot.__new__(CCXTBot)
+    bot.exchange = "bybit"
+    bot.cca = FakeCCA()
+    bot.markets_dict = {"BTC/USDT:USDT": {}, "ETH/USDT:USDT": {}}
+
+    assert bot._supports_distinct_symbol_ticker_fallback() is True
+    tickers = await bot.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT", "ETH/USDT:USDT"])
+    assert sorted(calls) == [
+        ("fetch_ticker", "BTC/USDT:USDT"),
+        ("fetch_ticker", "ETH/USDT:USDT"),
+    ]
+    assert set(tickers) == {"BTC/USDT:USDT", "ETH/USDT:USDT"}
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_partial_allmids_retains_primary_price_and_respects_shutdown(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import numpy as np
+    from ccxt.base.errors import RequestTimeout
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+    from live import market_data, market_snapshot
+
+    base_minute = 1_800_000_000_000
+    last_final = base_minute - 60_000
+    now = base_minute + 15_000
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(market_snapshot, "utc_ms", lambda: now)
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+    cm = CandlestickManager(exchange=None, exchange_name="hyperliquid", cache_dir=str(tmp_path / "c"))
+    monkeypatch.setattr(cm, "_now_ms", lambda: now)
+    cm._cache[sym_a] = np.array([(last_final, 100.0, 100.0, 100.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+    cm._cache[sym_b] = np.array([(last_final, 50.0, 50.0, 50.0, 50.0, 10.0)], dtype=CANDLE_DTYPE)
+
+    async def fail_primary(*_args):
+        raise RequestTimeout("primary timeout")
+
+    async def hl_fetch(_url, **_kwargs):
+        return {"BTC": "120.0"}  # A has valid allMids=120, B is missing
+
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "hyperliquid"
+    bot.config = {}
+    bot.stop_signal_received = False
+    bot.symbol_ids = {sym_a: "BTC", sym_b: "ETH"}
+    bot.positions = {
+        sym_a: {"long": {"size": 1.0}},
+        sym_b: {"long": {"size": 1.0}},
+    }
+    bot.open_orders = {}
+    bot.cm = cm
+    bot.cca = SimpleNamespace(fetch=hl_fetch)
+    bot._hl_info_url = lambda: "https://example.invalid/info"
+    bot.fetch_tickers_for_symbols = fail_primary
+    bot.market_snapshot_provider = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=fail_primary,
+        fetch_tickers_for_symbols=fail_primary,
+        ticker_strategy="symbols",
+    )
+
+    snaps = await market_data.get_orchestrator_market_snapshots(bot, [sym_a, sym_b])
+    # A MUST retain its primary allMids price of 120.0 (NOT overwritten with candle 100.0)!
+    assert snaps[sym_a].source == "hyperliquid_all_mids"
+    assert snaps[sym_a].last == pytest.approx(120.0)
+    # Only B uses degraded candle fallback.
+    assert snaps[sym_b].source == market_data.DEGRADED_QUOTE_SOURCE_RECENT_1M
+    assert snaps[sym_b].last == pytest.approx(50.0)
+
+    # Shutdown beginning while allMids is in flight must propagate unavailable, NOT return candles.
+    async def hl_fetch_then_close(_url, **_kwargs):
+        bot.market_snapshot_provider._closing = True
+        return {}
+
+    bot.cca = SimpleNamespace(fetch=hl_fetch_then_close)
+    with pytest.raises(MarketSnapshotUnavailable):
+        await market_data.get_orchestrator_market_snapshots(bot, [sym_a, sym_b])

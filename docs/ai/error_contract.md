@@ -267,24 +267,32 @@ Ordinary preparation may omit a flat symbol without resting orders when its quot
 The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
 available prices for the rest. Missing quotes for held symbols or resting orders defer the
 ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
-When a bulk `fetch_tickers()` call fails transiently on a bulk-strategy venue and a per-symbol
-ticker fetcher is configured, `MarketSnapshotProvider` falls back to `fetch_tickers_for_symbols`,
-and per-symbol partition retries bypass the failing bulk endpoint directly to the symbol fetcher;
-permanent connector and payload errors propagate without fallback. If primary REST ticker fetching
-(and any venue-specific ticker fallback such as Hyperliquid `allMids`) still fails transiently or
-omits a managed symbol (a symbol with an active position or resting open orders), staged
-orchestrator and pre-create quote reads may use a bounded, observable cross-venue degraded fallback
-for managed symbols only: first a fresh live WebSocket 1m candle close observed within the live
-quote safety TTL (`source=live_ws_candle_fallback`, preserving its factual local observation time
-as `fetched_ms`), then an authoritative non-synthetic recent completed 1m candle close from local
+When a bulk `fetch_tickers()` call fails transiently on a bulk-strategy venue and a genuinely
+symbol-scoped fallback ticker route (such as `fetch_ticker(symbol)` or a symbol-scoped market
+ticker route) is available, `MarketSnapshotProvider` falls back once per failed bulk flight (with
+deduplicated `risk.input.status` telemetry) and per-symbol partition retries bypass the failing
+bulk endpoint directly to that fallback route; owner-directed exchange backoff (`RateLimitExceeded`,
+`DDoSProtection`, `OnMaintenance`, `InvalidNonce`, or `Retry-After`) and permanent connector or
+payload errors propagate immediately without fallback. If primary REST ticker fetching (and any
+venue-specific primary fallback such as Hyperliquid `allMids`, preserving any partially acquired
+primary quotes) still fails transiently or omits a managed symbol (a symbol with an active position
+or resting open orders), staged orchestrator and pre-create quote reads may use a bounded,
+observable cross-venue degraded fallback for managed symbols only: first a session-primed,
+actively updated live WebSocket 1m candle close observed within the live quote safety TTL
+(`source=live_ws_candle_fallback`, preserving its factual local observation time as `fetched_ms`),
+then an authoritative non-synthetic recent completed 1m candle close from local
 `CandlestickManager` memory or disk storage within 80 seconds of bar close (one 1m interval plus
-the 20-second minute-rollover grace, `source=recent_1m_candle_fallback`), with
-`bid = ask = last = close`. Flat symbols without positions or resting orders never use this
-degraded fallback. Degraded fallback snapshots are never cached in
+the 20-second minute-rollover grace, `source=recent_1m_candle_fallback`, carrying the factual bar
+close time as `fetched_ms` and enforcing the 80-second ceiling across planning, pre-create, and
+HSL admission), with `bid = ask = last = close`. Flat symbols without positions or resting orders
+never use this degraded fallback, and fresh initial entries on any flat side (including a flat side
+of a held hedge symbol or a flat symbol with only a resting order) always require a primary quote
+at both planning and pre-create. Degraded fallback snapshots are never cached in
 `MarketSnapshotProvider._cache`, so recovery to primary REST tickers is immediate with no sticky
 hidden state. When no fresh live WebSocket or completed 1m price exists (or when the quote
-provider is shutting down), the read fails closed with `MarketSnapshotUnavailable` rather than
-fabricating neutral defaults or using stale/synthetic candles.
+provider or bot is shutting down, checked after asynchronous venue fallbacks too), the read fails
+closed with `MarketSnapshotUnavailable` rather than fabricating neutral defaults or using
+stale/synthetic candles.
 Exchange backpressure, explicit request-local retry delays and nonce errors retain their
 owner-level recovery policies.
 

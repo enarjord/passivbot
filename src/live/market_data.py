@@ -13,21 +13,20 @@ from typing import Iterable
 from config.access import get_optional_live_value
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
-from live.market_snapshot import MarketSnapshot, MarketSnapshotUnavailable
+from live.market_snapshot import (
+    DEGRADED_QUOTE_SOURCES,
+    DEGRADED_QUOTE_SOURCE_LIVE_WS,
+    DEGRADED_QUOTE_SOURCE_RECENT_1M,
+    MarketSnapshot,
+    MarketSnapshotUnavailable,
+    RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS,
+    effective_snapshot_max_age_ms,
+    is_owner_directed_backoff,
+)
 from ccxt.base.errors import NetworkError
 from utils import utc_ms
 
 
-DEGRADED_QUOTE_SOURCE_LIVE_WS = "live_ws_candle_fallback"
-DEGRADED_QUOTE_SOURCE_RECENT_1M = "recent_1m_candle_fallback"
-DEGRADED_QUOTE_SOURCES = frozenset(
-    {
-        DEGRADED_QUOTE_SOURCE_LIVE_WS,
-        DEGRADED_QUOTE_SOURCE_RECENT_1M,
-    }
-)
-# One completed 1m candle period (60s) plus the canonical 20s minute-rollover grace.
-RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS = 80_000
 _DEGRADED_QUOTE_WARN_INTERVAL_SECONDS = 60.0
 
 
@@ -141,6 +140,176 @@ def _accepts_kwarg(fn, name: str) -> bool:
     return False
 
 
+def _market_snapshot_shutting_down(bot) -> bool:
+    if bool(getattr(bot, "stop_signal_received", False)):
+        return True
+    shutdown_fn = getattr(bot, "_shutdown_requested", None)
+    if callable(shutdown_fn) and bool(shutdown_fn()):
+        return True
+    provider = getattr(bot, "market_snapshot_provider", None)
+    return bool(getattr(provider, "_closing", False))
+
+
+def _order_eligible_for_degraded_quote(bot, order: dict) -> bool:
+    """Return True only for closes/reduces or held-position management orders.
+
+    Fresh initial entries on flat sides must always use a primary market quote.
+    """
+    if bool(order.get("reduce_only")):
+        return True
+    pb_order_type = str(order.get("pb_order_type") or order.get("order_type") or "").lower()
+    if pb_order_type.startswith("entry_initial_"):
+        return False
+    symbol = str(order.get("symbol") or "")
+    pside = str(order.get("position_side") or order.get("pside") or "").lower()
+    if not symbol or pside not in ("long", "short"):
+        return False
+    positions = getattr(bot, "positions", None)
+    if not isinstance(positions, dict):
+        return False
+    pos = (positions.get(symbol) or {}).get(pside)
+    if not isinstance(pos, dict):
+        return False
+    try:
+        return abs(float(pos.get("size") or 0.0)) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def record_bulk_ticker_fallback_event(bot, payload: dict) -> None:
+    """Emit bounded structured telemetry when bulk fetch_tickers falls back to per-symbol tickers."""
+    data = dict(payload or {})
+    emit_event = getattr(bot, "_emit_live_event", None)
+    structured_console = _risk_input_structured_console_available(bot)
+    emitted = False
+    if callable(emit_event):
+        try:
+            emitted = bool(
+                emit_event(
+                    EventTypes.RISK_INPUT_STATUS,
+                    component="market.quotes",
+                    level="warning",
+                    status="degraded",
+                    reason_code=ReasonCodes.MARKET_QUOTE_DEGRADED_FALLBACK,
+                    message=(
+                        f"bulk ticker snapshot failed ({data.get('error_type') or 'unavailable'}); "
+                        f"falling back to per-symbol tickers for {data.get('symbols', 0)} symbols"
+                    ),
+                    data={
+                        "exchange": str(data.get("exchange") or getattr(bot, "exchange", "") or ""),
+                        "symbols": int(data.get("symbols") or 0),
+                        "error_type": str(data.get("error_type") or "unavailable")[:64],
+                        "action": "fallback_symbols",
+                    },
+                )
+            )
+        except Exception as exc:
+            logging.debug(
+                "[event] failed to emit bulk ticker fallback event | error_type=%s",
+                bounded_exception_type(exc),
+            )
+            emitted = False
+    if not (structured_console and emitted):
+        logging.warning(
+            "[market] bulk ticker snapshot fetch failed; falling back to per-symbol tickers | "
+            "exchange=%s symbols=%s error_type=%s action=fallback_symbols",
+            str(data.get("exchange") or getattr(bot, "exchange", "") or ""),
+            int(data.get("symbols") or 0),
+            str(data.get("error_type") or "unavailable"),
+        )
+
+
+async def _populate_hyperliquid_primary_fallback_quotes(
+    bot,
+    missing: list[str],
+    snapshots: dict[str, MarketSnapshot],
+    *,
+    context: str,
+) -> None:
+    """Populate valid primary quotes from Hyperliquid allMids and symbol tickers in place."""
+    if not missing:
+        return
+    try:
+        fetched = await bot.cca.fetch(
+            bot._hl_info_url(),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"type": "allMids"}),
+        )
+        coin_to_sym = (
+            {v: k for k, v in bot.symbol_ids.items()} if bot.symbol_ids else {}
+        )
+        fetched_ms = _utc_ms()
+        for coin, mid_str in fetched.items():
+            sym = coin_to_sym.get(coin)
+            if sym not in missing:
+                continue
+            price = float(mid_str)
+            snap = MarketSnapshot(
+                symbol=sym,
+                bid=price,
+                ask=price,
+                last=price,
+                fetched_ms=fetched_ms,
+                source="hyperliquid_all_mids",
+            )
+            if snap.is_valid():
+                snapshots[sym] = snap
+    except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
+        if is_owner_directed_backoff(exc):
+            raise
+        logging.debug(
+            "[market] hyperliquid allMids snapshot failed | "
+            "context=%s symbols=%s error_type=%s action=try_symbol_tickers",
+            context,
+            len(missing),
+            bounded_exception_type(exc),
+        )
+    if _market_snapshot_shutting_down(bot):
+        raise MarketSnapshotUnavailable("market snapshot provider closing")
+    still_missing = [
+        symbol
+        for symbol in missing
+        if symbol not in snapshots or not snapshots[symbol].is_valid()
+    ]
+    if still_missing and hasattr(bot, "fetch_tickers_for_symbols"):
+        try:
+            fetched_symbol_tickers = await bot.fetch_tickers_for_symbols(still_missing)
+            fetched_ms = _utc_ms()
+            for symbol, ticker in fetched_symbol_tickers.items():
+                if symbol not in still_missing or not isinstance(ticker, dict):
+                    continue
+                try:
+                    last = float(ticker.get("last") or ticker.get("close"))
+                    bid = float(ticker.get("bid"))
+                    ask = float(ticker.get("ask"))
+                except (TypeError, ValueError):
+                    continue
+                source = ticker.get("source")
+                if not (last > 0.0 and bid > 0.0 and ask > 0.0):
+                    continue
+                snap = MarketSnapshot(
+                    symbol=symbol,
+                    bid=bid,
+                    ask=ask,
+                    last=last,
+                    fetched_ms=fetched_ms,
+                    source=str(source or "hyperliquid_symbol_tickers"),
+                )
+                if snap.is_valid():
+                    snapshots[symbol] = snap
+        except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
+            if is_owner_directed_backoff(exc):
+                raise
+            logging.debug(
+                "[market] hyperliquid symbol ticker snapshot failed | "
+                "context=%s symbols=%s error_type=%s action=fail_if_incomplete",
+                context,
+                len(still_missing),
+                bounded_exception_type(exc),
+            )
+
+
 def managed_market_symbols(bot) -> set[str]:
     """Return symbols with an active position or resting open orders."""
     managed: set[str] = set()
@@ -235,14 +404,15 @@ def _resolve_degraded_managed_quote_fallbacks(
                 candle_obs = None
             if candle_obs is not None:
                 price, candle_ts = candle_obs
-                close_age_ms = int(now_ms - (int(candle_ts) + 60_000))
+                bar_close_ms = int(candle_ts) + 60_000
+                close_age_ms = int(now_ms - bar_close_ms)
                 if 0 <= close_age_ms <= RECENT_1M_CANDLE_FALLBACK_MAX_AGE_MS:
                     snap = MarketSnapshot(
                         symbol=symbol,
                         bid=float(price),
                         ask=float(price),
                         last=float(price),
-                        fetched_ms=int(now_ms),
+                        fetched_ms=bar_close_ms,
                         source=DEGRADED_QUOTE_SOURCE_RECENT_1M,
                         exchange_timestamp_ms=int(candle_ts),
                     )
@@ -563,14 +733,24 @@ async def filter_fresh_market_snapshot_creations(
                 len(planning_snapshot_invalid),
             )
 
+    degraded_eligible_symbols = {
+        str(order["symbol"])
+        for order in orders
+        if order.get("symbol") and _order_eligible_for_degraded_quote(bot, order)
+    }
+
     async def read(group):
         options = {}
         if group != symbols and _accepts_kwarg(
             bot._get_live_market_snapshots, "prefer_symbols"
         ):
             options["prefer_symbols"] = True
-        if _accepts_kwarg(
-            bot._get_live_market_snapshots, "allow_managed_candle_fallback"
+        if (
+            degraded_eligible_symbols
+            and set(group).issubset(degraded_eligible_symbols)
+            and _accepts_kwarg(
+                bot._get_live_market_snapshots, "allow_managed_candle_fallback"
+            )
         ):
             options["allow_managed_candle_fallback"] = True
         return await bot._get_live_market_snapshots(
@@ -589,6 +769,8 @@ async def filter_fresh_market_snapshot_creations(
         bot._record_market_snapshot_surface(symbols, snapshots)
         invalid = bot._market_snapshot_signature_invalid(symbols)
     except Exception as exc:
+        if is_owner_directed_backoff(exc):
+            raise
         error_type = bounded_exception_type(exc)
         structured_console_owned = _emit_pre_create_skip_event(
             bot,
@@ -635,6 +817,39 @@ async def filter_fresh_market_snapshot_creations(
         )
         orders = [order for order in orders if order["symbol"] not in rejected]
         snapshots = {symbol: snap for symbol, snap in snapshots.items() if symbol not in rejected}
+        if not orders:
+            return []
+    degraded_blocked_orders = [
+        order
+        for order in orders
+        if (
+            order.get("symbol") in snapshots
+            and snapshots[order["symbol"]].source in DEGRADED_QUOTE_SOURCES
+            and not _order_eligible_for_degraded_quote(bot, order)
+        )
+    ]
+    if degraded_blocked_orders:
+        degraded_blocked_symbols = sorted(
+            {str(order["symbol"]) for order in degraded_blocked_orders if order.get("symbol")}
+        )
+        structured_console_owned = _emit_pre_create_skip_event(
+            bot,
+            reason_code=ReasonCodes.PRE_CREATE_MARKET_SNAPSHOT_UNAVAILABLE,
+            orders=degraded_blocked_orders,
+            symbols=degraded_blocked_symbols,
+            stage="degraded_quote_fresh_entry",
+            message="fresh entry creations skipped because only degraded candle fallback quotes are available",
+        )
+        if not structured_console_owned:
+            logging.warning(
+                "[market] skipping fresh entry creation; primary quote required | symbols=%s",
+                bot._log_symbols(degraded_blocked_symbols, limit=12),
+            )
+        _record_fresh_entry_blocks(
+            bot, degraded_blocked_orders, "pre_create_market_snapshot_unavailable"
+        )
+        blocked_ids = {id(order) for order in degraded_blocked_orders}
+        orders = [order for order in orders if id(order) not in blocked_ids]
         if not orders:
             return []
     from live import hsl_live
@@ -883,88 +1098,24 @@ async def get_live_market_snapshots(
         if symbol not in snapshots or not snapshots[symbol].is_valid()
     ]
     if missing and is_hyperliquid:
-        try:
-            fetched = await bot.cca.fetch(
-                bot._hl_info_url(),
-                method="POST",
-                headers={"Content-Type": "application/json"},
-                body=json.dumps({"type": "allMids"}),
-            )
-            coin_to_sym = (
-                {v: k for k, v in bot.symbol_ids.items()} if bot.symbol_ids else {}
-            )
-            fetched_ms = _utc_ms()
-            for coin, mid_str in fetched.items():
-                sym = coin_to_sym.get(coin)
-                if sym not in missing:
-                    continue
-                price = float(mid_str)
-                snap = MarketSnapshot(
-                    symbol=sym,
-                    bid=price,
-                    ask=price,
-                    last=price,
-                    fetched_ms=fetched_ms,
-                    source="hyperliquid_all_mids",
-                )
-                if snap.is_valid():
-                    snapshots[sym] = snap
-        except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
-            logging.debug(
-                "[market] hyperliquid allMids snapshot failed | "
-                "context=%s symbols=%s error_type=%s action=try_symbol_tickers",
-                context,
-                len(missing),
-                bounded_exception_type(exc),
-            )
+        if _market_snapshot_shutting_down(bot):
+            raise MarketSnapshotUnavailable("market snapshot provider closing")
+        await _populate_hyperliquid_primary_fallback_quotes(
+            bot, missing, snapshots, context=context
+        )
+        if _market_snapshot_shutting_down(bot):
+            raise MarketSnapshotUnavailable("market snapshot provider closing")
         missing = [
             symbol
             for symbol in ordered_symbols
             if symbol not in snapshots or not snapshots[symbol].is_valid()
         ]
-        if missing and hasattr(bot, "fetch_tickers_for_symbols"):
-            try:
-                fetched_symbol_tickers = await bot.fetch_tickers_for_symbols(missing)
-                fetched_ms = _utc_ms()
-                for symbol, ticker in fetched_symbol_tickers.items():
-                    if symbol not in missing or not isinstance(ticker, dict):
-                        continue
-                    try:
-                        last = float(ticker.get("last") or ticker.get("close"))
-                        bid = float(ticker.get("bid"))
-                        ask = float(ticker.get("ask"))
-                    except (TypeError, ValueError):
-                        continue
-                    source = ticker.get("source")
-                    if not (last > 0.0 and bid > 0.0 and ask > 0.0):
-                        continue
-                    snap = MarketSnapshot(
-                        symbol=symbol,
-                        bid=bid,
-                        ask=ask,
-                        last=last,
-                        fetched_ms=fetched_ms,
-                        source=str(source or "hyperliquid_symbol_tickers"),
-                    )
-                    if snap.is_valid():
-                        snapshots[symbol] = snap
-            except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
-                logging.debug(
-                    "[market] hyperliquid symbol ticker snapshot failed | "
-                    "context=%s symbols=%s error_type=%s action=fail_if_incomplete",
-                    context,
-                    len(missing),
-                    bounded_exception_type(exc),
-                )
-            missing = [
-                symbol
-                for symbol in ordered_symbols
-                if symbol not in snapshots or not snapshots[symbol].is_valid()
-            ]
 
     degraded_fallbacks: dict[str, MarketSnapshot] = {}
     degraded_meta: dict[str, dict] = {}
     if missing and allow_managed_candle_fallback:
+        if _market_snapshot_shutting_down(bot):
+            raise MarketSnapshotUnavailable("market snapshot provider closing")
         managed = managed_market_symbols(bot)
         if set(missing).issubset(managed):
             degraded_fallbacks, degraded_meta = _resolve_degraded_managed_quote_fallbacks(
@@ -1104,21 +1255,33 @@ async def get_orchestrator_market_snapshots(
             suffix,
         )
         if is_hyperliquid:
+            if _market_snapshot_shutting_down(bot):
+                raise MarketSnapshotUnavailable("market snapshot provider closing")
             try:
-                snapshots = await bot._get_live_market_snapshots(
-                    symbols,
+                hl_snapshots = await bot._get_live_market_snapshots(
+                    invalid,
                     max_age_ms=fetch_ttl_ms,
                     context="orchestrator",
                     allow_completed_candle_fallback=False,
                 )
-                invalid = [
-                    symbol
-                    for symbol in symbols
-                    if symbol not in snapshots or not snapshots[symbol].is_valid()
-                ]
+                snapshots.update(hl_snapshots)
             except MarketSnapshotUnavailable as exc:
                 primary_exc = exc
+                if _market_snapshot_shutting_down(bot):
+                    raise
+                await _populate_hyperliquid_primary_fallback_quotes(
+                    bot, invalid, snapshots, context="orchestrator"
+                )
+            if _market_snapshot_shutting_down(bot):
+                raise MarketSnapshotUnavailable("market snapshot provider closing")
+            invalid = [
+                symbol
+                for symbol in symbols
+                if symbol not in snapshots or not snapshots[symbol].is_valid()
+            ]
         if invalid:
+            if _market_snapshot_shutting_down(bot):
+                raise MarketSnapshotUnavailable("market snapshot provider closing")
             managed = managed_market_symbols(bot)
             if set(invalid).issubset(managed):
                 degraded_fallbacks, degraded_meta = _resolve_degraded_managed_quote_fallbacks(
@@ -1235,14 +1398,16 @@ def market_snapshot_signature_invalid(bot, symbols: Iterable[str]) -> list[dict]
             invalid.append({"symbol": symbol, "reason": "missing"})
             continue
         fetched_ms = int(item[4])
+        source = item[5] if len(item) > 5 else None
+        effective_max_age_ms = effective_snapshot_max_age_ms(source, max_age_ms)
         age_ms = int(now - fetched_ms)
-        if fetched_ms <= 0 or age_ms < 0 or age_ms > max_age_ms:
+        if fetched_ms <= 0 or age_ms < 0 or age_ms > effective_max_age_ms:
             invalid.append(
                 {
                     "symbol": symbol,
                     "reason": "stale",
                     "age_ms": age_ms,
-                    "max_age_ms": max_age_ms,
+                    "max_age_ms": effective_max_age_ms,
                 }
             )
     return invalid

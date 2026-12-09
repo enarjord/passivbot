@@ -5,7 +5,7 @@ from typing import Any, Iterable, Mapping
 
 from live.data_packets import DataPacketMetadata, stable_hash
 from live.freshness import FreshnessLedger
-from live.market_snapshot import MarketSnapshot
+from live.market_snapshot import MarketSnapshot, effective_snapshot_max_age_ms
 
 
 class PlanningSnapshotUnavailable(RuntimeError):
@@ -189,8 +189,11 @@ class PlanningSnapshot:
             )
         for symbol, row in market_by_symbol.items():
             age_ms = int(now_ms) - int(row.fetched_ms)
+            effective_max = effective_snapshot_max_age_ms(
+                row.source, self.market_snapshot_max_age_ms
+            )
             invalid_timestamp = row.fetched_ms <= 0 or age_ms < 0
-            if invalid_timestamp or age_ms > self.market_snapshot_max_age_ms:
+            if invalid_timestamp or age_ms > effective_max:
                 invalid.append(
                     {
                         "surface": "market_snapshot",
@@ -199,7 +202,7 @@ class PlanningSnapshot:
                         ),
                         "symbol": symbol,
                         "age_ms": age_ms,
-                        "max_age_ms": self.market_snapshot_max_age_ms,
+                        "max_age_ms": effective_max,
                     }
                 )
         return invalid

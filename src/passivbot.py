@@ -1715,7 +1715,19 @@ class Passivbot:
             fetch_tickers=getattr(self, "fetch_tickers", None),
             fetch_tickers_for_symbols=getattr(self, "fetch_tickers_for_symbols", None),
             fetch_market_tickers_for_symbols=getattr(self, "fetch_market_tickers_for_symbols", None),
+            fetch_fallback_tickers_for_symbols=(
+                getattr(self, "fetch_fallback_tickers_for_symbols", None)
+                if callable(getattr(self, "_supports_distinct_symbol_ticker_fallback", None))
+                and self._supports_distinct_symbol_ticker_fallback()
+                else None
+            ),
+            supports_distinct_symbol_fallback=(
+                self._supports_distinct_symbol_ticker_fallback()
+                if callable(getattr(self, "_supports_distinct_symbol_ticker_fallback", None))
+                else None
+            ),
             ticker_strategy=self._market_snapshot_ticker_strategy(),
+            fallback_observer=self._handle_market_snapshot_bulk_fallback_event,
         )
         if self.monitor_publisher is not None or self._live_event_pipeline is not None:
             self.cm.set_persist_batch_observer(self._handle_candle_persist_event)
@@ -6550,6 +6562,10 @@ class Passivbot:
     def _handle_candle_ohlc_repair_event(self, payload: dict[str, Any]) -> None:
         """Emit bounded OHLC envelope repair telemetry into the centralized event stream."""
         live_event_emitters.emit_candle_ohlc_envelope_repaired_event(self, payload)
+
+    def _handle_market_snapshot_bulk_fallback_event(self, payload: dict[str, Any]) -> None:
+        """Emit bounded bulk-to-symbol ticker fallback telemetry through the centralized event stream."""
+        market_data.record_bulk_ticker_fallback_event(self, payload)
 
     def _handle_candle_disk_load_event(self, payload: dict[str, Any]) -> None:
         """Emit summarized candle disk-load events without flooding monitor storage."""
@@ -18477,6 +18493,11 @@ class Passivbot:
             )
             effective_min_cost = self._calc_effective_min_cost_at_price(symbol, mprice)
 
+            degraded_quote = (
+                snap is not None
+                and snap.source in market_data.DEGRADED_QUOTE_SOURCES
+            )
+
             def side_input(pside: str) -> dict:
                 mode = self._mode_override_to_orchestrator_mode(
                     mode_overrides[pside].get(symbol)
@@ -18484,6 +18505,10 @@ class Passivbot:
                 pos = self.positions.get(symbol, {}).get(
                     pside, {"size": 0.0, "price": 0.0}
                 )
+                # Fresh initial entries on flat sides always require a primary quote;
+                # degraded candle fallback quotes are strictly for held-position management.
+                if degraded_quote and float(pos["size"]) == 0.0 and mode == "normal":
+                    mode = "graceful_stop"
                 trailing, trailing_available = _orchestrator_trailing_input(
                     self, symbol, pside
                 )
