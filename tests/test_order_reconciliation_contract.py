@@ -1908,6 +1908,82 @@ def test_degraded_loss_gate_resting_close_preserved_throttles_console_only_and_h
         assert pipeline.close(timeout=2.0)
 
 
+def test_resting_close_preserved_failed_console_write_does_not_arm_throttle():
+    from live import event_emitters
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes
+
+    class _FailOnceSink:
+        def __init__(self):
+            self.fail_next = True
+            self.events = []
+
+        def write(self, event):
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("transient console write error")
+            self.events.append(event)
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    symbol = "BTC/USDT:USDT"
+    resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    structured = _ListSink()
+    console = _FailOnceSink()
+    text = _FailOnceSink()
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console, text_sink=text
+    )
+    now_ms = [1_000_000]
+    bot = _SnapshotBot([resting])
+    bot._live_event_pipeline = pipeline
+    bot._emit_live_event = lambda kind, **kwargs: pipeline.emit(
+        LiveEvent(kind, ts_ms=now_ms[0], **kwargs)
+    )
+    try:
+        def _preserved(sink):
+            return [e for e in sink.events if e.event_type == EventTypes.RESTING_CLOSE_PRESERVED]
+
+        # 1. First write fails on console and text; structured still records it.
+        event_emitters.emit_resting_close_preserved(
+            bot, symbol, "long", [resting], 2.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(_preserved(structured)) == 1
+        assert len(_preserved(console)) == 0
+        assert len(_preserved(text)) == 0
+
+        # 2. One minute later after sink recovery, the identical preservation MUST project
+        #    immediately because the failed write did not arm the 30-minute throttle.
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot, symbol, "long", [resting], 2.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(_preserved(structured)) == 2
+        assert len(_preserved(console)) == 1
+        assert len(_preserved(text)) == 1
+
+        # 3. Now that delivery succeeded, a repeat 1 minute later IS throttled on console/text.
+        now_ms[0] += 60_000
+        event_emitters.emit_resting_close_preserved(
+            bot, symbol, "long", [resting], 2.0,
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        )
+        assert pipeline.flush(timeout=2.0)
+        assert len(_preserved(structured)) == 3
+        assert len(_preserved(console)) == 1
+        assert len(_preserved(text)) == 1
+    finally:
+        assert pipeline.close(timeout=2.0)
+
+
 @pytest.mark.parametrize(
     "case",
     ["not_degraded", "flat_position", "panic_mode", "manual_mode", "unstuck_resting", "duplicate_resting"],

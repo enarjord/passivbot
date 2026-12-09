@@ -168,7 +168,20 @@ def twel_saturated_from_orchestrator_input(
                 )
                 if c_mult is None or c_mult <= 0.0:
                     continue
-                exposure = abs(qty) * price * c_mult / balance
+                order_book = symbols_by_idx[sym_idx].get("order_book")
+                touch = (
+                    _finite_number(order_book.get("ask" if pside == "long" else "bid"))
+                    if isinstance(order_book, dict)
+                    else None
+                )
+                # Rust's TWEL gate values market entries at executable touch
+                # (ask for long, bid for short) and limit entries at order price.
+                # Use the lower of the two so a held reentry can never overstate
+                # consumed headroom and falsely suppress a genuine entry stall.
+                conservative_price = (
+                    min(price, touch) if touch is not None and touch > 0.0 else price
+                )
+                exposure = abs(qty) * conservative_price * c_mult / balance
                 if math.isfinite(exposure):
                     planned_held_entry_exposure += exposure
         if has_planned_flat_entry:

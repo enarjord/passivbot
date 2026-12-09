@@ -14,7 +14,7 @@ import time
 from types import MappingProxyType
 import uuid
 import weakref
-from typing import Any, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol
 
 from live.balance_composition import balance_delta_is_material, format_balance_composition_sample
 from live.console_admission import ConsoleAdmission
@@ -5094,21 +5094,35 @@ class LiveEventPipeline:
             route.console
             and self.console_sink is not None
             and _console_sink_event_visible(live_event)
-            and self._should_emit_throttled_sink("console", live_event, route)
         ):
-            console_delivered = self._write_console_sink(live_event)
+            allowed, commit_console = self._prepare_throttled_sink("console", live_event, route)
+            if allowed:
+                console_delivered = self._write_console_sink(live_event)
+                if console_delivered and commit_console is not None:
+                    commit_console()
         self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
             and self.text_sink is not None
             and _operator_sink_event_visible(live_event)
-            and self._should_emit_throttled_sink("text", live_event, route)
         ):
-            self._write_sink("text", self.text_sink, live_event)
+            allowed, commit_text = self._prepare_throttled_sink("text", live_event, route)
+            if allowed:
+                text_delivered = self._write_text_sink(live_event)
+                if text_delivered and commit_text is not None:
+                    commit_text()
 
     def _should_emit_throttled_sink(
         self, sink_name: str, event: LiveEvent, route: EventRoute
     ) -> bool:
+        allowed, commit = self._prepare_throttled_sink(sink_name, event, route)
+        if allowed and commit is not None:
+            commit()
+        return allowed
+
+    def _prepare_throttled_sink(
+        self, sink_name: str, event: LiveEvent, route: EventRoute
+    ) -> tuple[bool, Callable[[], None] | None]:
         interval_ms = int(route.throttle_interval_ms or 0)
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
             interval_ms = 900_000
@@ -5152,7 +5166,7 @@ class LiveEventPipeline:
         ):
             # These observers already limit warnings by episode or condition,
             # and error-level Rust orchestrator failures must never be hidden.
-            return True
+            return True, None
         change_sig: Any = None
         if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
             key = (
@@ -5212,18 +5226,21 @@ class LiveEventPipeline:
                 "cleared",
                 "reminder",
             }:
-                self._throttle_last_emit_ms[key] = now_ms
-                if change_sig is not None:
-                    self._throttle_last_signature[key] = (
-                        "transition_changed",
-                        change_sig[0],
-                    )
-                return True
+                def _commit_transition() -> None:
+                    with self._state_lock:
+                        self._throttle_last_emit_ms[key] = now_ms
+                        if change_sig is not None:
+                            self._throttle_last_signature[key] = (
+                                "transition_changed",
+                                change_sig[0],
+                            )
+
+                return True, _commit_transition
             last_ms = self._throttle_last_emit_ms.get(key)
             if last_ms is not None and now_ms - int(last_ms) < interval_ms:
                 prev_sig = self._throttle_last_signature.get(key)
                 if change_sig is None or prev_sig == change_sig:
-                    return False
+                    return False, None
                 if (
                     is_ema_managed_or_held
                     and isinstance(prev_sig, tuple)
@@ -5231,21 +5248,25 @@ class LiveEventPipeline:
                     and prev_sig[0] == "transition_changed"
                     and prev_sig[1] == change_sig[0]
                 ):
-                    return False
-            if (
-                key not in self._throttle_last_emit_ms
-                and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
-            ):
-                oldest_key = min(
-                    self._throttle_last_emit_ms,
-                    key=lambda k: self._throttle_last_emit_ms[k],
-                )
-                self._throttle_last_emit_ms.pop(oldest_key, None)
-                self._throttle_last_signature.pop(oldest_key, None)
-            self._throttle_last_emit_ms[key] = now_ms
-            if change_sig is not None:
-                self._throttle_last_signature[key] = change_sig
-        return True
+                    return False, None
+
+        def _commit_emit() -> None:
+            with self._state_lock:
+                if (
+                    key not in self._throttle_last_emit_ms
+                    and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
+                ):
+                    oldest_key = min(
+                        self._throttle_last_emit_ms,
+                        key=lambda k: self._throttle_last_emit_ms[k],
+                    )
+                    self._throttle_last_emit_ms.pop(oldest_key, None)
+                    self._throttle_last_signature.pop(oldest_key, None)
+                self._throttle_last_emit_ms[key] = now_ms
+                if change_sig is not None:
+                    self._throttle_last_signature[key] = change_sig
+
+        return True, _commit_emit
 
     def flush(self, timeout: float = 2.0) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -5582,6 +5603,16 @@ class LiveEventPipeline:
             return False
         if isinstance(self.console_sink, ConsoleSummarySink):
             return result is not None
+        return True
+
+    def _write_text_sink(self, event: LiveEvent) -> bool:
+        if self.text_sink is None:
+            return False
+        try:
+            self.text_sink.write(event)
+        except Exception as exc:
+            self._handle_sink_failure("text", exc)
+            return False
         return True
 
     def _write_sink(self, name: str, sink: LiveEventSink, event: LiveEvent) -> Any:
