@@ -753,7 +753,16 @@ def test_fallback_twel_saturated_uses_bot_min_costs_without_over_suppressing():
     assert forager_health._twel_saturated(bot, "long", {}) is False
 
 
-def test_near_twel_market_short_reentry_uses_bid_fill_price_basis_parity_with_rust(monkeypatch):
+@pytest.mark.parametrize(
+    ("market_near_touch_fraction", "expected_exec_type", "expected_saturated"),
+    [
+        (0.01, "market", False),
+        (0.0, "limit", True),
+    ],
+)
+def test_near_twel_short_reentry_matches_native_market_vs_limit_price_basis_parity_with_rust(
+    monkeypatch, market_near_touch_fraction, expected_exec_type, expected_saturated
+):
     import passivbot_rust as pbr
     from live.event_bus import EventTypes, ReasonCodes
     from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
@@ -775,9 +784,9 @@ def test_near_twel_market_short_reentry_uses_bid_fill_price_basis_parity_with_ru
     }
     global_bp = bot_params_pair(short_overrides=short_bp)
     # 24.4 * 100 / 1000 = 2.44 TWE; cap = 2.69 -> 0.25 (250 quote) headroom.
-    # Market short reentry qty = -2.45 at reported price 102 (bid=101, ask=102):
-    # At bid 101: 2.45 * 101 = 247.45 quote -> 2.55 quote remaining > 1.00 min_cost.
-    # At reported order price 102: 2.45 * 102 = 249.90 -> 0.10 quote (< 1.00, false saturation!).
+    # Held short reentry qty = -2.45 at reported price 102 (bid=101, ask=102):
+    # - market: valued at bid 101 -> 247.45 quote -> 2.55 quote left > 1.00 min_cost (NOT saturated)
+    # - limit:  valued at price 102 -> 249.90 quote -> 0.10 quote left < 1.00 min_cost (saturated)
     held_sym = make_symbol(
         0,
         bid=101.0,
@@ -788,7 +797,7 @@ def test_near_twel_market_short_reentry_uses_bid_fill_price_basis_parity_with_ru
         short_bp=short_bp,
         effective_min_cost=1.0,
     )
-    held_sym["exchange"].update({"min_cost": 1.0, "qty_step": 0.01, "min_qty": 0.01})
+    held_sym["exchange"].update({"min_cost": 1.0, "qty_step": 0.05, "min_qty": 0.05})
     flat_sym = make_symbol(
         1, bid=101.0, ask=102.0, short_bp=short_bp, effective_min_cost=1.0
     )
@@ -798,24 +807,30 @@ def test_near_twel_market_short_reentry_uses_bid_fill_price_basis_parity_with_ru
         global_bp=global_bp,
         symbols=[held_sym, flat_sym],
     )
-    planned_orders = [
-        {
-            "symbol_idx": 0,
-            "pside": "short",
-            "order_type": "entry_grid_normal_short",
-            "qty": -2.45,
-            "price": 102.0,
-        }
+    orchestrator_input["global"].update(
+        market_orders_allowed=market_near_touch_fraction > 0.0,
+        market_order_near_touch_fraction=market_near_touch_fraction,
+    )
+
+    out = compute(pbr, orchestrator_input)
+    held_entries = [
+        o
+        for o in out["orders"]
+        if o["symbol_idx"] == 0
+        and o["pside"] == "short"
+        and o["order_type"].startswith("entry_")
     ]
+    assert len(held_entries) == 1
+    assert held_entries[0]["execution_type"] == expected_exec_type
+    assert abs(held_entries[0]["qty"]) == pytest.approx(2.45, abs=1e-9)
+    assert held_entries[0]["price"] == pytest.approx(102.0, abs=1e-9)
+
     assert forager_health.twel_saturated_from_orchestrator_input(
         orchestrator_input,
         selected_symbol_indices={"short": [1]},
-        planned_orders=planned_orders,
-    )["short"] is False
+        planned_orders=out["orders"],
+    )["short"] is expected_saturated
 
-    # And with no working flat entry over two warning intervals, the stall warning fires.
-    out = compute(pbr, orchestrator_input)
-    out = {**out, "orders": planned_orders}
     emitted = []
     clock_ns = [0]
     monkeypatch.setattr("passivbot.time.monotonic_ns", lambda: clock_ns[0])
@@ -841,5 +856,8 @@ def test_near_twel_market_short_reentry_uses_bid_fill_price_basis_parity_with_ru
         and fields["pside"] == "short"
         and fields["reason_code"] == ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
     ]
-    assert len(stall_warnings) >= 1
-    assert stall_warnings[0]["level"] == "warning"
+    if expected_saturated:
+        assert stall_warnings == []
+    else:
+        assert len(stall_warnings) >= 1
+        assert stall_warnings[0]["level"] == "warning"

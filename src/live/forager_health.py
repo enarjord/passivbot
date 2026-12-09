@@ -176,12 +176,16 @@ def twel_saturated_from_orchestrator_input(
                 )
                 # Rust's TWEL gate values market entries at executable touch
                 # (ask for long, bid for short) and limit entries at order price.
-                # Use the lower of the two so a held reentry can never overstate
-                # consumed headroom and falsely suppress a genuine entry stall.
-                conservative_price = (
-                    min(price, touch) if touch is not None and touch > 0.0 else price
-                )
-                exposure = abs(qty) * conservative_price * c_mult / balance
+                execution_type = str(order.get("execution_type") or "").lower()
+                if execution_type == "market":
+                    valuation_price = touch if touch is not None and touch > 0.0 else price
+                elif execution_type == "limit":
+                    valuation_price = price
+                else:
+                    valuation_price = (
+                        min(price, touch) if touch is not None and touch > 0.0 else price
+                    )
+                exposure = abs(qty) * valuation_price * c_mult / balance
                 if math.isfinite(exposure):
                     planned_held_entry_exposure += exposure
         if has_planned_flat_entry:

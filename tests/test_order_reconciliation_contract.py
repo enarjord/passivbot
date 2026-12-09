@@ -1984,6 +1984,119 @@ def test_resting_close_preserved_failed_console_write_does_not_arm_throttle():
         assert pipeline.close(timeout=2.0)
 
 
+def test_resting_close_preserved_production_console_stream_oserror_does_not_arm_throttle():
+    import logging
+    from live import event_emitters
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    class _FailOnceStream:
+        def __init__(self):
+            self.fail_next = True
+            self.lines = []
+
+        def write(self, data):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("broken console stream")
+            self.lines.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    stream = _FailOnceStream()
+    handler = logging.StreamHandler(stream)
+    handler.handleError = lambda _record: None
+    logger = logging.getLogger("test.console_summary_stream_fail_once")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+
+    structured = _ListSink()
+    console_sink = ConsoleSummarySink(logger=logger)
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], console_sink=console_sink
+    )
+    now_ms = [1_000_000]
+    symbol = "BTC/USDT:USDT"
+    resting = _degraded_resting_close(symbol, order_id="close-1", price=95.0, qty=2.0)
+    bot = _SnapshotBot([resting])
+    bot._live_event_pipeline = pipeline
+    bot._emit_live_event = lambda kind, **kwargs: pipeline.emit(
+        LiveEvent(kind, ts_ms=now_ms[0], **kwargs)
+    )
+    try:
+        ev1 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data={
+                "order_count": 1,
+                "position_qty": 2.0,
+                "remaining_qty": 2.0,
+                "orders_digest": "abcd1234",
+                "orders": [{"id": "close-1", "qty": 2.0, "price": 95.0}],
+            },
+        )
+        pipeline.emit(ev1)
+        assert pipeline.flush(timeout=2.0)
+        assert pipeline.was_delivered_to_console(ev1) is False
+        assert stream.lines == []
+
+        # One minute later with recovered stream -> MUST write to console immediately.
+        now_ms[0] += 60_000
+        ev2 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev1.data),
+        )
+        pipeline.emit(ev2)
+        assert pipeline.flush(timeout=2.0)
+        assert pipeline.was_delivered_to_console(ev2) is True
+        assert len(stream.lines) == 1
+
+        # One minute after successful delivery -> throttled on console, still in structured.
+        now_ms[0] += 60_000
+        ev3 = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            ts_ms=now_ms[0],
+            level="info",
+            symbol=symbol,
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            data=dict(ev1.data),
+        )
+        pipeline.emit(ev3)
+        assert pipeline.flush(timeout=2.0)
+        assert pipeline.was_delivered_to_console(ev3) is False
+        assert len(stream.lines) == 1
+        assert len(structured.events) == 3
+    finally:
+        logger.handlers.clear()
+        assert pipeline.close(timeout=2.0)
+
+
 @pytest.mark.parametrize(
     "case",
     ["not_degraded", "flat_position", "panic_mode", "manual_mode", "unstuck_resting", "duplicate_resting"],

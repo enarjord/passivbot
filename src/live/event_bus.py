@@ -4061,6 +4061,60 @@ class ConsoleSummarySink:
         self.admission = admission if admission is not None else ConsoleAdmission()
         self._replaced_hsl: OrderedDict[tuple, tuple[int, int]] = OrderedDict()
 
+    def _log_checked(self, level: int, text: str) -> bool:
+        """Emit one console log record and report whether handler delivery succeeded."""
+        logger = self.logger
+        if not isinstance(logger, logging.Logger) or "log" in logger.__dict__:
+            logger.log(level, text)
+            return True
+        if logger.disabled or not logger.isEnabledFor(level):
+            return False
+        record = logger.makeRecord(logger.name, level, "(live_event)", 0, text, (), None)
+        if not logger.filter(record):
+            return False
+        found = 0
+        delivered = False
+        failed = False
+        cur: logging.Logger | None = logger
+        while cur is not None:
+            for handler in cur.handlers:
+                found += 1
+                if record.levelno < handler.level or not handler.filter(record):
+                    continue
+                if (
+                    isinstance(handler, logging.StreamHandler)
+                    and type(handler).emit is logging.StreamHandler.emit
+                ):
+                    handler.acquire()
+                    try:
+                        msg = handler.format(record)
+                        stream = handler.stream
+                        stream.write(msg + handler.terminator)
+                        handler.flush()
+                        delivered = True
+                    except RecursionError:
+                        raise
+                    except Exception:
+                        handler.handleError(record)
+                        failed = True
+                    finally:
+                        handler.release()
+                else:
+                    try:
+                        handler.handle(record)
+                        delivered = True
+                    except Exception:
+                        failed = True
+            if not cur.propagate:
+                break
+            cur = cur.parent
+        if found == 0:
+            last_resort = logging.lastResort
+            if last_resort is not None and record.levelno >= last_resort.level:
+                last_resort.handle(record)
+                delivered = True
+        return bool(delivered and not failed)
+
     def write(self, event: LiveEvent) -> str | None:
         key = (event.exchange, event.user, event.bot_id, event.event_type)
         state = _hsl_console_state(event)
@@ -4088,22 +4142,28 @@ class ConsoleSummarySink:
             count, age = self._replaced_hsl[key]
             message += f" replaced_samples={count} max_sample_age={age / 1000.:.1f}s"
 
+        delivered_ok = True
+
         def emit(text):
+            nonlocal delivered_ok
             if state is not None:
                 main, separator, detail = text.partition(' replaced_samples=')
                 # Equivalent historical replacement churn remains durable detail.
                 # Do not spend another INFO record on unchanged observation ages.
                 for line in split_health_console(main, '[risk]'):
-                    self.logger.log(_logging_level(event.level), line)
+                    if not self._log_checked(_logging_level(event.level), line):
+                        delivered_ok = False
                 if separator:
                     self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + detail)
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
                     for line in split_health_console(text, prefix):
-                        self.logger.log(_logging_level(event.level), line)
+                        if not self._log_checked(_logging_level(event.level), line):
+                            delivered_ok = False
                 else:
-                    self.logger.log(_logging_level(event.level), text)
+                    if not self._log_checked(_logging_level(event.level), text):
+                        delivered_ok = False
         if state is not None:
             key = (event.exchange, event.user, event.bot_id, event.event_type)
             written = self.admission.write(
@@ -4117,9 +4177,9 @@ class ConsoleSummarySink:
                     else None
                 ),
             )
-            if written is not None:
+            if written is not None and delivered_ok:
                 self._replaced_hsl.pop(key, None)
-            return written
+            return written if delivered_ok else None
         counts = event.data.get("filter_counts")
         cancel_first_only = (
             event.event_type == EventTypes.ORDER_WAVE_COMPLETED
@@ -4131,7 +4191,7 @@ class ConsoleSummarySink:
             event.event_type == EventTypes.STATE_REFRESH_TIMING
             and event.data.get("summary") is True
         ):
-            self.logger.log(logging.DEBUG, message)
+            delivered_ok = self._log_checked(logging.DEBUG, message)
         elif (
             event.event_type == EventTypes.HEALTH_SUMMARY
             and event.reason_code == ReasonCodes.PERIODIC_HEALTH_SUMMARY
@@ -4143,7 +4203,7 @@ class ConsoleSummarySink:
                 emit(line)
         else:
             emit(message)
-        return message
+        return message if delivered_ok else None
 
 
 def _logging_level(level: str) -> int:
