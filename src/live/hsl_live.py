@@ -127,10 +127,11 @@ _TRANSIENT_EXCHANGE_READ_HTTP_RE = re.compile(
 class _TransientReadExchangeError(Exception):
     """Internal marker for a classified transient ExchangeError caught strictly on a read boundary."""
 
-    def __init__(self, exc: ExchangeError, retry_after: float):
+    def __init__(self, exc: ExchangeError, retry_after: float, *, surface: str = "account_refresh"):
         super().__init__(str(exc))
         self.exc = exc
         self.retry_after = float(retry_after)
+        self.surface = str(surface)
 
 
 def _is_transient_exchange_read_error(bot, exc: BaseException) -> bool:
@@ -1607,6 +1608,11 @@ class Owner:
             except InvalidNonce:
                 raise
             except (NetworkError, AuthoritativeSurfaceUnavailable) as exc:
+                if (
+                    isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS)
+                    or (getattr(exc, "retry_after_seconds", 0.0) or 0.0) > 0.0
+                ):
+                    raise
                 raise OrdinaryPlanDeferred(
                     "current_account_refresh_unavailable",
                     self._current_account_unavailable(int(utc_ms())),
@@ -3038,9 +3044,6 @@ class Owner:
         except ExchangeError as exc:
             if not _is_transient_exchange_read_error(self.bot, exc):
                 raise
-            retry_after = getattr(exc, "retry_after_seconds", 0.0)
-            if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0.0:
-                raise _TransientReadExchangeError(exc, retry_after) from exc
             self._ordinary_prep_transient_exchange_error_failures += 1
             if (
                 self._ordinary_prep_transient_exchange_error_failures
@@ -3054,6 +3057,11 @@ class Owner:
                     retry_count=count,
                 )
                 raise
+            retry_after = getattr(exc, "retry_after_seconds", 0.0)
+            if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0.0:
+                raise _TransientReadExchangeError(
+                    exc, retry_after, surface="ordinary_preparation"
+                ) from exc
             self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
             return None, elapsed_ms
         except RuntimeError as exc:
@@ -3450,6 +3458,7 @@ class Owner:
             retry_after = wrapped.retry_after
             recoverable_io_failure = history_after_ordinary and retry_after <= 0.0
             self._last_transient_exchange_error = exc
+            self._last_transient_exchange_error_surface = wrapped.surface
             return dict(
                 updated=False,
                 current_io_unavailable=True,
@@ -3584,19 +3593,21 @@ class Owner:
     ) -> None:
         from live import event_emitters
 
-        event_emitters.emit_transient_exchange_error_escalated_event(
+        emitted = event_emitters.emit_transient_exchange_error_escalated_event(
             self.bot,
             surface=surface,
             error_type=error_type,
             retry_count=retry_count,
             max_retries=_TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES,
         )
-        logging.error(
-            "[risk] transient exchange error persisted after %d failures; escalating | surface=%s error_type=%s",
-            retry_count,
-            surface,
-            error_type,
-        )
+        console_available = getattr(self.bot, "_live_event_console_available", None)
+        if not (emitted and callable(console_available) and console_available()):
+            logging.error(
+                "[risk] transient exchange error persisted after %d failures; escalating | surface=%s error_type=%s",
+                retry_count,
+                surface,
+                error_type,
+            )
 
     def _record_transient_exchange_error_retry(
         self, *, surface: str = "account_refresh", category, error_type, retry_after
@@ -3656,8 +3667,24 @@ class Owner:
                     category, error_type, retry_after = transport_failure
                     if category == "exchange_error":
                         exc = self._last_transient_exchange_error
+                        surface = getattr(
+                            self, "_last_transient_exchange_error_surface", "account_refresh"
+                        )
                         self._last_transient_exchange_error = None
+                        self._last_transient_exchange_error_surface = "account_refresh"
+                        if surface == "ordinary_preparation":
+                            # Ordinary preparation already tracks its own bounded streak
+                            # independently of healthy account cycles; honor Retry-After here.
+                            self._current_io_retry.record_failure(
+                                now=self._schedule_clock(),
+                                category=category,
+                                error_type=error_type,
+                                retry_after=retry_after,
+                                execution_delay=float(self.bot.live_value("execution_delay_seconds")),
+                            )
+                            continue
                         if not self._record_transient_exchange_error_retry(
+                            surface=surface,
                             category=category,
                             error_type=error_type,
                             retry_after=retry_after,

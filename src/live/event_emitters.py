@@ -3574,25 +3574,33 @@ def emit_transient_exchange_error_escalated_event(
     error_type: str,
     retry_count: int,
     max_retries: int,
-) -> None:
+) -> bool:
     """Emit bounded structured telemetry when bounded transient read ExchangeError retries exhaust."""
     try:
-        _safe_emit(
-            bot,
-            EventTypes.RISK_INPUT_STATUS,
-            level="error",
-            component="hsl.owner",
-            tags=(EventTags.RISK, EventTags.UNAVAILABLE),
-            cycle_id=current_live_event_cycle_id(bot),
-            status="escalated",
-            reason_code=ReasonCodes.TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED,
-            data={
-                "surface": str(surface or "unknown")[:48],
-                "category": "exchange_error",
-                "error_type": str(error_type or "ExchangeError")[:64],
-                "retry_count": int(retry_count),
-                "max_retries": int(max_retries),
-            },
+        surf = str(surface or "unknown")[:48]
+        err = str(error_type or "ExchangeError")[:64]
+        return bool(
+            _safe_emit(
+                bot,
+                EventTypes.RISK_INPUT_STATUS,
+                level="error",
+                component="hsl.owner",
+                tags=(EventTags.RISK, EventTags.UNAVAILABLE),
+                cycle_id=current_live_event_cycle_id(bot),
+                status="failed",
+                reason_code=ReasonCodes.TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED,
+                message=(
+                    f"transient exchange error persisted after {int(retry_count)} failures; "
+                    f"escalating (surface={surf}, error_type={err})"
+                ),
+                data={
+                    "surface": surf,
+                    "category": "exchange_error",
+                    "error_type": err,
+                    "retry_count": int(retry_count),
+                    "max_retries": int(max_retries),
+                },
+            )
         )
     except Exception as exc:
         logging.debug(
@@ -3600,6 +3608,7 @@ def emit_transient_exchange_error_escalated_event(
             EventTypes.RISK_INPUT_STATUS,
             _bounded_exception_type(exc),
         )
+        return False
 
 
 def _emit_cache_flush_completed_event_unchecked(

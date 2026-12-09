@@ -450,6 +450,7 @@ async def test_owner_run_escalates_sustained_transient_exchange_error(monkeypatc
     assert any(
         kind == "risk.input.status"
         and kw.get("level") == "error"
+        and kw.get("status") == "failed"
         and kw.get("reason_code") == "transient_exchange_error_retry_exhausted"
         and kw.get("data", {}).get("surface") == "account_refresh"
         and kw.get("data", {}).get("retry_count") == total
@@ -722,3 +723,110 @@ async def test_startup_protection_bounds_transient_exchange_error_retries_and_em
         and kw.get("data", {}).get("surface") == "startup_protection"
         for kind, kw in events
     )
+
+
+@pytest.mark.asyncio
+async def test_ordinary_preparation_retry_after_escalates_through_owner_run_and_real_pipeline(
+    monkeypatch,
+):
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes
+
+    class _ListSink:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    structured = _ListSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured])
+    total = hsl_live._TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES + 1
+    calls = 0
+    slept = []
+    clock = [100.0]
+    final_exc = ExchangeError("503 service unavailable")
+    final_exc.retry_after_seconds = 3.0
+
+    async def fake_sleep(delay, **_kwargs):
+        slept.append(delay)
+        clock[0] += float(delay)
+
+    bot = SimpleNamespace(
+        config={"live": {}},
+        stop_signal_received=False,
+        live_value=lambda key: 2.0,
+        refresh_protective_authoritative_state=AsyncMock(return_value=True),
+        execute_order_plan_to_exchange=AsyncMock(),
+        _staged_planner_required_surfaces=lambda **kwargs: set(),
+        _begin_live_event_cycle=lambda **kwargs: None,
+        _handle_staged_execution_precondition_error=lambda exc: (False, {}),
+        _is_exchange_time_sync_error=lambda exc: False,
+        _maybe_recover_exchange_time_sync=AsyncMock(return_value=False),
+        _sleep_unless_shutdown=fake_sleep,
+        _live_event_pipeline=pipeline,
+        _emit_live_event=lambda kind, **kwargs: pipeline.emit(LiveEvent(kind, **kwargs)),
+    )
+    owner = hsl_live.Owner(bot)
+    owner._schedule_clock = lambda: clock[0]
+    owner.remember_position = Mock()
+    owner.schedule_history = Mock()
+    owner.protect = AsyncMock(return_value=False)
+    owner._defer_ordinary = Mock()
+    owner._ordinary_plan = AsyncMock(return_value=None)
+
+    def schedule_failing_ordinary(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        fut = asyncio.get_running_loop().create_future()
+        exc = final_exc if calls == total else ExchangeError("502 Bad Gateway")
+        exc.retry_after_seconds = 3.0
+        fut.set_exception(exc)
+        owner._ordinary = fut
+
+    owner.schedule_sources = schedule_failing_ordinary
+    monkeypatch.setattr(hsl_live, "uniform", lambda start, end: 1.0)
+    try:
+        with pytest.raises(ExchangeError) as raised:
+            await owner.run()
+        assert raised.value is final_exc
+        assert pipeline.flush(timeout=2.0)
+    finally:
+        owner.cancel_inputs()
+        assert pipeline.close(timeout=2.0)
+
+    assert calls == total
+    assert len(slept) == hsl_live._TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES
+    assert all(delay >= 3.0 for delay in slept)
+    escalated = [
+        e
+        for e in structured.events
+        if e.event_type == EventTypes.RISK_INPUT_STATUS
+        and e.reason_code == ReasonCodes.TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED
+    ]
+    assert len(escalated) == 1
+    assert escalated[0].level == "error"
+    assert escalated[0].status == "failed"
+    assert escalated[0].data["surface"] == "ordinary_preparation"
+    assert escalated[0].data["retry_count"] == total
+
+
+@pytest.mark.asyncio
+async def test_refresh_ordinary_account_preserves_bitunix_retry_after_on_429_and_503():
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+
+    for exc in (RateLimitExceeded("Bitunix HTTP 429"), NetworkError("Bitunix HTTP 503")):
+        exc.retry_after_seconds = 20.0
+        bot = SimpleNamespace(
+            config={"live": {}},
+            stop_signal_received=False,
+            refresh_protective_authoritative_state=AsyncMock(side_effect=exc),
+        )
+        owner = hsl_live.Owner(bot)
+        owner._ordinary_account_fact_changes = lambda prepared: ()
+        owner._current_account_unavailable = lambda now_ms: ("balance",)
+        with pytest.raises(type(exc)) as raised:
+            await owner.refresh_ordinary_account(
+                prepared_account=SimpleNamespace(), allow_new_refresh=True
+            )
+        assert raised.value is exc
+        assert getattr(raised.value, "retry_after_seconds", None) == 20.0

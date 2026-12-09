@@ -998,3 +998,39 @@ def test_index_write_contention_emits_structured_live_event_independently_of_cap
     assert contended[0].symbol == symbol
     assert contended[0].data["operation"] == "save_index"
     assert contended[0].data["index_skipped"] is True
+
+
+def test_cache_warmup_accumulator_excludes_contended_index_skips_from_completed_flushes():
+    from live.performance_report import _CacheWarmupAccumulator
+
+    acc = _CacheWarmupAccumulator()
+    flush_event = {
+        "event_type": "cache.flush.completed",
+        "status": "succeeded",
+        "ts_ms": 1_700_000_000_000,
+        "symbol": "BTC/USDT:USDT",
+        "exchange": "fake",
+        "user": "u1",
+        "data": {"persisted_rows": 10, "elapsed_ms": 12.5, "shards_written": 1},
+    }
+    skip_event = {
+        "event_type": "cache.flush.completed",
+        "status": "deferred",
+        "reason_code": "candle_index_write_contended",
+        "ts_ms": 1_700_000_005_000,
+        "symbol": "BTC/USDT:USDT",
+        "exchange": "fake",
+        "user": "u1",
+        "data": {"operation": "save_index", "timeframe": "1m", "index_skipped": True},
+    }
+    acc.add(row={"ts": 1_700_000_000_000, "kind": "cache.flush.completed"}, live_event=flush_event)
+    acc.add(row={"ts": 1_700_000_005_000, "kind": "cache.flush.completed"}, live_event=skip_event)
+    report = acc.to_dict()
+    assert report["total_events"] == 1
+    assert report["event_types"] == {"cache.flush.completed": 1}
+    group = report["groups"][0]
+    assert group["event_types"] == {"cache.flush.completed": 1}
+    assert group["flush"]["persisted_rows"] == 10
+    assert group["flush"]["contended_index_skips"] == 1
+    assert group["flush"]["latest"]["data"]["persisted_rows"] == 10
+    assert group["flush"]["latest"]["ts"] == 1_700_000_000_000
