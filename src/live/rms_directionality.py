@@ -191,23 +191,26 @@ def _record_degraded_inputs(
     previous = state.get("kinds", {})
     pending_unavailable = dict(state.get("pending_unavailable", {}))
     pending_bridged = state.get("pending_bridged", {})
+    pending_bridged_unavailable = state.get("pending_bridged_unavailable", {})
     warned_at = state.get("warned_at")
     now = time.monotonic()
     complete_set = set(complete)
     unavailable_set = set(unavailable)
 
+    observed_kinds = {
+        key: _degradation_kinds(quality) for key, quality in degraded.items()
+    }
     current = {}
     next_pending_bridged = {}
-    for key, quality in degraded.items():
+    for key, raw_kinds in observed_kinds.items():
         pending_unavailable.pop(key, None)
-        raw_kinds = _degradation_kinds(quality)
         prev_kinds = previous.get(key)
         prev_tuple = prev_kinds or ()
         if (
             raw_kinds != prev_tuple
             and _non_bridged_kinds(raw_kinds) == _non_bridged_kinds(prev_tuple)
         ):
-            pending = pending_bridged.get(key)
+            pending = pending_bridged.get(key) or pending_bridged_unavailable.get(key)
             first_seen_at = (
                 pending[1] if pending is not None and pending[0] == raw_kinds else now
             )
@@ -244,8 +247,29 @@ def _record_degraded_inputs(
         else:
             pending_unavailable.pop(key, None)
             dropped.append(key)
+    next_pending_bridged_unavailable = {}
+    prior_pending_only = {
+        key: entry
+        for key, entry in {**pending_bridged_unavailable, **pending_bridged}.items()
+        if key not in previous and key not in current and key not in next_pending_bridged
+    }
+    for key, pending_entry in prior_pending_only.items():
+        if key in unavailable_set:
+            first_unavail_at = pending_unavailable.get(key)
+            if first_unavail_at is None:
+                pending_unavailable[key] = now
+                next_pending_bridged_unavailable[key] = pending_entry
+            elif now - first_unavail_at >= DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS:
+                pending_unavailable.pop(key, None)
+                lost_availability.append(key)
+            else:
+                next_pending_bridged_unavailable[key] = pending_entry
+        else:
+            pending_unavailable.pop(key, None)
     pending_unavailable = {
-        key: ts for key, ts in pending_unavailable.items() if key in held_previous
+        key: ts
+        for key, ts in pending_unavailable.items()
+        if key in held_previous or key in next_pending_bridged_unavailable
     }
     recovered.sort(key=_sample_order)
     lost_availability.sort(key=_sample_order)
@@ -258,10 +282,14 @@ def _record_degraded_inputs(
     should_emit = bool(entered or cleared or reminder_due)
     if should_emit and current:
         warned_at = now
+        for key in current:
+            next_kinds[key] = observed_kinds[key]
+            next_pending_bridged.pop(key, None)
     bot._rms_degraded_input_state = {
         "kinds": next_kinds,
         "pending_unavailable": pending_unavailable,
         "pending_bridged": next_pending_bridged,
+        "pending_bridged_unavailable": next_pending_bridged_unavailable,
         "warned_at": warned_at,
     }
     if not should_emit:
@@ -271,10 +299,18 @@ def _record_degraded_inputs(
     )
     samples = [
         _degraded_sample(
-            key, degraded[key], current[key], failures_by_symbol.get(key[0], {})
+            key, degraded[key], observed_kinds[key], failures_by_symbol.get(key[0], {})
         )
         for key in sample_keys[:_DEGRADED_SAMPLE_LIMIT]
     ]
+    pending_bridged_only = {
+        key: entry
+        for key, entry in next_pending_bridged.items()
+        if key not in current
+    }
+    pending_unavailable_count = len(held_previous) + len(
+        next_pending_bridged_unavailable
+    )
     if current:
         transition = "entered" if entered else "cleared" if cleared else "reminder"
         level = "warning"
@@ -287,10 +323,10 @@ def _record_degraded_inputs(
         level = "warning"
         status = "unavailable"
         cleared_sample_keys = lost_availability
-    elif held_previous:
+    elif held_previous or pending_bridged_only or next_pending_bridged_unavailable:
         # Preserve immediate reporting of genuine recoveries and scope drops
         # without claiming all tracked inputs are complete while another
-        # degraded window remains transiently unavailable inside debounce.
+        # accepted degraded window remains inside debounce.
         transition = "partial_cleared"
         level = "info"
         status = "degraded"
@@ -313,8 +349,9 @@ def _record_degraded_inputs(
         "recovered_windows": len(recovered),
         "unavailable_windows": len(lost_availability),
         "dropped_windows": len(dropped),
-        "pending_unavailable_windows": len(held_previous),
-        "kinds": sorted({kind for kinds in current.values() for kind in kinds}),
+        "pending_unavailable_windows": pending_unavailable_count,
+        "pending_bridged_windows": len(pending_bridged_only),
+        "kinds": sorted({kind for key in current for kind in observed_kinds[key]}),
         "samples": samples,
         "more_windows": max(0, len(current) - len(samples)),
         "cleared_samples": [
