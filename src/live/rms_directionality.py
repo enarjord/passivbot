@@ -204,14 +204,22 @@ def _record_degraded_inputs(
     current = {}
     next_pending_bridged = {}
     for key, raw_kinds in observed_kinds.items():
-        pending_unavailable.pop(key, None)
+        unavail_since = pending_unavailable.pop(key, None)
+        outage_expired = (
+            unavail_since is not None
+            and now - unavail_since >= DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS
+        )
         prev_kinds = previous.get(key)
         prev_tuple = prev_kinds or ()
         if (
             raw_kinds != prev_tuple
             and _non_bridged_kinds(raw_kinds) == _non_bridged_kinds(prev_tuple)
         ):
-            pending = pending_bridged.get(key) or pending_bridged_unavailable.get(key)
+            pending = (
+                None
+                if outage_expired
+                else (pending_bridged.get(key) or pending_bridged_unavailable.get(key))
+            )
             first_seen_at = (
                 pending[1] if pending is not None and pending[0] == raw_kinds else now
             )
@@ -292,9 +300,6 @@ def _record_degraded_inputs(
     should_emit = bool(entered or cleared or reminder_due)
     if should_emit and current:
         warned_at = now
-        for key in current:
-            next_kinds[key] = observed_kinds[key]
-            next_pending_bridged.pop(key, None)
     pending_bridged_only = {
         key: entry
         for key, entry in next_pending_bridged.items()
