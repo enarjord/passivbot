@@ -2727,11 +2727,10 @@ class CandlestickManager:
                 rewrite_rev if rewrite_rev is not None else prev_rewrite_rev,
             )
             state_cache[key] = (new_append_ns, new_rewrite_ns)
-            if new_append_ns > prev_append_ns or new_rewrite_ns > prev_rewrite_ns:
-                self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
-                if tf_norm == "1m":
-                    self._cache.pop(symbol, None)
-            if new_rewrite_ns > prev_rewrite_ns:
+            self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+            if tf_norm == "1m":
+                self._cache.pop(symbol, None)
+            if rewrite_changed:
                 self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
 
         if existing is None or cached_mtime != current_mtime:
@@ -2802,15 +2801,26 @@ class CandlestickManager:
             if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
                 old_shards, old_gaps = self._ema_index_content(existing)
                 new_shards, new_gaps = self._ema_index_content(idx)
-                idx_rewrite_ns = int((idx.get("meta") or {}).get("dirty_rewrite_ns") or 0)
+                idx_meta = idx.get("meta") or {}
+                idx_rewrite_ns = int(idx_meta.get("dirty_rewrite_ns") or 0)
+                idx_rewrite_rev_raw = idx_meta.get("dirty_rewrite_rev")
+                idx_rewrite_rev = (
+                    tuple(int(x) for x in idx_rewrite_rev_raw)
+                    if isinstance(idx_rewrite_rev_raw, (list, tuple)) and idx_rewrite_rev_raw
+                    else None
+                )
                 state_cache = self.__dict__.setdefault("_index_dirty_state", {})
                 prev_a, prev_r = state_cache.get(key, (0, 0))
                 if idx_rewrite_ns > prev_r:
                     state_cache[key] = (prev_a, idx_rewrite_ns)
+                cur_a_rev, cur_r_rev = dirty_cache.get(key, (None, None))
                 already_consumed_rewrite = (
                     not removed
                     and old_gaps == new_gaps
                     and set(existing.get("shards") or {}).issubset(idx.get("shards") or {})
+                    and idx_rewrite_rev is not None
+                    and cur_r_rev is not None
+                    and idx_rewrite_rev == cur_r_rev
                     and idx_rewrite_ns > 0
                     and idx_rewrite_ns <= prev_r
                 )
@@ -3023,15 +3033,22 @@ class CandlestickManager:
             idx_obj = self._index[key]
             meta = idx_obj.setdefault("meta", {})
             pending_kind = pending_dirty.get(key)
-            disk_r = self._read_dirty_channel_ns(f"{idx_path}.dirty.rewrite")
+            rewrite_path = f"{idx_path}.dirty.rewrite"
+            disk_r_rev = self._index_disk_revision(rewrite_path)
+            disk_r = self._read_dirty_channel_ns(rewrite_path)
             had_meta_r = "dirty_rewrite_ns" in meta
             prev_meta_r = meta.get("dirty_rewrite_ns")
+            had_meta_rev = "dirty_rewrite_rev" in meta
+            prev_meta_rev = meta.get("dirty_rewrite_rev")
             existing_r = int(prev_meta_r or 0)
             if pending_kind == "rewrite":
                 new_r = max(time.time_ns(), disk_r + 1, existing_r + 1)
                 meta["dirty_rewrite_ns"] = new_r
-            elif disk_r > existing_r:
-                meta["dirty_rewrite_ns"] = disk_r
+                meta.pop("dirty_rewrite_rev", None)
+            elif disk_r > 0 and disk_r_rev is not None:
+                if disk_r > existing_r:
+                    meta["dirty_rewrite_ns"] = disk_r
+                meta["dirty_rewrite_rev"] = list(disk_r_rev)
             payload = json.dumps(idx_obj, sort_keys=True).encode("utf-8")
             try:
                 self._atomic_write_bytes(idx_path, payload)
@@ -3040,11 +3057,25 @@ class CandlestickManager:
                     meta["dirty_rewrite_ns"] = prev_meta_r
                 else:
                     meta.pop("dirty_rewrite_ns", None)
+                if had_meta_rev:
+                    meta["dirty_rewrite_rev"] = prev_meta_rev
+                else:
+                    meta.pop("dirty_rewrite_rev", None)
                 raise
             pending_dirty.pop(key, None)
+            dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+            prev_a_rev, prev_r_rev = dirty_cache.get(key, (None, None))
+            state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+            prev_a, prev_r = state_cache.get(key, (0, 0))
+            if disk_r_rev is not None and disk_r_rev != prev_r_rev:
+                # A peer published a rewrite under contention before this flush completed;
+                # invalidate local continuation state before acknowledging the peer's marker.
+                self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
+                self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
+                dirty_cache[key] = (prev_a_rev, disk_r_rev)
             if meta.get("dirty_rewrite_ns"):
-                state_cache = self.__dict__.setdefault("_index_dirty_state", {})
-                prev_a, prev_r = state_cache.get(key, (0, 0))
                 state_cache[key] = (prev_a, max(prev_r, int(meta["dirty_rewrite_ns"])))
             self._index_mtime[key] = None
             with suppress(OSError):

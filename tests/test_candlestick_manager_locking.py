@@ -2157,6 +2157,71 @@ async def test_r9_scalar_ema_continuity_and_stable_unindexed_rms_zero_globs(tmp_
     monkeypatch.setattr(_builtins, "open", orig_open)
     assert mfail_w._read_dirty_channel_ns(f"{idx_fw}.dirty.rewrite") == rw_before
 
+    # 1m. Out-of-order delayed rewrite publication (R1 replacing newer R3 after reader consumed R2)
+    #     MUST STILL invalidate reader scalar EMA even though R1 < R2.
+    mo_w = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "ooo"), archive_enabled=False)
+    mo_r = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "ooo"), archive_enabled=False)
+    o_rows = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(40)],
+        dtype=CANDLE_DTYPE,
+    )
+    o_rows[0]["c"] = 50_000.0
+    async with mo_w._acquire_fetch_lock(symbol, "1m"):
+        mo_w._persist_rest_minute_batch(symbol, o_rows, o_rows, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    idx_o = mo_w._index_path(symbol, tf="1m")
+    h_o = portalocker.Lock(idx_o + ".lock", timeout=0, fail_when_locked=True)
+    h_o.acquire()
+    try:
+        # Publish R2, warm reader past 2-span window so bar 0 is outside bootstrap window.
+        _, _, _, r2_ns = mo_w._touch_index_dirty_marker(idx_o, kind="rewrite")
+        for step in (19, 29, 39):
+            mo_r._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+            ema_o_before = await mo_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+        assert ema_o_before > 103.0
+        # Live rewrite removes outlier bar 0 (publishes R3), then delayed writer replaces .dirty.rewrite with R1 < R2.
+        o_fix0 = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with mo_w._acquire_fetch_lock(symbol, "1m"):
+            mo_w._persist_rest_minute_batch(symbol, o_fix0, o_fix0, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+        delayed_tmp = f"{idx_o}.dirty.rewrite.delayed.tmp"
+        with open(delayed_tmp, "wb") as f:
+            f.write(f"{r2_ns - 10}\n".encode("ascii"))
+        os.replace(delayed_tmp, f"{idx_o}.dirty.rewrite")
+        assert await mo_r.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+    finally:
+        h_o.release()
+
+    # 1n. Deferred local tail append + unseen peer contended rewrite before flush_deferred_index()
+    #     MUST invalidate local manager's scalar EMA before acknowledging the peer's rewrite marker.
+    md_local = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "def"), archive_enabled=False)
+    md_peer = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path / "def"), archive_enabled=False)
+    d_rows = np.array(
+        [(midnight_ts + i * minute, 100.0, 101.0, 99.0, 100.0, 10.0) for i in range(40)],
+        dtype=CANDLE_DTYPE,
+    )
+    d_rows[0]["c"] = 50_000.0
+    async with md_local._acquire_fetch_lock(symbol, "1m"):
+        md_local._persist_rest_minute_batch(symbol, d_rows[:39], d_rows[:39], last_refresh_ms=midnight_ts + 38 * minute, defer_index=False)
+    for step in (19, 29, 38):
+        md_local._now_ms_callback = lambda _s=step: midnight_ts + (_s + 1) * minute + 1_000
+        ema_d_before = await md_local.get_latest_ema_close(symbol, span, allow_remote_fetch=False)
+    assert ema_d_before > 103.0
+    # Local deferred append of bar 39 (does NOT save index yet).
+    async with md_local._acquire_fetch_lock(symbol, "1m"):
+        md_local._persist_rest_minute_batch(symbol, d_rows[39:40], d_rows[39:40], last_refresh_ms=midnight_ts + 39 * minute, defer_index=True)
+    # Peer corrects bar 0 under index-lock contention BEFORE local calls flush_deferred_index().
+    idx_d = md_local._index_path(symbol, tf="1m")
+    h_d = portalocker.Lock(idx_d + ".lock", timeout=0, fail_when_locked=True)
+    h_d.acquire()
+    try:
+        d_fix0 = np.array([(midnight_ts, 100.0, 101.0, 99.0, 100.0, 10.0)], dtype=CANDLE_DTYPE)
+        async with md_peer._acquire_fetch_lock(symbol, "1m"):
+            md_peer._persist_rest_minute_batch(symbol, d_fix0, d_fix0, last_refresh_ms=midnight_ts + 39 * minute, defer_index=False)
+    finally:
+        h_d.release()
+    md_local.flush_deferred_index(symbol, tf="1m")
+    md_local._now_ms_callback = lambda: midnight_ts + 40 * minute + 1_000
+    assert await md_local.get_latest_ema_close(symbol, span, allow_remote_fetch=False) == pytest.approx(100.0)
+
     # 2. Stable unindexed UTC midnight shard: read #1 discovers & certifies it; subsequent
     #    same-cutoff RMS reads MUST reuse the memo with ZERO directory globs (instrumenting Path.glob).
     prev_day = np.array(
