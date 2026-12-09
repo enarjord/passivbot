@@ -1317,7 +1317,7 @@ class CCXTBot(Passivbot):
         still calls the bulk market-wide route (such as Bybit linear) actually hit a
         distinct single-symbol endpoint.
         """
-        from ccxt.base.errors import NetworkError, NotSupported
+        from ccxt.base.errors import InvalidNonce, NetworkError, NotSupported
         from live.market_snapshot import is_owner_directed_backoff
         from utils import utc_ms
 
@@ -1419,40 +1419,55 @@ class CCXTBot(Passivbot):
                 else 5.0
             )
         )
+        already_cancelled: set[asyncio.Task] = set()
         try:
             done, pending = await asyncio.wait(tasks, timeout=batch_timeout_s)
+            completed_fetched = dict(fetched)
+            completed_received = dict(received_ms_by_symbol)
+            if pending:
+                timed_out = True
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                        already_cancelled.add(task)
+                done_after, still_pending = await asyncio.wait(pending, timeout=0.05)
+                done = set(done) | set(done_after)
+                for task in still_pending:
+                    _retire_fallback_task(task)
         except asyncio.CancelledError:
             timed_out = True
             for task in tasks:
-                if not task.done():
+                if not task.done() and task not in already_cancelled:
                     task.cancel()
-            done_c, still_c = await asyncio.wait(tasks, timeout=0.05)
-            for task in done_c:
-                _retire_fallback_task(task)
-            for task in still_c:
+                    already_cancelled.add(task)
+            for task in tasks:
                 _retire_fallback_task(task)
             raise
-        completed_fetched = dict(fetched)
-        completed_received = dict(received_ms_by_symbol)
-        if pending:
-            timed_out = True
-            for task in pending:
-                if not task.done():
-                    task.cancel()
-            done_after, still_pending = await asyncio.wait(pending, timeout=0.05)
-            done = set(done) | set(done_after)
-            for task in still_pending:
-                _retire_fallback_task(task)
-        first_done_exc: BaseException | None = None
+        failures: list[BaseException] = []
+        seen_ids: set[int] = set()
+        if abort_exc is not None:
+            failures.append(abort_exc)
+            seen_ids.add(id(abort_exc))
         for task in done:
             if not task.cancelled():
                 exc = task.exception()
-                if exc is not None and first_done_exc is None:
-                    first_done_exc = exc
-        if abort_exc is not None:
-            raise abort_exc
-        if first_done_exc is not None:
-            raise first_done_exc
+                if exc is not None and id(exc) not in seen_ids:
+                    failures.append(exc)
+                    seen_ids.add(id(exc))
+        if failures:
+            if len(failures) == 1:
+                raise failures[0]
+            backoffs = [e for e in failures if is_owner_directed_backoff(e)]
+            structural = [e for e in failures if not is_owner_directed_backoff(e)]
+            if backoffs and not structural:
+                raise max(
+                    backoffs,
+                    key=lambda e: (
+                        float(getattr(e, "retry_after_seconds", 0.0) or 0.0),
+                        isinstance(e, InvalidNonce),
+                    ),
+                )
+            raise ExceptionGroup(f"{self.exchange}: concurrent fallback ticker failures", failures)
         if not completed_fetched and first_transient is not None:
             raise first_transient
         if not completed_fetched and timed_out:

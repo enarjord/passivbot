@@ -874,6 +874,7 @@ async def filter_fresh_market_snapshot_creations(
     except Exception as exc:
         if (
             is_owner_directed_backoff(exc)
+            or getattr(exc, "_market_snapshot_retained_structural", False)
             or isinstance(exc, (ExceptionGroup, MarketSnapshotPayloadError))
             or not isinstance(
                 exc,

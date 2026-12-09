@@ -4262,3 +4262,225 @@ async def test_r10_parent_cancel_failures_structural_precreate_refresh_partials_
             ],
         )
         assert [o["symbol"] for o in admitted_mix] == [sym_a], f"{kind}: held A close must use local candle fallback in mixed cohort"
+
+
+@pytest.mark.asyncio
+async def test_r11_timeout_cancel_retained_runtime_refresh_partials_and_sibling_abort():
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from live import market_data, market_snapshot
+
+    sym_a = "BTC/USDT:USDT"
+    sym_b = "ETH/USDT:USDT"
+    sym_c = "SOL/USDT:USDT"
+
+    for kind in ("ccxt", "binance"):
+        # 1. Parent cancellation interrupting timeout cleanup (inside the 50ms grace wait)
+        #    MUST still register the child task so its late 42s RateLimitExceeded reaches provider.
+        in_cancel_handler = asyncio.Event()
+        late_42 = RateLimitExceeded("42s after timeout-cleanup cancel")
+        late_42.retry_after_seconds = 42.0
+        if kind == "ccxt":
+            ad = CCXTBot.__new__(CCXTBot)
+            ad.exchange = "bybit"
+            ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+            async def _ccxt_tc(_s, _ev=in_cancel_handler, _err=late_42):
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    _ev.set()
+                    await asyncio.sleep(0.03)
+                    raise _err
+
+            ad.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_ccxt_tc)
+        else:
+            ad = BinanceBot.__new__(BinanceBot)
+            ad.exchange = "binanceusdm"
+            ad.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+            ad.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+            async def _bin_tc(_p, _ev=in_cancel_handler, _err=late_42):
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    _ev.set()
+                    await asyncio.sleep(0.03)
+                    raise _err
+
+            ad.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_bin_tc)
+
+        async def _bulk_fail():
+            raise NetworkError("bulk down")
+
+        prov = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        reader = asyncio.create_task(prov.get_snapshots([sym_a], max_age_ms=50, prefer_symbols=True))
+        await asyncio.wait_for(in_cancel_handler.wait(), timeout=1.0)
+        # Cancel reader and orphan provider task while timeout cleanup's 50ms wait is active.
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+        prov._cancel_unwatched_symbol_tasks()
+        await asyncio.sleep(0.06)
+        with pytest.raises(RateLimitExceeded) as rl_info:
+            prov.raise_pending_failure()
+        assert getattr(rl_info.value, "retry_after_seconds", 0.0) == pytest.approx(42.0)
+
+        # 2. Retained structural RuntimeError from an abandoned child MUST propagate through pre-create.
+        entered_rt = asyncio.Event()
+        if kind == "ccxt":
+            ad_rt = CCXTBot.__new__(CCXTBot)
+            ad_rt.exchange = "bybit"
+            ad_rt.markets_dict = {sym_a: {"id": "BTCUSDT"}}
+
+            async def _ccxt_rt(_s, _ev=entered_rt):
+                _ev.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.01)
+                    raise RuntimeError("retained structural runtime error")
+
+            ad_rt.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_ccxt_rt)
+        else:
+            ad_rt = BinanceBot.__new__(BinanceBot)
+            ad_rt.exchange = "binanceusdm"
+            ad_rt.markets_dict = {sym_a: {"id": "BTCUSDT"}}
+            ad_rt.symbol_ids = {sym_a: "BTCUSDT"}
+
+            async def _bin_rt(_p, _ev=entered_rt):
+                _ev.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.01)
+                    raise RuntimeError("retained structural runtime error")
+
+            ad_rt.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_bin_rt)
+
+        prov_rt = market_snapshot.MarketSnapshotProvider(
+            exchange_name=ad_rt.exchange,
+            ticker_strategy="bulk",
+            fetch_tickers=_bulk_fail,
+            fetch_fallback_tickers_for_symbols=ad_rt.fetch_fallback_tickers_for_symbols,
+            supports_distinct_symbol_fallback=True,
+        )
+        t_rt = asyncio.create_task(prov_rt.get_snapshots([sym_a], max_age_ms=1000, prefer_symbols=True))
+        await asyncio.wait_for(entered_rt.wait(), timeout=1.0)
+        t_rt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_rt
+        prov_rt._cancel_unwatched_symbol_tasks()
+        await asyncio.sleep(0.04)
+
+        rt_bot = SimpleNamespace(
+            _current_planning_snapshot_invalid_for_creations=lambda _s: [],
+            _live_market_snapshot_max_age_ms=lambda: 10_000,
+            _get_live_market_snapshots=lambda group, **_kw: prov_rt.get_snapshots(group, max_age_ms=10_000),
+            positions={sym_a: {"long": {"size": 1.0}}},
+            open_orders={},
+        )
+        with pytest.raises(RuntimeError, match="retained structural runtime error"):
+            await market_data.filter_fresh_market_snapshot_creations(
+                rt_bot,
+                [{"symbol": sym_a, "position_side": "long", "reduce_only": True, "pb_order_type": "close_grid_long", "side": "sell", "qty": 0.5, "price": 100.0}],
+            )
+
+        # 3. Forced refresh (refresh=True) MUST exclude pre-refresh cached A from partial_snapshots
+        #    while keeping newly acquired B when C retry fails.
+        bulk_stage = [0]
+
+        async def _staged_bulk():
+            if bulk_stage[0] == 0:
+                return {sym_a: {"bid": 100.0, "ask": 100.2, "last": 100.1}}
+            return {sym_b: {"bid": 200.0, "ask": 200.2, "last": 200.1}}
+
+        async def _fail_c(_syms):
+            raise NetworkError("C retry failed")
+
+        prov_ref = market_snapshot.MarketSnapshotProvider(
+            exchange_name="bybit" if kind == "ccxt" else "binanceusdm",
+            ticker_strategy="bulk",
+            fetch_tickers=_staged_bulk,
+            fetch_tickers_for_symbols=_fail_c,
+        )
+        seeded = await prov_ref.get_snapshots([sym_a], max_age_ms=10_000)
+        assert sym_a in seeded
+        bulk_stage[0] = 1
+        orch_ref_bot = SimpleNamespace(
+            exchange=prov_ref.exchange_name,
+            positions={},
+            open_orders={},
+            market_snapshot_provider=prov_ref,
+            _live_market_snapshot_fetch_max_age_ms=lambda: 10_000,
+            _log_symbols=lambda syms, limit=12: ",".join(syms[:limit]),
+        )
+        with pytest.raises(market_snapshot.MarketSnapshotUnavailable) as ref_exc:
+            await market_data.get_orchestrator_market_snapshots(
+                orch_ref_bot, [sym_a, sym_b, sym_c], refresh=True
+            )
+        partials_ref = getattr(ref_exc.value, "partial_snapshots", {})
+        assert sym_b in partials_ref
+        assert sym_a not in partials_ref, f"{kind}: pre-refresh cached A must not leak into refresh=True partials"
+
+        # 4. Concurrent sibling failures in the same fallback batch (1s backoff + 42s backoff 10ms later,
+        #    and separately 1s backoff + structural ValueError) MUST preserve longest backoff / ExceptionGroup.
+        rl_short = RateLimitExceeded("1s backoff")
+        rl_short.retry_after_seconds = 1.0
+        rl_long = RateLimitExceeded("42s backoff")
+        rl_long.retry_after_seconds = 42.0
+        for sib_err in (rl_long, ValueError("structural sibling")):
+            b_entered = asyncio.Event()
+            if kind == "ccxt":
+                ad_s = CCXTBot.__new__(CCXTBot)
+                ad_s.exchange = "bybit"
+                ad_s.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+
+                async def _sib_ccxt(sym, _se=sib_err, _be=b_entered):
+                    if sym == sym_a:
+                        await _be.wait()
+                        raise rl_short
+                    _be.set()
+                    try:
+                        await asyncio.sleep(5.0)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.01)
+                        raise _se
+
+                ad_s.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_sib_ccxt)
+            else:
+                ad_s = BinanceBot.__new__(BinanceBot)
+                ad_s.exchange = "binanceusdm"
+                ad_s.markets_dict = {sym_a: {"id": "BTCUSDT"}, sym_b: {"id": "ETHUSDT"}}
+                ad_s.symbol_ids = {sym_a: "BTCUSDT", sym_b: "ETHUSDT"}
+
+                async def _sib_bin(params, _se=sib_err, _be=b_entered):
+                    if params.get("symbol") == "BTCUSDT":
+                        await _be.wait()
+                        raise rl_short
+                    _be.set()
+                    try:
+                        await asyncio.sleep(5.0)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.01)
+                        raise _se
+
+                ad_s.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_sib_bin)
+
+            if isinstance(sib_err, RateLimitExceeded):
+                with pytest.raises(RateLimitExceeded) as agg_rl:
+                    await ad_s.fetch_fallback_tickers_for_symbols([sym_a, sym_b], max_age_ms=1000)
+                assert getattr(agg_rl.value, "retry_after_seconds", 0.0) == pytest.approx(42.0)
+            else:
+                with pytest.raises(ExceptionGroup) as agg_eg:
+                    await ad_s.fetch_fallback_tickers_for_symbols([sym_a, sym_b], max_age_ms=1000)
+                assert any(isinstance(e, ValueError) for e in agg_eg.value.exceptions)
+                assert any(isinstance(e, RateLimitExceeded) for e in agg_eg.value.exceptions)
