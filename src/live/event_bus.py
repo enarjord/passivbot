@@ -4090,21 +4090,32 @@ class ConsoleSummarySink:
 
     @staticmethod
     def _emit_record_to_handler(
-        handler: logging.Handler, record: logging.LogRecord
+        handler: logging.Handler,
+        record: logging.LogRecord,
+        *,
+        on_error: Callable[[Exception], None] | None = None,
     ) -> tuple[bool, int]:
         """Emit one record to a single handler, returning (delivered, lock_ordered_write_seq)."""
         if record.levelno < handler.level:
             return False, 0
-        target_record = ConsoleSummarySink._apply_filter_record(handler, record)
+        try:
+            target_record = ConsoleSummarySink._apply_filter_record(handler, record)
+        except Exception as exc:
+            if on_error is not None:
+                on_error(exc)
+            return False, 0
         if target_record is None:
             return False, 0
         if not hasattr(handler, "__dict__"):
             try:
                 handler.handle(target_record)
                 return True, next(_HANDLER_WRITE_SEQ)
-            except Exception:
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(exc)
                 return False, 0
         errored = False
+        raised_exc: Exception | None = None
         write_seq = 0
         handler.acquire()
         try:
@@ -4128,9 +4139,9 @@ class ConsoleSummarySink:
                 handler.emit(target_record)
             except RecursionError:
                 raise
-            except Exception:
+            except Exception as exc:
                 errored = True
-                _safe_orig_handle_error(target_record)
+                raised_exc = exc
             finally:
                 if not errored:
                     write_seq = next(_HANDLER_WRITE_SEQ)
@@ -4140,6 +4151,8 @@ class ConsoleSummarySink:
                     handler.__dict__.pop("handleError", None)
         finally:
             handler.release()
+        if raised_exc is not None and on_error is not None:
+            on_error(raised_exc)
         return (not errored), write_seq
 
     def _attached_handlers(self) -> tuple[logging.Handler, ...]:
@@ -4222,6 +4235,7 @@ class ConsoleSummarySink:
         *,
         target_handlers: Sequence[logging.Handler] | None = None,
         on_handler_done: Callable[[int, bool, int], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
     ) -> tuple[str | None, dict[int, int]]:
         key = (event.exchange, event.user, event.bot_id, event.event_type)
         state = _hsl_console_state(event)
@@ -4339,7 +4353,9 @@ class ConsoleSummarySink:
                     if filtered is None or filtered.levelno < handler.level:
                         handler_ok = False
                         continue
-                    ok, seq = self._emit_record_to_handler(handler, filtered)
+                    ok, seq = self._emit_record_to_handler(
+                        handler, filtered, on_error=on_error
+                    )
                     if not ok:
                         handler_ok = False
                     else:
@@ -4500,10 +4516,14 @@ class ConsoleSummarySink:
         handlers: Sequence[logging.Handler],
         *,
         on_handler_done: Callable[[int, bool, int], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
     ) -> dict[int, int]:
         """Write one event only to the specified handlers and return delivered handler write_seqs."""
         _, delivered_seqs = self._write_impl(
-            event, target_handlers=handlers, on_handler_done=on_handler_done
+            event,
+            target_handlers=handlers,
+            on_handler_done=on_handler_done,
+            on_error=on_error,
         )
         return delivered_seqs
 
@@ -6071,7 +6091,10 @@ class LiveEventPipeline:
             return {}
         try:
             return self.console_sink.write_to_handlers(
-                event, handlers, on_handler_done=on_handler_done
+                event,
+                handlers,
+                on_handler_done=on_handler_done,
+                on_error=lambda exc: self._handle_sink_failure("console", exc),
             )
         except Exception as exc:
             self._handle_sink_failure("console", exc)

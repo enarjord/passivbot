@@ -3008,6 +3008,80 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
         assert perm_structured.events[0].data["remaining_qty"] == perm_structured.events[1].data["remaining_qty"]
         assert len(perm_console.events) == 1
         assert len(perm_text.events) == 1
+
+        # 1h. Standard FileHandler reopen failure (missing directory after close) MUST route
+        #     through bounded pipeline sink.degraded reporting (console_sink_failed +
+        #     FileNotFoundError + console error counter), without dumping raw path/traceback
+        #     to stderr, while healthy StreamHandler and text_sink deliver normally.
+        import io
+        import shutil
+        import sys
+
+        reopen_dir = tmp_path / "vanishing_log_dir"
+        reopen_dir.mkdir()
+        reopen_log = reopen_dir / "bot.log"
+        reopen_stream = _FailOnceStream()
+        reopen_stream.fail_next = False
+        h_reopen_stream = logging.StreamHandler(reopen_stream)
+        h_reopen_file = logging.FileHandler(str(reopen_log), mode="a", encoding="utf-8")
+        h_reopen_file.close()
+        shutil.rmtree(reopen_dir)
+
+        reopen_logger = logging.getLogger("test.console_file_reopen_bounded_diagnostic")
+        reopen_logger.handlers.clear()
+        reopen_logger.propagate = False
+        reopen_logger.setLevel(logging.INFO)
+        reopen_logger.addHandler(h_reopen_stream)
+        reopen_logger.addHandler(h_reopen_file)
+
+        reopen_structured = _ListSink()
+        reopen_text = _ListSink()
+        reopen_pipeline = LiveEventPipeline(
+            structured_sinks=[reopen_structured],
+            console_sink=ConsoleSummarySink(logger=reopen_logger),
+            text_sink=reopen_text,
+        )
+        captured_stderr = io.StringIO()
+        prev_stderr = sys.stderr
+        try:
+            sys.stderr = captured_stderr
+            reopen_pipeline.emit(
+                LiveEvent(
+                    EventTypes.REALIZED_LOSS_GATE_BLOCKED,
+                    ts_ms=5_000_000,
+                    level="warning",
+                    symbol="BTC/USDT:USDT",
+                    pside="long",
+                    data={"symbol": "BTC/USDT:USDT", "pside": "long"},
+                )
+            )
+            assert reopen_pipeline.flush(timeout=2.0)
+        finally:
+            sys.stderr = prev_stderr
+            reopen_logger.handlers.clear()
+            assert reopen_pipeline.close(timeout=2.0)
+
+        assert any("[risk] symbol=BTC/USDT:USDT" in ln for ln in reopen_stream.lines)
+        assert any(
+            "console_sink_failed" in ln and "FileNotFoundError" in ln
+            for ln in reopen_stream.lines
+        )
+        assert any(
+            e.event_type == EventTypes.REALIZED_LOSS_GATE_BLOCKED
+            for e in reopen_text.events
+        )
+        assert str(reopen_log) not in captured_stderr.getvalue()
+        assert "Traceback" not in captured_stderr.getvalue()
+        degraded = [
+            e
+            for e in reopen_pipeline.degraded_events
+            if e.event_type == EventTypes.SINK_DEGRADED
+            and e.reason_code == "console_sink_failed"
+        ]
+        assert len(degraded) == 1
+        assert degraded[0].data.get("error_type") == "FileNotFoundError"
+        assert str(reopen_log) not in str(degraded[0].data)
+        assert reopen_pipeline.sink_error_counters["console"] >= 1
     finally:
         hsl_logger.handlers.clear()
         assert hsl_pipeline.close(timeout=2.0)
@@ -3325,7 +3399,7 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
     orig_write_to_handlers = single_sink.write_to_handlers
     delayed_once = [False]
 
-    def _delayed_first_finalize(event, handlers, *, on_handler_done=None):
+    def _delayed_first_finalize(event, handlers, *, on_handler_done=None, **kwargs):
         if not delayed_once[0]:
             delayed_once[0] = True
             captured = []
@@ -3333,14 +3407,14 @@ def test_console_sink_hsl_retry_overlapping_failures_and_level_promotion(tmp_pat
             def _capture(hid, delivered, seq):
                 captured.append((hid, delivered, seq))
 
-            seqs = orig_write_to_handlers(event, handlers, on_handler_done=_capture)
+            seqs = orig_write_to_handlers(event, handlers, on_handler_done=_capture, **kwargs)
             a_paused_post_write.set()
             assert a_resume_post_write.wait(timeout=2.0)
             if on_handler_done is not None:
                 for hid, delivered, seq in captured:
                     on_handler_done(hid, delivered, seq)
             return seqs
-        return orig_write_to_handlers(event, handlers, on_handler_done=on_handler_done)
+        return orig_write_to_handlers(event, handlers, on_handler_done=on_handler_done, **kwargs)
 
     single_sink.write_to_handlers = _delayed_first_finalize
     try:
