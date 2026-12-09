@@ -169,9 +169,13 @@ synthetic 15m or 1h minutes, bridged unverified minutes, or a lookback shorter t
 20-span window. `kinds` aggregates those causes across current windows. Each of at most three
 samples (current scope first) carries the symbol, scope, span, exact 1m, synthetic 15m and 1h,
 bridged and lookback minutes, the ideal lookback, and bounded coarse-read failure types;
-`more_windows` counts the rest. A window entering or changing its kinds emits a warning, an
-unchanged set repeats at most every 15 minutes, recovery to complete exact-1m inputs emits one info
-record (`status=recovered`), sustained loss of availability emits a warning (`status=unavailable`)
+`more_windows` counts the rest. A window entering or changing its non-bridged kinds emits a warning
+immediately; bridged-only kind transitions (including sole-`bridged` entry from exact 1m and adding
+or clearing `bridged` on an already degraded window) are debounced for 90 seconds so brief or
+single-minute `bridged` flaps do not churn warnings while sustained `bridged` degradation reports
+once the window persists past 90 seconds. An unchanged set repeats at most every 15 minutes, recovery
+from reported degradation to complete exact-1m inputs emits one info record immediately
+(`status=recovered`), sustained loss of availability emits a warning (`status=unavailable`)
 after a 30-second debounce window (so brief `degraded -> unavailable -> degraded` flickers with
 unchanged kinds do not churn warnings, while genuine recoveries and scope drops emit immediately as
 partial-clear info records with `transition=partial_cleared`, `status=degraded`, and
