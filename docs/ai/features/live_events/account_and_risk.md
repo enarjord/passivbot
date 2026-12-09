@@ -187,7 +187,10 @@ aggregated across multiple order IDs, and fills exceeding the submitted quantity
 reports resting orders with unknown reduce-only status or execution type, missing
 remaining quantity, contradictory side, or duplicate client IDs. Lookup diagnostics
 repeat at most once every five minutes. Reservation warnings repeat at most once per
-reason within the same interval.
+reason within the same interval. `risk.realized_loss_gate_blocked` emits a warning
+immediately on first block or a material policy change (scope, order type, gate enablement,
+or max-drawdown cap), repeats unchanged steady-state blocks at most once every 30 minutes,
+and resets its throttle state when the block clears.
 
 Rust classifies held positions at the actual unstuck gates and reports allowance, exposure/EMA
 thresholds, projected post-fill exposure, eligibility and proposal details. Final native orders determine `selected`;
