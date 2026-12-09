@@ -1107,6 +1107,12 @@ class Passivbot:
     _emit_market_snapshot_diagnostic_skipped_event = (
         live_event_emitters.emit_market_snapshot_diagnostic_skipped_event
     )
+    _emit_market_quote_diagnostic_event = (
+        live_event_emitters.emit_market_quote_diagnostic_event
+    )
+    _emit_execution_min_cost_attribution_event = (
+        live_event_emitters.emit_execution_min_cost_attribution_event
+    )
     _emit_execution_loop_error_burst_event = (
         live_event_emitters.emit_execution_loop_error_burst_event
     )

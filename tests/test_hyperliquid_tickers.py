@@ -166,21 +166,47 @@ def test_hip3_ticker_clamps_one_sided_impact_fallback_to_prevent_crossed_bbo():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "bad_ctx",
+    ("bad_ctx", "expected_reason"),
     [
-        {"impactPxs": ["7180.0", "7170.0"], "markPx": "9000.0"},
-        {"impactPxs": ["inf", "7165.0"], "markPx": "7170.0"},
-        {"impactPxs": ["7165.0", "nan"], "markPx": "7170.0"},
-        {"impactPxs": [True, "7165.0"], "markPx": "7170.0"},
-        {"impactPxs": ["7165.0", None], "midPx": "inf", "markPx": "7170.0"},
+        (
+            {"impactPxs": ["7180.0", "7170.0"], "markPx": "9000.0"},
+            "hip3_quote_crossed_impact_pxs",
+        ),
+        (
+            {"impactPxs": ["inf", "7165.0"], "markPx": "7170.0"},
+            "hip3_quote_invalid_impact_pxs",
+        ),
+        (
+            {"impactPxs": ["7165.0", "nan"], "markPx": "7170.0"},
+            "hip3_quote_invalid_impact_pxs",
+        ),
+        (
+            {"impactPxs": [True, "7165.0"], "markPx": "7170.0"},
+            "hip3_quote_invalid_impact_pxs",
+        ),
+        (
+            {"impactPxs": ["7165.0", None], "midPx": "inf", "markPx": "nan", "oraclePx": "-5.0"},
+            "hip3_quote_invalid_reference_price",
+        ),
     ],
 )
-async def test_hip3_ticker_rejects_two_sided_crossed_or_non_finite_inputs_at_provider(bad_ctx):
+async def test_hip3_ticker_rejects_two_sided_crossed_or_non_finite_inputs_at_provider(
+    bad_ctx, expected_reason
+):
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
     from live.market_snapshot import MarketSnapshotProvider, MarketSnapshotUnavailable
 
     assert HyperliquidBot._hip3_ticker_from_asset_ctx("XYZ-SP500/USDC:USDC", bad_ctx) is None
 
     bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.exchange = "hyperliquid"
+    bot.user = "hl_01"
+    bot.bot_id = "bot_1"
+    sink = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink],
+        monitor_sinks=[],
+    )
     bot.markets_dict = {
         "XYZ-SP500/USDC:USDC": {
             "base": "XYZ-SP500",
@@ -207,8 +233,150 @@ async def test_hip3_ticker_rejects_two_sided_crossed_or_non_finite_inputs_at_pro
         fetch_tickers_for_symbols=bot.fetch_tickers_for_symbols,
         ticker_strategy="symbols",
     )
-    with pytest.raises(MarketSnapshotUnavailable):
-        await provider.get_snapshots(["XYZ-SP500/USDC:USDC"], refresh=True)
+    try:
+        with pytest.raises(MarketSnapshotUnavailable):
+            await provider.get_snapshots(["XYZ-SP500/USDC:USDC"], refresh=True)
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(sink.events) == 1
+        event = sink.events[0]
+        assert event.event_type == EventTypes.MARKET_QUOTE_DIAGNOSTIC
+        assert event.status == "skipped"
+        assert event.level == "debug"
+        assert event.symbol == "XYZ-SP500/USDC:USDC"
+        assert event.reason_code == expected_reason
+        assert event.data["disposition"] == "rejected"
+    finally:
+        assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ctx", "expected_bid", "expected_ask", "expected_last", "expected_source", "expected_skipped"),
+    [
+        (
+            {"impactPxs": ["7165.0", None], "midPx": "inf", "markPx": "7170.0"},
+            7165.0,
+            7170.0,
+            7170.0,
+            "hyperliquid_hip3_mid_fallback",
+            ["midPx"],
+        ),
+        (
+            {"impactPxs": ["100.0", "101.0"], "midPx": "nan", "markPx": "100.5"},
+            100.0,
+            101.0,
+            100.5,
+            "hyperliquid_hip3_asset_ctx",
+            ["midPx"],
+        ),
+        (
+            {"impactPxs": ["100.0", "101.0"], "midPx": "-1", "markPx": "n/a", "oraclePx": "100.25"},
+            100.0,
+            101.0,
+            100.25,
+            "hyperliquid_hip3_asset_ctx",
+            ["midPx", "markPx"],
+        ),
+        (
+            {"impactPxs": ["99.0", "101.0"], "midPx": "100.0", "oraclePx": "NaN"},
+            99.0,
+            101.0,
+            100.0,
+            "hyperliquid_hip3_asset_ctx",
+            [],
+        ),
+        (
+            {"impactPxs": ["4.0", "6.0"], "midPx": "5.0", "markPx": "inf"},
+            4.0,
+            6.0,
+            5.0,
+            "hyperliquid_hip3_asset_ctx",
+            [],
+        ),
+    ],
+)
+async def test_hip3_ticker_skips_unusable_references_and_ignores_unused_lower_priority_fields_at_provider(
+    ctx,
+    expected_bid,
+    expected_ask,
+    expected_last,
+    expected_source,
+    expected_skipped,
+    caplog,
+):
+    import logging as stdlib_logging
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        ListEventSink,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+    from live.market_snapshot import MarketSnapshotProvider
+
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.exchange = "hyperliquid"
+    bot.user = "hl_01"
+    bot.bot_id = "bot_1"
+    bot.live_event_console_enabled = True
+    sink = ListEventSink()
+    console_logger = stdlib_logging.getLogger("test.hip3.quote.console")
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink],
+        monitor_sinks=[],
+        console_sink=ConsoleSummarySink(console_logger),
+    )
+    bot.markets_dict = {
+        "XYZ-SP500/USDC:USDC": {
+            "base": "XYZ-SP500",
+            "baseName": "xyz:SP500",
+            "info": {"name": "xyz:SP500"},
+        }
+    }
+    bot._get_hl_dex_for_symbol = lambda symbol: "xyz"
+
+    class FakeCCA:
+        async def fetch(self, url, method=None, headers=None, body=None):
+            return [{"universe": [{"name": "SP500"}]}, [ctx]]
+
+    bot.cca = FakeCCA()
+    bot._hl_info_url = lambda: "https://example.invalid/info"
+
+    async def fake_fetch_tickers():
+        return {}
+
+    bot.fetch_tickers = fake_fetch_tickers
+    provider = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=bot.fetch_tickers,
+        fetch_tickers_for_symbols=bot.fetch_tickers_for_symbols,
+        ticker_strategy="symbols",
+    )
+    try:
+        with caplog.at_level("DEBUG"):
+            snapshots = await provider.get_snapshots(["XYZ-SP500/USDC:USDC"], refresh=True)
+        snap = snapshots["XYZ-SP500/USDC:USDC"]
+        assert snap.bid == pytest.approx(expected_bid)
+        assert snap.ask == pytest.approx(expected_ask)
+        assert snap.last == pytest.approx(expected_last)
+        assert snap.source == expected_source
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        if expected_skipped:
+            assert len(sink.events) == 1
+            event = sink.events[0]
+            assert event.event_type == EventTypes.MARKET_QUOTE_DIAGNOSTIC
+            assert event.status == "degraded"
+            assert event.level == "debug"
+            assert event.reason_code == ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_SKIPPED
+            assert event.data["skipped_fields"] == expected_skipped
+            console_records = [
+                r for r in caplog.records if "HIP-3 invalid reference skipped" in r.getMessage()
+            ]
+            assert len(console_records) == 1
+        else:
+            assert sink.events == []
+    finally:
+        assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
 def test_adjust_min_cost_on_error_handles_missing_or_punctuated_asset_tag():

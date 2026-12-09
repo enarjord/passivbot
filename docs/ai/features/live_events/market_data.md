@@ -28,6 +28,15 @@ exception type and retain neither the raw class name nor exception text. Event o
 not alter position/balance refresh, state mutation, scheduling, retries, planning, orders, risk, or
 the caller's existing decision to continue after this noncritical diagnostic failure.
 
+## Market Quote Diagnostics
+
+`market.quote_diagnostic` records connector-local quote rejections (`status=skipped`) and
+skipped invalid higher-priority reference fields (`status=degraded`) at `DEBUG` level with bounded
+venue, symbol, reason classification, and allowlisted reference field names (`skipped_fields`,
+`selected_field`). It never retains raw exchange asset-context payloads or unvalidated price text.
+Console and text sinks project the `[market]` diagnostic from the event, with a bounded legacy
+`DEBUG` fallback only when the structured console pipeline is absent or disabled.
+
 Adjacent market-snapshot provider primary-fetch, missing-symbol retry, cache-sink, fallback,
 pre-create gate, event-emitter, and eligibility-trace diagnostics retain only bounded exception types
 and stable code-owned actions. They never retain exception messages, unsafe exception class names,

@@ -21,25 +21,32 @@ wallet calculation and are omitted from exposure. Held rows require positive fin
 and entry price and an explicit long or short side. Duplicate positions for the same symbol
 and side make the snapshot unavailable.
 
-When Hyperliquid rejects an order for its $10 minimum value, update the cached minimum cost
-for subsequent plans only when an explicit full integer `asset=` token matches the submitted
-market's wire `baseId` (or for a single untagged rejection unambiguously bound to the
-submitted order). Malformed, conflicting, unknown, or multi-status untagged rejections log a
-warning without mutating `min_costs`, and the current submission is reported as a failed create.
+When Hyperliquid rejects an order for its $10 minimum value, validate every word-boundary
+`asset=` occurrence across the rejection status before updating the cached minimum cost for
+subsequent plans. Update `min_costs` only when all explicit `asset=` tags parse to the same
+full non-negative integer matching the submitted market's wire `baseId` (or for a single
+untagged rejection unambiguously bound to a known submitted order), emitting
+`execution.min_cost_attribution`. Malformed, conflicting, unknown, or unattributed/multi-status
+untagged rejections emit a warning event without mutating `min_costs`, and the current
+submission is reported as a failed create.
 
 ## HIP-3 asset-context quotes
 
 HIP-3 quotes reconstructed from `metaAndAssetCtxs` use finite positive `impactPxs` `[bid, ask]`
 when both sides are present and `bid <= ask`, labeled `hyperliquid_hip3_asset_ctx`. When one or
 both impact sides are absent or zero, synthesize the missing side from the first finite positive
-reference price (`midPx`, then `markPx`, then `oraclePx`) and label the quote
-`hyperliquid_hip3_mid_fallback`. If a synthesized side on a finite one-sided book would cross
-the known impact price (`bid > ask`), pin the synthesized side to that known impact price while
-preserving the reference price as `last` (`last` may stay outside `[bid, ask]`; the market
-snapshot and Rust planner consume the repaired `bid` and `ask` while `last` remains the
-reported reference). Present non-finite, negative, or unparseable prices, a missing reference
-`last`, or a two-sided crossed `impactPxs` pair (`impactPxs[0] > impactPxs[1]`) fail closed and
-leave the quote unavailable (`None`).
+reference price in priority order (`midPx`, then `markPx`, then `oraclePx`), stopping once a
+usable reference is selected, and label the quote `hyperliquid_hip3_mid_fallback`. Unusable
+higher-priority reference fields (`bool`, negative, non-finite, or unparseable) are skipped with
+a `DEBUG` `market.quote_diagnostic` event when a later reference rescues the quote, and unused
+lower-priority reference fields do not suppress a valid quote. If a synthesized side on a finite
+one-sided book would cross the known impact price (`bid > ask`), pin the synthesized side to
+that known impact price while preserving the reference price as `last` (`last` may stay outside
+`[bid, ask]`; the market snapshot and Rust planner consume the repaired `bid` and `ask` while
+`last` remains the reported reference). A present invalid `impactPxs` side, a two-sided crossed
+`impactPxs` pair (`impactPxs[0] > impactPxs[1]`), or an exhausted reference ladder with no
+finite positive reference remaining fails closed (`None`) and emits a `DEBUG`
+`market.quote_diagnostic` rejection event.
 
 ## Delayed sparse-tail candles
 

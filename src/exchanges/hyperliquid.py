@@ -20,6 +20,12 @@ from live.balance_composition import (
 from passivbot import logging
 from live import hsl_live
 from live.diagnostic_safety import bounded_exception_type
+from live.event_bus import (
+    ReasonCodes,
+    format_market_quote_diagnostic_console,
+    format_min_cost_attribution_console,
+)
+from live.event_emitters import current_live_event_cycle_id
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot_exceptions import FatalBotException
 from utils import MarketIdentifierResolutionError, symbol_to_coin, ts_to_date, utc_ms
@@ -59,6 +65,45 @@ _HL_BALANCE_DECIMALS = 8
 # Hyperliquid /exchange actions that are CCXT preflight/account-setup calls rather
 # than order mutations. Unknown /exchange actions fail safe to write=True.
 _HL_NON_ORDER_EXCHANGE_ACTION_TYPES = frozenset({"approveBuilderFee", "setReferrer"})
+_HL_DIAGNOSTIC_SYMBOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}")
+
+
+def _hl_safe_diagnostic_symbol(symbol: object) -> str | None:
+    if not isinstance(symbol, str):
+        return None
+    cleaned = symbol.strip()
+    if "://" in cleaned or not _HL_DIAGNOSTIC_SYMBOL_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _hl_structured_console_available(bot: object, emitter_attr: str) -> bool:
+    if bot is None:
+        return False
+    pipeline = getattr(bot, "_live_event_pipeline", None)
+    return bool(
+        callable(getattr(bot, emitter_attr, None))
+        and getattr(bot, "live_event_console_enabled", False)
+        and callable(getattr(pipeline, "emit", None))
+        and getattr(pipeline, "console_sink", None) is not None
+    )
+
+
+class _OptionalBotMethod:
+    """Bind instance as ``bot`` while keeping ``Class.method(...)`` callable statically."""
+
+    def __init__(self, func):
+        self._func = func
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self._func
+
+        def _bound(*args, **kwargs):
+            kwargs.setdefault("bot", instance)
+            return self._func(*args, **kwargs)
+
+        return _bound
 
 
 class HyperliquidBot(CCXTBot):
@@ -1779,8 +1824,10 @@ class HyperliquidBot(CCXTBot):
                 out[symbol] = ticker
         return out
 
-    @staticmethod
-    def _hip3_ticker_from_asset_ctx(symbol: str, ctx: dict) -> dict | None:
+    @_OptionalBotMethod
+    def _hip3_ticker_from_asset_ctx(
+        symbol: str, ctx: dict, *, bot: object = None
+    ) -> dict | None:
         def _parse_optional_positive(value) -> tuple[bool, float | None]:
             if value is None or (isinstance(value, str) and not value.strip()):
                 return True, None
@@ -1794,40 +1841,122 @@ class HyperliquidBot(CCXTBot):
                 return False, None
             return True, (out if out > 0.0 else None)
 
-        def _reject_quote(reason: str):
-            logging.debug(
-                "[market] hyperliquid HIP-3 ticker %s | symbol=%s",
-                reason,
-                symbol_to_coin(symbol, verbose=False) or symbol,
+        safe_symbol = _hl_safe_diagnostic_symbol(symbol)
+        display_symbol = (
+            (symbol_to_coin(safe_symbol, verbose=False) or safe_symbol)
+            if safe_symbol is not None
+            else "unknown"
+        )
+
+        def _emit_quote_diagnostic(
+            reason_code: str,
+            *,
+            status: str = "skipped",
+            skipped_fields: list[str] | None = None,
+            selected_field: str | None = None,
+        ) -> None:
+            emit_fn = (
+                getattr(bot, "_emit_market_quote_diagnostic_event", None)
+                if bot is not None
+                else None
+            )
+            structured_console = _hl_structured_console_available(
+                bot, "_emit_market_quote_diagnostic_event"
+            )
+            emitted = False
+            if callable(emit_fn):
+                try:
+                    emitted = bool(
+                        emit_fn(
+                            symbol=safe_symbol,
+                            display_symbol=display_symbol,
+                            reason_code=reason_code,
+                            status=status,
+                            venue="hyperliquid",
+                            skipped_fields=skipped_fields,
+                            selected_field=selected_field,
+                        )
+                    )
+                except Exception as exc:
+                    logging.debug(
+                        "[event] failed to emit Hyperliquid quote diagnostic | error_type=%s",
+                        bounded_exception_type(exc),
+                    )
+            if not (emitted and structured_console):
+                logging.debug(
+                    "%s",
+                    format_market_quote_diagnostic_console(
+                        symbol=display_symbol,
+                        status=status,
+                        reason_code=reason_code,
+                        venue="hyperliquid",
+                        skipped_fields=skipped_fields,
+                        selected_field=selected_field,
+                        cycle_id=(
+                            current_live_event_cycle_id(bot)
+                            if bot is not None
+                            else None
+                        ),
+                    ),
+                )
+
+        def _reject_quote(
+            reason_code: str, *, skipped_fields: list[str] | None = None
+        ):
+            _emit_quote_diagnostic(
+                reason_code,
+                status="skipped",
+                skipped_fields=skipped_fields,
             )
             return None
 
         if not isinstance(ctx, dict):
-            return _reject_quote("missing usable price")
+            return _reject_quote(ReasonCodes.HIP3_QUOTE_INVALID_CONTEXT)
 
         impact = ctx.get("impactPxs")
         bid = ask = None
         if impact is not None:
             if not isinstance(impact, list) or len(impact) not in (0, 2):
-                return _reject_quote("malformed impactPxs")
+                return _reject_quote(ReasonCodes.HIP3_QUOTE_MALFORMED_IMPACT_PXS)
             if len(impact) == 2:
                 ok_bid, bid = _parse_optional_positive(impact[0])
                 ok_ask, ask = _parse_optional_positive(impact[1])
                 if not ok_bid or not ok_ask:
-                    return _reject_quote("non-finite or invalid impactPxs")
+                    return _reject_quote(ReasonCodes.HIP3_QUOTE_INVALID_IMPACT_PXS)
+                if bid is not None and ask is not None and bid > ask:
+                    return _reject_quote(ReasonCodes.HIP3_QUOTE_CROSSED_IMPACT_PXS)
 
-        ok_mid, mid_px = _parse_optional_positive(ctx.get("midPx"))
-        ok_mark, mark_px = _parse_optional_positive(ctx.get("markPx"))
-        ok_oracle, oracle_px = _parse_optional_positive(ctx.get("oraclePx"))
-        if not (ok_mid and ok_mark and ok_oracle):
-            return _reject_quote("non-finite or invalid reference price")
+        last = None
+        selected_field = None
+        skipped_invalid_refs: list[str] = []
+        for ref_field in ("midPx", "markPx", "oraclePx"):
+            ok_ref, ref_px = _parse_optional_positive(ctx.get(ref_field))
+            if not ok_ref:
+                skipped_invalid_refs.append(ref_field)
+                continue
+            if ref_px is not None:
+                last = ref_px
+                selected_field = ref_field
+                break
 
-        last = mid_px or mark_px or oracle_px
+        if last is None:
+            if skipped_invalid_refs:
+                return _reject_quote(
+                    ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_PRICE,
+                    skipped_fields=skipped_invalid_refs,
+                )
+            return _reject_quote(ReasonCodes.HIP3_QUOTE_MISSING_USABLE_PRICE)
+
+        if skipped_invalid_refs:
+            _emit_quote_diagnostic(
+                ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_SKIPPED,
+                status="degraded",
+                skipped_fields=skipped_invalid_refs,
+                selected_field=selected_field,
+            )
+
         bid_from_fallback = bid is None
         ask_from_fallback = ask is None
-        if not bid_from_fallback and not ask_from_fallback and bid > ask:
-            return _reject_quote("crossed two-sided impactPxs")
-
         source = "hyperliquid_hip3_asset_ctx"
         if bid_from_fallback:
             bid = last
@@ -1835,15 +1964,15 @@ class HyperliquidBot(CCXTBot):
         if ask_from_fallback:
             ask = last
             source = "hyperliquid_hip3_mid_fallback"
-        if last is None or bid is None or ask is None:
-            return _reject_quote("missing usable price")
+        if bid is None or ask is None:
+            return _reject_quote(ReasonCodes.HIP3_QUOTE_MISSING_USABLE_PRICE)
         if bid > ask:
             if bid_from_fallback and not ask_from_fallback:
                 bid = ask
             elif ask_from_fallback and not bid_from_fallback:
                 ask = bid
             else:
-                return _reject_quote("crossed quote")
+                return _reject_quote(ReasonCodes.HIP3_QUOTE_CROSSED_IMPACT_PXS)
         return {"bid": bid, "ask": ask, "last": last, "source": source}
 
     async def fetch_ohlcv(self, symbol: str, timeframe="1m"):
@@ -2070,18 +2199,87 @@ class HyperliquidBot(CCXTBot):
                     return int(s)
             return None
 
-        def _parse_asset_tag(err_text: str) -> tuple[bool, int | None]:
-            if re.search(r"(?:^|[\s,;(\[])asset=", err_text) is None:
-                return False, None
-            tag_match = re.search(r"(?:^|[\s,;(\[])asset=([^\s,;)\]]+)", err_text)
-            if tag_match is None:
-                return True, None
-            token = tag_match.group(1)
-            if token.endswith("."):
-                token = token[:-1]
-            if token and token.isascii() and token.isdigit():
-                return True, int(token)
-            return True, None
+        def _parse_asset_tags(err_text: str) -> tuple[str, int | None]:
+            raw_tokens = re.findall(
+                r"(?<![A-Za-z0-9_])asset=([^\s,;)\]]*)", err_text
+            )
+            if not raw_tokens:
+                return "untagged", None
+            parsed_ids: set[int] = set()
+            for raw_token in raw_tokens:
+                token = raw_token[:-1] if raw_token.endswith(".") else raw_token
+                if token and token.isascii() and token.isdigit():
+                    parsed_ids.add(int(token))
+                else:
+                    return "malformed", None
+            if len(parsed_ids) > 1:
+                return "conflicting", None
+            return "valid", next(iter(parsed_ids))
+
+        def _emit_min_cost_diagnostic(
+            *,
+            reason_code: str,
+            status: str,
+            symbol: object = None,
+            attribution: str | None = None,
+            old_min_cost: float | None = None,
+            new_min_cost: float | None = None,
+            expected_asset_id: int | None = None,
+            reported_asset_id: int | None = None,
+            status_count: int | None = None,
+        ) -> None:
+            safe_symbol = _hl_safe_diagnostic_symbol(symbol)
+            display_symbol = (
+                self._log_symbol(safe_symbol)
+                if safe_symbol is not None
+                else ("unknown" if symbol is not None else None)
+            )
+            emit_fn = getattr(
+                self, "_emit_execution_min_cost_attribution_event", None
+            )
+            structured_console = _hl_structured_console_available(
+                self, "_emit_execution_min_cost_attribution_event"
+            )
+            emitted = False
+            if callable(emit_fn):
+                try:
+                    emitted = bool(
+                        emit_fn(
+                            reason_code=reason_code,
+                            status=status,
+                            symbol=safe_symbol,
+                            display_symbol=display_symbol,
+                            venue="hyperliquid",
+                            attribution=attribution,
+                            old_min_cost=old_min_cost,
+                            new_min_cost=new_min_cost,
+                            expected_asset_id=expected_asset_id,
+                            reported_asset_id=reported_asset_id,
+                            status_count=status_count,
+                        )
+                    )
+                except Exception as exc:
+                    logging.debug(
+                        "[event] failed to emit Hyperliquid min-cost diagnostic | error_type=%s",
+                        bounded_exception_type(exc),
+                    )
+            if not (emitted and structured_console):
+                projected = format_min_cost_attribution_console(
+                    status=status,
+                    reason_code=reason_code,
+                    symbol=display_symbol,
+                    attribution=attribution,
+                    old_min_cost=old_min_cost,
+                    new_min_cost=new_min_cost,
+                    expected_asset_id=expected_asset_id,
+                    reported_asset_id=reported_asset_id,
+                    status_count=status_count,
+                    cycle_id=current_live_event_cycle_id(self),
+                )
+                if status == "succeeded":
+                    logging.info("%s", projected)
+                else:
+                    logging.warning("%s", projected)
 
         any_adjusted = False
         str_e = str(error)
@@ -2109,6 +2307,34 @@ class HyperliquidBot(CCXTBot):
         )
         order_base_id = _parse_base_id(order_mkt) if order_mkt is not None else None
         adjusted_symbols: set[str] = set()
+        emitted_skip_keys: set[tuple] = set()
+
+        def _emit_skip_once(
+            reason_code: str,
+            *,
+            symbol: object = None,
+            expected_asset_id: int | None = None,
+            reported_asset_id: int | None = None,
+            status_count: int | None = None,
+        ) -> None:
+            skip_key = (
+                reason_code,
+                symbol if isinstance(symbol, str) else None,
+                expected_asset_id,
+                reported_asset_id,
+                status_count,
+            )
+            if skip_key in emitted_skip_keys:
+                return
+            emitted_skip_keys.add(skip_key)
+            _emit_min_cost_diagnostic(
+                reason_code=reason_code,
+                status="skipped",
+                symbol=symbol,
+                expected_asset_id=expected_asset_id,
+                reported_asset_id=reported_asset_id,
+                status_count=status_count,
+            )
 
         for elm in statuses:
             if not isinstance(elm, dict) or not isinstance(elm.get("error"), str):
@@ -2117,29 +2343,37 @@ class HyperliquidBot(CCXTBot):
             if "Order must have minimum value of $10" not in err_msg:
                 continue
 
-            has_tag, asset_id = _parse_asset_tag(err_msg)
+            tag_state, asset_id = _parse_asset_tags(err_msg)
             symbol = None
-            if has_tag:
-                if asset_id is None:
-                    logging.warning(
-                        "[order] ignoring minimum-cost rejection with malformed asset tag | symbol=%s",
-                        self._log_symbol(order_symbol),
-                    )
-                    continue
+            attribution = None
+            if tag_state == "malformed":
+                _emit_skip_once(
+                    ReasonCodes.MIN_COST_MALFORMED_ASSET_TAG,
+                    symbol=order_symbol,
+                )
+                continue
+            if tag_state == "conflicting":
+                _emit_skip_once(
+                    ReasonCodes.MIN_COST_CONFLICTING_ASSET_TAGS,
+                    symbol=order_symbol,
+                )
+                continue
+            if tag_state == "valid":
                 if has_order_ctx:
                     if (
                         order_base_id is None
                         or asset_id != order_base_id
                         or order_symbol not in self.min_costs
                     ):
-                        logging.warning(
-                            "[order] ignoring minimum-cost rejection with conflicting or unknown asset id | symbol=%s expected_asset_id=%s reported_asset_id=%s",
-                            self._log_symbol(order_symbol),
-                            order_base_id,
-                            asset_id,
+                        _emit_skip_once(
+                            ReasonCodes.MIN_COST_ASSET_ID_MISMATCH,
+                            symbol=order_symbol,
+                            expected_asset_id=order_base_id,
+                            reported_asset_id=asset_id,
                         )
                         continue
                     symbol = order_symbol
+                    attribution = "explicit_asset_tag"
                 else:
                     matched_symbol = next(
                         (
@@ -2150,12 +2384,13 @@ class HyperliquidBot(CCXTBot):
                         None,
                     )
                     if matched_symbol is None or matched_symbol not in self.min_costs:
-                        logging.warning(
-                            "[order] ignoring minimum-cost rejection for unknown asset id | asset_id=%s",
-                            asset_id,
+                        _emit_skip_once(
+                            ReasonCodes.MIN_COST_UNKNOWN_ASSET_ID,
+                            reported_asset_id=asset_id,
                         )
                         continue
                     symbol = matched_symbol
+                    attribution = "explicit_asset_tag"
             else:
                 if (
                     has_order_ctx
@@ -2164,27 +2399,37 @@ class HyperliquidBot(CCXTBot):
                     and order_symbol in self.min_costs
                 ):
                     symbol = order_symbol
+                    attribution = "single_untagged_order"
+                elif len(statuses) != 1:
+                    _emit_skip_once(
+                        ReasonCodes.MIN_COST_AMBIGUOUS_UNTAGGED_MULTI_STATUS,
+                        symbol=order_symbol,
+                        status_count=len(statuses),
+                    )
+                    continue
                 else:
-                    if has_order_ctx and len(statuses) != 1:
-                        logging.warning(
-                            "[order] ignoring untagged minimum-cost rejection in multi-status response | symbol=%s status_count=%d",
-                            self._log_symbol(order_symbol),
-                            len(statuses),
-                        )
+                    _emit_skip_once(
+                        ReasonCodes.MIN_COST_UNATTRIBUTED_UNTAGGED,
+                        symbol=order_symbol,
+                    )
                     continue
 
             if symbol in adjusted_symbols:
                 continue
             adjusted_symbols.add(symbol)
-            new_min_cost = pbr.round_(self.min_costs[symbol] * 1.1, 0.1)
-            logging.info(
-                "[order] increased exchange minimum cost | symbol=%s old=%g new=%g",
-                self._log_symbol(symbol),
-                self.min_costs[symbol],
-                new_min_cost,
-            )
+            old_min_cost = self.min_costs[symbol]
+            new_min_cost = pbr.round_(old_min_cost * 1.1, 0.1)
             self.min_costs[symbol] = new_min_cost
             any_adjusted = True
+            _emit_min_cost_diagnostic(
+                reason_code=ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED,
+                status="succeeded",
+                symbol=symbol,
+                attribution=attribution,
+                old_min_cost=old_min_cost,
+                new_min_cost=new_min_cost,
+                reported_asset_id=asset_id,
+            )
         return any_adjusted
 
     def symbol_is_eligible(self, symbol):
