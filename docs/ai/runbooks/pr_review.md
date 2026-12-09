@@ -82,6 +82,18 @@ Before recommending a trading-critical fix or fallback:
 6. Distinguish bounded schema/cross-field validation from replaying the trading engine. Do not
    recommend duplicating Rust strategy, sizing, realized-loss, or exposure calculations in Python
    merely to detect a hypothetical internally consistent Rust decision.
+7. Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk against
+   [Liveness Versus Input Perfection](../error_contract.md#liveness-versus-input-perfection).
+   Verify its scope matches the contract (symbol and order class unless a documented
+   account-critical surface is missing or a documented gate protects shared account-level safety
+   or accounting state), that waits for recoverable readiness or confirmation carry both a finite
+   bound and a defined outcome on expiry (while documented persistent invalid-state holds and
+   durable write-proof obligations persist through observable recovery and escalation until
+   trustworthy reconciliation resolves them), and that withholding orders is genuinely safer than
+   acting on slightly imperfect live inputs.
+8. Evaluate the fix direction in preference order: deleting unnecessary code, simplifying
+   architecture to remove a class of bugs, adding a general cross-venue fix or hardening, and only
+   then a narrow venue-specific patch.
 
 When a new head only incorporates the target branch or resolves a mechanical conflict, prior
 semantic approval may be carried forward after a focused delta review only when:
