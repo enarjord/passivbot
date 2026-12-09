@@ -338,3 +338,37 @@ async def test_hyperliquid_minimum_cost_reject_reaches_batch_failure_handler(mon
     assert await bot.execute_orders([order]) == [error]
     assert bot.min_costs[SYMBOL] == 11.0
     bot._handle_order_write_failures.assert_awaited_once_with([("create", order, error)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "statuses_json",
+    [
+        # Malformed asset=1.5 must not prefix-match ETH (asset=1) or fall back to BTC
+        '[{"error":"Order must have minimum value of $10. asset=1.5"}]',
+        # Conflicting explicit asset=1 (ETH) on a submitted BTC (baseId=0) order
+        '[{"error":"Order must have minimum value of $10. asset=1"}]',
+        # Unknown explicit asset=999999 must not fall back to the submitted BTC symbol
+        '[{"error":"Order must have minimum value of $10. asset=999999"}]',
+        # Multi-status untagged rejection list is ambiguous and must not adjust repeatedly
+        '[{"error":"Order must have minimum value of $10."},{"error":"Order must have minimum value of $10."}]',
+    ],
+)
+async def test_hyperliquid_minimum_cost_reject_ignores_malformed_conflicting_unknown_or_ambiguous_statuses(
+    monkeypatch, statuses_json
+):
+    other_symbol = "ETH/USDT:USDT"
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.markets_dict = {
+        SYMBOL: {"info": {"baseId": "0"}},
+        other_symbol: {"info": {"baseId": 1}},
+    }
+    bot.min_costs = {SYMBOL: 10.0, other_symbol: 10.0}
+    error = RuntimeError(f'hyperliquid {{"response":{{"data":{{"statuses":{statuses_json}}}}}}}')
+    monkeypatch.setattr(CCXTBot, "execute_order", AsyncMock(side_effect=error))
+    bot._handle_order_write_failures = AsyncMock()
+    order = {"symbol": SYMBOL}
+
+    assert await bot.execute_orders([order]) == [error]
+    assert bot.min_costs == {SYMBOL: 10.0, other_symbol: 10.0}
+    bot._handle_order_write_failures.assert_awaited_once_with([("create", order, error)])

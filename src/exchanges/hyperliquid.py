@@ -1781,25 +1781,53 @@ class HyperliquidBot(CCXTBot):
 
     @staticmethod
     def _hip3_ticker_from_asset_ctx(symbol: str, ctx: dict) -> dict | None:
-        def _positive(value):
+        def _parse_optional_positive(value) -> tuple[bool, float | None]:
+            if value is None or (isinstance(value, str) and not value.strip()):
+                return True, None
+            if isinstance(value, bool):
+                return False, None
             try:
                 out = float(value)
             except (TypeError, ValueError):
-                return None
-            return out if out > 0.0 else None
+                return False, None
+            if not math.isfinite(out) or out < 0.0:
+                return False, None
+            return True, (out if out > 0.0 else None)
 
-        impact = ctx.get("impactPxs") if isinstance(ctx, dict) else None
+        def _reject_quote(reason: str):
+            logging.debug(
+                "[market] hyperliquid HIP-3 ticker %s | symbol=%s",
+                reason,
+                symbol_to_coin(symbol, verbose=False) or symbol,
+            )
+            return None
+
+        if not isinstance(ctx, dict):
+            return _reject_quote("missing usable price")
+
+        impact = ctx.get("impactPxs")
         bid = ask = None
-        if isinstance(impact, list) and len(impact) >= 2:
-            bid = _positive(impact[0])
-            ask = _positive(impact[1])
-        last = (
-            _positive(ctx.get("midPx"))
-            or _positive(ctx.get("markPx"))
-            or _positive(ctx.get("oraclePx"))
-        )
+        if impact is not None:
+            if not isinstance(impact, list) or len(impact) not in (0, 2):
+                return _reject_quote("malformed impactPxs")
+            if len(impact) == 2:
+                ok_bid, bid = _parse_optional_positive(impact[0])
+                ok_ask, ask = _parse_optional_positive(impact[1])
+                if not ok_bid or not ok_ask:
+                    return _reject_quote("non-finite or invalid impactPxs")
+
+        ok_mid, mid_px = _parse_optional_positive(ctx.get("midPx"))
+        ok_mark, mark_px = _parse_optional_positive(ctx.get("markPx"))
+        ok_oracle, oracle_px = _parse_optional_positive(ctx.get("oraclePx"))
+        if not (ok_mid and ok_mark and ok_oracle):
+            return _reject_quote("non-finite or invalid reference price")
+
+        last = mid_px or mark_px or oracle_px
         bid_from_fallback = bid is None
         ask_from_fallback = ask is None
+        if not bid_from_fallback and not ask_from_fallback and bid > ask:
+            return _reject_quote("crossed two-sided impactPxs")
+
         source = "hyperliquid_hip3_asset_ctx"
         if bid_from_fallback:
             bid = last
@@ -1808,19 +1836,14 @@ class HyperliquidBot(CCXTBot):
             ask = last
             source = "hyperliquid_hip3_mid_fallback"
         if last is None or bid is None or ask is None:
-            logging.debug(
-                "[market] hyperliquid HIP-3 ticker missing usable price | symbol=%s",
-                symbol_to_coin(symbol, verbose=False) or symbol,
-            )
-            return None
+            return _reject_quote("missing usable price")
         if bid > ask:
             if bid_from_fallback and not ask_from_fallback:
                 bid = ask
             elif ask_from_fallback and not bid_from_fallback:
                 ask = bid
             else:
-                bid = ask = last
-                source = "hyperliquid_hip3_mid_fallback"
+                return _reject_quote("crossed quote")
         return {"bid": bid, "ask": ask, "last": last, "source": source}
 
     async def fetch_ohlcv(self, symbol: str, timeframe="1m"):
@@ -2034,8 +2057,33 @@ class HyperliquidBot(CCXTBot):
             return False
 
     def adjust_min_cost_on_error(self, error, order=None):
+        def _parse_base_id(mkt):
+            info = (mkt.get("info") if isinstance(mkt, dict) else None) or {}
+            base_id = info.get("baseId") if isinstance(info, dict) else None
+            if base_id is None or isinstance(base_id, bool):
+                return None
+            if isinstance(base_id, int):
+                return base_id if base_id >= 0 else None
+            if isinstance(base_id, str):
+                s = base_id.strip()
+                if s.isascii() and s.isdigit():
+                    return int(s)
+            return None
+
+        def _parse_asset_tag(err_text: str) -> tuple[bool, int | None]:
+            if re.search(r"(?:^|[\s,;(\[])asset=", err_text) is None:
+                return False, None
+            tag_match = re.search(r"(?:^|[\s,;(\[])asset=([^\s,;)\]]+)", err_text)
+            if tag_match is None:
+                return True, None
+            token = tag_match.group(1)
+            if token.endswith("."):
+                token = token[:-1]
+            if token and token.isascii() and token.isdigit():
+                return True, int(token)
+            return True, None
+
         any_adjusted = False
-        successful_orders = []
         str_e = str(error)
         brace_idx = str_e.find("{")
         if brace_idx == -1:
@@ -2044,48 +2092,99 @@ class HyperliquidBot(CCXTBot):
             error_json = json.loads(str_e[brace_idx:])
         except json.JSONDecodeError:
             return False
-        if (
-            "response" in error_json
-            and "data" in error_json["response"]
-            and "statuses" in error_json["response"]["data"]
-        ):
-            for elm in error_json["response"]["data"]["statuses"]:
-                if "error" in elm:
-                    if "Order must have minimum value of $10" in elm["error"]:
-                        symbol = None
-                        match = re.search(r"\basset=(\d+)", elm["error"])
-                        if match is not None:
-                            asset_id = int(match.group(1))
-                            for candidate, mkt in self.markets_dict.items():
-                                base_id = (mkt.get("info") or {}).get("baseId")
-                                if base_id is None:
-                                    continue
-                                try:
-                                    if int(base_id) == asset_id:
-                                        symbol = candidate
-                                        break
-                                except (TypeError, ValueError):
-                                    continue
-                        if symbol is None and isinstance(order, dict):
-                            order_symbol = order.get("symbol")
-                            if (
-                                order_symbol in self.markets_dict
-                                and order_symbol in self.min_costs
-                            ):
-                                symbol = order_symbol
-                        if symbol is None:
-                            if match is not None:
-                                raise Exception(f"No symbol match for asset_id={asset_id}")
-                            continue
-                        new_min_cost = pbr.round_(self.min_costs[symbol] * 1.1, 0.1)
-                        logging.info(
-                            "[order] increased exchange minimum cost | symbol=%s old=%g new=%g",
-                            self._log_symbol(symbol),
-                            self.min_costs[symbol],
-                            new_min_cost,
+        if not isinstance(error_json, dict):
+            return False
+        resp = error_json.get("response")
+        data = resp.get("data") if isinstance(resp, dict) else None
+        statuses = data.get("statuses") if isinstance(data, dict) else None
+        if not isinstance(statuses, list):
+            return False
+
+        has_order_ctx = isinstance(order, dict)
+        order_symbol = order.get("symbol") if has_order_ctx else None
+        order_mkt = (
+            self.markets_dict.get(order_symbol)
+            if isinstance(order_symbol, str) and order_symbol in self.markets_dict
+            else None
+        )
+        order_base_id = _parse_base_id(order_mkt) if order_mkt is not None else None
+        adjusted_symbols: set[str] = set()
+
+        for elm in statuses:
+            if not isinstance(elm, dict) or not isinstance(elm.get("error"), str):
+                continue
+            err_msg = elm["error"]
+            if "Order must have minimum value of $10" not in err_msg:
+                continue
+
+            has_tag, asset_id = _parse_asset_tag(err_msg)
+            symbol = None
+            if has_tag:
+                if asset_id is None:
+                    logging.warning(
+                        "[order] ignoring minimum-cost rejection with malformed asset tag | symbol=%s",
+                        self._log_symbol(order_symbol),
+                    )
+                    continue
+                if has_order_ctx:
+                    if (
+                        order_base_id is None
+                        or asset_id != order_base_id
+                        or order_symbol not in self.min_costs
+                    ):
+                        logging.warning(
+                            "[order] ignoring minimum-cost rejection with conflicting or unknown asset id | symbol=%s expected_asset_id=%s reported_asset_id=%s",
+                            self._log_symbol(order_symbol),
+                            order_base_id,
+                            asset_id,
                         )
-                        self.min_costs[symbol] = new_min_cost
-                        any_adjusted = True
+                        continue
+                    symbol = order_symbol
+                else:
+                    matched_symbol = next(
+                        (
+                            cand
+                            for cand, mkt in self.markets_dict.items()
+                            if _parse_base_id(mkt) == asset_id
+                        ),
+                        None,
+                    )
+                    if matched_symbol is None or matched_symbol not in self.min_costs:
+                        logging.warning(
+                            "[order] ignoring minimum-cost rejection for unknown asset id | asset_id=%s",
+                            asset_id,
+                        )
+                        continue
+                    symbol = matched_symbol
+            else:
+                if (
+                    has_order_ctx
+                    and len(statuses) == 1
+                    and order_mkt is not None
+                    and order_symbol in self.min_costs
+                ):
+                    symbol = order_symbol
+                else:
+                    if has_order_ctx and len(statuses) != 1:
+                        logging.warning(
+                            "[order] ignoring untagged minimum-cost rejection in multi-status response | symbol=%s status_count=%d",
+                            self._log_symbol(order_symbol),
+                            len(statuses),
+                        )
+                    continue
+
+            if symbol in adjusted_symbols:
+                continue
+            adjusted_symbols.add(symbol)
+            new_min_cost = pbr.round_(self.min_costs[symbol] * 1.1, 0.1)
+            logging.info(
+                "[order] increased exchange minimum cost | symbol=%s old=%g new=%g",
+                self._log_symbol(symbol),
+                self.min_costs[symbol],
+                new_min_cost,
+            )
+            self.min_costs[symbol] = new_min_cost
+            any_adjusted = True
         return any_adjusted
 
     def symbol_is_eligible(self, symbol):

@@ -134,12 +134,22 @@ def test_hip3_ticker_labels_real_asset_context_source():
 
 
 def test_hip3_ticker_clamps_one_sided_impact_fallback_to_prevent_crossed_bbo():
+    non_crossing = HyperliquidBot._hip3_ticker_from_asset_ctx(
+        "XYZ-SP500/USDC:USDC",
+        {"impactPxs": ["7165.0", None], "midPx": "7170.0"},
+    )
+    assert non_crossing["bid"] == pytest.approx(7165.0)
+    assert non_crossing["ask"] == pytest.approx(7170.0)
+    assert non_crossing["last"] == pytest.approx(7170.0)
+    assert non_crossing["source"] == "hyperliquid_hip3_mid_fallback"
+
     missing_ask = HyperliquidBot._hip3_ticker_from_asset_ctx(
         "XYZ-SP500/USDC:USDC",
         {"impactPxs": ["7175.0", None], "oraclePx": "7170.0"},
     )
     assert missing_ask["bid"] == pytest.approx(7175.0)
     assert missing_ask["ask"] == pytest.approx(7175.0)
+    assert missing_ask["last"] == pytest.approx(7170.0)
     assert missing_ask["bid"] <= missing_ask["ask"]
     assert missing_ask["source"] == "hyperliquid_hip3_mid_fallback"
 
@@ -149,8 +159,56 @@ def test_hip3_ticker_clamps_one_sided_impact_fallback_to_prevent_crossed_bbo():
     )
     assert missing_bid["bid"] == pytest.approx(7165.0)
     assert missing_bid["ask"] == pytest.approx(7165.0)
+    assert missing_bid["last"] == pytest.approx(7170.0)
     assert missing_bid["bid"] <= missing_bid["ask"]
     assert missing_bid["source"] == "hyperliquid_hip3_mid_fallback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_ctx",
+    [
+        {"impactPxs": ["7180.0", "7170.0"], "markPx": "9000.0"},
+        {"impactPxs": ["inf", "7165.0"], "markPx": "7170.0"},
+        {"impactPxs": ["7165.0", "nan"], "markPx": "7170.0"},
+        {"impactPxs": [True, "7165.0"], "markPx": "7170.0"},
+        {"impactPxs": ["7165.0", None], "midPx": "inf", "markPx": "7170.0"},
+    ],
+)
+async def test_hip3_ticker_rejects_two_sided_crossed_or_non_finite_inputs_at_provider(bad_ctx):
+    from live.market_snapshot import MarketSnapshotProvider, MarketSnapshotUnavailable
+
+    assert HyperliquidBot._hip3_ticker_from_asset_ctx("XYZ-SP500/USDC:USDC", bad_ctx) is None
+
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.markets_dict = {
+        "XYZ-SP500/USDC:USDC": {
+            "base": "XYZ-SP500",
+            "baseName": "xyz:SP500",
+            "info": {"name": "xyz:SP500"},
+        }
+    }
+    bot._get_hl_dex_for_symbol = lambda symbol: "xyz"
+
+    class FakeCCA:
+        async def fetch(self, url, method=None, headers=None, body=None):
+            return [{"universe": [{"name": "SP500"}]}, [bad_ctx]]
+
+    bot.cca = FakeCCA()
+    bot._hl_info_url = lambda: "https://example.invalid/info"
+
+    async def fake_fetch_tickers():
+        return {}
+
+    bot.fetch_tickers = fake_fetch_tickers
+    provider = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=bot.fetch_tickers,
+        fetch_tickers_for_symbols=bot.fetch_tickers_for_symbols,
+        ticker_strategy="symbols",
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await provider.get_snapshots(["XYZ-SP500/USDC:USDC"], refresh=True)
 
 
 def test_adjust_min_cost_on_error_handles_missing_or_punctuated_asset_tag():
@@ -160,8 +218,13 @@ def test_adjust_min_cost_on_error_handles_missing_or_punctuated_asset_tag():
     bot.markets_dict = {
         "BTC/USDC:USDC": {"info": {"baseId": "0"}},
         "ETH/USDC:USDC": {"info": {"baseId": 1}},
+        "BOOL/USDC:USDC": {"info": {"baseId": True}},
     }
-    bot.min_costs = {"BTC/USDC:USDC": 10.0, "ETH/USDC:USDC": 10.0}
+    bot.min_costs = {
+        "BTC/USDC:USDC": 10.0,
+        "ETH/USDC:USDC": 10.0,
+        "BOOL/USDC:USDC": 10.0,
+    }
 
     no_asset_payload = {
         "response": {
@@ -193,3 +256,13 @@ def test_adjust_min_cost_on_error_handles_missing_or_punctuated_asset_tag():
     )
     assert adjusted_str_id is True
     assert bot.min_costs["BTC/USDC:USDC"] == pytest.approx(12.1)
+
+    # Bool baseId=True must never match asset=1 when ETH is absent
+    bot_bool = HyperliquidBot.__new__(HyperliquidBot)
+    bot_bool.markets_dict = {"BOOL/USDC:USDC": {"info": {"baseId": True}}}
+    bot_bool.min_costs = {"BOOL/USDC:USDC": 10.0}
+    bool_payload = {
+        "response": {"data": {"statuses": [{"error": "Order must have minimum value of $10. asset=1"}]}}
+    }
+    assert bot_bool.adjust_min_cost_on_error(Exception(f"hyperliquid {json.dumps(bool_payload)}")) is False
+    assert bot_bool.min_costs["BOOL/USDC:USDC"] == pytest.approx(10.0)
