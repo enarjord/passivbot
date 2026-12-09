@@ -47,7 +47,10 @@ async def test_empty_rest_refresh_persists_checkpoint_without_candles(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interruption", [None, "competing_writer", "local_mutation", "cancellation"])
+@pytest.mark.parametrize(
+    "interruption",
+    [None, "competing_writer", "local_mutation", "contended_lock", "cancellation"],
+)
 async def test_empty_refresh_index_staging_keeps_publication_in_owner(
     tmp_path, monkeypatch, interruption,
 ):
@@ -72,6 +75,11 @@ async def test_empty_refresh_index_staging_keeps_publication_in_owner(
         original_fsync(fd)
 
     monkeypatch.setattr(candle.os, "fsync", delayed_fsync)
+    lock_holder = (
+        portalocker.Lock(str(path) + ".lock", timeout=0, fail_when_locked=True)
+        if interruption == "contended_lock"
+        else None
+    )
     owner_task = asyncio.create_task(owner._save_empty_refresh_checkpoint(symbol, 2000))
     try:
         await asyncio.wait_for(staging_started.wait(), timeout=2)
@@ -81,6 +89,8 @@ async def test_empty_refresh_index_staging_keeps_publication_in_owner(
             successor._set_last_refresh_meta(symbol, 3000)
         if interruption == "local_mutation":
             owner._ensure_symbol_index(symbol)["meta"]["last_refresh_ms"] = 4000
+        if lock_holder is not None:
+            lock_holder.acquire()
         if interruption == "cancellation":
             owner_task.cancel()
             await asyncio.sleep(0)
@@ -88,19 +98,62 @@ async def test_empty_refresh_index_staging_keeps_publication_in_owner(
     finally:
         unblock_fsync.set()
 
-    if interruption == "cancellation":
-        with pytest.raises(asyncio.CancelledError):
-            await owner_task
-    elif interruption in {"competing_writer", "local_mutation"}:
-        with pytest.raises(portalocker.exceptions.LockException, match="changed during"):
-            await owner_task
-    else:
-        await owner_task
+    try:
+        if interruption == "cancellation":
+            with pytest.raises(asyncio.CancelledError):
+                await owner_task
+        elif interruption in {"competing_writer", "local_mutation", "contended_lock"}:
+            assert await owner_task is False
+        else:
+            assert await owner_task is True
+    finally:
+        if lock_holder is not None:
+            lock_holder.release()
 
-    expected = {None: 2000, "competing_writer": 3000, "local_mutation": 1000, "cancellation": 1000}[interruption]
+    expected = {
+        None: 2000,
+        "competing_writer": 3000,
+        "local_mutation": 1000,
+        "contended_lock": 1000,
+        "cancellation": 1000,
+    }[interruption]
     restarted = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
     assert restarted.get_last_refresh_ms(symbol) == expected
     assert owner.get_last_refresh_ms(symbol) == (4000 if interruption == "local_mutation" else expected)
+    assert list(path.parent.glob(".index-*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_empty_refresh_checkpoint_retries_brief_lock_contention_without_blocking(
+    tmp_path, monkeypatch,
+):
+    import portalocker
+
+    owner = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    symbol = "BTC/USDT:USDT"
+    path = Path(owner._index_path(symbol))
+    owner._set_last_refresh_meta(symbol, 1000)
+
+    attempts = 0
+    original_lock = owner._index_write_lock
+
+    class TransientContendedLock:
+        def __enter__(self):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise portalocker.exceptions.AlreadyLocked("held briefly by peer bot")
+            self._inner = original_lock(str(path))
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    monkeypatch.setattr(owner, "_index_write_lock", lambda _path: TransientContendedLock())
+    assert await owner._save_empty_refresh_checkpoint(symbol, 2500) is True
+    assert attempts == 2
+    restarted = CandlestickManager(exchange=FakeExchange(), cache_dir=str(tmp_path), archive_enabled=False)
+    assert restarted.get_last_refresh_ms(symbol) == 2500
     assert list(path.parent.glob(".index-*.tmp")) == []
 
 
@@ -502,7 +555,8 @@ async def test_fetch_lock_preserves_index_write_contention_and_releases(tmp_path
         with pytest.raises(portalocker.exceptions.LockException) as failure:
             async with owner._acquire_fetch_lock(*key):
                 try:
-                    owner._save_index(symbol)
+                    with owner._index_write_lock(owner._index_path(symbol)):
+                        pass
                 except portalocker.exceptions.LockException as exc:
                     write_error = exc
                     raise

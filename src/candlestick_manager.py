@@ -325,6 +325,9 @@ class OhlcvTerminalEmptyPage(OhlcvFetchError):
 
 
 _LOCK_STALE_SECONDS = 180.0
+_INDEX_LOCK_CONTENTION_ERRORS = (portalocker.exceptions.LockException, BlockingIOError)
+_EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS = 3
+_EMPTY_REFRESH_CHECKPOINT_LOCK_RETRY_BASE_SECONDS = 0.01
 
 
 def _stage_candle_index(path: str, payload: bytes) -> str:
@@ -2798,18 +2801,29 @@ class CandlestickManager:
 
     def _save_index(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
-    ) -> None:
+    ) -> bool:
         tf_norm = self._normalize_timeframe_arg(timeframe, tf)
         key = f"{symbol}::{tf_norm}"
         idx_path = self._index_path(symbol, timeframe=timeframe, tf=tf_norm)
         payload = json.dumps(self._index[key], sort_keys=True).encode("utf-8")
-        with self._index_write_lock(idx_path):
-            self._atomic_write_bytes(idx_path, payload)
-            self._index_mtime[key] = None
-            with suppress(OSError):
-                self._index_mtime[key] = self._index_disk_revision(idx_path)
+        try:
+            with self._index_write_lock(idx_path):
+                self._atomic_write_bytes(idx_path, payload)
+                self._index_mtime[key] = None
+                with suppress(OSError):
+                    self._index_mtime[key] = self._index_disk_revision(idx_path)
+                return True
+        except _INDEX_LOCK_CONTENTION_ERRORS as exc:
+            self._throttled_warning(
+                f"index_write_contended:{key}",
+                "index_write_contended",
+                symbol=symbol,
+                timeframe=tf_norm,
+                error_type=bounded_exception_type(exc),
+            )
+            return False
 
-    async def _save_empty_refresh_checkpoint(self, symbol: str, last_refresh_ms: int) -> None:
+    async def _save_empty_refresh_checkpoint(self, symbol: str, last_refresh_ms: int) -> bool:
         """Stage the index off-loop, publishing only against its original revision."""
         key = f"{symbol}::1m"
         path = self._index_path(symbol, tf="1m")
@@ -2836,21 +2850,43 @@ class CandlestickManager:
                         os.unlink(write.result())
                 raise
             try:
-                with self._index_write_lock(path):
-                    current = self._index.get(key)
-                    if (
-                        self._index_disk_revision(path) != expected_revision
-                        or json.dumps(current, sort_keys=True) != baseline
-                    ):
-                        raise portalocker.exceptions.LockException(
-                            "candle index changed during refresh checkpoint staging"
+                for attempt in range(_EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS):
+                    try:
+                        with self._index_write_lock(path):
+                            current = self._index.get(key)
+                            if (
+                                self._index_disk_revision(path) != expected_revision
+                                or json.dumps(current, sort_keys=True) != baseline
+                            ):
+                                self._log(
+                                    "debug",
+                                    "empty_refresh_checkpoint_superseded",
+                                    symbol=symbol,
+                                    timeframe="1m",
+                                )
+                                return False
+                            os.replace(staged, path)
+                            self._index[key] = updated
+                            self._index[symbol] = updated
+                            self._index_mtime[key] = None
+                            with suppress(OSError):
+                                self._index_mtime[key] = self._index_disk_revision(path)
+                            return True
+                    except _INDEX_LOCK_CONTENTION_ERRORS as exc:
+                        if attempt + 1 < _EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS:
+                            await asyncio.sleep(
+                                _EMPTY_REFRESH_CHECKPOINT_LOCK_RETRY_BASE_SECONDS * (attempt + 1)
+                            )
+                            continue
+                        self._throttled_warning(
+                            f"index_write_contended:{key}",
+                            "index_write_contended",
+                            symbol=symbol,
+                            timeframe="1m",
+                            error_type=bounded_exception_type(exc),
                         )
-                    os.replace(staged, path)
-                    self._index[key] = updated
-                    self._index[symbol] = updated
-                    self._index_mtime[key] = None
-                    with suppress(OSError):
-                        self._index_mtime[key] = self._index_disk_revision(path)
+                        return False
+                return False
             finally:
                 with suppress(FileNotFoundError):
                     os.unlink(staged)
@@ -3757,16 +3793,6 @@ class CandlestickManager:
         defer_index: bool,
     ) -> None:
         """Commit the REST shards and their metadata before publishing the runtime batch."""
-        if not defer_index:
-            observed_start = (
-                self._get_inception_ts(symbol) if last_refresh_ms is None else None
-            )
-            if observed_start is None or int(rows[0]["ts"]) < observed_start:
-                # Preserve the early contention check formerly made by the
-                # refresh or inception metadata save before touching shards.
-                with self._index_write_lock(self._index_path(symbol, tf="1m")):
-                    pass
-
         try:
             shards_saved = self._save_range_incremental(
                 symbol, rows, timeframe="1m", defer_index=True, reuse_unchanged_shards=True

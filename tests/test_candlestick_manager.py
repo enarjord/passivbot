@@ -6502,7 +6502,7 @@ def test_rest_minute_batch_commits_shards_and_metadata_once(tmp_path, monkeypatc
     np.testing.assert_array_equal(fresh._load_from_disk(symbol, first_ts, last_ts), rows)
 
 
-def test_rest_minute_batch_checks_contention_before_correcting_shard(tmp_path):
+def test_rest_minute_batch_skips_contended_index_without_crashing(tmp_path, caplog):
     import portalocker
 
     cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
@@ -6513,22 +6513,23 @@ def test_rest_minute_batch_checks_contention_before_correcting_shard(tmp_path):
     cm._persist_batch(symbol, original, last_refresh_ms=refresh_ms)
     index_path = Path(cm._index_path(symbol))
     old_index = index_path.read_bytes()
-    [shard] = json.loads(old_index)["shards"].values()
-    shard_path = Path(shard["path"])
-    old_shard = shard_path.read_bytes()
 
-    with portalocker.Lock(str(index_path) + ".lock", timeout=0, fail_when_locked=True):
-        with pytest.raises(portalocker.exceptions.LockException):
+    with caplog.at_level(logging.WARNING, logger="passivbot.candlestick_manager"):
+        with portalocker.Lock(str(index_path) + ".lock", timeout=0, fail_when_locked=True):
             cm._persist_batch(symbol, corrected, last_refresh_ms=refresh_ms + ONE_MIN_MS)
 
+    # Lock holder's index.json stays untouched while the atomic shard and RAM cache advance.
     assert index_path.read_bytes() == old_index
-    assert shard_path.read_bytes() == old_shard
-    assert cm.get_last_refresh_ms(symbol) == refresh_ms
-    np.testing.assert_array_equal(cm._cache[symbol], original)
+    expected = np.concatenate([original[:1], corrected])
+    np.testing.assert_array_equal(cm._cache[symbol], expected)
     fresh = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
     np.testing.assert_array_equal(
-        fresh._load_from_disk(symbol, 58 * ONE_MIN_MS, 59 * ONE_MIN_MS), original
+        fresh._load_from_disk(symbol, 58 * ONE_MIN_MS, 59 * ONE_MIN_MS), expected
     )
+    assert "index_write_contended" in caplog.text
+
+    assert cm._save_index(symbol) is True
+    assert index_path.read_bytes() != old_index
 
 
 def test_rest_minute_batch_commit_failure_keeps_published_metadata_and_cache(tmp_path, monkeypatch):
@@ -6668,7 +6669,7 @@ def test_failed_deferred_rest_page_keeps_previous_page_and_inception(tmp_path, m
     np.testing.assert_array_equal(cm._cache[symbol], late)
 
 
-def test_candle_index_write_fails_promptly_under_contention(tmp_path):
+def test_candle_index_write_skips_promptly_under_contention(tmp_path, monkeypatch, caplog):
     import time
     from pathlib import Path
 
@@ -6677,19 +6678,34 @@ def test_candle_index_write_fails_promptly_under_contention(tmp_path):
     cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
     symbol = "TEST/USDT"
     index = cm._ensure_symbol_index(symbol)
-    cm._save_index(symbol)
+    assert cm._save_index(symbol) is True
     path = Path(cm._index_path(symbol))
     original = path.read_bytes()
     index["meta"]["last_refresh_ms"] = 1234
 
-    with portalocker.Lock(str(path) + ".lock", timeout=0, fail_when_locked=True):
-        started = time.monotonic()
-        with pytest.raises(portalocker.exceptions.LockException):
-            cm._save_index(symbol)
-        assert time.monotonic() - started < 1.0
+    with caplog.at_level(logging.WARNING, logger="passivbot.candlestick_manager"):
+        with portalocker.Lock(str(path) + ".lock", timeout=0, fail_when_locked=True):
+            started = time.monotonic()
+            assert cm._save_index(symbol) is False
+            assert cm._save_index(symbol) is False
+            assert time.monotonic() - started < 1.0
+            assert path.read_bytes() == original
+        assert caplog.text.count("index_write_contended") == 1
+
+    # BlockingIOError lock contention also skips non-fatally.
+    class BlockingLock:
+        def __enter__(self):
+            raise BlockingIOError("resource temporarily unavailable")
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cm, "_index_write_lock", lambda _p: BlockingLock())
+        assert cm._save_index(symbol) is False
         assert path.read_bytes() == original
 
-    cm._save_index(symbol)
+    assert cm._save_index(symbol) is True
     assert path.read_bytes() != original
 
 

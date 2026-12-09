@@ -5,11 +5,20 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from ccxt.base.errors import (
+    AccountNotEnabled,
+    AccountSuspended,
+    AuthenticationError,
+    BadRequest,
+    BadSymbol,
     DDoSProtection,
+    ExchangeError,
     InvalidNonce,
     NetworkError,
+    NotSupported,
     OnMaintenance,
+    PermissionDenied,
     RateLimitExceeded,
+    RestrictedLocation,
 )
 
 from live import hsl_live
@@ -298,3 +307,255 @@ def test_ordinary_failure_diagnostic_recovery_preserves_replacement_retry_state(
     assert process_diagnostics == {}
     assert replacement._current_io_retry is owner._current_io_retry
     assert replacement._current_io_retry.retry_at == 120.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", [0.0, 12.0])
+async def test_cycle_routes_transient_exchange_error_to_current_io_retry(retry_after):
+    failure = ExchangeError("502 Bad Gateway")
+    if retry_after > 0.0:
+        failure.retry_after_seconds = retry_after
+    bot = SimpleNamespace(
+        config={"live": {}},
+        refresh_protective_authoritative_state=AsyncMock(side_effect=failure),
+        _staged_planner_required_surfaces=lambda **kwargs: set(),
+        _begin_live_event_cycle=lambda **kwargs: None,
+        _is_exchange_time_sync_error=lambda exc: False,
+    )
+
+    owner = hsl_live.owner(bot)
+    result = await owner.cycle()
+
+    assert result == {
+        "updated": False,
+        "current_io_unavailable": True,
+        "transport_failure": ("exchange_error", "ExchangeError", retry_after),
+    }
+
+
+@pytest.mark.asyncio
+async def test_owner_run_backs_off_transient_exchange_error_and_recovers(monkeypatch, caplog):
+    monkeypatch.setattr(hsl_live, "uniform", lambda start, end: 1.0)
+    now = 0.0
+    waits = []
+    bot = SimpleNamespace(
+        _process_failure_state={},
+        _current_io_retry_state=hsl_live.CurrentIoRetry(),
+        stop_signal_received=False,
+        live_value=lambda key: 2.0,
+        _maybe_recover_exchange_time_sync=AsyncMock(return_value=False),
+        _is_exchange_time_sync_error=lambda exc: False,
+        _maybe_log_health_summary=lambda: None,
+        _maybe_log_trailing_status=lambda: None,
+        _maybe_log_unstuck_status=lambda: None,
+    )
+
+    async def sleep(seconds, *, stage):
+        nonlocal now
+        waits.append((seconds, stage))
+        now += seconds
+        if stage == "hsl_execution_delay":
+            bot.stop_signal_received = True
+
+    bot._sleep_unless_shutdown = sleep
+    owner = hsl_live.Owner(bot)
+    owner._schedule_clock = lambda: now
+    owner.cycle = AsyncMock(
+        side_effect=[
+            {
+                "updated": False,
+                "current_io_unavailable": True,
+                "transport_failure": ("exchange_error", "ExchangeError", 0.0),
+            },
+            ExchangeError("502 Bad Gateway"),
+            {"updated": True},
+        ]
+    )
+
+    with caplog.at_level(logging.INFO):
+        await owner.run()
+
+    assert waits == [
+        (2.0, "current_io_retry"),
+        (4.0, "current_io_retry"),
+        (2.0, "hsl_execution_delay"),
+    ]
+    assert "current I/O retry" in caplog.text
+    assert "current I/O recovered" in caplog.text
+    assert owner._current_io_retry.failures == 0
+    assert owner._transient_exchange_error_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_owner_run_escalates_sustained_transient_exchange_error(monkeypatch, caplog):
+    monkeypatch.setattr(hsl_live, "uniform", lambda start, end: 1.0)
+    now = 0.0
+    waits = []
+    bot = SimpleNamespace(
+        _process_failure_state={},
+        _current_io_retry_state=hsl_live.CurrentIoRetry(),
+        stop_signal_received=False,
+        live_value=lambda key: 2.0,
+        _maybe_recover_exchange_time_sync=AsyncMock(return_value=False),
+        _is_exchange_time_sync_error=lambda exc: False,
+        _maybe_log_health_summary=lambda: None,
+        _maybe_log_trailing_status=lambda: None,
+        _maybe_log_unstuck_status=lambda: None,
+    )
+
+    async def sleep(seconds, *, stage):
+        nonlocal now
+        waits.append((seconds, stage))
+        now += seconds
+
+    bot._sleep_unless_shutdown = sleep
+    owner = hsl_live.Owner(bot)
+    owner._schedule_clock = lambda: now
+    final_error = ExchangeError("persistent 500")
+    total = hsl_live._TRANSIENT_EXCHANGE_ERROR_MAX_RETRIES + 1
+    owner.cycle = AsyncMock(
+        side_effect=[ExchangeError(f"glitch {i}") for i in range(total - 1)] + [final_error]
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(ExchangeError) as raised:
+            await owner.run()
+
+    assert raised.value is final_error
+    assert waits == [
+        (2.0, "current_io_retry"),
+        (4.0, "current_io_retry"),
+        (8.0, "current_io_retry"),
+        (16.0, "current_io_retry"),
+        (32.0, "current_io_retry"),
+    ]
+    assert "transient exchange error persisted" in caplog.text
+    assert owner._transient_exchange_error_failures == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        AuthenticationError,
+        PermissionDenied,
+        AccountSuspended,
+        AccountNotEnabled,
+        BadRequest,
+        BadSymbol,
+        NotSupported,
+        RestrictedLocation,
+        ValueError,
+        RuntimeError,
+    ],
+)
+async def test_non_transient_exchange_and_contract_errors_fail_fast(error_type):
+    failure = error_type("fatal or non-transient error")
+    waits = []
+    bot = SimpleNamespace(
+        config={"live": {}},
+        stop_signal_received=False,
+        live_value=lambda key: 2.0,
+        refresh_protective_authoritative_state=AsyncMock(side_effect=failure),
+        _staged_planner_required_surfaces=lambda **kwargs: set(),
+        _begin_live_event_cycle=lambda **kwargs: None,
+        _is_exchange_time_sync_error=lambda exc: False,
+        _maybe_recover_exchange_time_sync=AsyncMock(return_value=False),
+        _sleep_unless_shutdown=AsyncMock(side_effect=lambda s, *, stage: waits.append((s, stage))),
+    )
+    owner = hsl_live.Owner(bot)
+
+    with pytest.raises(error_type) as raised:
+        await owner.run()
+
+    assert raised.value is failure
+    assert waits == []
+    assert owner._current_io_retry.failures == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        InvalidNonce("invalid nonce"),
+        ExchangeError("Timestamp for this request is outside of the recvWindow"),
+    ],
+)
+async def test_time_sync_recovery_takes_precedence_over_transient_exchange_retry(failure):
+    waits = []
+    calls = 0
+
+    async def refresh(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise failure
+        bot.stop_signal_received = True
+        return False
+
+    async def sleep(seconds, *, stage):
+        if bot.stop_signal_received:
+            return
+        waits.append((seconds, stage))
+
+    bot = SimpleNamespace(
+        config={"live": {}},
+        stop_signal_received=False,
+        _health_errors=0,
+        live_value=lambda key: 2.0,
+        refresh_protective_authoritative_state=refresh,
+        _staged_planner_required_surfaces=lambda **kwargs: set(),
+        _begin_live_event_cycle=lambda **kwargs: None,
+        _is_exchange_time_sync_error=lambda exc: isinstance(exc, InvalidNonce)
+        or "recvWindow" in str(exc),
+        _maybe_recover_exchange_time_sync=AsyncMock(return_value=True),
+        _sleep_unless_shutdown=sleep,
+    )
+    owner = hsl_live.Owner(bot)
+
+    await owner.run()
+
+    bot._maybe_recover_exchange_time_sync.assert_awaited_once_with(
+        failure, source="run_execution_loop"
+    )
+    assert bot._health_errors == 1
+    assert waits == [(0.5, "exchange_time_sync")]
+    assert owner._current_io_retry.failures == 0
+
+
+@pytest.mark.asyncio
+async def test_completed_ordinary_and_startup_read_surfaces_distinguish_transient_vs_auth_exchange_error():
+    bot = SimpleNamespace(
+        config={"live": {}},
+        refresh_protective_authoritative_state=AsyncMock(return_value=True),
+        execute_order_plan_to_exchange=AsyncMock(),
+        _begin_live_event_cycle=lambda **kwargs: None,
+        _handle_staged_execution_precondition_error=lambda exc: (False, {}),
+        _is_exchange_time_sync_error=lambda exc: False,
+    )
+    owner = hsl_live.owner(bot)
+    owner.remember_position = Mock()
+    owner.schedule_history = owner.schedule_sources = Mock()
+    owner.protect = AsyncMock(return_value=False)
+    owner._defer_ordinary = Mock()
+    owner._ordinary_plan = AsyncMock(return_value=None)
+
+    transient = asyncio.get_running_loop().create_future()
+    transient.set_exception(ExchangeError("503 service unavailable"))
+    owner._ordinary = transient
+    try:
+        result = await owner.cycle()
+        assert result["updated"] is True
+        owner._defer_ordinary.assert_called_once_with(
+            "ordinary_transport_unavailable", phase="preparation"
+        )
+    finally:
+        owner.cancel_inputs()
+
+    auth_failed = asyncio.get_running_loop().create_future()
+    auth_error = AuthenticationError("invalid key")
+    auth_failed.set_exception(auth_error)
+    owner._ordinary = auth_failed
+    with pytest.raises(AuthenticationError) as raised:
+        await owner.cycle()
+    assert raised.value is auth_error

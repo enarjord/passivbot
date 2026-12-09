@@ -4010,8 +4010,17 @@ async def test_authoritative_timed_fetch_emit_failure_preserves_fetch_exception(
     assert "positions" in timings_ms
 
 
-@pytest.mark.parametrize("reason", ["startup_error", "runtime_error"])
-def test_monitor_emit_stop_records_terminal_structured_stopped(reason):
+@pytest.mark.parametrize(
+    ("reason", "expected_status", "expected_level"),
+    [
+        ("startup_error", "failed", "error"),
+        ("runtime_error", "failed", "error"),
+        ("startup_aborted", "skipped", "info"),
+    ],
+)
+def test_monitor_emit_stop_records_terminal_structured_stopped(
+    reason, expected_status, expected_level
+):
     import passivbot as pb_mod
 
     sink = ListEventSink()
@@ -4040,7 +4049,8 @@ def test_monitor_emit_stop_records_terminal_structured_stopped(reason):
     assert bot._live_event_pipeline.flush(timeout=2.0) is True
     assert [event.event_type for event in sink.events] == [EventTypes.BOT_STOPPED]
     event = sink.events[0]
-    assert event.status == "failed"
+    assert event.status == expected_status
+    assert event.level == expected_level
     assert event.reason_code == reason
     assert event.data["reason"] == reason
     assert event.data["stage"] == "init_markets"
