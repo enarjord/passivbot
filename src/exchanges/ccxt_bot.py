@@ -1350,6 +1350,7 @@ class CCXTBot(Passivbot):
         for sym, ticker in normalized.items():
             if sym in received_ms_by_sym and isinstance(ticker, dict):
                 ticker["snapshot_received_ms"] = received_ms_by_sym[sym]
+                ticker["source"] = "fetch_fallback_tickers_symbols"
         return normalized
 
     def _normalize_tickers(self, fetched: dict) -> dict:

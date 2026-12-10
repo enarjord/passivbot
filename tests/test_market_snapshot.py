@@ -2187,3 +2187,112 @@ async def test_stateless_provider_wave_budget_backoff_not_supported_and_structur
     assert mixed_events[0]["status"] == "degraded"
     assert mixed_events[0]["consecutive_count"] == 1
     assert "A/USDT:USDT" in p_mix._fallback_active_symbols
+
+    # 8. Three-wave inherited 429 marks EVERY participating wave so Wave 3's queued sibling sends 0 calls,
+    #    and after 100 backoffs all internal wave/fallback maps retain 0 entries.
+    tw3_n = 0
+    tw3_fb_calls = []
+    w1_hold = asyncio.Event()
+    w1_go = asyncio.Event()
+
+    async def _tw3_bulk():
+        nonlocal tw3_n
+        tw3_n += 1
+        await asyncio.sleep(0.005)
+        raise NetworkError(f"tw3-{tw3_n}")
+
+    async def _tw3_fb(ss):
+        tw3_fb_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            w1_hold.set()
+            await w1_go.wait()
+            err = RateLimitExceeded("429")
+            err.retry_after_seconds = 30.0
+            raise err
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_tw3 = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_tw3_bulk,
+        fetch_fallback_tickers_for_symbols=_tw3_fb,
+    )
+    # Wave 1 holds lock on ["A"]; Wave 2 queues ["B"] behind lock (joins Wave 1 on ["A"] too);
+    # Wave 3 joins ["B"] with Wave 2 and queues ["C"] behind lock!
+    t1 = asyncio.create_task(p_tw3.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await w1_hold.wait()
+    t2a = asyncio.create_task(p_tw3.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    t2b = asyncio.create_task(p_tw3.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    t3b = asyncio.create_task(p_tw3.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    t3c = asyncio.create_task(p_tw3.get_snapshots(["C/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    w1_go.set()
+    tw3_out = await asyncio.gather(t1, t2a, t2b, t3b, t3c, return_exceptions=True)
+    assert tw3_fb_calls == [("A/USDT:USDT",)]
+    assert all(isinstance(o, RateLimitExceeded) for o in tw3_out)
+
+    # 100 backoffs retain 0 entries across all wave/fallback maps
+    p_leak = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=lambda: (_ for _ in ()).throw(NetworkError("down")),
+        fetch_fallback_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(RateLimitExceeded("429")),
+    )
+    for i in range(100):
+        with pytest.raises(RateLimitExceeded):
+            await p_leak.get_snapshots([f"L{i}/USDT:USDT"], max_age_ms=5_000)
+    assert len(p_leak._wave_readers) == 0
+    assert len(p_leak._wave_backoffs) == 0
+    assert len(p_leak._wave_requests) == 0
+    assert len(p_leak._fallback_task_waves) == 0
+    assert len(p_leak._fallback_reported_symbols) == 0
+    assert len(p_leak._fallback_counted_tasks) == 0
+
+    # 9. Mixed-TTL readers accepting different symbols from ONE shared fallback count ONCE
+    diff_events = []
+
+    async def _diff_age_fb(ss):
+        await asyncio.sleep(0.01)
+        now_t = int(utc_ms())
+        return {
+            "A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1, "snapshot_received_ms": now_t - 1_000},
+            "B/USDT:USDT": {"bid": 20.0, "ask": 20.2, "last": 20.1, "snapshot_received_ms": now_t - 6_000},
+        }
+
+    p_diff = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_diff_age_fb,
+        fallback_observer=lambda payload: diff_events.append(payload),
+    )
+    rd1, rd2 = await asyncio.gather(
+        p_diff.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000),
+        p_diff.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=10_000),
+        return_exceptions=True,
+    )
+    assert isinstance(rd1, MarketSnapshotUnavailable)
+    assert isinstance(rd2, dict) and rd2["B/USDT:USDT"].last == 20.1
+    assert len(diff_events) == 1
+    assert diff_events[0]["consecutive_count"] == 1
+    assert {"A/USDT:USDT", "B/USDT:USDT"}.issubset(p_diff._fallback_active_symbols)
+
+    # 10. KuCoin single-ticker fallback labels source as fetch_fallback_tickers_symbols (not kucoin_all_tickers)
+    from exchanges.kucoin import KucoinBot
+
+    kc = KucoinBot.__new__(KucoinBot)
+    kc.exchange = "kucoin"
+    kc.markets_dict = {"BTC/USDT:USDT": {"id": "XBTUSDTM"}}
+    kc.cca = SimpleNamespace(
+        has={"fetchTicker": True},
+        fetch_ticker=lambda sym: asyncio.sleep(
+            0,
+            result={
+                "symbol": sym,
+                "bid": 100.0,
+                "ask": 101.0,
+                "last": 100.5,
+                "info": {"symbol": "XBTUSDTM", "bestBidPrice": "100.0", "bestAskPrice": "101.0", "price": "100.5"},
+            },
+        ),
+    )
+    kc_out = await kc.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
+    assert kc_out["BTC/USDT:USDT"]["source"] == "fetch_fallback_tickers_symbols"

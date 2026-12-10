@@ -1824,7 +1824,9 @@ def emit_market_snapshot_fallback_event(bot: Any, payload: Mapping[str, Any]) ->
         event_data: dict[str, Any] = {
             "exchange": str(data.get("exchange") or getattr(bot, "exchange", "") or "").strip()[:32],
             "primary_source": str(data.get("primary_source") or "fetch_tickers").strip()[:32],
-            "fallback_source": str(data.get("fallback_source") or "fetch_tickers_symbols").strip()[:32],
+            "fallback_source": str(
+                data.get("fallback_source") or "fetch_fallback_tickers_symbols"
+            ).strip()[:32],
             "requested_count": max(0, int(data.get("requested_count") or 0)),
             "recovered_count": max(0, int(data.get("recovered_count") or 0)),
             "consecutive_count": max(0, int(data.get("consecutive_count") or 0)),
