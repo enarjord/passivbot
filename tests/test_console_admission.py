@@ -547,3 +547,77 @@ def test_configure_logging_isolates_closed_stderr_so_file_handler_receives_risk_
     assert len(lines) == 1
     assert "WARNING" in lines[0]
     assert any(ev.event_type == EventTypes.RISK_INPUT_STATUS for ev in monitor.events)
+
+
+def test_r7_overlapping_resting_close_throttled_and_debug_detail_failure_does_not_duplicate_hsl():
+    import threading
+    from live.event_bus import ReasonCodes
+
+    # 1. Two overlapping identical resting-close events emit only ONE console record.
+    entered = threading.Event()
+    release = threading.Event()
+    written = []
+
+    class _BlockingConsole:
+        def write(self, ev):
+            written.append(ev)
+            entered.set()
+            assert release.wait(timeout=2.0)
+
+    pipeline = LiveEventPipeline(console_sink=_BlockingConsole(), start=False)
+    ev1 = LiveEvent(
+        EventTypes.RESTING_CLOSE_PRESERVED,
+        level="warning",
+        symbol="BTC/USDT:USDT",
+        pside="long",
+        reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        ts_ms=1_700_000_000_000,
+        data={"position_qty": 1.0, "order_count": 1, "remaining_qty": 1.0, "orders_digest": "d1"},
+    )
+    ev2 = replace(ev1, ts_ms=1_700_000_001_000)
+    t1 = threading.Thread(target=pipeline.emit, args=(ev1,))
+    t1.start()
+    assert entered.wait(timeout=2.0)
+    pipeline.emit(ev2)
+    release.set()
+    t1.join(timeout=2.0)
+    assert len(written) == 1
+
+    # 2. Failing DEBUG detail after WARNING succeeds must not duplicate HSL WARNING 1s later.
+    clock = Clock()
+    warn_lines = []
+    fail_debug = [True]
+
+    class _FailDebugLogger:
+        def log(self, level, msg):
+            if level == logging.DEBUG and "prior observations replaced" in msg and fail_debug[0]:
+                fail_debug[0] = False
+                raise OSError("debug write failed")
+            if level == logging.WARNING:
+                warn_lines.append(msg)
+
+    sink = ConsoleSummarySink(logger=_FailDebugLogger(), admission=ConsoleAdmission(clock=clock))
+    superseded = replace(
+        event(
+            level="debug",
+            data={
+                "console_state": "c" * 64,
+                "observation_status": "stale",
+                "stale_reasons": ["input_expired"],
+                "console_replaced_observation": True,
+                "age_ms": 5000,
+            },
+        ),
+        status="succeeded",
+    )
+    degraded = event(
+        level="warning",
+        data={"console_state": "c" * 64, "observation_status": "stale", "stale_reasons": ["input_expired"]},
+    )
+    sink.write(superseded)
+    clock.now = 10.0
+    with pytest.raises(OSError):
+        sink.write(degraded)
+    clock.now = 11.0
+    sink.write(degraded)
+    assert len(warn_lines) == 1

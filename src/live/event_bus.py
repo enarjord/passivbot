@@ -4106,8 +4106,6 @@ class ConsoleSummarySink:
                 # Do not spend another INFO record on unchanged observation ages.
                 for line in split_health_console(text, '[risk]'):
                     self.logger.log(_logging_level(event.level), line)
-                if replaced_detail is not None:
-                    self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + replaced_detail)
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
@@ -4130,6 +4128,11 @@ class ConsoleSummarySink:
             )
             if written is not None:
                 self._replaced_hsl.pop(key, None)
+                if replaced_detail is not None:
+                    self.logger.log(
+                        logging.DEBUG,
+                        '[risk] prior observations replaced; count=' + replaced_detail,
+                    )
             return written
         counts = event.data.get("filter_counts")
         cancel_first_only = (
@@ -5106,31 +5109,38 @@ class LiveEventPipeline:
             and self.console_sink is not None
             and _console_sink_event_visible(live_event)
         ):
-            allowed, commit_console = self._check_throttled_sink(
+            allowed, finish_console = self._check_throttled_sink(
                 "console", live_event, route
             )
             if allowed:
-                console_delivered = self._write_console_sink(live_event)
-                if console_delivered and commit_console is not None:
-                    commit_console()
+                try:
+                    console_delivered = self._write_console_sink(live_event)
+                finally:
+                    if finish_console is not None:
+                        finish_console(console_delivered)
         self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
             and self.text_sink is not None
             and _operator_sink_event_visible(live_event)
         ):
-            allowed, commit_text = self._check_throttled_sink(
+            allowed, finish_text = self._check_throttled_sink(
                 "text", live_event, route
             )
-            if allowed and self._write_text_sink(live_event) and commit_text is not None:
-                commit_text()
+            if allowed:
+                text_delivered = False
+                try:
+                    text_delivered = self._write_text_sink(live_event)
+                finally:
+                    if finish_text is not None:
+                        finish_text(text_delivered)
 
     def _should_emit_throttled_sink(
         self, sink_name: str, event: LiveEvent, route: EventRoute
     ) -> bool:
-        allowed, commit = self._check_throttled_sink(sink_name, event, route)
-        if allowed and commit is not None:
-            commit()
+        allowed, finish = self._check_throttled_sink(sink_name, event, route)
+        if allowed and finish is not None:
+            finish(True)
         return allowed
 
     def _check_throttled_sink(
@@ -5248,23 +5258,45 @@ class LiveEventPipeline:
             is_ema_managed_or_held
             and ema_transition in {"entered", "changed", "cleared", "reminder"}
         )
+        stored_sig = (
+            ("transition_changed", ema_change_sig[0])
+            if is_ema_transition and ema_change_sig is not None
+            else ema_change_sig
+        )
+
+        def _matches_previous(prev_ms: Any, prev_sig: Any) -> bool:
+            if prev_ms is None or now_ms - int(prev_ms) >= interval_ms:
+                return False
+            if ema_change_sig is None or prev_sig == ema_change_sig:
+                return True
+            return (
+                isinstance(prev_sig, tuple)
+                and len(prev_sig) == 2
+                and prev_sig[0] == "transition_changed"
+                and prev_sig[1] == ema_change_sig[0]
+            )
+
+        in_flight = self.__dict__.setdefault("_throttle_in_flight", {})
+        token = object()
         with self._state_lock:
             if not is_ema_transition:
-                last_ms = self._throttle_last_emit_ms.get(key)
-                if last_ms is not None and now_ms - int(last_ms) < interval_ms:
-                    prev_sig = self._throttle_last_signature.get(key)
-                    if ema_change_sig is None or prev_sig == ema_change_sig:
-                        return False, None
-                    if (
-                        isinstance(prev_sig, tuple)
-                        and len(prev_sig) == 2
-                        and prev_sig[0] == "transition_changed"
-                        and prev_sig[1] == ema_change_sig[0]
-                    ):
-                        return False, None
+                if _matches_previous(
+                    self._throttle_last_emit_ms.get(key),
+                    self._throttle_last_signature.get(key),
+                ):
+                    return False, None
+                active = in_flight.get(key)
+                if active is not None and _matches_previous(active[0], active[1]):
+                    return False, None
+            in_flight[key] = (now_ms, stored_sig, token)
 
-        def _commit() -> None:
+        def _finish(delivered: bool) -> None:
             with self._state_lock:
+                active = in_flight.get(key)
+                if active is not None and active[2] is token:
+                    in_flight.pop(key, None)
+                if not delivered:
+                    return
                 if (
                     key not in self._throttle_last_emit_ms
                     and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
@@ -5276,14 +5308,10 @@ class LiveEventPipeline:
                     self._throttle_last_emit_ms.pop(oldest_key, None)
                     self._throttle_last_signature.pop(oldest_key, None)
                 self._throttle_last_emit_ms[key] = now_ms
-                if ema_change_sig is not None:
-                    self._throttle_last_signature[key] = (
-                        ("transition_changed", ema_change_sig[0])
-                        if is_ema_transition
-                        else ema_change_sig
-                    )
+                if stored_sig is not None:
+                    self._throttle_last_signature[key] = stored_sig
 
-        return True, _commit
+        return True, _finish
 
     def flush(self, timeout: float = 2.0) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
