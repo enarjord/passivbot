@@ -333,6 +333,8 @@ class LighterBot(CCXTBot):
     async def fetch_tickers(self):
         return await self.fetch_tickers_for_symbols(sorted(self.markets_dict))
 
+    fetch_fallback_tickers_for_symbols = None
+
     def _get_position_side_for_order(self, order):
         return self._normalize_one_way_position_side(order)
 

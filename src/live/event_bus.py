@@ -170,6 +170,7 @@ class EventTypes:
     HEALTH_SUMMARY = "health.summary"
     RESOURCE_MEMORY_SNAPSHOT = "resource.memory_snapshot"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market.snapshot_diagnostic_skipped"
+    MARKET_SNAPSHOT_FALLBACK = "market.snapshot_fallback"
     CYCLE_STARTED = "cycle.started"
     CYCLE_COMPLETED = "cycle.completed"
     CYCLE_DEGRADED = "cycle.degraded"
@@ -368,6 +369,9 @@ class ReasonCodes:
     LIMIT_ORDER_CREATE_MARKET_DISTANCE = "limit_order_create_market_distance"
     LOW_BALANCE = "low_balance"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market_snapshot_diagnostic_skipped"
+    MARKET_SNAPSHOT_FALLBACK_USED = "market_snapshot_fallback_used"
+    MARKET_SNAPSHOT_FALLBACK_BLOCKED = "market_snapshot_fallback_blocked"
+    MARKET_SNAPSHOT_FALLBACK_RECOVERED = "market_snapshot_fallback_recovered"
     MIN_EFFECTIVE_COST_BLOCKED = "min_effective_cost_blocked"
     MEMORY_SNAPSHOT = "memory_snapshot"
     NEW_FILL = "new_fill"
@@ -1400,6 +1404,9 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HEALTH_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.RESOURCE_MEMORY_SNAPSHOT: EventRoute(console=True, text=True),
     EventTypes.MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED: EventRoute(console=True, text=True),
+    EventTypes.MARKET_SNAPSHOT_FALLBACK: EventRoute(
+        console=True, text=True, throttle_interval_ms=60_000
+    ),
     EventTypes.CYCLE_STARTED: EventRoute(
         console=True, text=True, throttle_interval_ms=60_000
     ),
@@ -1942,6 +1949,47 @@ def format_market_snapshot_diagnostic_console(
     parts.append(
         "error_type=" + _bounded_pre_create_skip_console_token(error_type, limit=24)
     )
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+def format_market_snapshot_fallback_console(
+    *,
+    data: Mapping[str, Any],
+    status: object = "degraded",
+    reason_code: object = ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+    cycle_id: object = None,
+) -> str:
+    """Project bounded market-snapshot fallback transitions without exception text."""
+    parts = ["[market]", "snapshot_fallback"]
+    safe_status = _bounded_pre_create_skip_console_token(status, limit=16)
+    if safe_status:
+        parts.append(f"status={safe_status}")
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    exchange = _bounded_pre_create_skip_console_token(data.get("exchange"), limit=24)
+    if exchange:
+        parts.append(f"exchange={exchange}")
+    primary = _bounded_pre_create_skip_console_token(data.get("primary_source"), limit=24)
+    if primary:
+        parts.append(f"primary={primary}")
+    requested = data.get("requested_count")
+    recovered = data.get("recovered_count")
+    if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0:
+        if isinstance(recovered, int) and not isinstance(recovered, bool):
+            parts.append(f"recovered={recovered}/{requested}")
+        else:
+            parts.append(f"requested={requested}")
+    consecutive = data.get("consecutive_count")
+    if isinstance(consecutive, int) and not isinstance(consecutive, bool) and consecutive > 0:
+        parts.append(f"consecutive={consecutive}")
+    error_type = _bounded_pre_create_skip_console_token(data.get("error_type"), limit=24)
+    if error_type and error_type != "none":
+        parts.append(f"error_type={error_type}")
     parts.append(
         "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
     )
@@ -3958,6 +4006,14 @@ def format_console_event(event: LiveEvent) -> str:
             reason_code=event.reason_code,
             cycle_id=event.cycle_id,
         )
+    if event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_market_snapshot_fallback_console(
+            data=data,
+            status=event.status,
+            reason_code=event.reason_code,
+            cycle_id=event.cycle_id,
+        )
     if event.event_type == EventTypes.EMA_FALLBACK_USED:
         return format_ema_fallback_console(event.data)
     if event.event_type == EventTypes.EMA_RMS_READ_FAILED:
@@ -5254,6 +5310,13 @@ class LiveEventPipeline:
                         int(cand.get("count") or 0),
                         tuple(str(s) for s in (cand.get("sample") or ())[:12]),
                     )
+        elif event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+            key = (str(sink_name), event.event_type)
+            ema_change_sig = (
+                str(event.status or ""),
+                str(event.reason_code or ""),
+                str(event.data.get("primary_source") or ""),
+            )
         else:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)

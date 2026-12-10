@@ -1716,10 +1716,16 @@ class Passivbot:
             fetch_tickers=getattr(self, "fetch_tickers", None),
             fetch_tickers_for_symbols=getattr(self, "fetch_tickers_for_symbols", None),
             fetch_market_tickers_for_symbols=getattr(self, "fetch_market_tickers_for_symbols", None),
+            fetch_fallback_tickers_for_symbols=getattr(
+                self, "fetch_fallback_tickers_for_symbols", None
+            ),
             ticker_strategy=self._market_snapshot_ticker_strategy(),
         )
         if self.monitor_publisher is not None or self._live_event_pipeline is not None:
             self.cm.set_persist_batch_observer(self._handle_candle_persist_event)
+            self.market_snapshot_provider.set_fallback_observer(
+                self._handle_market_snapshot_fallback_event
+            )
         if self._live_event_pipeline is not None:
             self.cm.set_disk_load_observer(self._handle_candle_disk_load_event)
             self.cm.set_index_contention_observer(self._handle_candle_index_contention_event)
@@ -6726,6 +6732,10 @@ class Passivbot:
     def _handle_candle_index_contention_event(self, payload: dict[str, Any]) -> None:
         """Emit bounded candle-index lock contention telemetry into the centralized event stream."""
         live_event_emitters.emit_candle_index_write_contended_event(self, payload)
+
+    def _handle_market_snapshot_fallback_event(self, payload: dict[str, Any]) -> None:
+        """Emit bounded live-quote per-symbol fallback transitions into the centralized event stream."""
+        live_event_emitters.emit_market_snapshot_fallback_event(self, payload)
 
     def _handle_candle_disk_load_event(self, payload: dict[str, Any]) -> None:
         """Emit summarized candle disk-load events without flooding monitor storage."""

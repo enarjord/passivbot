@@ -436,9 +436,57 @@ class BinanceBot(CCXTBot):
             if symbol in self.markets_dict:
                 bid = float(elm["bidPrice"])
                 ask = float(elm["askPrice"])
-                if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+                if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0 and bid <= ask):
                     continue
                 tickers[symbol] = {"bid": bid, "ask": ask, "last": 0.5 * bid + 0.5 * ask}
+        return tickers
+
+    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        """Binance: Bounded sequential per-symbol bookTicker fallback when bulk fails."""
+        from ccxt.base.errors import NetworkError
+        from live.market_snapshot import MarketSnapshotUnavailable, is_owner_directed_backoff
+
+        ordered = [s for s in dict.fromkeys(symbols or []) if s in self.markets_dict]
+        if not ordered:
+            return {}
+        if len(ordered) > 20:
+            raise MarketSnapshotUnavailable(
+                f"binance: refusing single-symbol bookTicker fan-out for {len(ordered)} symbols"
+            )
+        tickers: dict[str, dict] = {}
+        first_transient: Exception | None = None
+        for symbol in ordered:
+            market_id = self.symbol_ids.get(symbol)
+            if not market_id:
+                continue
+            try:
+                raw = await self.cca.fapipublic_get_ticker_bookticker({"symbol": market_id})
+            except BaseException as exc:
+                if is_owner_directed_backoff(exc) or not isinstance(exc, (NetworkError, OSError)):
+                    raise
+                if first_transient is None:
+                    first_transient = exc
+                continue
+            received_ms = int(utc_ms())
+            if isinstance(raw, list):
+                raw = raw[0] if len(raw) == 1 else None
+            if not isinstance(raw, dict) or str(raw.get("symbol") or "") != str(market_id):
+                continue
+            try:
+                bid = float(raw["bidPrice"])
+                ask = float(raw["askPrice"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0 and bid <= ask):
+                continue
+            tickers[symbol] = {
+                "bid": bid,
+                "ask": ask,
+                "last": 0.5 * bid + 0.5 * ask,
+                "snapshot_received_ms": received_ms,
+            }
+        if not tickers and first_transient is not None:
+            raise first_transient
         return tickers
 
     async def fetch_pnls(

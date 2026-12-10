@@ -394,6 +394,8 @@ class WeexBot(CCXTBot):
         # request per symbol.  Callers filter the normalized mapping.
         return await self._do_fetch_tickers()
 
+    fetch_fallback_tickers_for_symbols = None
+
     def _normalize_tickers(self, fetched: list[dict] | dict) -> dict:
         rows = fetched if isinstance(fetched, list) else [fetched]
         tickers = {}

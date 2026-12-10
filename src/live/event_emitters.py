@@ -1801,6 +1801,63 @@ def emit_market_snapshot_diagnostic_skipped_event(
         return False
 
 
+def emit_market_snapshot_fallback_event(bot: Any, payload: Mapping[str, Any]) -> bool:
+    """Emit bounded structured telemetry for live quote per-symbol fallback transitions."""
+    try:
+        data = dict(payload or {})
+        raw_status = str(data.get("status") or "degraded").strip().lower()
+        if raw_status == "blocked":
+            raw_status = "skipped"
+        if raw_status not in {"degraded", "skipped", "recovered"}:
+            raw_status = "degraded"
+        reason_map = {
+            "degraded": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+            "skipped": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_BLOCKED,
+            "recovered": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_RECOVERED,
+        }
+        level = "info" if raw_status == "recovered" else "warning"
+        tags = (
+            (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.FALLBACK)
+            if raw_status == "recovered"
+            else (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.FALLBACK, EventTags.DEGRADED)
+        )
+        event_data: dict[str, Any] = {
+            "exchange": str(data.get("exchange") or getattr(bot, "exchange", "") or "").strip()[:32],
+            "primary_source": str(data.get("primary_source") or "fetch_tickers").strip()[:32],
+            "fallback_source": str(
+                data.get("fallback_source") or "fetch_fallback_tickers_symbols"
+            ).strip()[:32],
+            "requested_count": max(0, int(data.get("requested_count") or 0)),
+            "recovered_count": max(0, int(data.get("recovered_count") or 0)),
+            "consecutive_count": max(0, int(data.get("consecutive_count") or 0)),
+            "error_type": str(data.get("error_type") or "none").strip()[:64] or "none",
+        }
+        if data.get("budget_limit") is not None:
+            event_data["budget_limit"] = max(0, int(data["budget_limit"]))
+        if data.get("max_age_ms") is not None:
+            event_data["max_age_ms"] = max(0, int(data["max_age_ms"]))
+        return bool(
+            _safe_emit(
+                bot,
+                EventTypes.MARKET_SNAPSHOT_FALLBACK,
+                level=level,
+                component="market.snapshot",
+                tags=tags,
+                cycle_id=current_live_event_cycle_id(bot),
+                status=raw_status,
+                reason_code=reason_map[raw_status],
+                data=event_data,
+            )
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.MARKET_SNAPSHOT_FALLBACK,
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
 def _safe_int_map(value: Any) -> dict[str, int]:
     if not isinstance(value, dict):
         return {}
