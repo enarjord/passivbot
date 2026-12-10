@@ -1655,3 +1655,16 @@ async def test_r7_bounded_1m_and_1h_pure_append_preserve_ema_and_pruned_shard_ev
         symbol, start_ts=day1_ts - ONE_MIN_MS, end_ts=day2, allow_remote_fetch=False, standardize=False
     )
     assert after_leg["ts"].tolist() == [day1_ts - ONE_MIN_MS, day2]
+
+    # 5. With a warm scalar EMA, corrupting a shard must NOT clear cached 1m RAM rows
+    #    before strict WebSocket ingestion raises.
+    cm_ws = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ws_corrupt"))
+    rows12 = _rows([(day2 + i * ONE_MIN_MS, 100.0 + i) for i in range(12)])
+    t12 = day2 + 11 * ONE_MIN_MS
+    cm_ws._persist_batch(symbol, rows12, last_refresh_ms=t12 + ONE_MIN_MS, merge_cache=True)
+    cm_ws._now_ms_callback = lambda: t12 + ONE_MIN_MS
+    assert np.isfinite(await cm_ws.get_latest_ema_close(symbol, span=5.0, allow_remote_fetch=False))
+    corrupt_path = Path(cm_ws._shard_path(symbol, "2024-01-02", tf="1m"))
+    corrupt_path.write_bytes(b"corrupt shard bytes")
+    cm_ws._ensure_symbol_index(symbol, tf="1m")
+    np.testing.assert_array_equal(cm_ws._ensure_symbol_cache(symbol), rows12)

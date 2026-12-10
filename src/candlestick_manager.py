@@ -3011,7 +3011,29 @@ class CandlestickManager:
                     e_ts = int(ema_v[2 if isinstance(ema_v, _RmsEmaMemo) else 1])
                     overall_max_ts = e_ts if overall_max_ts is None else max(overall_max_ts, e_ts)
             changed_from_ts: Optional[int] = None
-            if overall_max_ts is not None:
+            has_unreadable_shard = False
+            legacy_paths_1m = (
+                self._get_legacy_shard_paths(symbol, "1m", strict=False)
+                if tf_norm == "1m"
+                else {}
+            )
+            loaded_changed: Dict[str, np.ndarray] = {}
+            for dk in changed_days:
+                if updated.get(dk) is None:
+                    if (
+                        tf_norm == "1m"
+                        and dk in legacy_paths_1m
+                        and self._load_shard(legacy_paths_1m[dk], strict=False).size == 0
+                    ):
+                        has_unreadable_shard = True
+                    continue
+                try:
+                    loaded_changed[dk] = self._load_shard(
+                        self._shard_path(symbol, dk, tf=tf_norm), strict=True
+                    )
+                except Exception:
+                    has_unreadable_shard = True
+            if overall_max_ts is not None and not has_unreadable_shard:
                 earliest_append: Optional[int] = None
                 pure_append = True
                 appended_meta: Dict[str, Tuple[int, int, int]] = {}
@@ -3026,9 +3048,7 @@ class CandlestickManager:
                             .timestamp()
                             * 1000
                         )
-                        disk_arr = self._load_shard(
-                            self._shard_path(symbol, dk, tf=tf_norm), strict=True
-                        )
+                        disk_arr = loaded_changed[dk]
                         if disk_arr.size == 0:
                             pure_append = False
                             break
@@ -3074,7 +3094,8 @@ class CandlestickManager:
                     changed_from_ts = earliest_append
                     meta_map.update(appended_meta)
             if tf_norm == "1m":
-                self._cache.pop(symbol, None)
+                if not has_unreadable_shard:
+                    self._cache.pop(symbol, None)
             else:
                 self._invalidate_tf_range_cache(
                     symbol, timeframe=tf_norm, start_ts=0, end_ts=1 << 62
