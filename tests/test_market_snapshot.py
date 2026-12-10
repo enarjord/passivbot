@@ -2374,3 +2374,43 @@ async def test_stateless_provider_wave_budget_backoff_not_supported_and_structur
     with pytest.raises(NotSupported):
         await p_unsup.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
     assert len(p_unsup._wave_readers) == 0
+
+    # 14. Queued sibling [C] ahead of wave-linking [B] aborts immediately when [A] hits 429
+    q_calls = []
+    q_hold = asyncio.Event()
+    q_go = asyncio.Event()
+
+    async def _q_bulk():
+        await asyncio.sleep(0.005)
+        raise NetworkError("bulk down")
+
+    async def _q_fb(ss):
+        q_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            q_hold.set()
+            await q_go.wait()
+            err = RateLimitExceeded("429")
+            err.retry_after_seconds = 30.0
+            raise err
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_q = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_q_bulk,
+        fetch_fallback_tickers_for_symbols=_q_fb,
+    )
+    tq_a = asyncio.create_task(p_q.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await q_hold.wait()
+    # Wave 2 queues [C] ahead of [B]
+    tq_c = asyncio.create_task(p_q.get_snapshots(["C/USDT:USDT"], max_age_ms=5_000))
+    tq_b = asyncio.create_task(p_q.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    # Wave 3 joins [A] and [B]
+    tq_3a = asyncio.create_task(p_q.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    tq_3b = asyncio.create_task(p_q.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    q_go.set()
+    q_out = await asyncio.gather(tq_a, tq_c, tq_b, tq_3a, tq_3b, return_exceptions=True)
+    assert q_calls == [("A/USDT:USDT",)]
+    assert all(isinstance(o, RateLimitExceeded) and o.retry_after_seconds == 30.0 for o in q_out)
+    assert len(p_q._wave_readers) == 0 and len(p_q._wave_backoffs) == 0

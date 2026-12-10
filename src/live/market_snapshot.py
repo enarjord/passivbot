@@ -489,22 +489,15 @@ class MarketSnapshotProvider:
                     for wid in waves:
                         prior = self._wave_backoffs.get(wid)
                         if prior is not None:
-                            for other_wid in waves:
-                                if other_wid in self._wave_readers:
-                                    self._wave_backoffs.setdefault(other_wid, prior)
+                            for active_wid in list(self._wave_readers):
+                                self._wave_backoffs.setdefault(active_wid, prior)
                             raise prior
                     try:
                         return await self._fetch_validated(fetcher, list(requested))
                     except BaseException as exc:
                         if is_owner_directed_backoff(exc):
-                            waves_now = (
-                                tuple(self._fallback_task_waves.get(current_task, ()))
-                                if current_task is not None
-                                else ()
-                            )
-                            for wid in waves_now:
-                                if wid in self._wave_readers:
-                                    self._wave_backoffs[wid] = exc
+                            for active_wid in list(self._wave_readers):
+                                self._wave_backoffs[active_wid] = exc
                         raise
 
             task = asyncio.create_task(_run_guarded())
