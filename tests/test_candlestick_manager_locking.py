@@ -1305,3 +1305,77 @@ async def test_peer_rewrite_races_deleted_shard_deferred_index_ordinary_ema_and_
         symbol, empty_series, base_ts, end_ts, allow_remote_fetch=False
     )
     assert cm_reader._rms_supplement_failures[symbol].get("15m") == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_r3_remote_rms_race_and_contended_peer_append_preserves_scalar_ema(
+    tmp_path, monkeypatch
+):
+    """Remote-enabled RMS retries on local+peer rewrite; contended peer append preserves scalar EMA continuation."""
+    import portalocker
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
+
+    symbol = "BTC/USDT:USDT"
+    base_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+    span = 10.0
+    n_rows = 40
+    end_ts = base_ts + (n_rows - 1) * ONE_MIN_MS
+
+    def _make_rows(start_idx: int, count: int, price_fn):
+        arr = np.zeros(count, dtype=CANDLE_DTYPE)
+        for i in range(count):
+            idx = start_idx + i
+            p = float(price_fn(idx))
+            arr[i] = (base_ts + idx * ONE_MIN_MS, p, p, p, p, 1.0)
+        return arr
+
+    # 1. Remote-enabled first RMS read advances local generation AND a peer rewrites under index contention.
+    cm_reader = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "rms"))
+    cm_peer = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "rms"))
+    initial_rows = _make_rows(0, n_rows, lambda i: 100.0 + (i % 3) * 1.5)
+    rewritten_rows = _make_rows(0, n_rows, lambda i: 100.0 + i * 3.0)
+    index_lock_path = cm_peer._index_path(symbol, tf="1m") + ".lock"
+    orig_get_candles = cm_reader.get_candles
+    raced = False
+
+    async def _remote_then_peer_overwrite(*args, **kwargs):
+        nonlocal raced
+        if kwargs.get("allow_remote_fetch") and not raced:
+            raced = True
+            cm_reader._persist_batch(symbol, initial_rows, last_refresh_ms=end_ts + ONE_MIN_MS)
+            rows = await orig_get_candles(*args, **{**kwargs, "allow_remote_fetch": False})
+            with portalocker.Lock(index_lock_path, timeout=0, fail_when_locked=True):
+                cm_peer._persist_batch(symbol, rewritten_rows, last_refresh_ms=end_ts + ONE_MIN_MS)
+            return rows
+        return await orig_get_candles(*args, **kwargs)
+
+    monkeypatch.setattr(cm_reader, "get_candles", _remote_then_peer_overwrite)
+    rms_out = await cm_reader.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=True
+    )
+    monkeypatch.undo()
+    fresh = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "rms"))
+    expected = await fresh.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    assert raced
+    assert rms_out["current"][5.0][0] == pytest.approx(expected["current"][5.0][0])
+
+    # 2. Contended peer append preserves warm scalar EMA continuation instead of resetting.
+    cm_ema = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ema"))
+    cm_ema_peer = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ema"))
+    seed_ema = _make_rows(0, 20, lambda i: 100.0 + (20.0 if i < 10 else 0.0))
+    t_warm = base_ts + 19 * ONE_MIN_MS
+    cm_ema_peer._persist_batch(symbol, seed_ema, last_refresh_ms=t_warm + ONE_MIN_MS)
+    cm_ema._now_ms_callback = lambda: t_warm + ONE_MIN_MS
+    warm_ema = await cm_ema.get_latest_ema_close(symbol, span=span, allow_remote_fetch=False)
+
+    t_next = t_warm + ONE_MIN_MS
+    appended_bar = _make_rows(20, 1, lambda _i: 100.0)
+    ema_lock_path = cm_ema_peer._index_path(symbol, tf="1m") + ".lock"
+    with portalocker.Lock(ema_lock_path, timeout=0, fail_when_locked=True):
+        cm_ema_peer._persist_batch(symbol, appended_bar, last_refresh_ms=t_next + ONE_MIN_MS)
+    cm_ema._now_ms_callback = lambda: t_next + ONE_MIN_MS
+    continued_ema = await cm_ema.get_latest_ema_close(symbol, span=span, allow_remote_fetch=False)
+    alpha = 2.0 / (span + 1.0)
+    assert continued_ema == pytest.approx(warm_ema * (1.0 - alpha) + 100.0 * alpha)

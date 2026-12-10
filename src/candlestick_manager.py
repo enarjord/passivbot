@@ -2829,8 +2829,6 @@ class CandlestickManager:
         # Keep cached index consistent if shard files were deleted while running.
         removed = self._prune_missing_shards_from_index(idx)
         if removed:
-            if tf_norm == "1m":
-                self._cache.pop(symbol, None)
             self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._log(
                 "warning",
@@ -2875,7 +2873,7 @@ class CandlestickManager:
         if recorded is None:
             self._record_ema_shard_identities(symbol, tf_norm, idx)
             return
-        changed = False
+        changed_days: list[str] = []
         updated: Dict[str, Optional[Tuple[int, ...]]] = dict(recorded)
         for day_key in shards:
             dk = str(day_key)
@@ -2885,14 +2883,63 @@ class CandlestickManager:
             except FileNotFoundError:
                 cur = None
             if dk in recorded and cur != recorded[dk]:
-                changed = True
+                changed_days.append(dk)
             updated[dk] = cur
-        if changed:
+        if changed_days:
             store[key] = updated
+            changed_from_ts: Optional[int] = None
+            cached = self._cache.get(symbol) if tf_norm == "1m" else None
+            if cached is not None and cached.size > 0:
+                earliest_append: Optional[int] = None
+                pure_append = True
+                for dk in changed_days:
+                    if updated.get(dk) is None:
+                        pure_append = False
+                        break
+                    try:
+                        day_start_ms = int(
+                            datetime.strptime(dk, "%Y-%m-%d")
+                            .replace(tzinfo=timezone.utc)
+                            .timestamp()
+                            * 1000
+                        )
+                        day_end_ms = day_start_ms + 86_400_000
+                        cached_day = cached[
+                            (cached["ts"] >= day_start_ms) & (cached["ts"] < day_end_ms)
+                        ]
+                        if cached_day.size == 0:
+                            pure_append = False
+                            break
+                        disk_arr = self._load_shard(
+                            self._shard_path(symbol, dk, tf="1m"), strict=True
+                        )
+                        prev_max_ts = int(cached_day["ts"][-1])
+                        disk_prefix = disk_arr[disk_arr["ts"] <= prev_max_ts]
+                        if not np.array_equal(disk_prefix, cached_day):
+                            pure_append = False
+                            break
+                        disk_tail = disk_arr[disk_arr["ts"] > prev_max_ts]
+                        append_ts = (
+                            int(disk_tail["ts"][0])
+                            if disk_tail.size > 0
+                            else prev_max_ts + ONE_MIN_MS
+                        )
+                        earliest_append = (
+                            append_ts
+                            if earliest_append is None
+                            else min(earliest_append, append_ts)
+                        )
+                    except Exception:
+                        pure_append = False
+                        break
+                if pure_append:
+                    changed_from_ts = earliest_append
             if tf_norm == "1m":
                 self._cache.pop(symbol, None)
             self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
-            self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+            self._invalidate_ema_cache(
+                symbol, timeframe=tf_norm, changed_from_ts=changed_from_ts
+            )
 
     def _atomic_write_bytes(self, path: str, data: bytes) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -12801,9 +12848,9 @@ class CandlestickManager:
         if all(span in result[scope] for scope, span in requests):
             return result
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
-        for attempt in range(3):
+        coarse_remote_pending = bool(allow_remote_fetch)
+        for attempt in range(4):
             attempt_remote = allow_remote_fetch and attempt == 0
-            gen_1m_pre = self._ema_generation(symbol, "1m")
             fp_1m_pre = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
             try:
                 rows = await self.get_candles(
@@ -12816,10 +12863,10 @@ class CandlestickManager:
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
             gen_1m = self._ema_generation(symbol, "1m")
             fp_1m = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
-            peer_1m_raced = fp_1m != fp_1m_pre and gen_1m == gen_1m_pre
+            peer_1m_raced = fp_1m != fp_1m_pre
             if peer_1m_raced:
                 self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
-                if attempt < 2:
+                if attempt < 3:
                     continue
             series = self._rms_series(symbol, rows, start_ts, end_ts)
             scores: dict = {}
@@ -12853,7 +12900,7 @@ class CandlestickManager:
                 fp_1m_final = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
                 if fp_1m_final != fp_1m:
                     self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
-                    if attempt < 2:
+                    if attempt < 3:
                         continue
                 publish_only_1m = fp_1m_final == fp_1m and not peer_1m_raced
                 for scope, span, window in completed_1m:
@@ -12873,14 +12920,13 @@ class CandlestickManager:
                     )
                 return result
             coarse_tfs_all = tuple(tf for tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS)
-            coarse_gens_pre = {
-                tf: self._ema_generation(symbol, tf) for tf in coarse_tfs_all
-            }
             fp_coarse_pre = self._rms_source_fingerprint(
                 symbol, start_ts, end_ts, tfs=coarse_tfs_all
             )
+            coarse_remote = coarse_remote_pending
+            coarse_remote_pending = False
             supplemented, coarse_gens = await self._rms_supplemented_series(
-                symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
+                symbol, series, start_ts, end_ts, allow_remote_fetch=coarse_remote
             )
             # Recheck indexes, source generations, and shard file identities after
             # awaiting coarse I/O so a concurrent peer shard rewrite under index-lock
@@ -12899,18 +12945,14 @@ class CandlestickManager:
             fp_coarse_after = self._rms_source_fingerprint(
                 symbol, start_ts, end_ts, tfs=coarse_tfs_all
             )
-            local_coarse_wrote = any(
-                self._ema_generation(symbol, tf) != coarse_gens_pre[tf]
-                for tf in coarse_tfs_all
-            )
-            coarse_fp_changed = fp_coarse_after != fp_coarse_pre and not local_coarse_wrote
+            coarse_fp_changed = fp_coarse_after != fp_coarse_pre
             if coarse_fp_changed:
                 self._invalidate_rms_disk_cache(symbol, tfs=coarse_tfs_all)
             stale_coarse = coarse_fp_changed or any(
                 self._ema_generation(symbol, coarse_tf) != gen
                 for coarse_tf, gen in coarse_gens.items()
             )
-            if (stale_1m or stale_coarse) and attempt < 2:
+            if (stale_1m or stale_coarse) and attempt < 3:
                 continue
             publish_1m = not stale_1m
             publish_coarse = not (stale_1m or stale_coarse)
