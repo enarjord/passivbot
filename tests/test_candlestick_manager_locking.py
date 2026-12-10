@@ -1668,3 +1668,12 @@ async def test_r7_bounded_1m_and_1h_pure_append_preserve_ema_and_pruned_shard_ev
     corrupt_path.write_bytes(b"corrupt shard bytes")
     cm_ws._ensure_symbol_index(symbol, tf="1m")
     np.testing.assert_array_equal(cm_ws._ensure_symbol_cache(symbol), rows12)
+
+    # Also preserve cached 1m RAM rows when primary contains a malformed scalar .npy array.
+    cm_scalar = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ws_scalar"))
+    cm_scalar._persist_batch(symbol, rows12, last_refresh_ms=t12 + ONE_MIN_MS, merge_cache=True)
+    cm_scalar._now_ms_callback = lambda: t12 + ONE_MIN_MS
+    assert np.isfinite(await cm_scalar.get_latest_ema_close(symbol, span=5.0, allow_remote_fetch=False))
+    np.save(cm_scalar._shard_path(symbol, "2024-01-02", tf="1m"), np.array(42))
+    cm_scalar._ensure_symbol_index(symbol, tf="1m")
+    np.testing.assert_array_equal(cm_scalar._ensure_symbol_cache(symbol), rows12)

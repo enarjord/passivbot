@@ -3019,18 +3019,23 @@ class CandlestickManager:
             )
             loaded_changed: Dict[str, np.ndarray] = {}
             for dk in changed_days:
-                if updated.get(dk) is None:
-                    if (
-                        tf_norm == "1m"
-                        and dk in legacy_paths_1m
-                        and self._load_shard(legacy_paths_1m[dk], strict=False).size == 0
-                    ):
+                if tf_norm == "1m" and dk in legacy_paths_1m:
+                    try:
+                        leg = self._load_shard(legacy_paths_1m[dk], strict=True)
+                        if leg.ndim != 1 or leg.size == 0:
+                            has_unreadable_shard = True
+                    except Exception:
                         has_unreadable_shard = True
+                if updated.get(dk) is None:
                     continue
                 try:
-                    loaded_changed[dk] = self._load_shard(
+                    loaded = self._load_shard(
                         self._shard_path(symbol, dk, tf=tf_norm), strict=True
                     )
+                    if loaded.ndim != 1 or loaded.size == 0:
+                        has_unreadable_shard = True
+                    else:
+                        loaded_changed[dk] = loaded
                 except Exception:
                     has_unreadable_shard = True
             if overall_max_ts is not None and not has_unreadable_shard:
