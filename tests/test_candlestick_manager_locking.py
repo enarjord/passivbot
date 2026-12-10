@@ -1520,3 +1520,35 @@ async def test_r5_post_catchup_rewrite_empty_refresh_revoked_proof_and_legacy_re
         symbol, {"current": {5.0}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
     )
     assert r2["current"] == r_fresh["current"]
+
+    # 3. Cold get_latest_ema_close reading a contended shard preserves EMA on later index catch-up.
+    cm_cold = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "cold"))
+    cm_cold_p = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "cold"))
+    cold_lock = cm_cold_p._index_path(symbol, tf="1m") + ".lock"
+    base_flat = _rows([(day2 + i * ONE_MIN_MS, 100.0) for i in range(15)])
+    spiked = _rows([(day2 + i * ONE_MIN_MS, 200.0 if i < 5 else 100.0) for i in range(15)])
+    cm_cold_p._persist_batch(symbol, base_flat, last_refresh_ms=day2 + 15 * ONE_MIN_MS)
+    with portalocker.Lock(cold_lock, timeout=0, fail_when_locked=True):
+        cm_cold_p._persist_batch(symbol, spiked, last_refresh_ms=day2 + 15 * ONE_MIN_MS)
+    cm_cold._now_ms_callback = lambda: day2 + 15 * ONE_MIN_MS
+    cold_ema = await cm_cold.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert cold_ema > 105.0
+    assert cm_cold_p._save_index(symbol, tf="1m") is True
+    after_catchup = await cm_cold.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert after_catchup == pytest.approx(cold_ema)
+
+    # 4. Candle-only warmed reader sees a durable midnight shard written under index contention.
+    cm_mid = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "midnight"))
+    cm_mid_p = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "midnight"))
+    mid_lock = cm_mid_p._index_path(symbol, tf="1m") + ".lock"
+    cm_mid_p._persist_batch(symbol, _rows([(day2 - ONE_MIN_MS, 100.0)]), last_refresh_ms=day2)
+    r_before = await cm_mid.get_candles(
+        symbol, start_ts=day2 - ONE_MIN_MS, end_ts=day2, allow_remote_fetch=False, standardize=False
+    )
+    assert r_before["ts"].tolist() == [day2 - ONE_MIN_MS]
+    with portalocker.Lock(mid_lock, timeout=0, fail_when_locked=True):
+        cm_mid_p._persist_batch(symbol, _rows([(day2, 105.0)]), last_refresh_ms=day2 + ONE_MIN_MS)
+    r_after = await cm_mid.get_candles(
+        symbol, start_ts=day2 - ONE_MIN_MS, end_ts=day2, allow_remote_fetch=False, standardize=False
+    )
+    assert r_after["ts"].tolist() == [day2 - ONE_MIN_MS, day2]

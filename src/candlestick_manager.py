@@ -2774,11 +2774,11 @@ class CandlestickManager:
                     if tf_norm == "1m":
                         self._cache.pop(symbol, None)
                     self._invalidate_ema_cache(symbol, timeframe=tf_norm)
-                elif symbol in self._ema_cache:
+                elif self._has_warm_ema(symbol, tf_norm):
                     self._check_ema_shard_identities(symbol, tf_norm, idx)
-            elif existing is not None and symbol in self._ema_cache:
+            elif existing is not None and self._has_warm_ema(symbol, tf_norm):
                 self._check_ema_shard_identities(symbol, tf_norm, idx)
-            elif existing is None and idx.get("shards") and symbol in self._ema_cache:
+            elif existing is None and idx.get("shards") and self._has_warm_ema(symbol, tf_norm):
                 if not self._index_reload_already_consumed(symbol, tf_norm, None, idx):
                     if tf_norm == "1m":
                         self._cache.pop(symbol, None)
@@ -2801,7 +2801,7 @@ class CandlestickManager:
             return idx
 
         idx = existing
-        if symbol in self._ema_cache:
+        if self._has_warm_ema(symbol, tf_norm):
             self._check_ema_shard_identities(symbol, tf_norm, idx)
         # Ensure meta keys even for cached entries (in case earlier versions lacked them)
         idx.setdefault("shards", {})
@@ -2853,11 +2853,22 @@ class CandlestickManager:
             self._log("debug", "index_cached", symbol=symbol, timeframe=tf_norm, mtime=current_mtime)
         return idx
 
+    def _has_warm_ema(self, symbol: str, tf_norm: str) -> bool:
+        cache = self._ema_cache.get(symbol)
+        if not cache:
+            return False
+        tf_key = str(_tf_to_ms(tf_norm))
+        return any(
+            (len(k) >= 3 and str(k[2]) == tf_key)
+            or (tf_norm in {"15m", "1h"} and isinstance(v, _RmsEmaMemo) and v.coarse_dependent)
+            for k, v in cache.items()
+        )
+
     def _index_reload_already_consumed(
         self, symbol: str, tf_norm: str, existing: Optional[dict], idx: dict
     ) -> bool:
         """Return True when an index reload only catches up to shard files already observed."""
-        if symbol not in self._ema_cache:
+        if not self._has_warm_ema(symbol, tf_norm):
             return False
         key = f"{symbol}::{tf_norm}"
         recorded = self.__dict__.get("_ema_shard_identities", {}).get(key)
@@ -3743,6 +3754,11 @@ class CandlestickManager:
                 if day_end < start_ts or day_start > end_ts:
                     continue
                 primary_path = shard_paths.get(key)
+                if primary_path is None:
+                    candidate = self._shard_path(symbol, key, tf=tf_norm)
+                    if os.path.exists(candidate):
+                        primary_path = candidate
+                        shard_paths[key] = candidate
                 legacy_path = legacy_paths.get(key)
                 if primary_path is None and legacy_path is None:
                     continue
@@ -3859,7 +3875,7 @@ class CandlestickManager:
                     if src == "merge"
                     else (path if src != "legacy" else "")
                 )
-                if primary_loaded and symbol not in self._ema_cache:
+                if primary_loaded and not self._has_warm_ema(symbol, tf_norm):
                     try:
                         self.__dict__.setdefault("_ema_shard_identities", {}).setdefault(
                             f"{symbol}::{tf_norm}", {}
@@ -13895,7 +13911,7 @@ class CandlestickManager:
             except OSError:
                 pass
         if not reuse_shard:
-            if symbol in self._ema_cache and f"{symbol}::{tf_norm}" in self._index:
+            if self._has_warm_ema(symbol, tf_norm) and f"{symbol}::{tf_norm}" in self._index:
                 self._check_ema_shard_identities(symbol, tf_norm, self._index[f"{symbol}::{tf_norm}"])
             os.makedirs(os.path.dirname(shard_path), exist_ok=True)
             # Write .npy content to a temporary file before replacing the shard.
