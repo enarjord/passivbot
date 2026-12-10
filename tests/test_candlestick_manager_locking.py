@@ -1631,3 +1631,27 @@ async def test_r7_bounded_1m_and_1h_pure_append_preserve_ema_and_pruned_shard_ev
         symbol, start_ts=day1_ts, end_ts=day2, allow_remote_fetch=False, standardize=False
     )
     assert surviving["ts"].tolist() == [day2]
+
+    # 4. Deleting a primary shard when a valid partial legacy shard survives on the same day
+    #    evicts the deleted primary row from RAM while retaining surviving legacy rows.
+    cm_leg = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "leg"))
+    cm_leg_p = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "leg"))
+    legacy_dir = tmp_path / "leg" / "legacy" / "1m" / "BTC"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    cm_leg._legacy_shard_dirs = lambda *_a: [str(legacy_dir)]
+    cm_leg_p._legacy_shard_dirs = lambda *_a: [str(legacy_dir)]
+    cm_leg._legacy_shard_paths_cache.clear()
+    cm_leg_p._legacy_shard_paths_cache.clear()
+    leg_row = _rows([(day1_ts - ONE_MIN_MS, 91.0)])
+    np.save(legacy_dir / "2024-01-01.npy", leg_row)
+    cm_leg_p._persist_batch(symbol, _rows([(day1_ts, 100.0), (day2, 105.0)]), last_refresh_ms=day2 + ONE_MIN_MS)
+    warm_leg = await cm_leg.get_candles(
+        symbol, start_ts=day1_ts - ONE_MIN_MS, end_ts=day2, allow_remote_fetch=False, standardize=False
+    )
+    assert warm_leg["ts"].tolist() == [day1_ts - ONE_MIN_MS, day1_ts, day2]
+    os.remove(cm_leg_p._shard_path(symbol, "2024-01-01", tf="1m"))
+    cm_leg._ensure_symbol_index(symbol, tf="1m")
+    after_leg = await cm_leg.get_candles(
+        symbol, start_ts=day1_ts - ONE_MIN_MS, end_ts=day2, allow_remote_fetch=False, standardize=False
+    )
+    assert after_leg["ts"].tolist() == [day1_ts - ONE_MIN_MS, day2]

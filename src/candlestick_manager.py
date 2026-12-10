@@ -2842,7 +2842,12 @@ class CandlestickManager:
             self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
             if tf_norm == "1m" and symbol in self._cache and removed_days:
                 legacy_paths = self._get_legacy_shard_paths(symbol, "1m", strict=False)
-                evict_days = [dk for dk in removed_days if dk not in legacy_paths]
+                evict_days = [
+                    dk
+                    for dk in removed_days
+                    if dk not in legacy_paths
+                    or self._load_shard(legacy_paths[dk], strict=False).size > 0
+                ]
                 if evict_days:
                     cached = self._cache[symbol]
                     keep_mask = np.ones(cached.shape[0], dtype=bool)
