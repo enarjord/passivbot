@@ -497,3 +497,53 @@ def test_emit_event_isolates_debug_breadcrumb_logging_failure(monkeypatch):
     monkeypatch.setattr(event_bus.logging, "debug", _boom)
     bot = SimpleNamespace(_live_event_pipeline=_FailingPipeline())
     assert event_bus.emit_event(bot, LiveEvent(EventTypes.SNAPSHOT_BUILT)) is None
+
+
+def test_configure_logging_isolates_closed_stderr_so_file_handler_receives_risk_warning_once(
+    tmp_path, monkeypatch
+):
+    import io
+    import sys
+    from logging_setup import configure_logging
+    from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+
+    log_path = tmp_path / "bot.log"
+    closed_stderr = io.StringIO()
+    closed_stderr.close()
+    monkeypatch.setattr(sys, "stderr", closed_stderr)
+    root = logging.getLogger()
+    orig_handlers = list(root.handlers)
+    orig_level = root.level
+    try:
+        configure_logging(debug=1, log_file=str(log_path), stream=True, rotation=True)
+        monitor = ListEventSink()
+        pipeline = LiveEventPipeline(
+            console_sink=ConsoleSummarySink(logger=logging.getLogger("passivbot.test.closed_stderr")),
+            monitor_sinks=[monitor],
+        )
+        try:
+            pipeline.emit(
+                LiveEvent(
+                    EventTypes.RISK_INPUT_STATUS,
+                    level="warning",
+                    status="degraded",
+                    data={"symbol": "BTC/USDT:USDT", "reason": "quote_stale"},
+                )
+            )
+            assert pipeline.flush(timeout=2.0)
+        finally:
+            assert pipeline.close(timeout=2.0)
+        for handler in root.handlers:
+            handler.flush()
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        for handler in orig_handlers:
+            root.addHandler(handler)
+        root.setLevel(orig_level)
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert "WARNING" in lines[0]
+    assert any(ev.event_type == EventTypes.RISK_INPUT_STATUS for ev in monitor.events)

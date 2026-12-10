@@ -207,6 +207,16 @@ def resolve_stable_log_alias(alias_path: str | Path) -> Path:
     return target
 
 
+class _SafeStreamHandler(logging.StreamHandler):
+    """Isolate closed/broken console stream errors so file handlers still receive records."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        try:
+            super().handleError(record)
+        except (OSError, ValueError):
+            pass
+
+
 def configure_logging(
     debug: Optional[int | str] = 1,
     *,
@@ -250,7 +260,7 @@ def configure_logging(
     prefix_filter = PrefixFilter(prefix or "") if prefix else None
 
     if stream:
-        stream_handler = logging.StreamHandler()
+        stream_handler = _SafeStreamHandler()
         stream_handler.setFormatter(formatter)
         stream_handler.setLevel(numeric_level)
         if prefix_filter:
