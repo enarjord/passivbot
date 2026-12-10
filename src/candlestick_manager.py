@@ -2768,15 +2768,17 @@ class CandlestickManager:
             if cached_mtime != current_mtime or removed or (existing is None and idx.get("shards")):
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
             if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
-                # Another writer changed or removed historical source content.
-                # Its continuation cannot be proven from our bounded EMA window.
-                if tf_norm == "1m":
-                    self._cache.pop(symbol, None)
-                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                if not self._index_reload_already_consumed(symbol, tf_norm, existing, idx):
+                    # Another writer changed or removed historical source content.
+                    # Its continuation cannot be proven from our bounded EMA window.
+                    if tf_norm == "1m":
+                        self._cache.pop(symbol, None)
+                    self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             elif existing is None and idx.get("shards") and symbol in self._ema_cache:
-                if tf_norm == "1m":
-                    self._cache.pop(symbol, None)
-                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                if not self._index_reload_already_consumed(symbol, tf_norm, None, idx):
+                    if tf_norm == "1m":
+                        self._cache.pop(symbol, None)
+                    self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._index[key] = idx
             self._index_mtime[key] = current_mtime
             self._record_ema_shard_identities(symbol, tf_norm, idx)
@@ -2845,6 +2847,44 @@ class CandlestickManager:
             self._log("debug", "index_cached", symbol=symbol, timeframe=tf_norm, mtime=current_mtime)
         return idx
 
+    def _index_reload_already_consumed(
+        self, symbol: str, tf_norm: str, existing: Optional[dict], idx: dict
+    ) -> bool:
+        """Return True when an index reload only catches up to shard files already observed."""
+        if symbol not in self._ema_cache:
+            return False
+        key = f"{symbol}::{tf_norm}"
+        recorded = self.__dict__.get("_ema_shard_identities", {}).get(key)
+        if not recorded:
+            return False
+        old_shards, old_gaps = (
+            self._ema_index_content(existing) if existing is not None else ((), ())
+        )
+        new_shards, new_gaps = self._ema_index_content(idx)
+        if old_gaps != new_gaps:
+            return False
+        old_map = {str(item[0]): item for item in old_shards}
+        new_map = {str(item[0]): item for item in new_shards}
+        if any(dk not in new_map for dk in old_map):
+            return False
+        diff_days = [dk for dk, meta in new_map.items() if old_map.get(dk) != meta]
+        if not diff_days:
+            return True
+        for dk in diff_days:
+            prev_ident = recorded.get(dk)
+            if prev_ident is None:
+                return False
+            prev_crc = self.__dict__.get("_ema_shard_crcs", {}).get(key, {}).get(dk)
+            if prev_crc is None or new_map[dk][4] != prev_crc:
+                return False
+            try:
+                cur_ident = self._disk_file_identity(self._shard_path(symbol, dk, tf=tf_norm))
+            except OSError:
+                return False
+            if cur_ident != prev_ident:
+                return False
+        return True
+
     def _record_ema_shard_identities(
         self, symbol: str, tf_norm: str, idx: Optional[dict]
     ) -> None:
@@ -2852,13 +2892,16 @@ class CandlestickManager:
         store = self.__dict__.setdefault("_ema_shard_identities", {})
         identities: Dict[str, Optional[Tuple[int, ...]]] = {}
         shards = (idx or {}).get("shards") if isinstance(idx, dict) else None
+        all_days: set[str] = set()
         if isinstance(shards, dict):
-            for day_key in shards:
-                path = self._shard_path(symbol, str(day_key), tf=tf_norm)
-                try:
-                    identities[str(day_key)] = self._disk_file_identity(path)
-                except FileNotFoundError:
-                    identities[str(day_key)] = None
+            all_days.update(str(dk) for dk in shards)
+        all_days.update(str(dk) for dk in self._iter_shard_paths(symbol, tf=tf_norm, refresh=True))
+        for day_key in all_days:
+            path = self._shard_path(symbol, day_key, tf=tf_norm)
+            try:
+                identities[day_key] = self._disk_file_identity(path)
+            except FileNotFoundError:
+                identities[day_key] = None
         store[key] = identities
 
     def _check_ema_shard_identities(
@@ -2868,21 +2911,27 @@ class CandlestickManager:
         store = self.__dict__.setdefault("_ema_shard_identities", {})
         recorded = store.get(key)
         shards = (idx or {}).get("shards") if isinstance(idx, dict) else None
-        if not isinstance(shards, dict) or not shards:
+        all_days: set[str] = set()
+        if isinstance(shards, dict):
+            all_days.update(str(dk) for dk in shards)
+        all_days.update(str(dk) for dk in self._iter_shard_paths(symbol, tf=tf_norm, refresh=True))
+        if not all_days:
             return
         if recorded is None:
             self._record_ema_shard_identities(symbol, tf_norm, idx)
             return
         changed_days: list[str] = []
         updated: Dict[str, Optional[Tuple[int, ...]]] = dict(recorded)
-        for day_key in shards:
-            dk = str(day_key)
+        for dk in all_days:
             path = self._shard_path(symbol, dk, tf=tf_norm)
             try:
                 cur = self._disk_file_identity(path)
             except FileNotFoundError:
                 cur = None
-            if dk in recorded and cur != recorded[dk]:
+            if dk in recorded:
+                if cur != recorded[dk]:
+                    changed_days.append(dk)
+            elif cur is not None:
                 changed_days.append(dk)
             updated[dk] = cur
         if changed_days:
@@ -2890,6 +2939,7 @@ class CandlestickManager:
             changed_from_ts: Optional[int] = None
             cached = self._cache.get(symbol) if tf_norm == "1m" else None
             if cached is not None and cached.size > 0:
+                overall_cached_max_ts = int(cached["ts"][-1])
                 earliest_append: Optional[int] = None
                 pure_append = True
                 for dk in changed_days:
@@ -2904,26 +2954,33 @@ class CandlestickManager:
                             * 1000
                         )
                         day_end_ms = day_start_ms + 86_400_000
-                        cached_day = cached[
-                            (cached["ts"] >= day_start_ms) & (cached["ts"] < day_end_ms)
-                        ]
-                        if cached_day.size == 0:
-                            pure_append = False
-                            break
                         disk_arr = self._load_shard(
                             self._shard_path(symbol, dk, tf="1m"), strict=True
                         )
-                        prev_max_ts = int(cached_day["ts"][-1])
-                        disk_prefix = disk_arr[disk_arr["ts"] <= prev_max_ts]
-                        if not np.array_equal(disk_prefix, cached_day):
+                        if disk_arr.size == 0:
                             pure_append = False
                             break
-                        disk_tail = disk_arr[disk_arr["ts"] > prev_max_ts]
-                        append_ts = (
-                            int(disk_tail["ts"][0])
-                            if disk_tail.size > 0
-                            else prev_max_ts + ONE_MIN_MS
-                        )
+                        if day_start_ms > overall_cached_max_ts:
+                            append_ts = int(disk_arr["ts"][0])
+                        else:
+                            cached_day = cached[
+                                (cached["ts"] >= day_start_ms) & (cached["ts"] < day_end_ms)
+                            ]
+                            if cached_day.size == 0 or int(cached_day["ts"][-1]) < overall_cached_max_ts:
+                                # Older day repair (indexed or unindexed) after EMA advanced into a newer day.
+                                pure_append = False
+                                break
+                            prev_max_ts = int(cached_day["ts"][-1])
+                            disk_prefix = disk_arr[disk_arr["ts"] <= prev_max_ts]
+                            if not np.array_equal(disk_prefix, cached_day):
+                                pure_append = False
+                                break
+                            disk_tail = disk_arr[disk_arr["ts"] > prev_max_ts]
+                            append_ts = (
+                                int(disk_tail["ts"][0])
+                                if disk_tail.size > 0
+                                else prev_max_ts + ONE_MIN_MS
+                            )
                         earliest_append = (
                             append_ts
                             if earliest_append is None
@@ -3785,6 +3842,23 @@ class CandlestickManager:
                     a = self._merge_overwrite(primary_arr, legacy_arr)
                 else:
                     a = self._load_shard(path, strict=strict, reuse_decoded=True)
+                primary_loaded = (
+                    str(ctx.get("primary_path") or "")
+                    if src == "merge"
+                    else (path if src != "legacy" else "")
+                )
+                if primary_loaded:
+                    try:
+                        self.__dict__.setdefault("_ema_shard_identities", {}).setdefault(
+                            f"{symbol}::{tf_norm}", {}
+                        )[str(day_key)] = self._disk_file_identity(primary_loaded)
+                        loaded_arr = primary_arr if src == "merge" else a
+                        if loaded_arr.size:
+                            self.__dict__.setdefault("_ema_shard_crcs", {}).setdefault(
+                                f"{symbol}::{tf_norm}", {}
+                            )[str(day_key)] = int(zlib.crc32(loaded_arr.tobytes()) & 0xFFFFFFFF)
+                    except OSError:
+                        pass
                     all_sources_loaded = all_sources_loaded and bool(a.size)
 
                 # NOTE: We intentionally do NOT write legacy data into primary shards.
@@ -12693,6 +12767,24 @@ class CandlestickManager:
             )
         )
 
+    def _rms_fingerprint_day_keys(
+        self, symbol: str, start_ts: int, end_ts: int, tf: str
+    ) -> Tuple[str, ...]:
+        keys = list(self._date_keys_between(start_ts, end_ts).keys())
+        if tf == "1m":
+            extra: list[str] = []
+            prev_day = self._date_key(start_ts - 86_400_000)
+            if prev_day not in keys:
+                extra.append(prev_day)
+            for known_start, known_end in self._rms_no_trade_spans(symbol):
+                if known_start <= start_ts <= known_end:
+                    seed_day = self._date_key(known_start - ONE_MIN_MS)
+                    if seed_day not in keys and seed_day not in extra:
+                        extra.append(seed_day)
+            if extra:
+                keys = extra + keys
+        return tuple(keys)
+
     def _rms_source_fingerprint(
         self,
         symbol: str,
@@ -12701,10 +12793,9 @@ class CandlestickManager:
         *,
         tfs: Tuple[str, ...] = ("1m",),
     ) -> Tuple[Tuple[str, str, Optional[Tuple[int, ...]]], ...]:
-        keys = tuple(self._date_keys_between(start_ts, end_ts).keys())
         entries: list[Tuple[str, str, Optional[Tuple[int, ...]]]] = []
         for tf in tfs:
-            for day_key in keys:
+            for day_key in self._rms_fingerprint_day_keys(symbol, start_ts, end_ts, tf):
                 path = self._shard_path(symbol, day_key, tf=tf)
                 try:
                     ident = self._disk_file_identity(path)
@@ -12725,7 +12816,6 @@ class CandlestickManager:
         if prev_fp is None:
             return True
         prev_map = {(tf, day_key): ident for tf, day_key, ident in prev_fp}
-        current_keys = tuple(self._date_keys_between(start_ts, end_ts).keys())
         checked: set[Tuple[str, str]] = set()
         for tf, day_key, old_ident in prev_fp:
             checked.add((tf, day_key))
@@ -12737,7 +12827,7 @@ class CandlestickManager:
             if cur_ident != old_ident:
                 return False
         for tf in tfs:
-            for day_key in current_keys:
+            for day_key in self._rms_fingerprint_day_keys(symbol, start_ts, end_ts, tf):
                 if (tf, day_key) in checked:
                     continue
                 path = self._shard_path(symbol, day_key, tf=tf)
@@ -13259,9 +13349,6 @@ class CandlestickManager:
             failures[symbol] = new_failures
         else:
             prev_failures = dict(failures.get(symbol) or {})
-            for tf in list(prev_failures):
-                if ladder.source_counts.get(tf):
-                    prev_failures.pop(tf, None)
             prev_failures.update(new_failures)
             failures[symbol] = prev_failures
         if not (ladder.source_counts.get("15m") or ladder.source_counts.get("1h")):
@@ -13808,8 +13895,11 @@ class CandlestickManager:
             if ident_key in ident_store:
                 try:
                     ident_store[ident_key][str(date_key)] = self._disk_file_identity(shard_path)
-                except FileNotFoundError:
+                except OSError:
                     ident_store[ident_key][str(date_key)] = None
+            self.__dict__.setdefault("_ema_shard_crcs", {}).setdefault(ident_key, {})[
+                str(date_key)
+            ] = crc
 
         # Update shard paths cache directly instead of invalidating (avoids re-scan)
         cache_key = (symbol, tf_norm)

@@ -1379,3 +1379,75 @@ async def test_r3_remote_rms_race_and_contended_peer_append_preserves_scalar_ema
     continued_ema = await cm_ema.get_latest_ema_close(symbol, span=span, allow_remote_fetch=False)
     alpha = 2.0 / (span + 1.0)
     assert continued_ema == pytest.approx(warm_ema * (1.0 - alpha) + 100.0 * alpha)
+
+
+@pytest.mark.asyncio
+async def test_r4_prior_day_seed_unindexed_older_repair_index_catchup_and_partial_failure_retention(
+    tmp_path,
+):
+    """Verify R4 invariants: prior-day seed fingerprint, older unindexed repair, index catch-up, and failure retention."""
+    import portalocker
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, GAP_REASON_NO_TRADES, ONE_MIN_MS
+
+    symbol = "BTC/USDT:USDT"
+    day2 = 1_704_153_600_000  # 2024-01-02T00:00:00Z
+    day1_end = day2 - ONE_MIN_MS  # 2024-01-01T23:59:00Z
+
+    def _rows(ts_price_pairs):
+        arr = np.zeros(len(ts_price_pairs), dtype=CANDLE_DTYPE)
+        for i, (ts, p) in enumerate(ts_price_pairs):
+            arr[i] = (ts, p, p, p, p, 1.0)
+        return arr
+
+    # 1. _rms_source_fingerprint includes the prior-day seed shard when window starts at 00:01.
+    cm_seed = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "seed"))
+    fp_keys = cm_seed._rms_fingerprint_day_keys(symbol, day2 + ONE_MIN_MS, day2 + 10 * ONE_MIN_MS, "1m")
+    assert "2024-01-01" in fp_keys
+    assert "2024-01-02" in fp_keys
+
+    # 2. Repair to an older unindexed shard invalidates scalar EMA warmed on a newer day.
+    cm_r = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "older"))
+    cm_p = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "older"))
+    lock_path = cm_p._index_path(symbol, tf="1m") + ".lock"
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    with portalocker.Lock(lock_path, timeout=0, fail_when_locked=True):
+        cm_p._persist_batch(symbol, _rows([(day1_end - ONE_MIN_MS, 200.0)]), last_refresh_ms=day2)
+    cm_p._persist_batch(
+        symbol, _rows([(day2 + i * ONE_MIN_MS, 100.0) for i in range(15)]), last_refresh_ms=day2 + 15 * ONE_MIN_MS
+    )
+    cm_r._now_ms_callback = lambda: day2 + 15 * ONE_MIN_MS
+    ema_before = await cm_r.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    with portalocker.Lock(lock_path, timeout=0, fail_when_locked=True):
+        cm_p._persist_batch(symbol, _rows([(day1_end, 50.0)]), last_refresh_ms=day2 + 15 * ONE_MIN_MS)
+    ema_after = await cm_r.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    fresh = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "older"))
+    fresh._now_ms_callback = lambda: day2 + 15 * ONE_MIN_MS
+    ema_fresh = await fresh.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert ema_after != pytest.approx(ema_before)
+    assert ema_after == pytest.approx(ema_fresh)
+
+    # 3. Publishing an index for rows already consumed by the reader preserves warm scalar EMA.
+    cm_c = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "catchup"))
+    cm_cp = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "catchup"))
+    catch_lock = cm_cp._index_path(symbol, tf="1m") + ".lock"
+    seed2 = _rows([(day2 + i * ONE_MIN_MS, 100.0 + (20.0 if i < 10 else 0.0)) for i in range(20)])
+    cm_cp._persist_batch(symbol, seed2, last_refresh_ms=day2 + 20 * ONE_MIN_MS)
+    cm_c._now_ms_callback = lambda: day2 + 20 * ONE_MIN_MS
+    await cm_c.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    # Peer appends under contention, reader consumes and advances EMA, then peer publishes index.
+    with portalocker.Lock(catch_lock, timeout=0, fail_when_locked=True):
+        cm_cp._persist_batch(symbol, _rows([(day2 + 20 * ONE_MIN_MS, 100.0)]), last_refresh_ms=day2 + 21 * ONE_MIN_MS)
+    cm_c._now_ms_callback = lambda: day2 + 21 * ONE_MIN_MS
+    ema_consumed = await cm_c.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert cm_cp._save_index(symbol, tf="1m") is True
+    ema_after_pub = await cm_c.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert ema_after_pub == pytest.approx(ema_consumed)
+
+    # 4. Cache-only retry retains prior 15m fetch failure even when partial cached 15m rows exist.
+    cm_f = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "fail"))
+    bar_15m = _rows([(day2, 100.0)])
+    cm_f._save_shard(symbol, "2024-01-02", bar_15m, tf="15m")
+    cm_f.__dict__.setdefault("_rms_supplement_failures", {})[symbol] = {"15m": "OhlcvFetchError"}
+    empty_series = cm_f._rms_series(symbol, np.empty(0, dtype=CANDLE_DTYPE), day2, day2 + 60 * ONE_MIN_MS)
+    await cm_f._rms_supplemented_series(symbol, empty_series, day2, day2 + 60 * ONE_MIN_MS, allow_remote_fetch=False)
+    assert cm_f.rms_supplement_failures(symbol).get("15m") == "OhlcvFetchError"
