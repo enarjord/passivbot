@@ -1677,3 +1677,30 @@ async def test_r7_bounded_1m_and_1h_pure_append_preserve_ema_and_pruned_shard_ev
     np.save(cm_scalar._shard_path(symbol, "2024-01-02", tf="1m"), np.array(42))
     cm_scalar._ensure_symbol_index(symbol, tf="1m")
     np.testing.assert_array_equal(cm_scalar._ensure_symbol_cache(symbol), rows12)
+
+    # Also preserve cached 1m RAM rows when a scalar legacy shard survives primary deletion,
+    # or when a corrupt legacy shard appears after warmup alongside a peer primary rewrite.
+    cm_sleg = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ws_sleg"))
+    sleg_dir = tmp_path / "ws_sleg_legacy"
+    sleg_dir.mkdir(parents=True, exist_ok=True)
+    cm_sleg._legacy_shard_dirs = lambda *_a: [str(sleg_dir)]
+    cm_sleg._persist_batch(symbol, rows12, last_refresh_ms=t12 + ONE_MIN_MS, merge_cache=True)
+    np.save(sleg_dir / "2024-01-02.npy", np.array(42))
+    os.remove(cm_sleg._shard_path(symbol, "2024-01-02", tf="1m"))
+    cm_sleg._ensure_symbol_index(symbol, tf="1m")
+    np.testing.assert_array_equal(cm_sleg._ensure_symbol_cache(symbol), rows12)
+
+    cm_late = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ws_late"))
+    cm_late_p = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "ws_late"))
+    late_leg_dir = tmp_path / "ws_late_legacy"
+    late_leg_dir.mkdir(parents=True, exist_ok=True)
+    cm_late._legacy_shard_dirs = lambda *_a: [str(late_leg_dir)]
+    cm_late._persist_batch(symbol, rows12, last_refresh_ms=t12 + ONE_MIN_MS, merge_cache=True)
+    cm_late._now_ms_callback = lambda: t12 + ONE_MIN_MS
+    assert np.isfinite(await cm_late.get_latest_ema_close(symbol, span=5.0, allow_remote_fetch=False))
+    (late_leg_dir / "2024-01-02.npy").write_bytes(b"corrupt late legacy")
+    late_lock = cm_late_p._index_path(symbol, tf="1m") + ".lock"
+    with portalocker.Lock(late_lock, timeout=0, fail_when_locked=True):
+        cm_late_p._persist_batch(symbol, _rows([(day2 + i * ONE_MIN_MS, 200.0 + i) for i in range(12)]), last_refresh_ms=t12 + ONE_MIN_MS)
+    cm_late._ensure_symbol_index(symbol, tf="1m")
+    np.testing.assert_array_equal(cm_late._ensure_symbol_cache(symbol), rows12)

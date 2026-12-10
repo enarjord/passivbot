@@ -2841,12 +2841,13 @@ class CandlestickManager:
             removed_days = before_shard_keys - set(idx.get("shards", {}).keys())
             self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
             if tf_norm == "1m" and symbol in self._cache and removed_days:
-                legacy_paths = self._get_legacy_shard_paths(symbol, "1m", strict=False)
+                legacy_paths = self._get_legacy_shard_paths(
+                    symbol, "1m", strict=False, refresh=True
+                )
                 evict_days = [
                     dk
                     for dk in removed_days
-                    if dk not in legacy_paths
-                    or self._load_shard(legacy_paths[dk], strict=False).size > 0
+                    if dk not in legacy_paths or self._is_valid_shard_file(legacy_paths[dk])
                 ]
                 if evict_days:
                     cached = self._cache[symbol]
@@ -2874,6 +2875,13 @@ class CandlestickManager:
         if current_mtime is not None:
             self._log("debug", "index_cached", symbol=symbol, timeframe=tf_norm, mtime=current_mtime)
         return idx
+
+    def _is_valid_shard_file(self, path: str) -> bool:
+        try:
+            arr = self._load_shard(path, strict=True)
+            return arr.ndim == 1 and arr.size > 0
+        except Exception:
+            return False
 
     def _has_warm_ema(self, symbol: str, tf_norm: str) -> bool:
         cache = self._ema_cache.get(symbol)
@@ -3013,19 +3021,16 @@ class CandlestickManager:
             changed_from_ts: Optional[int] = None
             has_unreadable_shard = False
             legacy_paths_1m = (
-                self._get_legacy_shard_paths(symbol, "1m", strict=False)
+                self._get_legacy_shard_paths(symbol, "1m", strict=False, refresh=True)
                 if tf_norm == "1m"
                 else {}
             )
             loaded_changed: Dict[str, np.ndarray] = {}
             for dk in changed_days:
-                if tf_norm == "1m" and dk in legacy_paths_1m:
-                    try:
-                        leg = self._load_shard(legacy_paths_1m[dk], strict=True)
-                        if leg.ndim != 1 or leg.size == 0:
-                            has_unreadable_shard = True
-                    except Exception:
-                        has_unreadable_shard = True
+                if tf_norm == "1m" and dk in legacy_paths_1m and not self._is_valid_shard_file(
+                    legacy_paths_1m[dk]
+                ):
+                    has_unreadable_shard = True
                 if updated.get(dk) is None:
                     continue
                 try:
