@@ -4,7 +4,7 @@ import logging
 import pytest
 
 from market_snapshot import MarketSnapshotProvider
-from live.market_snapshot import MarketSnapshotUnavailable
+from live.market_snapshot import MarketSnapshotPayloadError, MarketSnapshotUnavailable
 from utils import utc_ms
 
 
@@ -2296,3 +2296,81 @@ async def test_stateless_provider_wave_budget_backoff_not_supported_and_structur
     )
     kc_out = await kc.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
     assert kc_out["BTC/USDT:USDT"]["source"] == "fetch_fallback_tickers_symbols"
+
+    # 11. Cancelled readers on the same wave still keep wave backoff alive for queued sibling fallback
+    c_fb_calls = []
+    c_hold = asyncio.Event()
+    c_go = asyncio.Event()
+
+    async def _c_fb(ss):
+        c_fb_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            c_hold.set()
+            await c_go.wait()
+            raise RateLimitExceeded("429")
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_canc = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_c_fb,
+    )
+    tc1 = asyncio.create_task(p_canc.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    tc2 = asyncio.create_task(p_canc.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await c_hold.wait()
+    await asyncio.sleep(0.01)
+    tc1.cancel()
+    tc2.cancel()
+    await asyncio.gather(tc1, tc2, return_exceptions=True)
+    c_go.set()
+    await asyncio.sleep(0.02)
+    assert c_fb_calls == [("A/USDT:USDT",)]
+    assert len(p_canc._wave_readers) == 0 and len(p_canc._wave_backoffs) == 0
+
+    # 12. Wave joining an already-queued 20-symbol fallback charges its budget and blocks a 21st request
+    j_calls = 0
+    j_hold = asyncio.Event()
+    j_go = asyncio.Event()
+
+    async def _j_fb(ss):
+        nonlocal j_calls
+        j_calls += len(ss)
+        if len(ss) == 20:
+            j_hold.set()
+            await j_go.wait()
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_join = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_tw3_bulk,
+        fetch_fallback_tickers_for_symbols=_j_fb,
+    )
+    tj1 = asyncio.create_task(p_join.get_snapshots(syms20, max_age_ms=5_000))
+    await j_hold.wait()
+    # Wave 2 joins the 20-symbol fallback AND tries a 21st symbol in the same wave -> 21st blocked!
+    tj2a = asyncio.create_task(p_join.get_snapshots(syms20, max_age_ms=5_000))
+    tj2b = asyncio.create_task(p_join.get_snapshots(["EXTRA/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    j_go.set()
+    j_out = await asyncio.gather(tj1, tj2a, tj2b, return_exceptions=True)
+    assert j_calls == 20
+    assert isinstance(j_out[2], MarketSnapshotUnavailable)
+
+    # 13. Malformed / NotSupported primary responses release wave entries (0 retained)
+    p_mal = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=lambda: asyncio.sleep(0, result="not-a-dict"),
+    )
+    with pytest.raises(MarketSnapshotPayloadError):
+        await p_mal.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+    assert len(p_mal._wave_readers) == 0
+
+    p_unsup = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=None,
+        fetch_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NotSupported("unsupported")),
+        ticker_strategy="symbols",
+    )
+    with pytest.raises(NotSupported):
+        await p_unsup.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+    assert len(p_unsup._wave_readers) == 0

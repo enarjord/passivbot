@@ -420,9 +420,11 @@ class MarketSnapshotProvider:
     def _cleanup_fallback_task(self, task: asyncio.Task) -> None:
         if task.done() and self._fallback_task_readers.get(task, 0) <= 0:
             self._fallback_task_readers.pop(task, None)
-            self._fallback_task_waves.pop(task, None)
+            task_waves = self._fallback_task_waves.pop(task, ())
             self._fallback_reported_symbols.pop(task, None)
             self._fallback_counted_tasks.discard(task)
+            for wid in task_waves:
+                self._release_wave(wid)
 
     async def _fetch_fallback_tickers_for_symbols_shared(
         self,
@@ -445,7 +447,11 @@ class MarketSnapshotProvider:
                 raise prior_backoff
         key = ("fallback", requested)
         task = self._symbol_fetch_tasks.get(key)
-        if task is None or task.done():
+        is_new_task = task is None or task.done()
+        needs_budget_charge = is_new_task or (
+            wave_id is not None and wave_id not in self._fallback_task_waves.get(task, ())
+        )
+        if needs_budget_charge:
             used_requests = (
                 self._wave_requests.get(wave_id, 0) if wave_id is not None else 0
             )
@@ -471,7 +477,7 @@ class MarketSnapshotProvider:
                 )
             if wave_id is not None:
                 self._wave_requests[wave_id] = combined_count
-
+        if is_new_task:
             async def _run_guarded() -> dict[str, Any]:
                 current_task = asyncio.current_task()
                 async with self._fallback_lock:
@@ -513,7 +519,10 @@ class MarketSnapshotProvider:
 
             task.add_done_callback(finished)
         if wave_id is not None:
-            self._fallback_task_waves.setdefault(task, set()).add(wave_id)
+            task_waves = self._fallback_task_waves.setdefault(task, set())
+            if wave_id not in task_waves:
+                task_waves.add(wave_id)
+                self._wave_readers[wave_id] = self._wave_readers.get(wave_id, 0) + 1
         self._fallback_task_readers[task] = self._fallback_task_readers.get(task, 0) + 1
         try:
             fetched = await self._await_shared(task)
@@ -551,10 +560,10 @@ class MarketSnapshotProvider:
     async def _fetch_symbol_batch_with_fallback(
         self, symbols: list[str], *, max_age_ms: int
     ) -> tuple[dict[str, Any], str]:
-        wave_id: Optional[int] = None
+        wave_ref: list[Optional[int]] = [None]
         try:
-            fetched, wave_id = await self._fetch_tickers_for_symbols_shared_with_wave(
-                symbols, max_age_ms=max_age_ms
+            fetched = await self._fetch_tickers_for_symbols_shared_with_wave(
+                symbols, max_age_ms=max_age_ms, wave_ref=wave_ref
             )
             if self._fallback_active_symbols:
                 usable = self._usable_requested_tickers(
@@ -568,7 +577,6 @@ class MarketSnapshotProvider:
                     self._record_primary_recovery("fetch_tickers_symbols", usable)
             return fetched, "fetch_tickers_symbols"
         except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
-            wave_id = getattr(exc, "_failed_wave_id", wave_id)
             if (
                 self._closing
                 or is_owner_directed_backoff(exc)
@@ -589,13 +597,13 @@ class MarketSnapshotProvider:
                     max_age_ms=max_age_ms,
                     primary_source="fetch_tickers_symbols",
                     error_type=err_type,
-                    wave_id=wave_id,
+                    wave_id=wave_ref[0],
                 )
             except NotSupported:
                 raise exc
             return fetched, "fetch_fallback_tickers_symbols"
         finally:
-            self._release_wave(wave_id)
+            self._release_wave(wave_ref[0])
 
     async def _fetch_tickers_for_missing(
         self, missing: list[str], *, max_age_ms: int, refresh: bool
@@ -606,9 +614,9 @@ class MarketSnapshotProvider:
                 missing, max_age_ms=max_age_ms
             )
         if self._fetch_tickers is not None:
-            wave_id: Optional[int] = None
+            wave_ref: list[Optional[int]] = [None]
             try:
-                fetched, wave_id = await self._fetch_tickers_shared_with_wave()
+                fetched = await self._fetch_tickers_shared_with_wave(wave_ref=wave_ref)
                 if self._fallback_active_symbols:
                     usable = self._usable_requested_tickers(
                         fetched,
@@ -621,7 +629,6 @@ class MarketSnapshotProvider:
                         self._record_primary_recovery("fetch_tickers", usable)
                 return fetched, "fetch_tickers"
             except (MarketSnapshotUnavailable, NetworkError, OSError) as exc:
-                wave_id = getattr(exc, "_failed_wave_id", wave_id)
                 if (
                     self._closing
                     or is_owner_directed_backoff(exc)
@@ -642,13 +649,13 @@ class MarketSnapshotProvider:
                         max_age_ms=max_age_ms,
                         primary_source="fetch_tickers",
                         error_type=err_type,
-                        wave_id=wave_id,
+                        wave_id=wave_ref[0],
                     )
                 except NotSupported:
                     raise exc
                 return fetched, "fetch_fallback_tickers_symbols"
             finally:
-                self._release_wave(wave_id)
+                self._release_wave(wave_ref[0])
         return await self._fetch_symbol_batch_with_fallback(
             missing, max_age_ms=max_age_ms
         )
@@ -665,15 +672,19 @@ class MarketSnapshotProvider:
         return fetched
 
     async def _fetch_tickers_shared(self) -> dict[str, Any]:
-        fetched, wave_id = await self._fetch_tickers_shared_with_wave()
-        self._release_wave(wave_id)
-        return fetched
+        wave_ref: list[Optional[int]] = [None]
+        try:
+            return await self._fetch_tickers_shared_with_wave(wave_ref=wave_ref)
+        finally:
+            self._release_wave(wave_ref[0])
 
-    async def _fetch_tickers_shared_with_wave(self) -> tuple[dict[str, Any], Optional[int]]:
+    async def _fetch_tickers_shared_with_wave(
+        self, *, wave_ref: list[Optional[int]]
+    ) -> dict[str, Any]:
         self._ensure_open()
         self.raise_pending_failure()
         if self._fetch_tickers is None:
-            return {}, None
+            return {}
         task = self._fetch_task
         if task is None or task.done():
             task = asyncio.create_task(self._fetch_validated(self._fetch_tickers))
@@ -689,37 +700,30 @@ class MarketSnapshotProvider:
         wave_id = self._primary_task_wave_ids.get(task)
         if wave_id is not None:
             self._wave_readers[wave_id] = self._wave_readers.get(wave_id, 0) + 1
+            wave_ref[0] = wave_id
         # A protection reader's deadline belongs to that reader, not to another
         # planning reader sharing the same underlying exchange request.
-        try:
-            return await self._await_shared(task), wave_id
-        except BaseException as exc:
-            if isinstance(exc, Exception) and wave_id is not None:
-                try:
-                    setattr(exc, "_failed_wave_id", wave_id)
-                except Exception:
-                    pass
-                raise
-            self._release_wave(wave_id)
-            raise
+        return await self._await_shared(task)
 
     async def _fetch_tickers_for_symbols_shared(
         self, symbols: list[str], *, max_age_ms: int
     ) -> dict[str, Any]:
-        fetched, wave_id = await self._fetch_tickers_for_symbols_shared_with_wave(
-            symbols, max_age_ms=max_age_ms
-        )
-        self._release_wave(wave_id)
-        return fetched
+        wave_ref: list[Optional[int]] = [None]
+        try:
+            return await self._fetch_tickers_for_symbols_shared_with_wave(
+                symbols, max_age_ms=max_age_ms, wave_ref=wave_ref
+            )
+        finally:
+            self._release_wave(wave_ref[0])
 
     async def _fetch_tickers_for_symbols_shared_with_wave(
-        self, symbols: list[str], *, max_age_ms: int
-    ) -> tuple[dict[str, Any], Optional[int]]:
+        self, symbols: list[str], *, max_age_ms: int, wave_ref: list[Optional[int]]
+    ) -> dict[str, Any]:
         self._ensure_open()
         self.raise_pending_failure()
         fetcher = self._fetch_market_tickers_for_symbols or self._fetch_tickers_for_symbols
         if fetcher is None:
-            return {}, None
+            return {}
         requested = tuple(dict.fromkeys(str(symbol) for symbol in symbols if symbol))
         options = {}
         key = (requested,)
@@ -741,17 +745,8 @@ class MarketSnapshotProvider:
         wave_id = self._primary_task_wave_ids.get(task)
         if wave_id is not None:
             self._wave_readers[wave_id] = self._wave_readers.get(wave_id, 0) + 1
-        try:
-            return await self._await_shared(task), wave_id
-        except BaseException as exc:
-            if isinstance(exc, Exception) and wave_id is not None:
-                try:
-                    setattr(exc, "_failed_wave_id", wave_id)
-                except Exception:
-                    pass
-                raise
-            self._release_wave(wave_id)
-            raise
+            wave_ref[0] = wave_id
+        return await self._await_shared(task)
 
     def _record_completed_failure(self, task: asyncio.Task) -> None:
         if task in self._observed_tasks or not task.done():
