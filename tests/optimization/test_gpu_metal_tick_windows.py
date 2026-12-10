@@ -28,8 +28,8 @@ def helpers():
     # These transport/source contracts need neither an accelerator nor Torch.
     source = ROOT / "src/optimization/gpu/mps_kernel.py"
     names = {"_METAL_WINDOWED_TICKS", "_with_metal_tick_windows",
-             "_metal_tick_window_paths", "_metal_tick_window_bounds",
-             "_metal_tick_window_arguments"}
+             "_with_compact_metal_hourly_ranges", "_metal_tick_window_paths",
+             "_metal_tick_window_bounds", "_metal_tick_window_arguments"}
     parsed = ast.parse(source.read_text())
     nodes = [node for node in parsed.body
              if ((isinstance(node, ast.FunctionDef) and node.name in names)
@@ -85,6 +85,38 @@ def test_source_declaration_or_wrapper_drift_fails_before_compilation(helpers):
     with pytest.raises(RuntimeError, match="wrapper contract"):
         helpers["_with_metal_tick_windows"](source.replace(
             "kernel void passivbot_trailing_martingale_multicoin(", "kernel void renamed(", 1))
+
+
+def test_ema_anchor_source_windows_and_compact_hours_preserve_public_abi(helpers):
+    source = (ROOT / "passivbot-rust/src/gpu/mps_multicoin_common.metal").read_text()
+    source += (ROOT / "passivbot-rust/src/gpu/mps_ema_anchor_multicoin_long.metal").read_text()
+    result = helpers["_with_metal_tick_windows"](source, strategy="ema_anchor")
+    result = helpers["_with_compact_metal_hourly_ranges"](result, strategy="ema_anchor")
+    assert "return values[absolute_index - first_element];" in result
+    assert "constant float* bars" in result
+    assert "constant int* market_execution_ticks" in result
+    for name in ("fill_ticks", "touch_ticks"):
+        assert result.count(f"constant int* window_{name}") == 3
+        assert result.count(f"replay_range[2] * sizes[2] * 2}};") >= 6
+        assert f"constant int* {name}" not in result
+    assert result.count("constant float* compact_hour_log_ranges") == 3
+    assert "constant float* hour_log_ranges" not in result
+    assert "hour_log_ranges[j * coin_count + coin]" in result
+    assert result.count("struct PassivbotTickWindow") == 1
+    assert result.count("struct PassivbotHourlyRangeView") == 1
+    for signature in re.findall(r"kernel void \w+\((.*?)\) \{", result, flags=re.DOTALL):
+        assert "PassivbotTickWindow" not in signature
+        assert "PassivbotHourlyRangeView" not in signature
+    with pytest.raises(RuntimeError, match="declaration contract"):
+        helpers["_with_metal_tick_windows"](
+            source.replace("constant int* touch_ticks", "constant int* other", 1),
+            strategy="ema_anchor",
+        )
+    with pytest.raises(RuntimeError, match="wrapper contract"):
+        helpers["_with_metal_tick_windows"](
+            source.replace("kernel void passivbot_ema_anchor_multicoin_fused(", "kernel void renamed(", 1),
+            strategy="ema_anchor",
+        )
 
 
 @pytest.mark.parametrize("begin,stop,available,expected", [
@@ -191,6 +223,101 @@ def test_full_resident_arguments_do_not_load_or_synchronize(helpers):
     args = (object(), object())
     with helpers["_metal_tick_window_arguments"](args, {}, begin=1, stop=3, available=4) as actual:
         assert actual == (args, 0)
+
+
+def test_ema_anchor_metal_window_uploads_only_fill_and_touch_without_rebinding_hourly_slot(
+    helpers, tmp_path, monkeypatch,
+):
+    from optimization.gpu import residency
+
+    data = tick_data(tmp_path)
+    paths = {name: data[name] for name, _ in helpers["_METAL_WINDOWED_TICKS"][:2]}
+    original_load = np.load
+    mappings, waits, advised = [], [], []
+
+    def load(*args, **kwargs):
+        array = original_load(*args, **kwargs)
+        mappings.append(array)
+        return array
+
+    def as_tensor(array, *, device):
+        assert device == "mps"
+        return SimpleNamespace(contiguous=lambda: np.array(array, copy=True))
+
+    def advise(array, completed_bytes, discarded_bytes=0):
+        advised.append((array.shape, completed_bytes))
+        return discarded_bytes
+
+    wait = lambda: waits.append(1)
+    helpers.update(torch=SimpleNamespace(as_tensor=as_tensor,
+                                         mps=SimpleNamespace(synchronize=wait)), synchronize=wait)
+    monkeypatch.setattr(np, "load", load)
+    monkeypatch.setattr(residency, "_discard_completed_upload_pages", advise)
+    market_exec, bars, hourly, settings = object(), object(), object(), object()
+    args = (market_exec, bars, paths["fill_ticks"], paths["touch_ticks"], hourly, settings)
+    with helpers["_metal_tick_window_arguments"](
+        args, paths, begin=5, stop=11, available=data["n"],
+    ) as (actual, start):
+        assert start == 4
+        assert actual[0] is market_exec and actual[1] is bars
+        assert actual[4] is hourly and actual[5] is settings
+        np.testing.assert_array_equal(actual[2], original_load(paths["fill_ticks"])[4:12])
+        np.testing.assert_array_equal(actual[3], original_load(paths["touch_ticks"])[4:12])
+        assert len(mappings) == 2
+        assert all(not mapped._mmap.closed for mapped in mappings)
+        helpers["synchronize"]()
+    assert all(mapped._mmap.closed for mapped in mappings)
+    assert len(advised) == 2 and waits == [1]
+
+
+def test_metal_ema_anchor_residency_and_preflight_admit_streamed_footprint(monkeypatch):
+    from optimization.gpu import residency, runtime
+    from optimize import _gpu_cached_input_preflight
+
+    assert residency.supports_streamed_ticks("ema_anchor", "mps") is True
+    assert residency.supports_streamed_ticks("ema_anchor", "cuda") is True
+    assert residency.supports_streamed_ticks("trailing_martingale", "mps") is True
+    assert residency.supports_streamed_ticks("ema_anchor", "cpu") is False
+
+    gib = 2**30
+    candles, coins = 3_000_000, 37
+    dense = residency.multicoin_invariant_bytes(candles, coins, device="mps")
+    streamed = residency.multicoin_resident_bytes(
+        candles, coins, device="mps", stream_tick_inputs=True, compact_hourly_ranges=True,
+    )
+    assert dense == candles * coins * 56
+    assert streamed < dense // 2  # ~2.5 GiB streamed+compact vs ~5.8 GiB dense
+
+    available_memory = {"recommended": 12 * gib, "driver": 0, "host": 10 * gib}
+    fake_torch = SimpleNamespace(
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+        mps=SimpleNamespace(
+            recommended_max_memory=lambda: available_memory["recommended"],
+            driver_allocated_memory=lambda: available_memory["driver"],
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(total=16 * gib, available=available_memory["host"]),
+    ))
+    monkeypatch.setattr(runtime, "gpu_device", lambda *args: "mps")
+    budget = residency.capture_mps_input_memory_budget(fake_torch)
+    assert residency.prefer_streamed_ticks(candles, coins, budget, interval_ms=60_000, device="mps") is True
+
+    shape = (candles, coins, 4)
+    # Without a supported strategy, dense 5.79 GiB exceeds 45% of 12 GiB (5.40 GiB).
+    with pytest.raises(MemoryError, match="45%"):
+        _gpu_cached_input_preflight(None, shape, np.float64, input_memory_budget=budget)
+    # EMA Anchor on Metal streams ticks and compacts hourly ranges (~2.50 GiB <= 5.40 GiB).
+    _gpu_cached_input_preflight(
+        None, shape, np.float64, strategy_kind="ema_anchor", input_memory_budget=budget,
+    )
+    # Live available working set guard still rejects when too little MPS memory remains.
+    available_memory["driver"] = 10 * gib
+    with pytest.raises(MemoryError, match="45%"):
+        _gpu_cached_input_preflight(
+            None, shape, np.float64, strategy_kind="ema_anchor", input_memory_budget=budget,
+        )
 
 
 def test_streamed_pages_are_advised_after_existing_wait_without_an_extra_wait(helpers, tmp_path, monkeypatch):
@@ -443,14 +570,23 @@ def _assert_tick_window_output_exact(torch, expected, actual):
             assert value == other, key
 
 
-@pytest.mark.parametrize("sides,hsl,chunk_bars", [
-    ("long", "disabled", 17), ("short", "disabled", 61),
-    ("both", "disabled", 17), ("long", "coin", 61),
-    ("both", "coin", 17), ("short", "portfolio", 17),
-    ("both", "portfolio", 61),
+@pytest.mark.parametrize("strategy,sides,hsl,chunk_bars", [
+    ("trailing_martingale", "long", "disabled", 17),
+    ("trailing_martingale", "short", "disabled", 61),
+    ("trailing_martingale", "both", "disabled", 17),
+    ("trailing_martingale", "long", "coin", 61),
+    ("trailing_martingale", "both", "coin", 17),
+    ("trailing_martingale", "short", "portfolio", 17),
+    ("trailing_martingale", "both", "portfolio", 61),
+    ("ema_anchor", "long", "disabled", 17),
+    ("ema_anchor", "short", "disabled", 61),
+    ("ema_anchor", "both", "disabled", 17),
+    ("ema_anchor", "long", "coin", 61),
+    ("ema_anchor", "short", "coin", 61),
+    ("ema_anchor", "both", "portfolio", 17),
 ])
 def test_metal_service_streamed_ticks_match_resident_outputs_and_reset(
-    metal_runtime, monkeypatch, sides, hsl, chunk_bars,
+    metal_runtime, monkeypatch, strategy, sides, hsl, chunk_bars,
 ):
     torch = metal_runtime
     import backtest
@@ -489,6 +625,15 @@ def test_metal_service_streamed_ticks_match_resident_outputs_and_reset(
         dispatches.append(deepcopy(runner._last_temporal_dispatch))
         assert bool(runner._streamed_tick_paths) is mode["streamed"]
         assert runner.compact_hourly_ranges is mode["streamed"]
+        if mode["streamed"]:
+            expected_fields = {"fill_ticks", "touch_ticks"} if strategy == "ema_anchor" else {
+                name for name, _ in mps_kernel._METAL_WINDOWED_TICKS
+            }
+            assert set(runner._streamed_tick_paths) == expected_fields
+            expected_window = min(runner.n, runner.temporal_chunk_bar_limit + 2) * runner.n_coins * (
+                16 if strategy == "ema_anchor" else 28
+            )
+            assert runner._mps_window_bytes() == expected_window
         return result
 
     monkeypatch.setattr(residency, "prefer_streamed_ticks", lambda *args, **kwargs: True)
@@ -497,7 +642,7 @@ def test_metal_service_streamed_ticks_match_resident_outputs_and_reset(
     requested = TICK_WINDOW_METRICS
     sides_count = 2 if sides == "both" else 1
     results = []
-    with _native_dataset(_tick_window_fixture(sides, hsl), "binance", requested) as dataset:
+    with _native_dataset(_tick_window_fixture(sides, hsl, strategy), "binance", requested) as dataset:
         for streamed in (False, True):
             mode["streamed"] = streamed
             with NativeBacktestService(
@@ -524,10 +669,242 @@ def test_metal_service_streamed_ticks_match_resident_outputs_and_reset(
     assert all(item["temporal_chunk_bars"] == chunk_bars for item in dispatches)
     assert all(item.get("streamed_tick_inputs", False) is False for item in dispatches[:2])
     assert all(item["streamed_tick_inputs"] is True for item in dispatches[2:])
+    bytes_per_coin = 16 if strategy == "ema_anchor" else 28
+    assert all(item["tick_window_bytes"] == (chunk_bars + 2) * 2 * bytes_per_coin
+               for item in dispatches[2:])
 
 
+@pytest.mark.parametrize("sides", ["long", "short", "both"])
+@pytest.mark.parametrize("chunk_bars,tuning_mode", [(17, "off"), (61, "conservative")])
+def test_metal_ema_anchor_streamed_ticks_match_resident_and_cpu_with_loss_gate_and_volatility(
+    metal_runtime, monkeypatch, sides, chunk_bars, tuning_mode,
+):
+    """Verify Metal resident, Metal streamed+compact, and Rust CPU parity for EMA Anchor.
+
+    Exercises active loss_gate + unstuck (close-sizing touch_ticks path), additive
+    1h+1m volatility scaling (compact hourly ranges + bootstrap), and chunk boundaries.
+    """
+    torch = metal_runtime
+    from backtest import run_backtest
+    from optimization.gpu import mps_kernel, residency, service as replay_module
+    from optimization.gpu.executor import BacktestRequest
+    from optimization.gpu.native import NativeBacktestService
+    from tools.gpu_parity import _native_dataset, build_parser, fixture_inputs
+
+    inputs = fixture_inputs(build_parser().parse_args([
+        "--fixture", "ema_anchor", "--coins", "2", "--sides", sides,
+        "--bars", "937", "--seed", "43", "--hsl", "disabled", "--unstuck",
+        "--realized-loss-memory-ema-span-minutes", "180",
+        "--price-shock", "0", "320", ".75", "--price-shock", "1", "540", "1.28",
+    ]))
+    config, candles, markets, btc, timestamps = inputs
+    assert int(timestamps[0] // 60_000 % 60) != 0
+    loss_gate = config["bot"]["portfolio"]["risk"]["loss_realization"]["loss_gate"]
+    loss_gate.update(enabled=True, max_realized_drawdown_fraction=0.02)
+    for side in ("long", "short"):
+        ea = config["bot"][side]["strategy"]["ema_anchor"]
+        ea.update(
+            ema_span_0_minutes=7.5,
+            ema_span_1_minutes=13.25,
+            offset_base=0.004,
+            offset_log_range_1h_slope=0.08,
+            offset_log_range_1m_slope=0.35,
+            offset_log_range_ema_span_1h_candles=2.5,
+            offset_log_range_ema_span_minutes=9.5,
+            inventory_offset_exposure_coefficient=0.015,
+        )
+
+    fills, _equities, cpu_analysis = run_backtest(
+        candles, deepcopy(markets), deepcopy(config), "binance", btc, timestamps,
+    )
+    assert len(fills) >= 4
+
+    requested = (
+        "backtest_completion_fraction",
+        "gross_turnover_ratio_per_day",
+        "drawdown_max_fraction_strategy_equity",
+        "cagr_fraction_strategy_equity",
+    )
+    original_prepare = replay_module._prepared_multicoin_data
+    original_run = mps_kernel._MulticoinReplayRunner.run
+    mode = {"streamed": False}
+    raw_outputs, dispatches, results = [], [], []
+
+    def prepare(*args, **kwargs):
+        assert kwargs["stream_tick_inputs"] is True
+        if not mode["streamed"]:
+            kwargs["stream_tick_inputs"] = False
+            kwargs["compact_hourly_ranges"] = False
+        return original_prepare(*args, **kwargs)
+
+    def capture(runner, *args, **kwargs):
+        assert runner.loss_gate_enabled is True
+        result = original_run(runner, *args, **{**kwargs, "decode_outputs": True})
+        raw_outputs.append({key: (value.detach().cpu().clone() if isinstance(value, torch.Tensor)
+                                 else deepcopy(value)) for key, value in result.items()})
+        dispatches.append(deepcopy(runner._last_temporal_dispatch))
+        assert bool(runner._streamed_tick_paths) is mode["streamed"]
+        assert runner.compact_hourly_ranges is mode["streamed"]
+        return result
+
+    monkeypatch.setattr(residency, "prefer_streamed_ticks", lambda *args, **kwargs: True)
+    monkeypatch.setattr(replay_module, "_prepared_multicoin_data", prepare)
+    monkeypatch.setattr(mps_kernel._MulticoinReplayRunner, "run", capture)
+
+    sides_count = 2 if sides == "both" else 1
+    with _native_dataset((config, candles, markets, btc, timestamps), "binance", requested) as dataset:
+        for streamed in (False, True):
+            mode["streamed"] = streamed
+            with NativeBacktestService(
+                batch_size=1, max_pending=1, tuning_mode=tuning_mode,
+                max_dispatch_candidate_bars=chunk_bars * 2 * sides_count,
+            ) as worker:
+                worker.register_dataset("market", dataset)
+                results.append(worker.submit(BacktestRequest(
+                    f"ea-{streamed}", "market", {},
+                )).result(timeout=180))
+
+    # Resident vs streamed+compact on Metal must match bit-for-bit.
+    _assert_tick_window_output_exact(torch, raw_outputs[0], raw_outputs[1])
+    assert results[1].liquidated is results[0].liquidated
+    assert {k: float(v).hex() for k, v in results[1].metrics.items()} == {
+        k: float(v).hex() for k, v in results[0].metrics.items()
+    }
+    assert dispatches[0]["dispatch_count"] > 1 and dispatches[1]["dispatch_count"] > 1
+    assert dispatches[0].get("streamed_tick_inputs", False) is False
+    assert dispatches[1]["streamed_tick_inputs"] is True
+    assert dispatches[1]["tick_window_bytes"] == (chunk_bars + 2) * 2 * 16
+
+    # Metal streamed+compact must also match authoritative Rust CPU.
+    from metrics_schema import decode_metric_value
+    assert int(raw_outputs[1]["fill_count"].item()) == len(fills)
+    assert raw_outputs[1]["balance"].item() == pytest.approx(float(fills[-1][5]), rel=2e-3, abs=0.5)
+    assert float(results[1].metrics["backtest_completion_fraction"]) == pytest.approx(
+        float(decode_metric_value(cpu_analysis, "backtest_completion_fraction")), rel=1e-6, abs=1e-6,
+    )
+    assert float(results[1].metrics["gross_turnover_ratio_per_day"]) == pytest.approx(
+        float(decode_metric_value(cpu_analysis, "gross_turnover_ratio_per_day")), rel=5e-3, abs=1e-3,
+    )
+    assert float(results[1].metrics["drawdown_max_fraction_strategy_equity"]) == pytest.approx(
+        float(decode_metric_value(cpu_analysis, "drawdown_max_fraction_strategy_equity")), rel=5e-3, abs=1e-3,
+    )
+
+
+def test_metal_ema_anchor_edge_single_bar_chunks_match_resident(metal_runtime, monkeypatch):
+    """Verify 1-bar temporal chunks exercise prev_touch/next_fill halos at every bar."""
+    torch = metal_runtime
+    from optimization.gpu import mps_kernel, residency, service as replay_module
+    from optimization.gpu.executor import BacktestRequest
+    from optimization.gpu.native import NativeBacktestService
+    from tools.gpu_parity import _native_dataset, build_parser, fixture_inputs
+
+    inputs = fixture_inputs(build_parser().parse_args([
+        "--fixture", "ema_anchor", "--coins", "2", "--sides", "both",
+        "--bars", "185", "--seed", "43", "--hsl", "coin",
+    ]))
+    assert int(inputs[4][0] // 60_000 % 60) != 0
+    original_prepare = replay_module._prepared_multicoin_data
+    original_run = mps_kernel._MulticoinReplayRunner.run
+    mode = {"streamed": False}
+    raw_outputs, dispatches = [], []
+
+    def prepare(*args, **kwargs):
+        if not mode["streamed"]:
+            kwargs["stream_tick_inputs"] = False
+            kwargs["compact_hourly_ranges"] = False
+        return original_prepare(*args, **kwargs)
+
+    def capture(runner, *args, **kwargs):
+        result = original_run(runner, *args, **{**kwargs, "decode_outputs": True})
+        raw_outputs.append({key: (value.detach().cpu().clone() if isinstance(value, torch.Tensor)
+                                 else deepcopy(value)) for key, value in result.items()})
+        dispatches.append(deepcopy(runner._last_temporal_dispatch))
+        return result
+
+    monkeypatch.setattr(residency, "prefer_streamed_ticks", lambda *args, **kwargs: True)
+    monkeypatch.setattr(replay_module, "_prepared_multicoin_data", prepare)
+    monkeypatch.setattr(mps_kernel._MulticoinReplayRunner, "run", capture)
+
+    requested = ("backtest_completion_fraction", "gross_turnover_ratio_per_day")
+    with _native_dataset(inputs, "binance", requested) as dataset:
+        for streamed in (False, True):
+            mode["streamed"] = streamed
+            with NativeBacktestService(
+                batch_size=1, max_pending=1, tuning_mode="off",
+                max_dispatch_candidate_bars=1 * 2 * 2,
+            ) as worker:
+                worker.register_dataset("market", dataset)
+                worker.submit(BacktestRequest(f"edge-{streamed}", "market", {})).result(timeout=180)
+
+    _assert_tick_window_output_exact(torch, raw_outputs[0], raw_outputs[1])
+    assert dispatches[1]["temporal_chunk_bars"] == 1
+    assert dispatches[1]["dispatch_count"] == 183
+    assert dispatches[1]["streamed_tick_inputs"] is True
+    assert dispatches[1]["tick_window_bytes"] == 3 * 2 * 16
+
+
+def test_metal_ema_anchor_activates_under_constrained_budget_where_dense_fails(metal_runtime, monkeypatch):
+    """Real Metal max-mode budget automatically activates EMA Anchor streaming without mocks."""
+    torch = metal_runtime
+    from optimization.gpu import mps_kernel, residency
+    from optimization.gpu.executor import BacktestRequest
+    from optimization.gpu.native import NativeBacktestService
+    from tools.gpu_parity import _native_dataset, build_parser, fixture_inputs
+
+    bars, coins = 10_000, 2
+    dense = residency.multicoin_invariant_bytes(bars, coins, device="mps")
+    streamed = residency.multicoin_resident_bytes(
+        bars, coins, device="mps", stream_tick_inputs=True, compact_hourly_ranges=True,
+    )
+    assert streamed < dense
+    ceiling = (streamed + dense) // 2
+    constrained_budget = residency.MpsInputMemoryBudget(
+        device_bytes=ceiling, host_bytes=ceiling, max_throughput=True,
+    )
+    with pytest.raises(MemoryError, match="initial max-mode input budget"):
+        residency.check_mps_invariant_memory(
+            torch, dense, input_memory_budget=constrained_budget, require_free=False,
+        )
+
+    inputs = fixture_inputs(build_parser().parse_args([
+        "--fixture", "ema_anchor", "--coins", str(coins), "--sides", "long",
+        "--bars", str(bars), "--seed", "43", "--hsl", "disabled",
+    ]))
+    observed = []
+    original_run = mps_kernel._MulticoinReplayRunner.run
+
+    def capture(runner, *args, **kwargs):
+        result = original_run(runner, *args, **kwargs)
+        observed.append((
+            set(runner._streamed_tick_paths),
+            runner.compact_hourly_ranges,
+            runner._mps_window_bytes(),
+            deepcopy(runner._last_temporal_dispatch),
+        ))
+        return result
+
+    monkeypatch.setattr(mps_kernel._MulticoinReplayRunner, "run", capture)
+    requested = ("backtest_completion_fraction", "gross_turnover_ratio_per_day")
+    with _native_dataset(inputs, "binance", requested) as dataset:
+        with NativeBacktestService(
+            batch_size=1, max_pending=1, tuning_mode="max",
+            input_memory_budget=constrained_budget,
+        ) as worker:
+            worker.register_dataset("market", dataset)
+            outcome = worker.submit(BacktestRequest("constrained-ea", "market", {})).result(timeout=180)
+
+    assert outcome.liquidated is False
+    assert len(observed) == 1
+    fields, compact, window_bytes, dispatch = observed[0]
+    assert fields == {"fill_ticks", "touch_ticks"}
+    assert compact is True
+    assert window_bytes == 8194 * coins * 16
+    assert dispatch["streamed_tick_inputs"] is True
+
+
+@pytest.mark.parametrize("strategy", ["trailing_martingale", "ema_anchor"])
 @pytest.mark.parametrize("streamed", [False, True])
-def test_metal_tick_transport_rejects_short_tail_while_held(metal_runtime, monkeypatch, streamed):
+def test_metal_tick_transport_rejects_short_tail_while_held(metal_runtime, monkeypatch, strategy, streamed):
     from optimization.gpu import mps_kernel, residency
     from optimization.gpu.executor import BacktestRequest
     from optimization.gpu.native import NativeBacktestService
@@ -535,7 +912,9 @@ def test_metal_tick_transport_rejects_short_tail_while_held(metal_runtime, monke
 
     # This case holds COIN01 when its marks stop. The 305-minute missing tail
     # cannot trigger a delisting close, so the next held valuation must fail.
-    inputs = _tick_window_fixture("short", "disabled", bars=1537)
+    inputs = _tick_window_fixture("short", "disabled", strategy, bars=1537)
+    if strategy == "ema_anchor":
+        inputs[0]["bot"]["short"]["risk"]["max_positions"] = 2
     monkeypatch.setattr(residency, "prefer_streamed_ticks", lambda *args, **kwargs: streamed)
     original_run = mps_kernel._MulticoinReplayRunner.run
 

@@ -671,6 +671,8 @@ def _metal_tick_window_arguments(kernel_args, paths, *, begin, stop, available, 
     failed = quarantined = False
     try:
         for slot, (name, _width) in enumerate(_METAL_WINDOWED_TICKS, start=2):
+            if name not in paths:
+                continue
             # Copy-on-write mappings are writable to NumPy/PyTorch but never
             # modified here. Retain them until the owning queue completes.
             array = np.load(paths[name], mmap_mode="c", allow_pickle=False)
@@ -785,7 +787,7 @@ def _ema_anchor_multicoin_shader_library(
     organillo_enabled: bool = False,
     core_metric_mask: int = 0,
     core_ew_half_life_days: float = 180.0,
-    cuda_tick_windows: bool = False,
+    metal_tick_windows: bool = False,
     compact_hourly_ranges: bool = False,
     cuda_global_replay_side_state: bool = False,
     hip_replay_lanes: int = 1,
@@ -793,9 +795,9 @@ def _ema_anchor_multicoin_shader_library(
     hsl_coin_scopes: bool = True,
 ):
     device = gpu_device(torch)
-    if cuda_tick_windows and (device != "cuda" or not temporal_chunking):
-        raise ValueError("EMA Anchor tick windows require temporal CUDA replay")
-    if compact_hourly_ranges and not cuda_tick_windows:
+    if metal_tick_windows and (device not in {"mps", "cuda"} or not temporal_chunking):
+        raise ValueError("Tick-window shaders require temporal GPU replay")
+    if compact_hourly_ranges and not metal_tick_windows:
         raise ValueError("Compact hourly shaders require streamed tick windows")
     if cuda_global_replay_side_state and (
         device != "cuda" or not temporal_chunking or not hsl_factual_only
@@ -833,7 +835,7 @@ def _ema_anchor_multicoin_shader_library(
         source = f"#define PASSIVBOT_HSL_LOOKBACK {hsl_lookback}\n" + _with_hsl(
             source, hsl_capacity, hsl_fact_capacity
         )
-    if cuda_tick_windows:
+    if metal_tick_windows:
         source = _with_metal_tick_windows(source, strategy="ema_anchor")
     if compact_hourly_ranges:
         source = _with_compact_metal_hourly_ranges(source, strategy="ema_anchor")
@@ -2504,6 +2506,7 @@ class _MulticoinReplayRunner:
 class MpsEmaAnchorMulticoinRunner(_MulticoinReplayRunner):
     """EMA Anchor parameter layout, packing and kernel dispatch."""
 
+    supports_metal_tick_windows = True
     supports_cuda_tick_windows = True
     windowed_tick_fields = _METAL_WINDOWED_TICKS[:2]
     hsl_native_cache_enabled = False

@@ -401,8 +401,8 @@ def capture_cuda_input_memory_budget(torch, *, max_throughput=False):
 
 def supports_streamed_ticks(strategy_kind, device):
     return (
-        strategy_kind == "trailing_martingale" and device in {"mps", "cuda"}
-        or strategy_kind == "ema_anchor" and device == "cuda"
+        strategy_kind in {"trailing_martingale", "ema_anchor"}
+        and device in {"mps", "cuda"}
     )
 
 

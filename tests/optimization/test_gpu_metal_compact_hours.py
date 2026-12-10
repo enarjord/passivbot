@@ -131,15 +131,19 @@ def test_compact_estimator_bounds_every_start_phase_and_keeps_selection_pure():
     assert residency.prefer_streamed_ticks(n, coins, budget, interval_ms=120_000) is True
 
 
-def test_compact_hour_shader_preserves_pointer_abi_and_arbitrary_bootstrap_indexing():
+@pytest.mark.parametrize("strategy,filename", [
+    ("trailing_martingale", "mps_trailing_martingale_multicoin.metal"),
+    ("ema_anchor", "mps_ema_anchor_multicoin_long.metal"),
+])
+def test_compact_hour_shader_preserves_pointer_abi_and_arbitrary_bootstrap_indexing(strategy, filename):
     parsed = ast.parse((ROOT / "src/optimization/gpu/mps_kernel.py").read_text())
     function = next(node for node in parsed.body
                     if isinstance(node, ast.FunctionDef) and node.name == "_with_compact_metal_hourly_ranges")
     namespace = {"re": re}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(ROOT), "exec"), namespace)
     source = (ROOT / "passivbot-rust/src/gpu/mps_multicoin_common.metal").read_text()
-    source += (ROOT / "passivbot-rust/src/gpu/mps_trailing_martingale_multicoin.metal").read_text()
-    result = namespace["_with_compact_metal_hourly_ranges"](source)
+    source += (ROOT / "passivbot-rust/src/gpu" / filename).read_text()
+    result = namespace["_with_compact_metal_hourly_ranges"](source, strategy=strategy)
     assert result.count("constant float* compact_hour_log_ranges") == 3
     assert "constant float* hour_log_ranges" not in result
     assert "hour_log_ranges[j * coin_count + coin]" in result  # Arbitrary bootstrap history.
@@ -152,4 +156,4 @@ def test_compact_hour_shader_preserves_pointer_abi_and_arbitrary_bootstrap_index
     with pytest.raises(RuntimeError, match="declaration contract"):
         namespace["_with_compact_metal_hourly_ranges"](source.replace(
             "constant float* hour_log_ranges", "constant float* renamed", 1,
-        ))
+        ), strategy=strategy)
