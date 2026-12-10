@@ -242,7 +242,13 @@ Live health distinguishes three stages:
 A flat candidate with unavailable ranking features remains visible as a forager
 candidate but is marked `forager.rankable=false`; this is distinct from an
 active symbol losing a required strategy input. The Rust payload still fails
-closed for an unrankable candidate. Monitor health must preserve that stage
+closed for an unrankable candidate.
+A flat incumbent (a symbol with a resting entry order) whose ranking feature is
+merely missing (`missing_volume`, `missing_log_range`, `missing_ema_bands`,
+`missing_rms`) keeps a slot that healthy ranked candidates leave free, so a transient data
+outage cannot empty the selection and move every symbol to `tp_only`. Invalid
+values and RMS warm-up stay excluded, non-incumbents are never retained, and the
+exclusion remains reported in `excluded_candidates`. Monitor health must preserve that stage
 distinction so operators do not mistake a bounded candidate-ranking exclusion
 for an exchange market becoming intrinsically nontradable. Before the current
 EMA bundle completes—or after a replacement bundle fails—eligible candidates
