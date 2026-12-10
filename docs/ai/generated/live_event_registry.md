@@ -75,6 +75,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `hsl.status`
 - `hsl.transition`
 - `market.snapshot_diagnostic_skipped`
+- `market.snapshot_fallback`
 - `open_orders.snapshot_delta`
 - `order.churn_actions_accounted`
 - `order.churn_admission`
@@ -220,6 +221,9 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `low_balance`
 - `malformed_open_order_snapshot`
 - `market_snapshot_diagnostic_skipped`
+- `market_snapshot_fallback_blocked`
+- `market_snapshot_fallback_recovered`
+- `market_snapshot_fallback_used`
 - `memory_snapshot`
 - `min_effective_cost_blocked`
 - `monitor_compression_queue_full`

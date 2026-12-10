@@ -1268,6 +1268,90 @@ class CCXTBot(Passivbot):
         )
         return result
 
+    def _fallback_ticker_matches_symbol(self, symbol: str, raw: dict) -> bool:
+        returned_sym = raw.get("symbol")
+        if not isinstance(returned_sym, str) or returned_sym != symbol:
+            return False
+        info = raw.get("info")
+        is_ccxt_client = hasattr(self.cca, "parse_ticker") or isinstance(
+            getattr(self.cca, "markets", None), dict
+        )
+        if not isinstance(info, dict):
+            return not is_ccxt_client
+        if self.exchange == "fake" and info.get("source") == "fake":
+            return True
+        market = self.markets_dict.get(symbol)
+        expected_id = (
+            market.get("id") if isinstance(market, dict) else None
+        ) or getattr(self, "symbol_ids", {}).get(symbol)
+        if not isinstance(expected_id, str) or not expected_id:
+            return False
+        for key in ("symbol", "contract", "instId", "currency_pair", "symbolName"):
+            raw_id = info.get(key)
+            if isinstance(raw_id, str) and raw_id:
+                return raw_id == expected_id
+        return False
+
+    async def fetch_fallback_tickers_for_symbols(self, symbols: list[str]) -> dict:
+        """Fetch bounded sequential per-symbol tickers when bulk/batch fails."""
+        from ccxt.base.errors import NetworkError, NotSupported
+        from live.market_snapshot import MarketSnapshotUnavailable, is_owner_directed_backoff
+        from utils import utc_ms
+
+        has_map = getattr(self.cca, "has", None) or {}
+        if has_map.get("fetchTicker") is not True or not callable(
+            getattr(self.cca, "fetch_ticker", None)
+        ):
+            raise NotSupported(f"{self.exchange}: single-symbol fetch_ticker fallback unsupported")
+        ordered = [s for s in dict.fromkeys(symbols or []) if s in self.markets_dict]
+        if not ordered:
+            return {}
+        if len(ordered) > 20:
+            raise MarketSnapshotUnavailable(
+                f"{self.exchange}: refusing single-symbol ticker fan-out for {len(ordered)} symbols"
+            )
+        fetched: dict[str, dict] = {}
+        received_ms_by_sym: dict[str, int] = {}
+        first_transient: Exception | None = None
+        for symbol in ordered:
+            try:
+                raw = await self.cca.fetch_ticker(symbol)
+            except BaseException as exc:
+                if is_owner_directed_backoff(exc) or not isinstance(exc, (NetworkError, OSError)):
+                    raise
+                if first_transient is None:
+                    first_transient = exc
+                continue
+            received_ms = int(utc_ms())
+            if not isinstance(raw, dict) or not self._fallback_ticker_matches_symbol(symbol, raw):
+                continue
+            if type(self)._normalize_tickers is CCXTBot._normalize_tickers:
+                try:
+                    raw_bid = float(raw.get("bid"))
+                    raw_ask = float(raw.get("ask"))
+                    raw_last = float(raw.get("last"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not (
+                    math.isfinite(raw_bid)
+                    and math.isfinite(raw_ask)
+                    and math.isfinite(raw_last)
+                    and raw_bid > 0
+                    and raw_ask > 0
+                    and raw_last > 0
+                    and raw_bid <= raw_ask
+                ):
+                    continue
+            fetched[symbol] = raw
+            received_ms_by_sym[symbol] = received_ms
+        if not fetched and first_transient is not None:
+            raise first_transient
+        normalized = self._normalize_tickers(fetched)
+        for sym, ticker in normalized.items():
+            if sym in received_ms_by_sym and isinstance(ticker, dict):
+                ticker["snapshot_received_ms"] = received_ms_by_sym[sym]
+        return normalized
+
     def _normalize_tickers(self, fetched: dict) -> dict:
         """Hook: Transform to {symbol: {bid, ask, last}} format.
 
