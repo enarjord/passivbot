@@ -4,7 +4,7 @@ import logging
 import pytest
 
 from market_snapshot import MarketSnapshotProvider
-from live.market_snapshot import MarketSnapshotUnavailable
+from live.market_snapshot import MarketSnapshotPayloadError, MarketSnapshotUnavailable
 from utils import utc_ms
 
 
@@ -1804,3 +1804,613 @@ async def test_cancellation_after_fetch_completion_retains_undelivered_failure()
     assert raised.value is failure
     assert not provider._pending_failures
     provider.raise_pending_failure()
+
+
+@pytest.mark.asyncio
+async def test_stateless_sequential_per_symbol_fallback_adapters_and_identity(monkeypatch):
+    """Verify sequential per-symbol fallback on CCXT & Binance, native ID/last validation, immediate backoff stop, and WEEX/Lighter opt-out."""
+    from types import SimpleNamespace
+    import ccxt
+    from ccxt.base.errors import NetworkError, NotSupported, RateLimitExceeded
+    from exchanges.binance import BinanceBot
+    from exchanges.ccxt_bot import CCXTBot
+    from exchanges.lighter import LighterBot
+    from exchanges.weex import WeexBot
+    import exchanges.binance as binance_mod
+    import utils as utils_mod
+
+    assert WeexBot.fetch_fallback_tickers_for_symbols is None
+    assert LighterBot.fetch_fallback_tickers_for_symbols is None
+
+    # 1. Real CCXT Bybit parse_ticker: reject wrong known, wrong unknown, missing ID, missing native last; accept matching ID.
+    ccxt_bybit = ccxt.bybit({"enableRateLimit": False})
+    btc_m = {
+        "id": "BTCUSDT", "symbol": "BTC/USDT:USDT", "base": "BTC", "quote": "USDT",
+        "settle": "USDT", "linear": True, "swap": True, "contract": True, "active": True,
+    }
+    eth_m = {
+        "id": "ETHUSDT", "symbol": "ETH/USDT:USDT", "base": "ETH", "quote": "USDT",
+        "settle": "USDT", "linear": True, "swap": True, "contract": True, "active": True,
+    }
+    ccxt_bybit.markets = {"BTC/USDT:USDT": btc_m, "ETH/USDT:USDT": eth_m}
+    ccxt_bybit.markets_by_id = {"BTCUSDT": [btc_m], "ETHUSDT": [eth_m]}
+    rows = [
+        {"symbol": "ETHUSDT", "bid1Price": "100", "ask1Price": "101", "lastPrice": "100.5"},
+        {"symbol": "UNKNOWNUSDT", "bid1Price": "100", "ask1Price": "101", "lastPrice": "100.5"},
+        {"bid1Price": "100", "ask1Price": "101", "lastPrice": "100.5"},
+        {"symbol": "BTCUSDT", "bid1Price": "100", "ask1Price": "101"},
+        {"symbol": "BTCUSDT", "bid1Price": "102", "ask1Price": "100", "lastPrice": "101"},
+        {"symbol": "BTCUSDT", "bid1Price": "100", "ask1Price": "102", "lastPrice": "101"},
+    ]
+    idx = {"i": 0}
+
+    async def _bybit_fetch(sym):
+        row = rows[idx["i"]]
+        idx["i"] += 1
+        return ccxt_bybit.parse_ticker(row, btc_m)
+
+    ccxt_bybit.fetch_ticker = _bybit_fetch
+    bybit_bot = CCXTBot.__new__(CCXTBot)
+    bybit_bot.exchange = "bybit"
+    bybit_bot.markets_dict = {"BTC/USDT:USDT": btc_m, "ETH/USDT:USDT": eth_m}
+    bybit_bot.cca = ccxt_bybit
+
+    clock = {"t": 1_700_000_000_000}
+    monkeypatch.setattr(utils_mod, "utc_ms", lambda: clock["t"])
+    for _ in range(5):
+        assert await bybit_bot.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"]) == {}
+    got_bybit = await bybit_bot.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
+    assert got_bybit["BTC/USDT:USDT"]["last"] == 101.0
+    assert got_bybit["BTC/USDT:USDT"]["snapshot_received_ms"] == clock["t"]
+
+    # 2. Immediate stop on first owner-directed backoff (0 subsequent symbols called)
+    called_syms = []
+
+    async def _rl_first(sym):
+        called_syms.append(sym)
+        err = RateLimitExceeded("429")
+        err.retry_after_seconds = 30.0
+        raise err
+
+    stop_bot = CCXTBot.__new__(CCXTBot)
+    stop_bot.exchange = "gateio"
+    stop_bot.markets_dict = {f"S{i}/USDT:USDT": {"id": f"S{i}_USDT"} for i in range(5)}
+    stop_bot.cca = SimpleNamespace(has={"fetchTicker": True}, fetch_ticker=_rl_first)
+    with pytest.raises(RateLimitExceeded) as rl_exc:
+        await stop_bot.fetch_fallback_tickers_for_symbols(list(stop_bot.markets_dict))
+    assert called_syms == ["S0/USDT:USDT"]
+    assert getattr(rl_exc.value, "retry_after_seconds", None) == 30.0
+
+    # Unsupported fetchTicker raises NotSupported
+    unsup_bot = CCXTBot.__new__(CCXTBot)
+    unsup_bot.exchange = "hyperliquid"
+    unsup_bot.markets_dict = {"BTC/USDT:USDT": {"id": "BTC"}}
+    unsup_bot.cca = SimpleNamespace(has={"fetchTicker": "emulated"})
+    with pytest.raises(NotSupported):
+        await unsup_bot.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
+
+    # 3. Binance bookTicker sequential fallback: per-response timestamp, ID match, crossed rejection, backoff stop
+    monkeypatch.setattr(binance_mod, "utc_ms", lambda: clock["t"])
+    bn_calls = []
+
+    async def _bn_book(params):
+        bn_calls.append(params["symbol"])
+        clock["t"] += 500
+        if params["symbol"] == "BTCUSDT":
+            return {"symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "102.0"}
+        if params["symbol"] == "ETHUSDT":
+            return {"symbol": "WRONGUSDT", "bidPrice": "10.0", "askPrice": "11.0"}
+        return {"symbol": "SOLUSDT", "bidPrice": "20.0", "askPrice": "19.0"}
+
+    bn_bot = BinanceBot.__new__(BinanceBot)
+    bn_bot.exchange = "binance"
+    bn_bot.markets_dict = {
+        "BTC/USDT:USDT": {"id": "BTCUSDT"},
+        "ETH/USDT:USDT": {"id": "ETHUSDT"},
+        "SOL/USDT:USDT": {"id": "SOLUSDT"},
+    }
+    bn_bot.symbol_ids = {"BTC/USDT:USDT": "BTCUSDT", "ETH/USDT:USDT": "ETHUSDT", "SOL/USDT:USDT": "SOLUSDT"}
+    bn_bot.cca = SimpleNamespace(fapipublic_get_ticker_bookticker=_bn_book)
+    got_bn = await bn_bot.fetch_fallback_tickers_for_symbols(list(bn_bot.markets_dict))
+    assert list(got_bn) == ["BTC/USDT:USDT"]
+    assert got_bn["BTC/USDT:USDT"]["last"] == 101.0
+    assert got_bn["BTC/USDT:USDT"]["snapshot_received_ms"] == 1_700_000_000_500
+
+    # >20 symbols refused immediately
+    bn_bot.markets_dict = {f"C{i}/USDT:USDT": {"id": f"C{i}USDT"} for i in range(21)}
+    bn_bot.symbol_ids = {f"C{i}/USDT:USDT": f"C{i}USDT" for i in range(21)}
+    with pytest.raises(MarketSnapshotUnavailable):
+        await bn_bot.fetch_fallback_tickers_for_symbols(list(bn_bot.markets_dict))
+
+
+@pytest.mark.asyncio
+async def test_stateless_provider_wave_budget_backoff_not_supported_and_structured_events():
+    """Verify provider fallback wave budget, sibling backoff stop, NotSupported scoping, missing-symbol batch fallback, and structured market.snapshot_fallback telemetry."""
+    from types import SimpleNamespace
+    from ccxt.base.errors import NetworkError, NotSupported, RateLimitExceeded
+    from live.event_bus import EventTypes, LiveEvent, LiveEventPipeline, ReasonCodes, format_console_event
+    from passivbot import Passivbot
+
+    # 1. Sibling waiters sharing ONE failed primary bulk task serialize and abort immediately after first 429
+    fb_calls = []
+
+    async def _bulk_down():
+        await asyncio.sleep(0.01)
+        raise NetworkError("bulk down")
+
+    async def _fb_rl(ss):
+        fb_calls.append(tuple(ss))
+        err = RateLimitExceeded("429")
+        err.retry_after_seconds = 20.0
+        raise err
+
+    p_wave = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_fb_rl,
+    )
+    outcomes = await asyncio.gather(
+        *(p_wave.get_snapshots([f"S{i}/USDT:USDT"], max_age_ms=5_000) for i in range(8)),
+        return_exceptions=True,
+    )
+    assert len(fb_calls) == 1
+    assert all(isinstance(o, RateLimitExceeded) for o in outcomes)
+
+    # 2. >20 sibling symbols sharing ONE failed primary bulk task are blocked by the 20-symbol wave budget
+    fb24_calls = []
+    blocked_events = []
+
+    async def _fb24(ss):
+        fb24_calls.append(tuple(ss))
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p24 = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_fb24,
+        fallback_observer=lambda payload: blocked_events.append(payload),
+    )
+    res24 = await asyncio.gather(
+        *(p24.get_snapshots([f"M{i}/USDT:USDT"], max_age_ms=5_000) for i in range(24)),
+        return_exceptions=True,
+    )
+    assert len(fb24_calls) <= 20
+    assert any(e["status"] == "skipped" and e["reason_code"] == "market_snapshot_fallback_blocked" for e in blocked_events)
+    assert any(isinstance(r, MarketSnapshotUnavailable) for r in res24)
+
+    # 3. NotSupported exempted on fallback ONLY (primary NotSupported still propagates)
+    p_ns_fb = MarketSnapshotProvider(
+        exchange_name="hyperliquid",
+        fetch_tickers=lambda: (_ for _ in ()).throw(NetworkError("bulk fail")),
+        fetch_fallback_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NotSupported("no single")),
+    )
+    with pytest.raises(MarketSnapshotUnavailable):
+        await p_ns_fb.get_snapshots(["BTC/USDT:USDT"], max_age_ms=5_000)
+    p_ns_fb.raise_pending_failure()
+
+    p_ns_pri = MarketSnapshotProvider(
+        exchange_name="gateio",
+        fetch_tickers=lambda: (_ for _ in ()).throw(NotSupported("primary unsupported")),
+    )
+    with pytest.raises(NotSupported):
+        await p_ns_pri.get_snapshots(["BTC/USDT:USDT"], max_age_ms=5_000)
+
+    # 4. Structured market.snapshot_fallback events: shared reader counts once, partial bulk preserves streak,
+    #    crossed primary quote does not recover, recovery emits once when affected symbol returns, and console throttles repeats.
+    emitted: list[LiveEvent] = []
+
+    def _emit_live_event(event_type, *, level="info", component="", tags=(), cycle_id=None, status=None, reason_code=None, data=None, **kw):
+        ev = LiveEvent(
+            event_type=event_type,
+            level=level,
+            component=component,
+            tags=tuple(tags),
+            cycle_id=cycle_id,
+            status=status,
+            reason_code=reason_code,
+            data=dict(data or {}),
+        )
+        emitted.append(ev)
+        return ev
+
+    obs_bot = SimpleNamespace(
+        exchange="bitget",
+        _emit_live_event=_emit_live_event,
+        _current_live_event_cycle_id="c1",
+    )
+    mode = {"b_state": "missing"}
+
+    async def _bulk_ab():
+        rows = {"A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1}}
+        if mode["b_state"] == "crossed":
+            rows["B/USDT:USDT"] = {"bid": 22.0, "ask": 20.0, "last": 21.0}
+        elif mode["b_state"] == "valid":
+            rows["B/USDT:USDT"] = {"bid": 20.0, "ask": 20.2, "last": 20.1}
+        return rows
+
+    async def _fb_b(ss):
+        await asyncio.sleep(0.01)
+        return {s: {"bid": 20.0, "ask": 20.2, "last": 20.1} for s in ss}
+
+    p_ev = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=_bulk_ab,
+        fetch_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NetworkError("batch down")),
+        fetch_fallback_tickers_for_symbols=_fb_b,
+    )
+    p_ev.set_fallback_observer(
+        lambda payload: Passivbot._handle_market_snapshot_fallback_event(obs_bot, payload)
+    )
+
+    # 3 concurrent readers sharing one fallback count ONCE (consecutive_count == 1)
+    r1, r2, r3 = await asyncio.gather(
+        p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True),
+        p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True),
+        p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True),
+    )
+    assert r1["B/USDT:USDT"].last == r2["B/USDT:USDT"].last == r3["B/USDT:USDT"].last == 20.1
+    assert len(emitted) == 1
+    assert emitted[-1].event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK
+    assert emitted[-1].status == "degraded"
+    assert emitted[-1].reason_code == ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED
+    assert emitted[-1].data["consecutive_count"] == 1
+    assert "[market] snapshot_fallback status=degraded" in format_console_event(emitted[-1])
+
+    # Second read (after B's cache expires) with A from bulk and B still via fallback increments streak to 2 (NO bogus recovery!)
+    p_ev._cache.pop("B/USDT:USDT", None)
+    await p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert [e.status for e in emitted] == ["degraded", "degraded"]
+    assert emitted[-1].data["consecutive_count"] == 2
+
+    # Crossed primary quote for B does NOT emit recovery
+    p_ev._cache.pop("B/USDT:USDT", None)
+    mode["b_state"] = "crossed"
+    await p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert [e.status for e in emitted] == ["degraded", "degraded", "degraded"]
+    assert emitted[-1].data["consecutive_count"] == 3
+
+    # Valid primary quote for B emits recovery ONCE with prior streak 3
+    p_ev._cache.pop("B/USDT:USDT", None)
+    mode["b_state"] = "valid"
+    await p_ev.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000, refresh=True)
+    assert [e.status for e in emitted] == ["degraded", "degraded", "degraded", "recovered"]
+    assert emitted[-1].reason_code == ReasonCodes.MARKET_SNAPSHOT_FALLBACK_RECOVERED
+    assert emitted[-1].data["consecutive_count"] == 3
+    assert "[market] snapshot_fallback status=recovered" in format_console_event(emitted[-1])
+
+    # Console throttle suppresses unchanged degraded repeats within 60s and projects recovered immediately
+    pipe = LiveEventPipeline(start=False)
+    route = pipe.routes[EventTypes.MARKET_SNAPSHOT_FALLBACK]
+    base_ts = 1_700_000_000_000
+    proj = [
+        pipe._should_emit_throttled_sink(
+            "console",
+            LiveEvent(
+                event_type=ev.event_type,
+                level=ev.level,
+                status=ev.status,
+                reason_code=ev.reason_code,
+                ts_ms=base_ts + i * 1_000,
+                data=ev.data,
+            ),
+            route,
+        )
+        for i, ev in enumerate(emitted)
+    ]
+    assert proj == [True, False, False, True]
+
+    # 5. Overlapping distinct sub-batches sharing ONE failed bulk request respect the 20-request cap (never 39)
+    syms20 = [f"OV{i}/USDT:USDT" for i in range(20)]
+    ov_wire_calls = 0
+
+    async def _ov_fb(ss):
+        nonlocal ov_wire_calls
+        ov_wire_calls += len(ss)
+        await asyncio.sleep(0.01)
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_ov = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_ov_fb,
+    )
+    ov_res = await asyncio.gather(
+        p_ov.get_snapshots(syms20, max_age_ms=5_000),
+        p_ov.get_snapshots(syms20[1:], max_age_ms=5_000),
+        return_exceptions=True,
+    )
+    assert ov_wire_calls <= 20
+    assert any(isinstance(r, MarketSnapshotUnavailable) for r in ov_res)
+
+    # 6. Two failed primary waves sharing ONE fallback task both record its 429 so Wave 2's queued sibling sends 0 calls
+    wave_bulk_n = 0
+    wave_fb_calls = []
+    wave1_in_fb = asyncio.Event()
+    wave1_release = asyncio.Event()
+
+    async def _two_wave_bulk():
+        nonlocal wave_bulk_n
+        wave_bulk_n += 1
+        await asyncio.sleep(0.01)
+        raise NetworkError(f"bulk-{wave_bulk_n}")
+
+    async def _two_wave_fb(ss):
+        wave_fb_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            wave1_in_fb.set()
+            await wave1_release.wait()
+            err = RateLimitExceeded("429")
+            err.retry_after_seconds = 30.0
+            raise err
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_tw = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_two_wave_bulk,
+        fetch_fallback_tickers_for_symbols=_two_wave_fb,
+    )
+    t_w1 = asyncio.create_task(p_tw.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await wave1_in_fb.wait()
+    # Start Wave 2 with two readers: one shares ["A"] with Wave 1, one queues ["B"] behind _fallback_lock
+    t_w2a = asyncio.create_task(p_tw.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    t_w2b = asyncio.create_task(p_tw.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.03)
+    wave1_release.set()
+    tw_out = await asyncio.gather(t_w1, t_w2a, t_w2b, return_exceptions=True)
+    assert wave_fb_calls == [("A/USDT:USDT",)]
+    assert all(isinstance(o, RateLimitExceeded) for o in tw_out)
+
+    # 7. Shared fallback with mixed reader freshness limits still reports fallback use when the longer-TTL reader accepts the quote
+    from utils import utc_ms
+
+    mixed_events = []
+
+    async def _aged_fb(ss):
+        await asyncio.sleep(0.01)
+        aged_ts = int(utc_ms()) - 6_000
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1, "snapshot_received_ms": aged_ts} for s in ss}
+
+    p_mix = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_aged_fb,
+        fallback_observer=lambda payload: mixed_events.append(payload),
+    )
+    r_short, r_long = await asyncio.gather(
+        p_mix.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000),
+        p_mix.get_snapshots(["A/USDT:USDT"], max_age_ms=10_000),
+        return_exceptions=True,
+    )
+    assert isinstance(r_short, MarketSnapshotUnavailable)
+    assert isinstance(r_long, dict) and r_long["A/USDT:USDT"].last == 10.1
+    assert len(mixed_events) == 1
+    assert mixed_events[0]["status"] == "degraded"
+    assert mixed_events[0]["consecutive_count"] == 1
+    assert "A/USDT:USDT" in p_mix._fallback_active_symbols
+
+    # 8. Three-wave inherited 429 marks EVERY participating wave so Wave 3's queued sibling sends 0 calls,
+    #    and after 100 backoffs all internal wave/fallback maps retain 0 entries.
+    tw3_n = 0
+    tw3_fb_calls = []
+    w1_hold = asyncio.Event()
+    w1_go = asyncio.Event()
+
+    async def _tw3_bulk():
+        nonlocal tw3_n
+        tw3_n += 1
+        await asyncio.sleep(0.005)
+        raise NetworkError(f"tw3-{tw3_n}")
+
+    async def _tw3_fb(ss):
+        tw3_fb_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            w1_hold.set()
+            await w1_go.wait()
+            err = RateLimitExceeded("429")
+            err.retry_after_seconds = 30.0
+            raise err
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_tw3 = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_tw3_bulk,
+        fetch_fallback_tickers_for_symbols=_tw3_fb,
+    )
+    # Wave 1 holds lock on ["A"]; Wave 2 queues ["B"] behind lock (joins Wave 1 on ["A"] too);
+    # Wave 3 joins ["B"] with Wave 2 and queues ["C"] behind lock!
+    t1 = asyncio.create_task(p_tw3.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await w1_hold.wait()
+    t2a = asyncio.create_task(p_tw3.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    t2b = asyncio.create_task(p_tw3.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    t3b = asyncio.create_task(p_tw3.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    t3c = asyncio.create_task(p_tw3.get_snapshots(["C/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    w1_go.set()
+    tw3_out = await asyncio.gather(t1, t2a, t2b, t3b, t3c, return_exceptions=True)
+    assert tw3_fb_calls == [("A/USDT:USDT",)]
+    assert all(isinstance(o, RateLimitExceeded) for o in tw3_out)
+
+    # 100 backoffs retain 0 entries across all wave/fallback maps
+    p_leak = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=lambda: (_ for _ in ()).throw(NetworkError("down")),
+        fetch_fallback_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(RateLimitExceeded("429")),
+    )
+    for i in range(100):
+        with pytest.raises(RateLimitExceeded):
+            await p_leak.get_snapshots([f"L{i}/USDT:USDT"], max_age_ms=5_000)
+    assert len(p_leak._wave_readers) == 0
+    assert len(p_leak._wave_backoffs) == 0
+    assert len(p_leak._wave_requests) == 0
+    assert len(p_leak._fallback_task_waves) == 0
+    assert len(p_leak._fallback_reported_symbols) == 0
+    assert len(p_leak._fallback_counted_tasks) == 0
+
+    # 9. Mixed-TTL readers accepting different symbols from ONE shared fallback count ONCE
+    diff_events = []
+
+    async def _diff_age_fb(ss):
+        await asyncio.sleep(0.01)
+        now_t = int(utc_ms())
+        return {
+            "A/USDT:USDT": {"bid": 10.0, "ask": 10.2, "last": 10.1, "snapshot_received_ms": now_t - 1_000},
+            "B/USDT:USDT": {"bid": 20.0, "ask": 20.2, "last": 20.1, "snapshot_received_ms": now_t - 6_000},
+        }
+
+    p_diff = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_diff_age_fb,
+        fallback_observer=lambda payload: diff_events.append(payload),
+    )
+    rd1, rd2 = await asyncio.gather(
+        p_diff.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=5_000),
+        p_diff.get_snapshots(["A/USDT:USDT", "B/USDT:USDT"], max_age_ms=10_000),
+        return_exceptions=True,
+    )
+    assert isinstance(rd1, MarketSnapshotUnavailable)
+    assert isinstance(rd2, dict) and rd2["B/USDT:USDT"].last == 20.1
+    assert len(diff_events) == 1
+    assert diff_events[0]["consecutive_count"] == 1
+    assert {"A/USDT:USDT", "B/USDT:USDT"}.issubset(p_diff._fallback_active_symbols)
+
+    # 10. KuCoin single-ticker fallback labels source as fetch_fallback_tickers_symbols (not kucoin_all_tickers)
+    from exchanges.kucoin import KucoinBot
+
+    kc = KucoinBot.__new__(KucoinBot)
+    kc.exchange = "kucoin"
+    kc.markets_dict = {"BTC/USDT:USDT": {"id": "XBTUSDTM"}}
+    kc.cca = SimpleNamespace(
+        has={"fetchTicker": True},
+        fetch_ticker=lambda sym: asyncio.sleep(
+            0,
+            result={
+                "symbol": sym,
+                "bid": 100.0,
+                "ask": 101.0,
+                "last": 100.5,
+                "info": {"symbol": "XBTUSDTM", "bestBidPrice": "100.0", "bestAskPrice": "101.0", "price": "100.5"},
+            },
+        ),
+    )
+    kc_out = await kc.fetch_fallback_tickers_for_symbols(["BTC/USDT:USDT"])
+    assert kc_out["BTC/USDT:USDT"]["source"] == "fetch_fallback_tickers_symbols"
+
+    # 11. Cancelled readers on the same wave still keep wave backoff alive for queued sibling fallback
+    c_fb_calls = []
+    c_hold = asyncio.Event()
+    c_go = asyncio.Event()
+
+    async def _c_fb(ss):
+        c_fb_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            c_hold.set()
+            await c_go.wait()
+            raise RateLimitExceeded("429")
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_canc = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_c_fb,
+    )
+    tc1 = asyncio.create_task(p_canc.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    tc2 = asyncio.create_task(p_canc.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await c_hold.wait()
+    await asyncio.sleep(0.01)
+    tc1.cancel()
+    tc2.cancel()
+    await asyncio.gather(tc1, tc2, return_exceptions=True)
+    c_go.set()
+    await asyncio.sleep(0.02)
+    assert c_fb_calls == [("A/USDT:USDT",)]
+    assert len(p_canc._wave_readers) == 0 and len(p_canc._wave_backoffs) == 0
+
+    # 12. Wave joining an already-queued 20-symbol fallback charges its budget and blocks a 21st request
+    j_calls = 0
+    j_hold = asyncio.Event()
+    j_go = asyncio.Event()
+
+    async def _j_fb(ss):
+        nonlocal j_calls
+        j_calls += len(ss)
+        if len(ss) == 20:
+            j_hold.set()
+            await j_go.wait()
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_join = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_tw3_bulk,
+        fetch_fallback_tickers_for_symbols=_j_fb,
+    )
+    tj1 = asyncio.create_task(p_join.get_snapshots(syms20, max_age_ms=5_000))
+    await j_hold.wait()
+    # Wave 2 joins the 20-symbol fallback AND tries a 21st symbol in the same wave -> 21st blocked!
+    tj2a = asyncio.create_task(p_join.get_snapshots(syms20, max_age_ms=5_000))
+    tj2b = asyncio.create_task(p_join.get_snapshots(["EXTRA/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    j_go.set()
+    j_out = await asyncio.gather(tj1, tj2a, tj2b, return_exceptions=True)
+    assert j_calls == 20
+    assert isinstance(j_out[2], MarketSnapshotUnavailable)
+
+    # 13. Malformed / NotSupported primary responses release wave entries (0 retained)
+    p_mal = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=lambda: asyncio.sleep(0, result="not-a-dict"),
+    )
+    with pytest.raises(MarketSnapshotPayloadError):
+        await p_mal.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+    assert len(p_mal._wave_readers) == 0
+
+    p_unsup = MarketSnapshotProvider(
+        exchange_name="bitget",
+        fetch_tickers=None,
+        fetch_tickers_for_symbols=lambda _s: (_ for _ in ()).throw(NotSupported("unsupported")),
+        ticker_strategy="symbols",
+    )
+    with pytest.raises(NotSupported):
+        await p_unsup.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000)
+    assert len(p_unsup._wave_readers) == 0
+
+    # 14. Queued sibling [C] ahead of wave-linking [B] aborts immediately when [A] hits 429
+    q_calls = []
+    q_hold = asyncio.Event()
+    q_go = asyncio.Event()
+
+    async def _q_bulk():
+        await asyncio.sleep(0.005)
+        raise NetworkError("bulk down")
+
+    async def _q_fb(ss):
+        q_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            q_hold.set()
+            await q_go.wait()
+            err = RateLimitExceeded("429")
+            err.retry_after_seconds = 30.0
+            raise err
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_q = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_q_bulk,
+        fetch_fallback_tickers_for_symbols=_q_fb,
+    )
+    tq_a = asyncio.create_task(p_q.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await q_hold.wait()
+    # Wave 2 queues [C] ahead of [B]
+    tq_c = asyncio.create_task(p_q.get_snapshots(["C/USDT:USDT"], max_age_ms=5_000))
+    tq_b = asyncio.create_task(p_q.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    # Wave 3 joins [A] and [B]
+    tq_3a = asyncio.create_task(p_q.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    tq_3b = asyncio.create_task(p_q.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.02)
+    q_go.set()
+    q_out = await asyncio.gather(tq_a, tq_c, tq_b, tq_3a, tq_3b, return_exceptions=True)
+    assert q_calls == [("A/USDT:USDT",)]
+    assert all(isinstance(o, RateLimitExceeded) and o.retry_after_seconds == 30.0 for o in q_out)
+    assert len(p_q._wave_readers) == 0 and len(p_q._wave_backoffs) == 0
