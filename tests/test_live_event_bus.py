@@ -5276,3 +5276,122 @@ def test_pipeline_compression_backpressure_diagnostic_does_not_rotate_or_loop_wh
 
     assert pipeline.close(timeout=5.0) is True
     publisher.close(timeout=5.0)
+
+
+def test_throttle_cap_applies_to_managed_ema_transitions_and_degraded_warns_once(caplog):
+    """Managed EMA transitions respect the 512-key throttle cap and _record_degraded warns once."""
+    import logging
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+        _THROTTLE_STATE_MAX_KEYS,
+    )
+
+    logger = logging.getLogger("test.event_bus.r2_slim")
+    logger.setLevel(logging.INFO)
+    logger.propagate = True
+    pipeline = LiveEventPipeline(
+        console_sink=ConsoleSummarySink(logger=logger),
+    )
+    try:
+        for i in range(_THROTTLE_STATE_MAX_KEYS):
+            pipeline._throttle_last_emit_ms[
+                (
+                    "console",
+                    EventTypes.RESTING_CLOSE_PRESERVED,
+                    f"S{i}",
+                    "long",
+                    ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                )
+            ] = 1_000 + i
+        ema_ev = LiveEvent(
+            EventTypes.EMA_UNAVAILABLE,
+            level="warning",
+            source="live",
+            component="strategy",
+            status="degraded",
+            ts_ms=2_000_000,
+            data={
+                "action": "scope_consumers_in_rust",
+                "transition": "entered",
+                "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"]},
+            },
+        )
+        route = pipeline.routes[ema_ev.event_type]
+        assert pipeline._should_emit_throttled_sink("console", ema_ev, route) is True
+        assert len(pipeline._throttle_last_emit_ms) == _THROTTLE_STATE_MAX_KEYS
+
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            pipeline._record_degraded(
+                reason_code="queue_overflow", message="live event queue full"
+            )
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+    finally:
+        pipeline.close(timeout=2.0)
+
+
+def test_failed_text_sink_does_not_arm_throttle_and_degraded_warning_fault_keeps_monitor_alive(
+    monkeypatch,
+):
+    """Failed text writes leave throttle unarmed, and logging faults in _record_degraded still deliver to monitor."""
+    import logging
+    from live.event_bus import (
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    text_calls = 0
+    fail_text = True
+    monitor_events: list[LiveEvent] = []
+
+    class _TextSink:
+        def write(self, event: LiveEvent) -> None:
+            nonlocal text_calls
+            text_calls += 1
+            if fail_text:
+                raise OSError("disk temporarily full")
+
+    class _MonitorSink:
+        def write(self, event: LiveEvent) -> None:
+            monitor_events.append(event)
+
+    pipeline = LiveEventPipeline(
+        console_sink=None,
+        text_sink=_TextSink(),
+        monitor_sinks=[_MonitorSink()],
+    )
+    try:
+        ev = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            level="info",
+            source="live",
+            component="execution",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            ts_ms=10_000,
+            data={"position_qty": 1.0, "order_count": 1, "remaining_qty": 1.0, "orders_digest": "abc"},
+        )
+        pipeline.emit(ev)
+        assert text_calls == 1
+        fail_text = False
+        pipeline.emit(ev)
+        assert text_calls == 2, "failed text write must not arm 30m throttle"
+        # Next identical repeat AFTER successful text write IS throttled.
+        pipeline.emit(ev)
+        assert text_calls == 2
+
+        # Fallback logging.warning raising ValueError (closed stderr) must still deliver to monitor sink.
+        monkeypatch.setattr(logging, "warning", lambda *a, **k: (_ for _ in ()).throw(ValueError("I/O operation on closed file")))
+        monitor_events.clear()
+        pipeline._record_degraded(reason_code="queue_overflow", message="queue full")
+        assert any(e.reason_code == "queue_overflow" for e in monitor_events)
+    finally:
+        pipeline.close(timeout=2.0)

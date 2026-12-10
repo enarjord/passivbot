@@ -445,3 +445,192 @@ def test_debug_superseded_pure_expiry_tracks_replaced_samples_without_churn():
         )
     finally:
         pipeline.close()
+
+
+def test_hsl_reminder_keeps_repeat_suffix_on_warning_after_superseded_sample():
+    clock = Clock()
+    logger = Logger()
+    sink = ConsoleSummarySink(logger=logger, admission=ConsoleAdmission(clock=clock))
+    degraded = event(
+        level="warning",
+        data={"console_state": "b" * 64, "observation_status": "stale", "stale_reasons": ["input_expired"]},
+    )
+    superseded = replace(
+        event(
+            level="debug",
+            data={
+                "console_state": "b" * 64,
+                "observation_status": "stale",
+                "stale_reasons": ["input_expired"],
+                "console_replaced_observation": True,
+                "age_ms": 9500,
+            },
+        ),
+        status="succeeded",
+    )
+    sink.write(degraded)
+    clock.now = 60.0
+    sink.write(superseded)
+    clock.now = 180.0
+    sink.write(degraded)
+    clock.now = 300.0
+    sink.write(degraded)
+
+    warnings = [line for level, line in logger.lines if level == logging.WARNING]
+    debugs = [line for level, line in logger.lines if level == logging.DEBUG]
+    assert len(warnings) == 2
+    assert "repeats=2 over=300s" in warnings[-1]
+    assert any("prior observations replaced; count=1 max_sample_age=9.5s" in line for line in debugs)
+
+
+def test_emit_event_isolates_debug_breadcrumb_logging_failure(monkeypatch):
+    from types import SimpleNamespace
+    import live.event_bus as event_bus
+
+    class _FailingPipeline:
+        def emit(self, _event, **_kwargs):
+            raise RuntimeError("pipeline down")
+
+    def _boom(*_args, **_kwargs):
+        raise ValueError("I/O operation on closed file.")
+
+    monkeypatch.setattr(event_bus.logging, "debug", _boom)
+    bot = SimpleNamespace(_live_event_pipeline=_FailingPipeline())
+    assert event_bus.emit_event(bot, LiveEvent(EventTypes.SNAPSHOT_BUILT)) is None
+
+
+def test_configure_logging_isolates_closed_stderr_so_file_handler_receives_risk_warning_once(
+    tmp_path, monkeypatch
+):
+    import io
+    import sys
+    from logging_setup import configure_logging
+    from live.event_bus import ConsoleSummarySink, ListEventSink, LiveEventPipeline
+
+    log_path = tmp_path / "bot.log"
+    closed_stderr = io.StringIO()
+    closed_stderr.close()
+    monkeypatch.setattr(sys, "stderr", closed_stderr)
+    root = logging.getLogger()
+    orig_handlers = list(root.handlers)
+    orig_level = root.level
+    try:
+        configure_logging(debug=1, log_file=str(log_path), stream=True, rotation=True)
+        monitor = ListEventSink()
+        pipeline = LiveEventPipeline(
+            console_sink=ConsoleSummarySink(logger=logging.getLogger("passivbot.test.closed_stderr")),
+            monitor_sinks=[monitor],
+        )
+        try:
+            pipeline.emit(
+                LiveEvent(
+                    EventTypes.RISK_INPUT_STATUS,
+                    level="warning",
+                    status="degraded",
+                    data={"symbol": "BTC/USDT:USDT", "reason": "quote_stale"},
+                )
+            )
+            assert pipeline.flush(timeout=2.0)
+        finally:
+            assert pipeline.close(timeout=2.0)
+        for handler in root.handlers:
+            handler.flush()
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        for handler in orig_handlers:
+            root.addHandler(handler)
+        root.setLevel(orig_level)
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert "WARNING" in lines[0]
+    assert any(ev.event_type == EventTypes.RISK_INPUT_STATUS for ev in monitor.events)
+
+
+def test_r7_overlapping_resting_close_throttled_and_debug_detail_failure_does_not_duplicate_hsl():
+    import threading
+    from live.event_bus import ReasonCodes
+
+    # 1. Two overlapping identical resting-close events emit only ONE console record even when
+    #    a concurrent changed signature overlaps in flight.
+    entered1 = threading.Event()
+    entered_changed = threading.Event()
+    release = threading.Event()
+    written = []
+
+    class _BlockingConsole:
+        def write(self, ev):
+            written.append(ev.data.get("orders_digest"))
+            if ev.data.get("orders_digest") == "d1":
+                entered1.set()
+            else:
+                entered_changed.set()
+            assert release.wait(timeout=2.0)
+
+    pipeline = LiveEventPipeline(console_sink=_BlockingConsole(), start=False)
+    ev1 = LiveEvent(
+        EventTypes.RESTING_CLOSE_PRESERVED,
+        level="warning",
+        symbol="BTC/USDT:USDT",
+        pside="long",
+        reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+        ts_ms=1_700_000_000_000,
+        data={"position_qty": 1.0, "order_count": 1, "remaining_qty": 1.0, "orders_digest": "d1"},
+    )
+    ev_changed = replace(
+        ev1,
+        ts_ms=1_700_000_000_500,
+        data={"position_qty": 1.0, "order_count": 2, "remaining_qty": 1.0, "orders_digest": "d2"},
+    )
+    ev1_dup = replace(ev1, ts_ms=1_700_000_001_000)
+    t1 = threading.Thread(target=pipeline.emit, args=(ev1,))
+    t_chg = threading.Thread(target=pipeline.emit, args=(ev_changed,))
+    t1.start()
+    assert entered1.wait(timeout=2.0)
+    t_chg.start()
+    assert entered_changed.wait(timeout=2.0)
+    pipeline.emit(ev1_dup)
+    release.set()
+    t1.join(timeout=2.0)
+    t_chg.join(timeout=2.0)
+    assert sorted(written) == ["d1", "d2"]
+
+    # 2. Failing DEBUG detail after WARNING succeeds must neither raise nor duplicate WARNING.
+    clock = Clock()
+    warn_lines = []
+    fail_debug = [True]
+
+    class _FailDebugLogger:
+        def log(self, level, msg):
+            if level == logging.DEBUG and "prior observations replaced" in msg and fail_debug[0]:
+                fail_debug[0] = False
+                raise OSError("debug write failed")
+            if level == logging.WARNING:
+                warn_lines.append(msg)
+
+    sink = ConsoleSummarySink(logger=_FailDebugLogger(), admission=ConsoleAdmission(clock=clock))
+    superseded = replace(
+        event(
+            level="debug",
+            data={
+                "console_state": "c" * 64,
+                "observation_status": "stale",
+                "stale_reasons": ["input_expired"],
+                "console_replaced_observation": True,
+                "age_ms": 5000,
+            },
+        ),
+        status="succeeded",
+    )
+    degraded = event(
+        level="warning",
+        data={"console_state": "c" * 64, "observation_status": "stale", "stale_reasons": ["input_expired"]},
+    )
+    sink.write(superseded)
+    clock.now = 10.0
+    assert sink.write(degraded) is not None
+    clock.now = 11.0
+    sink.write(degraded)
+    assert len(warn_lines) == 1

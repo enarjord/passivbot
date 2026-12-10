@@ -148,7 +148,10 @@ scope state. Account-generation changes and concurrent input or scope warnings k
 severity, including in the console fallback. Both observations remain durable. Equivalent degraded
 observations get an event-driven repeat summary at most every five minutes. No reminder is generated
 without a new observation. Presentation state is bounded,
-resets on restart, and advances its delivery checkpoint only after a successful sink write.
+resets on restart, and advances its delivery checkpoint only when the sink write returns without raising
+(errors handled internally by standard Python `logging` handlers via `Handler.handleError()` follow
+normal stdlib logging semantics without per-handler replay tracking; structured and monitor sinks
+remain durable).
 
 ### Incident Projection
 
