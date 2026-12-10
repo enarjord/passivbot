@@ -57,6 +57,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `execution.create_sent`
 - `execution.create_skipped`
 - `execution.create_succeeded`
+- `execution.min_cost_attribution`
 - `fill.ingested`
 - `fill.position_open_boundary_recovery_used`
 - `fill.position_price_tolerance_used`
@@ -74,6 +75,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `hsl.red_triggered`
 - `hsl.status`
 - `hsl.transition`
+- `market.quote_diagnostic`
 - `market.snapshot_diagnostic_skipped`
 - `market.snapshot_fallback`
 - `open_orders.snapshot_delta`
@@ -194,6 +196,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `exchange_config_refresh_failed`
 - `exchange_exception`
 - `exchange_margin_retry`
+- `exchange_min_cost_adjusted`
 - `exchange_time_sync`
 - `exchange_time_sync_unavailable`
 - `execution_loop_error_burst`
@@ -203,6 +206,13 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `fill_cache_rebuild_started`
 - `forager_eligibility_membership_changed`
 - `fresh_entry_eligibility`
+- `hip3_quote_crossed_impact_pxs`
+- `hip3_quote_invalid_context`
+- `hip3_quote_invalid_impact_pxs`
+- `hip3_quote_invalid_reference_price`
+- `hip3_quote_invalid_reference_skipped`
+- `hip3_quote_malformed_impact_pxs`
+- `hip3_quote_missing_usable_price`
 - `hsl_balance_override_account_level_replay_unsafe`
 - `hsl_held_protective_ready`
 - `hsl_history_empty`
@@ -225,6 +235,12 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `market_snapshot_fallback_recovered`
 - `market_snapshot_fallback_used`
 - `memory_snapshot`
+- `min_cost_ambiguous_untagged_multi_status`
+- `min_cost_asset_id_mismatch`
+- `min_cost_conflicting_asset_tags`
+- `min_cost_malformed_asset_tag`
+- `min_cost_unattributed_untagged`
+- `min_cost_unknown_asset_id`
 - `min_effective_cost_blocked`
 - `monitor_compression_queue_full`
 - `new_fill`
