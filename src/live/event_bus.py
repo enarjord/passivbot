@@ -4129,10 +4129,13 @@ class ConsoleSummarySink:
             if written is not None:
                 self._replaced_hsl.pop(key, None)
                 if replaced_detail is not None:
-                    self.logger.log(
-                        logging.DEBUG,
-                        '[risk] prior observations replaced; count=' + replaced_detail,
-                    )
+                    try:
+                        self.logger.log(
+                            logging.DEBUG,
+                            '[risk] prior observations replaced; count=' + replaced_detail,
+                        )
+                    except Exception:
+                        pass
             return written
         counts = event.data.get("filter_counts")
         cancel_first_only = (
@@ -5285,16 +5288,22 @@ class LiveEventPipeline:
                     self._throttle_last_signature.get(key),
                 ):
                     return False, None
-                active = in_flight.get(key)
-                if active is not None and _matches_previous(active[0], active[1]):
+                active_list = in_flight.get(key)
+                if active_list and any(
+                    _matches_previous(ts, sig) for ts, sig, _ in active_list
+                ):
                     return False, None
-            in_flight[key] = (now_ms, stored_sig, token)
+            in_flight.setdefault(key, []).append((now_ms, stored_sig, token))
 
         def _finish(delivered: bool) -> None:
             with self._state_lock:
-                active = in_flight.get(key)
-                if active is not None and active[2] is token:
-                    in_flight.pop(key, None)
+                active_list = in_flight.get(key)
+                if active_list:
+                    remaining = [entry for entry in active_list if entry[2] is not token]
+                    if remaining:
+                        in_flight[key] = remaining
+                    else:
+                        in_flight.pop(key, None)
                 if not delivered:
                     return
                 if (

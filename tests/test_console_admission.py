@@ -553,15 +553,20 @@ def test_r7_overlapping_resting_close_throttled_and_debug_detail_failure_does_no
     import threading
     from live.event_bus import ReasonCodes
 
-    # 1. Two overlapping identical resting-close events emit only ONE console record.
-    entered = threading.Event()
+    # 1. Two overlapping identical resting-close events emit only ONE console record even when
+    #    a concurrent changed signature overlaps in flight.
+    entered1 = threading.Event()
+    entered_changed = threading.Event()
     release = threading.Event()
     written = []
 
     class _BlockingConsole:
         def write(self, ev):
-            written.append(ev)
-            entered.set()
+            written.append(ev.data.get("orders_digest"))
+            if ev.data.get("orders_digest") == "d1":
+                entered1.set()
+            else:
+                entered_changed.set()
             assert release.wait(timeout=2.0)
 
     pipeline = LiveEventPipeline(console_sink=_BlockingConsole(), start=False)
@@ -574,16 +579,25 @@ def test_r7_overlapping_resting_close_throttled_and_debug_detail_failure_does_no
         ts_ms=1_700_000_000_000,
         data={"position_qty": 1.0, "order_count": 1, "remaining_qty": 1.0, "orders_digest": "d1"},
     )
-    ev2 = replace(ev1, ts_ms=1_700_000_001_000)
+    ev_changed = replace(
+        ev1,
+        ts_ms=1_700_000_000_500,
+        data={"position_qty": 1.0, "order_count": 2, "remaining_qty": 1.0, "orders_digest": "d2"},
+    )
+    ev1_dup = replace(ev1, ts_ms=1_700_000_001_000)
     t1 = threading.Thread(target=pipeline.emit, args=(ev1,))
+    t_chg = threading.Thread(target=pipeline.emit, args=(ev_changed,))
     t1.start()
-    assert entered.wait(timeout=2.0)
-    pipeline.emit(ev2)
+    assert entered1.wait(timeout=2.0)
+    t_chg.start()
+    assert entered_changed.wait(timeout=2.0)
+    pipeline.emit(ev1_dup)
     release.set()
     t1.join(timeout=2.0)
-    assert len(written) == 1
+    t_chg.join(timeout=2.0)
+    assert sorted(written) == ["d1", "d2"]
 
-    # 2. Failing DEBUG detail after WARNING succeeds must not duplicate HSL WARNING 1s later.
+    # 2. Failing DEBUG detail after WARNING succeeds must neither raise nor duplicate WARNING.
     clock = Clock()
     warn_lines = []
     fail_debug = [True]
@@ -616,8 +630,7 @@ def test_r7_overlapping_resting_close_throttled_and_debug_detail_failure_does_no
     )
     sink.write(superseded)
     clock.now = 10.0
-    with pytest.raises(OSError):
-        sink.write(degraded)
+    assert sink.write(degraded) is not None
     clock.now = 11.0
     sink.write(degraded)
     assert len(warn_lines) == 1
