@@ -2770,11 +2770,16 @@ class CandlestickManager:
             if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
                 # Another writer changed or removed historical source content.
                 # Its continuation cannot be proven from our bounded EMA window.
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
                 self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             elif existing is None and idx.get("shards") and symbol in self._ema_cache:
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
                 self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._index[key] = idx
             self._index_mtime[key] = current_mtime
+            self._record_ema_shard_identities(symbol, tf_norm, idx)
             if migrated_pre_inception:
                 self._save_index(symbol, tf=tf_norm)
             self._log(
@@ -2788,6 +2793,8 @@ class CandlestickManager:
             return idx
 
         idx = existing
+        if symbol in self._ema_cache:
+            self._check_ema_shard_identities(symbol, tf_norm, idx)
         # Ensure meta keys even for cached entries (in case earlier versions lacked them)
         idx.setdefault("shards", {})
         meta = idx.setdefault("meta", {})
@@ -2822,6 +2829,8 @@ class CandlestickManager:
         # Keep cached index consistent if shard files were deleted while running.
         removed = self._prune_missing_shards_from_index(idx)
         if removed:
+            if tf_norm == "1m":
+                self._cache.pop(symbol, None)
             self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._log(
                 "warning",
@@ -2837,6 +2846,53 @@ class CandlestickManager:
         if current_mtime is not None:
             self._log("debug", "index_cached", symbol=symbol, timeframe=tf_norm, mtime=current_mtime)
         return idx
+
+    def _record_ema_shard_identities(
+        self, symbol: str, tf_norm: str, idx: Optional[dict]
+    ) -> None:
+        key = f"{symbol}::{tf_norm}"
+        store = self.__dict__.setdefault("_ema_shard_identities", {})
+        identities: Dict[str, Optional[Tuple[int, ...]]] = {}
+        shards = (idx or {}).get("shards") if isinstance(idx, dict) else None
+        if isinstance(shards, dict):
+            for day_key in shards:
+                path = self._shard_path(symbol, str(day_key), tf=tf_norm)
+                try:
+                    identities[str(day_key)] = self._disk_file_identity(path)
+                except FileNotFoundError:
+                    identities[str(day_key)] = None
+        store[key] = identities
+
+    def _check_ema_shard_identities(
+        self, symbol: str, tf_norm: str, idx: Optional[dict]
+    ) -> None:
+        key = f"{symbol}::{tf_norm}"
+        store = self.__dict__.setdefault("_ema_shard_identities", {})
+        recorded = store.get(key)
+        shards = (idx or {}).get("shards") if isinstance(idx, dict) else None
+        if not isinstance(shards, dict) or not shards:
+            return
+        if recorded is None:
+            self._record_ema_shard_identities(symbol, tf_norm, idx)
+            return
+        changed = False
+        updated: Dict[str, Optional[Tuple[int, ...]]] = dict(recorded)
+        for day_key in shards:
+            dk = str(day_key)
+            path = self._shard_path(symbol, dk, tf=tf_norm)
+            try:
+                cur = self._disk_file_identity(path)
+            except FileNotFoundError:
+                cur = None
+            if dk in recorded and cur != recorded[dk]:
+                changed = True
+            updated[dk] = cur
+        if changed:
+            store[key] = updated
+            if tf_norm == "1m":
+                self._cache.pop(symbol, None)
+            self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+            self._invalidate_ema_cache(symbol, timeframe=tf_norm)
 
     def _atomic_write_bytes(self, path: str, data: bytes) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2899,6 +2955,16 @@ class CandlestickManager:
             return False
         exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
+            if key in self._index_mtime:
+                disk_rev = self._index_disk_revision(idx_path)
+                if disk_rev is not None and disk_rev != self._index_mtime[key]:
+                    self._log(
+                        "debug",
+                        "index_save_superseded_by_peer",
+                        symbol=symbol,
+                        timeframe=tf_norm,
+                    )
+                    return False
             self._atomic_write_bytes(idx_path, payload)
             self._index_mtime[key] = None
             with suppress(OSError):
@@ -12737,6 +12803,8 @@ class CandlestickManager:
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
         for attempt in range(3):
             attempt_remote = allow_remote_fetch and attempt == 0
+            gen_1m_pre = self._ema_generation(symbol, "1m")
+            fp_1m_pre = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
             try:
                 rows = await self.get_candles(
                     symbol, allow_remote_fetch=attempt_remote, **read_args
@@ -12748,6 +12816,11 @@ class CandlestickManager:
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
             gen_1m = self._ema_generation(symbol, "1m")
             fp_1m = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
+            peer_1m_raced = fp_1m != fp_1m_pre and gen_1m == gen_1m_pre
+            if peer_1m_raced:
+                self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
+                if attempt < 2:
+                    continue
             series = self._rms_series(symbol, rows, start_ts, end_ts)
             scores: dict = {}
             completed_1m: list[Tuple[str, float, Tuple[int, int, int]]] = []
@@ -12777,6 +12850,12 @@ class CandlestickManager:
             if not any(
                 self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
             ):
+                fp_1m_final = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
+                if fp_1m_final != fp_1m:
+                    self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
+                    if attempt < 2:
+                        continue
+                publish_only_1m = fp_1m_final == fp_1m and not peer_1m_raced
                 for scope, span, window in completed_1m:
                     self._store_rms_window(
                         symbol,
@@ -12789,9 +12868,17 @@ class CandlestickManager:
                         result,
                         scores,
                         remote_attempted=allow_remote_fetch,
-                        source_fingerprint=fp_1m,
+                        publish_memo=publish_only_1m,
+                        source_fingerprint=fp_1m_final,
                     )
                 return result
+            coarse_tfs_all = tuple(tf for tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS)
+            coarse_gens_pre = {
+                tf: self._ema_generation(symbol, tf) for tf in coarse_tfs_all
+            }
+            fp_coarse_pre = self._rms_source_fingerprint(
+                symbol, start_ts, end_ts, tfs=coarse_tfs_all
+            )
             supplemented, coarse_gens = await self._rms_supplemented_series(
                 symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
             )
@@ -12804,8 +12891,22 @@ class CandlestickManager:
             fp_1m_after = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
             if fp_1m_after != fp_1m:
                 self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
-            stale_1m = self._ema_generation(symbol, "1m") != gen_1m or fp_1m_after != fp_1m
-            stale_coarse = any(
+            stale_1m = (
+                peer_1m_raced
+                or self._ema_generation(symbol, "1m") != gen_1m
+                or fp_1m_after != fp_1m
+            )
+            fp_coarse_after = self._rms_source_fingerprint(
+                symbol, start_ts, end_ts, tfs=coarse_tfs_all
+            )
+            local_coarse_wrote = any(
+                self._ema_generation(symbol, tf) != coarse_gens_pre[tf]
+                for tf in coarse_tfs_all
+            )
+            coarse_fp_changed = fp_coarse_after != fp_coarse_pre and not local_coarse_wrote
+            if coarse_fp_changed:
+                self._invalidate_rms_disk_cache(symbol, tfs=coarse_tfs_all)
+            stale_coarse = coarse_fp_changed or any(
                 self._ema_generation(symbol, coarse_tf) != gen
                 for coarse_tf, gen in coarse_gens.items()
             )
@@ -13109,9 +13210,18 @@ class CandlestickManager:
             fill_internal_gaps=True,
         )
         failures = self.__dict__.setdefault("_rms_supplement_failures", {})
-        failures[symbol] = {
+        new_failures = {
             timeframe: type(exc).__name__[:64] for timeframe, exc in ladder.failures.items()
         }
+        if allow_remote_fetch:
+            failures[symbol] = new_failures
+        else:
+            prev_failures = dict(failures.get(symbol) or {})
+            for tf in list(prev_failures):
+                if ladder.source_counts.get(tf):
+                    prev_failures.pop(tf, None)
+            prev_failures.update(new_failures)
+            failures[symbol] = prev_failures
         if not (ladder.source_counts.get("15m") or ladder.source_counts.get("1h")):
             return series, coarse_gens
         return self._rms_series(
@@ -13641,6 +13751,8 @@ class CandlestickManager:
             except OSError:
                 pass
         if not reuse_shard:
+            if symbol in self._ema_cache and f"{symbol}::{tf_norm}" in self._index:
+                self._check_ema_shard_identities(symbol, tf_norm, self._index[f"{symbol}::{tf_norm}"])
             os.makedirs(os.path.dirname(shard_path), exist_ok=True)
             # Write .npy content to a temporary file before replacing the shard.
             tmp_path = f"{shard_path}.tmp"
@@ -13649,6 +13761,13 @@ class CandlestickManager:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, shard_path)
+            ident_store = self.__dict__.setdefault("_ema_shard_identities", {})
+            ident_key = f"{symbol}::{tf_norm}"
+            if ident_key in ident_store:
+                try:
+                    ident_store[ident_key][str(date_key)] = self._disk_file_identity(shard_path)
+                except FileNotFoundError:
+                    ident_store[ident_key][str(date_key)] = None
 
         # Update shard paths cache directly instead of invalidating (avoids re-scan)
         cache_key = (symbol, tf_norm)

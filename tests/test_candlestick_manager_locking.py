@@ -1200,3 +1200,108 @@ async def test_rms_revalidates_peer_shard_write_under_index_contention_and_atomi
     with pytest.raises(OSError) as exc_info:
         cm_reader._atomic_write_bytes(target, b"{}")
     assert exc_info.value.errno == errno.EIO
+
+
+@pytest.mark.asyncio
+async def test_peer_rewrite_races_deleted_shard_deferred_index_ordinary_ema_and_cache_only_failures(
+    tmp_path, monkeypatch
+):
+    """Verify R2 concurrency invariants: mid-read rewrite, shard deletion, deferred index, scalar EMA, and failure retention."""
+    import portalocker
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
+
+    symbol = "BTC/USDT:USDT"
+    base_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+    span = 5.0
+    n_rows = 40
+    end_ts = base_ts + (n_rows - 1) * ONE_MIN_MS
+
+    def _make_rows(start_idx: int, count: int, price_fn):
+        arr = np.zeros(count, dtype=CANDLE_DTYPE)
+        for i in range(count):
+            idx = start_idx + i
+            p = float(price_fn(idx))
+            arr[i] = (base_ts + idx * ONE_MIN_MS, p, p, p, p, 1.0)
+        return arr
+
+    cm_reader = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    cm_peer = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    seed = _make_rows(0, n_rows, lambda i: 100.0 + (i % 2) * 1.0)
+    cm_peer._persist_batch(symbol, seed, last_refresh_ms=end_ts + ONE_MIN_MS)
+
+    # 1. Peer rewrite racing the initial 1m read in get_rms_emas must retry and not cache stale rows.
+    raced_once = False
+    orig_get_candles = cm_reader.get_candles
+    rewritten = _make_rows(0, n_rows, lambda i: 100.0 + i * 2.5)
+
+    async def _racing_get_candles(*args, **kwargs):
+        nonlocal raced_once
+        rows = await orig_get_candles(*args, **kwargs)
+        if not raced_once:
+            raced_once = True
+            cm_peer._persist_batch(symbol, rewritten, last_refresh_ms=end_ts + ONE_MIN_MS)
+        return rows
+
+    monkeypatch.setattr(cm_reader, "get_candles", _racing_get_candles)
+    raced_res = await cm_reader.get_rms_emas(
+        symbol, {"current": {span}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    monkeypatch.undo()
+    fresh = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    expected = await fresh.get_rms_emas(
+        symbol, {"current": {span}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    assert raced_once
+    assert raced_res["current"][span][0] == pytest.approx(expected["current"][span][0])
+
+    # 2. Ordinary scalar EMA invalidates on contended peer correction on an indexed shard.
+    cm_reader._now_ms_callback = lambda: end_ts + ONE_MIN_MS
+    ema_before = await cm_reader.get_latest_ema_close(
+        symbol, span=span, allow_remote_fetch=False
+    )
+    index_lock_path = cm_peer._index_path(symbol, tf="1m") + ".lock"
+    corrected = _make_rows(0, n_rows, lambda i: 200.0 + i * 0.5)
+    with portalocker.Lock(index_lock_path, timeout=0, fail_when_locked=True):
+        cm_peer._persist_batch(symbol, corrected, last_refresh_ms=end_ts + ONE_MIN_MS)
+    ema_after = await cm_reader.get_latest_ema_close(
+        symbol, span=span, allow_remote_fetch=False
+    )
+    fresh2 = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    fresh2._now_ms_callback = lambda: end_ts + ONE_MIN_MS
+    ema_expected = await fresh2.get_latest_ema_close(
+        symbol, span=span, allow_remote_fetch=False
+    )
+    assert ema_after != pytest.approx(ema_before)
+    assert ema_after == pytest.approx(ema_expected)
+
+    # 3. Deferred _save_index must not overwrite newer peer authoritative_start_ts.
+    cm_reader._ensure_symbol_index(symbol, tf="1m")
+    cm_peer._ensure_symbol_index(symbol, tf="1m")["meta"]["authoritative_start_ts"] = base_ts
+    assert cm_peer._save_index(symbol, tf="1m") is True
+    assert cm_reader._save_index(symbol, tf="1m") is False
+    reloaded = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    assert reloaded._ensure_symbol_index(symbol, tf="1m")["meta"]["authoritative_start_ts"] == base_ts
+
+    # 4. Warm reader evicts deleted 1m shard from RAM after observing peer's updated index.
+    warm_rows = await cm_reader.get_candles(
+        symbol, start_ts=base_ts, end_ts=end_ts, allow_remote_fetch=False, standardize=False
+    )
+    assert warm_rows.size == n_rows
+    shard_path = cm_peer._shard_path(symbol, "2024-01-01", tf="1m")
+    os.remove(shard_path)
+    peer_idx = cm_peer._ensure_symbol_index(symbol, tf="1m")
+    peer_idx["shards"].pop("2024-01-01", None)
+    assert cm_peer._save_index(symbol, tf="1m") is True
+    cm_reader._ensure_symbol_index(symbol, tf="1m")
+    after_del = await cm_reader.get_candles(
+        symbol, start_ts=base_ts, end_ts=end_ts, allow_remote_fetch=False, standardize=False
+    )
+    assert after_del.size == 0
+
+    # 5. Cache-only RMS retry preserves prior _rms_supplement_failures when coarse cache is empty.
+    cm_reader._rms_supplement_failures[symbol] = {"15m": "TimeoutError"}
+    empty_series = cm_reader._rms_series(symbol, np.empty(0, dtype=CANDLE_DTYPE), base_ts, end_ts)
+    await cm_reader._rms_supplemented_series(
+        symbol, empty_series, base_ts, end_ts, allow_remote_fetch=False
+    )
+    assert cm_reader._rms_supplement_failures[symbol].get("15m") == "TimeoutError"
