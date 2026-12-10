@@ -2098,3 +2098,92 @@ async def test_stateless_provider_wave_budget_backoff_not_supported_and_structur
         for i, ev in enumerate(emitted)
     ]
     assert proj == [True, False, False, True]
+
+    # 5. Overlapping distinct sub-batches sharing ONE failed bulk request respect the 20-request cap (never 39)
+    syms20 = [f"OV{i}/USDT:USDT" for i in range(20)]
+    ov_wire_calls = 0
+
+    async def _ov_fb(ss):
+        nonlocal ov_wire_calls
+        ov_wire_calls += len(ss)
+        await asyncio.sleep(0.01)
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_ov = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_ov_fb,
+    )
+    ov_res = await asyncio.gather(
+        p_ov.get_snapshots(syms20, max_age_ms=5_000),
+        p_ov.get_snapshots(syms20[1:], max_age_ms=5_000),
+        return_exceptions=True,
+    )
+    assert ov_wire_calls <= 20
+    assert any(isinstance(r, MarketSnapshotUnavailable) for r in ov_res)
+
+    # 6. Two failed primary waves sharing ONE fallback task both record its 429 so Wave 2's queued sibling sends 0 calls
+    wave_bulk_n = 0
+    wave_fb_calls = []
+    wave1_in_fb = asyncio.Event()
+    wave1_release = asyncio.Event()
+
+    async def _two_wave_bulk():
+        nonlocal wave_bulk_n
+        wave_bulk_n += 1
+        await asyncio.sleep(0.01)
+        raise NetworkError(f"bulk-{wave_bulk_n}")
+
+    async def _two_wave_fb(ss):
+        wave_fb_calls.append(tuple(ss))
+        if ss == ["A/USDT:USDT"]:
+            wave1_in_fb.set()
+            await wave1_release.wait()
+            err = RateLimitExceeded("429")
+            err.retry_after_seconds = 30.0
+            raise err
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1} for s in ss}
+
+    p_tw = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_two_wave_bulk,
+        fetch_fallback_tickers_for_symbols=_two_wave_fb,
+    )
+    t_w1 = asyncio.create_task(p_tw.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    await wave1_in_fb.wait()
+    # Start Wave 2 with two readers: one shares ["A"] with Wave 1, one queues ["B"] behind _fallback_lock
+    t_w2a = asyncio.create_task(p_tw.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000))
+    t_w2b = asyncio.create_task(p_tw.get_snapshots(["B/USDT:USDT"], max_age_ms=5_000))
+    await asyncio.sleep(0.03)
+    wave1_release.set()
+    tw_out = await asyncio.gather(t_w1, t_w2a, t_w2b, return_exceptions=True)
+    assert wave_fb_calls == [("A/USDT:USDT",)]
+    assert all(isinstance(o, RateLimitExceeded) for o in tw_out)
+
+    # 7. Shared fallback with mixed reader freshness limits still reports fallback use when the longer-TTL reader accepts the quote
+    from utils import utc_ms
+
+    mixed_events = []
+
+    async def _aged_fb(ss):
+        await asyncio.sleep(0.01)
+        aged_ts = int(utc_ms()) - 6_000
+        return {s: {"bid": 10.0, "ask": 10.2, "last": 10.1, "snapshot_received_ms": aged_ts} for s in ss}
+
+    p_mix = MarketSnapshotProvider(
+        exchange_name="binance",
+        fetch_tickers=_bulk_down,
+        fetch_fallback_tickers_for_symbols=_aged_fb,
+        fallback_observer=lambda payload: mixed_events.append(payload),
+    )
+    r_short, r_long = await asyncio.gather(
+        p_mix.get_snapshots(["A/USDT:USDT"], max_age_ms=5_000),
+        p_mix.get_snapshots(["A/USDT:USDT"], max_age_ms=10_000),
+        return_exceptions=True,
+    )
+    assert isinstance(r_short, MarketSnapshotUnavailable)
+    assert isinstance(r_long, dict) and r_long["A/USDT:USDT"].last == 10.1
+    assert len(mixed_events) == 1
+    assert mixed_events[0]["status"] == "degraded"
+    assert mixed_events[0]["consecutive_count"] == 1
+    assert "A/USDT:USDT" in p_mix._fallback_active_symbols

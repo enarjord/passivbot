@@ -118,7 +118,13 @@ class MarketSnapshotProvider:
         self._failed_primary_backoffs: weakref.WeakKeyDictionary[asyncio.Task, BaseException] = (
             weakref.WeakKeyDictionary()
         )
-        self._failed_primary_symbols: weakref.WeakKeyDictionary[asyncio.Task, set[str]] = (
+        self._failed_primary_requests: weakref.WeakKeyDictionary[asyncio.Task, int] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._fallback_task_waves: weakref.WeakKeyDictionary[asyncio.Task, set[asyncio.Task]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._fallback_reported_symbols: weakref.WeakKeyDictionary[asyncio.Task, set[str]] = (
             weakref.WeakKeyDictionary()
         )
         self._fallback_consecutive_count: int = 0
@@ -422,61 +428,56 @@ class MarketSnapshotProvider:
             prior_backoff = self._failed_primary_backoffs.get(failed_primary_task)
             if prior_backoff is not None:
                 raise prior_backoff
-            used = self._failed_primary_symbols.get(failed_primary_task)
-            combined_count = len(used | set(requested)) if used is not None else len(requested)
-        else:
-            combined_count = len(requested)
-        if combined_count > 20:
-            self._emit_fallback_event(
-                {
-                    "status": "skipped",
-                    "reason_code": "market_snapshot_fallback_blocked",
-                    "exchange": self.exchange_name,
-                    "primary_source": primary_source,
-                    "fallback_source": "fetch_tickers_symbols",
-                    "requested_count": combined_count,
-                    "recovered_count": 0,
-                    "budget_limit": 20,
-                    "consecutive_count": self._fallback_consecutive_count,
-                    "error_type": error_type,
-                }
-            )
-            raise MarketSnapshotUnavailable(
-                f"[market] refusing single-symbol ticker fan-out for {self.exchange_name}; "
-                f"symbols={combined_count}"
-            )
-        if failed_primary_task is not None:
-            self._failed_primary_symbols.setdefault(failed_primary_task, set()).update(requested)
         key = ("fallback", requested)
         task = self._symbol_fetch_tasks.get(key)
         if task is None or task.done():
+            used_requests = (
+                self._failed_primary_requests.get(failed_primary_task, 0)
+                if failed_primary_task is not None
+                else 0
+            )
+            combined_count = used_requests + len(requested)
+            if combined_count > 20:
+                self._emit_fallback_event(
+                    {
+                        "status": "skipped",
+                        "reason_code": "market_snapshot_fallback_blocked",
+                        "exchange": self.exchange_name,
+                        "primary_source": primary_source,
+                        "fallback_source": "fetch_tickers_symbols",
+                        "requested_count": combined_count,
+                        "recovered_count": 0,
+                        "budget_limit": 20,
+                        "consecutive_count": self._fallback_consecutive_count,
+                        "error_type": error_type,
+                    }
+                )
+                raise MarketSnapshotUnavailable(
+                    f"[market] refusing single-symbol ticker fan-out for {self.exchange_name}; "
+                    f"symbols={combined_count}"
+                )
+            if failed_primary_task is not None:
+                self._failed_primary_requests[failed_primary_task] = combined_count
+
             async def _run_guarded() -> dict[str, Any]:
+                current_task = asyncio.current_task()
                 async with self._fallback_lock:
-                    if failed_primary_task is not None:
-                        prior = self._failed_primary_backoffs.get(failed_primary_task)
+                    waves = (
+                        self._fallback_task_waves.get(current_task, ())
+                        if current_task is not None
+                        else ()
+                    )
+                    for wave_task in waves:
+                        prior = self._failed_primary_backoffs.get(wave_task)
                         if prior is not None:
                             raise prior
                     try:
-                        fetched = await self._fetch_validated(fetcher, list(requested))
+                        return await self._fetch_validated(fetcher, list(requested))
                     except BaseException as exc:
-                        if failed_primary_task is not None and is_owner_directed_backoff(exc):
-                            self._failed_primary_backoffs[failed_primary_task] = exc
+                        if is_owner_directed_backoff(exc):
+                            for wave_task in waves:
+                                self._failed_primary_backoffs[wave_task] = exc
                         raise
-                usable = self._usable_requested_tickers(
-                    fetched,
-                    requested,
-                    now_ms=int(utc_ms()),
-                    max_age_ms=max_age_ms,
-                    source="fetch_tickers_symbols",
-                )
-                self._record_fallback_used(
-                    primary_source=primary_source,
-                    requested_count=len(requested),
-                    recovered_symbols=usable,
-                    max_age_ms=max_age_ms,
-                    error_type=error_type,
-                )
-                return fetched
 
             task = asyncio.create_task(_run_guarded())
             self._symbol_fetch_tasks[key] = task
@@ -488,7 +489,28 @@ class MarketSnapshotProvider:
                 self._record_completed_failure(done)
 
             task.add_done_callback(finished)
-        return await self._await_shared(task)
+        if failed_primary_task is not None:
+            self._fallback_task_waves.setdefault(task, set()).add(failed_primary_task)
+        fetched = await self._await_shared(task)
+        reported = self._fallback_reported_symbols.setdefault(task, set())
+        usable = self._usable_requested_tickers(
+            fetched,
+            requested,
+            now_ms=int(utc_ms()),
+            max_age_ms=max_age_ms,
+            source="fetch_tickers_symbols",
+        )
+        newly_usable = usable - reported
+        if newly_usable:
+            reported.update(newly_usable)
+            self._record_fallback_used(
+                primary_source=primary_source,
+                requested_count=len(requested),
+                recovered_symbols=newly_usable,
+                max_age_ms=max_age_ms,
+                error_type=error_type,
+            )
+        return fetched
 
     async def _fetch_symbol_batch_with_fallback(
         self, symbols: list[str], *, max_age_ms: int
