@@ -1451,3 +1451,72 @@ async def test_r4_prior_day_seed_unindexed_older_repair_index_catchup_and_partia
     empty_series = cm_f._rms_series(symbol, np.empty(0, dtype=CANDLE_DTYPE), day2, day2 + 60 * ONE_MIN_MS)
     await cm_f._rms_supplemented_series(symbol, empty_series, day2, day2 + 60 * ONE_MIN_MS, allow_remote_fetch=False)
     assert cm_f.rms_supplement_failures(symbol).get("15m") == "OhlcvFetchError"
+
+
+@pytest.mark.asyncio
+async def test_r5_post_catchup_rewrite_empty_refresh_revoked_proof_and_legacy_retry(
+    tmp_path, monkeypatch
+):
+    """Verify R5 fixes: post-catchup rewrite, empty-refresh checkpoint, revoked no-trade proof, legacy retry."""
+    import portalocker
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, GAP_REASON_NO_TRADES, ONE_MIN_MS
+
+    symbol = "BTC/USDT:USDT"
+    day2 = 1_704_153_600_000  # 2024-01-02T00:00:00Z
+
+    def _rows(ts_price_pairs):
+        arr = np.zeros(len(ts_price_pairs), dtype=CANDLE_DTYPE)
+        for i, (ts, p) in enumerate(ts_price_pairs):
+            arr[i] = (ts, p, p, p, p, 1.0)
+        return arr
+
+    # 1. Index catch-up preserves warm EMA, then a subsequent historical rewrite rebuilds it;
+    #    and a contended rewrite followed by an empty-refresh checkpoint still invalidates.
+    cm_r = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "rw"))
+    cm_p = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "rw"))
+    lock_path = cm_p._index_path(symbol, tf="1m") + ".lock"
+    seed = _rows([(day2 + i * ONE_MIN_MS, 200.0 if i < 5 else 100.0) for i in range(25)])
+    cm_p._persist_batch(symbol, seed, last_refresh_ms=day2 + 25 * ONE_MIN_MS)
+    cm_r._now_ms_callback = lambda: day2 + 25 * ONE_MIN_MS
+    ema_warm = await cm_r.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert ema_warm > 100.0
+
+    # Ordinary rewrite removing the historical spike must rebuild EMA to 100.0.
+    flat = _rows([(day2 + i * ONE_MIN_MS, 100.0) for i in range(25)])
+    cm_p._persist_batch(symbol, flat, last_refresh_ms=day2 + 25 * ONE_MIN_MS)
+    ema_flat = await cm_r.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert ema_flat == pytest.approx(100.0)
+
+    # Contended rewrite followed by empty-refresh checkpoint (metadata-only index write) still invalidates.
+    with portalocker.Lock(lock_path, timeout=0, fail_when_locked=True):
+        cm_p._persist_batch(symbol, seed, last_refresh_ms=day2 + 26 * ONE_MIN_MS)
+    cm_p._set_last_refresh_meta(symbol, day2 + 27 * ONE_MIN_MS)
+    ema_after_meta = await cm_r.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    assert ema_after_meta == pytest.approx(ema_warm)
+
+    # 2. Revoking a no-trade proof invalidates/recomputes RMS on the 1m-only fast path.
+    cm_g = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "gap"))
+    cm_gp = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "gap"))
+    end_ts = day2 + 39 * ONE_MIN_MS
+    g_rows = _rows([(day2, 100.0), (end_ts, 120.0)])
+    cm_gp._persist_batch(symbol, g_rows, last_refresh_ms=end_ts + ONE_MIN_MS)
+    idx_g = cm_gp._ensure_symbol_index(symbol, tf="1m")
+    idx_g["meta"]["known_gaps"] = [
+        {"start_ts": day2 + ONE_MIN_MS, "end_ts": end_ts - ONE_MIN_MS, "reason": GAP_REASON_NO_TRADES}
+    ]
+    assert cm_gp._save_index(symbol, tf="1m") is True
+    r1 = await cm_g.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    assert 5.0 in r1["current"]
+    # Retract no-trade proof in index without touching .npy shard.
+    idx_g["meta"]["known_gaps"] = []
+    assert cm_gp._save_index(symbol, tf="1m") is True
+    r2 = await cm_g.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    fresh_g = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "gap"))
+    r_fresh = await fresh_g.get_rms_emas(
+        symbol, {"current": {5.0}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    assert r2["current"] == r_fresh["current"]

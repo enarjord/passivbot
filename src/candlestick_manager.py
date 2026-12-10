@@ -2774,11 +2774,17 @@ class CandlestickManager:
                     if tf_norm == "1m":
                         self._cache.pop(symbol, None)
                     self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                elif symbol in self._ema_cache:
+                    self._check_ema_shard_identities(symbol, tf_norm, idx)
+            elif existing is not None and symbol in self._ema_cache:
+                self._check_ema_shard_identities(symbol, tf_norm, idx)
             elif existing is None and idx.get("shards") and symbol in self._ema_cache:
                 if not self._index_reload_already_consumed(symbol, tf_norm, None, idx):
                     if tf_norm == "1m":
                         self._cache.pop(symbol, None)
                     self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                else:
+                    self._check_ema_shard_identities(symbol, tf_norm, idx)
             self._index[key] = idx
             self._index_mtime[key] = current_mtime
             self._record_ema_shard_identities(symbol, tf_norm, idx)
@@ -2942,6 +2948,7 @@ class CandlestickManager:
                 overall_cached_max_ts = int(cached["ts"][-1])
                 earliest_append: Optional[int] = None
                 pure_append = True
+                appended_crcs: Dict[str, int] = {}
                 for dk in changed_days:
                     if updated.get(dk) is None:
                         pure_append = False
@@ -2981,6 +2988,7 @@ class CandlestickManager:
                                 if disk_tail.size > 0
                                 else prev_max_ts + ONE_MIN_MS
                             )
+                        appended_crcs[dk] = int(zlib.crc32(disk_arr.tobytes()) & 0xFFFFFFFF)
                         earliest_append = (
                             append_ts
                             if earliest_append is None
@@ -2991,6 +2999,9 @@ class CandlestickManager:
                         break
                 if pure_append:
                     changed_from_ts = earliest_append
+                    self.__dict__.setdefault("_ema_shard_crcs", {}).setdefault(key, {}).update(
+                        appended_crcs
+                    )
             if tf_norm == "1m":
                 self._cache.pop(symbol, None)
             self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
@@ -3842,12 +3853,13 @@ class CandlestickManager:
                     a = self._merge_overwrite(primary_arr, legacy_arr)
                 else:
                     a = self._load_shard(path, strict=strict, reuse_decoded=True)
+                    all_sources_loaded = all_sources_loaded and bool(a.size)
                 primary_loaded = (
                     str(ctx.get("primary_path") or "")
                     if src == "merge"
                     else (path if src != "legacy" else "")
                 )
-                if primary_loaded:
+                if primary_loaded and symbol not in self._ema_cache:
                     try:
                         self.__dict__.setdefault("_ema_shard_identities", {}).setdefault(
                             f"{symbol}::{tf_norm}", {}
@@ -3859,7 +3871,6 @@ class CandlestickManager:
                             )[str(day_key)] = int(zlib.crc32(loaded_arr.tobytes()) & 0xFFFFFFFF)
                     except OSError:
                         pass
-                    all_sources_loaded = all_sources_loaded and bool(a.size)
 
                 # NOTE: We intentionally do NOT write legacy data into primary shards.
                 # Primary is only used to fill gaps where legacy is missing/incomplete.
@@ -12987,12 +12998,16 @@ class CandlestickManager:
             if not any(
                 self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
             ):
+                self._ensure_symbol_index(symbol)
                 fp_1m_final = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
-                if fp_1m_final != fp_1m:
+                stale_only_1m = (
+                    fp_1m_final != fp_1m or self._ema_generation(symbol, "1m") != gen_1m
+                )
+                if stale_only_1m:
                     self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
                     if attempt < 3:
                         continue
-                publish_only_1m = fp_1m_final == fp_1m and not peer_1m_raced
+                publish_only_1m = not stale_only_1m and not peer_1m_raced
                 for scope, span, window in completed_1m:
                     self._store_rms_window(
                         symbol,
