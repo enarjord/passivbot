@@ -1552,3 +1552,82 @@ async def test_r5_post_catchup_rewrite_empty_refresh_revoked_proof_and_legacy_re
         symbol, start_ts=day2 - ONE_MIN_MS, end_ts=day2, allow_remote_fetch=False, standardize=False
     )
     assert r_after["ts"].tolist() == [day2 - ONE_MIN_MS, day2]
+
+
+@pytest.mark.asyncio
+async def test_r7_bounded_1m_and_1h_pure_append_preserve_ema_and_pruned_shard_evicts_ram(tmp_path):
+    """Pure appends preserve warm EMA under bounded 1m cap and native 1h; pruned missing shard evicts deleted day from RAM."""
+    import portalocker
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
+
+    symbol = "BTC/USDT:USDT"
+    day2 = 1_704_153_600_000  # 2024-01-02T00:00:00Z
+
+    def _rows(ts_price_pairs):
+        arr = np.zeros(len(ts_price_pairs), dtype=CANDLE_DTYPE)
+        for i, (ts, p) in enumerate(ts_price_pairs):
+            arr[i] = (ts, p, p * 1.05, p * 0.95, p, 1.0)
+        return arr
+
+    # 1. Bounded 1m RAM cap (24 rows < 40 rows on disk): contended pure append preserves EMA continuation.
+    cm_b = CandlestickManager(
+        exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "bounded"), max_memory_candles_per_symbol=24
+    )
+    cm_bp = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "bounded"))
+    seed40 = _rows([(day2 + i * ONE_MIN_MS, 200.0 if i < 15 else 100.0) for i in range(40)])
+    t40 = day2 + 39 * ONE_MIN_MS
+    cm_bp._persist_batch(symbol, seed40, last_refresh_ms=t40 + ONE_MIN_MS)
+    cm_b._now_ms_callback = lambda: t40 + ONE_MIN_MS
+    ema_before = await cm_b.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    b_lock = cm_bp._index_path(symbol, tf="1m") + ".lock"
+    with portalocker.Lock(b_lock, timeout=0, fail_when_locked=True):
+        cm_bp._persist_batch(symbol, _rows([(t40 + ONE_MIN_MS, 100.0)]), last_refresh_ms=t40 + 2 * ONE_MIN_MS)
+    cm_b._now_ms_callback = lambda: t40 + 2 * ONE_MIN_MS
+    ema_after = await cm_b.get_latest_ema_close(symbol, span=10.0, allow_remote_fetch=False)
+    alpha = 2.0 / 11.0
+    assert ema_after == pytest.approx(ema_before * (1.0 - alpha) + 100.0 * alpha)
+
+    # 2. Native 1h pure append under index contention preserves warm 1h log-range EMA continuation.
+    hour = 60 * ONE_MIN_MS
+    cm_h = CandlestickManager(exchange=object(), exchange_name="fake", cache_dir=str(tmp_path / "tf1h"))
+    cm_hp = CandlestickManager(exchange=object(), exchange_name="fake", cache_dir=str(tmp_path / "tf1h"))
+    seed_h = np.array(
+        [
+            (day2 + i * hour, 100.0, 120.0 if i < 20 else 105.0, 100.0, 100.0, 1.0)
+            for i in range(35)
+        ],
+        dtype=CANDLE_DTYPE,
+    )
+    t_h = day2 + 34 * hour
+    cm_hp._persist_batch(symbol, seed_h, timeframe="1h", last_refresh_ms=t_h + hour)
+    cm_h._now_ms_callback = lambda: t_h + hour
+    lr_before = await cm_h.get_latest_ema_log_range(symbol, span=10.0, timeframe="1h", allow_remote_fetch=False)
+    assert np.isfinite(lr_before)
+    h_lock = cm_hp._index_path(symbol, tf="1h") + ".lock"
+    appended_h = np.array([(t_h + hour, 100.0, 105.0, 100.0, 100.0, 1.0)], dtype=CANDLE_DTYPE)
+    with portalocker.Lock(h_lock, timeout=0, fail_when_locked=True):
+        cm_hp._persist_batch(symbol, appended_h, timeframe="1h", last_refresh_ms=t_h + 2 * hour)
+    cm_h._now_ms_callback = lambda: t_h + 2 * hour
+    lr_after = await cm_h.get_latest_ema_log_range(symbol, span=10.0, timeframe="1h", allow_remote_fetch=False)
+    fresh_h = CandlestickManager(exchange=object(), exchange_name="fake", cache_dir=str(tmp_path / "tf1h"))
+    fresh_h._now_ms_callback = lambda: t_h + 2 * hour
+    lr_fresh_reboot = await fresh_h.get_latest_ema_log_range(
+        symbol, span=10.0, timeframe="1h", allow_remote_fetch=False
+    )
+    assert lr_after > lr_fresh_reboot
+
+    # 3. Candle-only reader evicts deleted day from RAM when index check prunes missing shard.
+    cm_d = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "del"))
+    cm_dp = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path / "del"))
+    day1_ts = day2 - ONE_MIN_MS
+    cm_dp._persist_batch(symbol, _rows([(day1_ts, 100.0), (day2, 105.0)]), last_refresh_ms=day2 + ONE_MIN_MS)
+    warm = await cm_d.get_candles(
+        symbol, start_ts=day1_ts, end_ts=day2, allow_remote_fetch=False, standardize=False
+    )
+    assert warm["ts"].tolist() == [day1_ts, day2]
+    os.remove(cm_dp._shard_path(symbol, "2024-01-01", tf="1m"))
+    cm_d._ensure_symbol_index(symbol, tf="1m")
+    surviving = await cm_d.get_candles(
+        symbol, start_ts=day1_ts, end_ts=day2, allow_remote_fetch=False, standardize=False
+    )
+    assert surviving["ts"].tolist() == [day2]
