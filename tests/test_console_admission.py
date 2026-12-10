@@ -445,3 +445,55 @@ def test_debug_superseded_pure_expiry_tracks_replaced_samples_without_churn():
         )
     finally:
         pipeline.close()
+
+
+def test_hsl_reminder_keeps_repeat_suffix_on_warning_after_superseded_sample():
+    clock = Clock()
+    logger = Logger()
+    sink = ConsoleSummarySink(logger=logger, admission=ConsoleAdmission(clock=clock))
+    degraded = event(
+        level="warning",
+        data={"console_state": "b" * 64, "observation_status": "stale", "stale_reasons": ["input_expired"]},
+    )
+    superseded = replace(
+        event(
+            level="debug",
+            data={
+                "console_state": "b" * 64,
+                "observation_status": "stale",
+                "stale_reasons": ["input_expired"],
+                "console_replaced_observation": True,
+                "age_ms": 9500,
+            },
+        ),
+        status="succeeded",
+    )
+    sink.write(degraded)
+    clock.now = 60.0
+    sink.write(superseded)
+    clock.now = 180.0
+    sink.write(degraded)
+    clock.now = 300.0
+    sink.write(degraded)
+
+    warnings = [line for level, line in logger.lines if level == logging.WARNING]
+    debugs = [line for level, line in logger.lines if level == logging.DEBUG]
+    assert len(warnings) == 2
+    assert "repeats=2 over=300s" in warnings[-1]
+    assert any("prior observations replaced; count=1 max_sample_age=9.5s" in line for line in debugs)
+
+
+def test_emit_event_isolates_debug_breadcrumb_logging_failure(monkeypatch):
+    from types import SimpleNamespace
+    import live.event_bus as event_bus
+
+    class _FailingPipeline:
+        def emit(self, _event, **_kwargs):
+            raise RuntimeError("pipeline down")
+
+    def _boom(*_args, **_kwargs):
+        raise ValueError("I/O operation on closed file.")
+
+    monkeypatch.setattr(event_bus.logging, "debug", _boom)
+    bot = SimpleNamespace(_live_event_pipeline=_FailingPipeline())
+    assert event_bus.emit_event(bot, LiveEvent(EventTypes.SNAPSHOT_BUILT)) is None

@@ -4095,19 +4095,19 @@ class ConsoleSummarySink:
             self.logger.log(logging.DEBUG, format_console_event(event))
             return None
         message = format_console_event(event)
+        replaced_detail = None
         if state is not None and key in self._replaced_hsl:
             count, age = self._replaced_hsl[key]
-            message += f" replaced_samples={count} max_sample_age={age / 1000.:.1f}s"
+            replaced_detail = f"{count} max_sample_age={age / 1000.:.1f}s"
 
         def emit(text):
             if state is not None:
-                main, separator, detail = text.partition(' replaced_samples=')
                 # Equivalent historical replacement churn remains durable detail.
                 # Do not spend another INFO record on unchanged observation ages.
-                for line in split_health_console(main, '[risk]'):
+                for line in split_health_console(text, '[risk]'):
                     self.logger.log(_logging_level(event.level), line)
-                if separator:
-                    self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + detail)
+                if replaced_detail is not None:
+                    self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + replaced_detail)
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
@@ -5830,9 +5830,12 @@ def emit_event(
         except Exception:
             raw_event_type = None
         event_type = bounded_diagnostic_event_type(raw_event_type)
-        logging.debug(
-            "[event] failed to emit %s error_type=%s",
-            event_type,
-            bounded_exception_type(exc),
-        )
+        try:
+            logging.debug(
+                "[event] failed to emit %s error_type=%s",
+                event_type,
+                bounded_exception_type(exc),
+            )
+        except Exception:
+            pass
         return None
