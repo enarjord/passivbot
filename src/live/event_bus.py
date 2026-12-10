@@ -5228,32 +5228,24 @@ class LiveEventPipeline:
         else:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
+        is_ema_transition = bool(
+            is_ema_managed_or_held
+            and ema_transition in {"entered", "changed", "cleared", "reminder"}
+        )
         with self._state_lock:
-            if is_ema_managed_or_held and ema_transition in {
-                "entered",
-                "changed",
-                "cleared",
-                "reminder",
-            }:
-                self._throttle_last_emit_ms[key] = now_ms
-                if ema_change_sig is not None:
-                    self._throttle_last_signature[key] = (
-                        "transition_changed",
-                        ema_change_sig[0],
-                    )
-                return True
-            last_ms = self._throttle_last_emit_ms.get(key)
-            if last_ms is not None and now_ms - int(last_ms) < interval_ms:
-                prev_sig = self._throttle_last_signature.get(key)
-                if ema_change_sig is None or prev_sig == ema_change_sig:
-                    return False
-                if (
-                    isinstance(prev_sig, tuple)
-                    and len(prev_sig) == 2
-                    and prev_sig[0] == "transition_changed"
-                    and prev_sig[1] == ema_change_sig[0]
-                ):
-                    return False
+            if not is_ema_transition:
+                last_ms = self._throttle_last_emit_ms.get(key)
+                if last_ms is not None and now_ms - int(last_ms) < interval_ms:
+                    prev_sig = self._throttle_last_signature.get(key)
+                    if ema_change_sig is None or prev_sig == ema_change_sig:
+                        return False
+                    if (
+                        isinstance(prev_sig, tuple)
+                        and len(prev_sig) == 2
+                        and prev_sig[0] == "transition_changed"
+                        and prev_sig[1] == ema_change_sig[0]
+                    ):
+                        return False
             if (
                 key not in self._throttle_last_emit_ms
                 and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
@@ -5266,7 +5258,11 @@ class LiveEventPipeline:
                 self._throttle_last_signature.pop(oldest_key, None)
             self._throttle_last_emit_ms[key] = now_ms
             if ema_change_sig is not None:
-                self._throttle_last_signature[key] = ema_change_sig
+                self._throttle_last_signature[key] = (
+                    ("transition_changed", ema_change_sig[0])
+                    if is_ema_transition
+                    else ema_change_sig
+                )
         return True
 
     def flush(self, timeout: float = 2.0) -> bool:
@@ -5704,13 +5700,15 @@ class LiveEventPipeline:
         ).with_context(self.context)
         with self._state_lock:
             self.degraded_events.append(degraded)
-        logging.warning("[event] %s | reason=%s", message, reason_code)
+        console_projected = False
         if self.console_sink is not None:
             try:
-                self.console_sink.write(degraded)
+                console_projected = self.console_sink.write(degraded) is not None
             except Exception:
                 with self._state_lock:
                     self.sink_error_counters["console"] += 1
+        if not console_projected:
+            logging.warning("[event] %s | reason=%s", message, reason_code)
         if reason_code != "monitor_sink_failed":
             disable_rotation = (
                 reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
