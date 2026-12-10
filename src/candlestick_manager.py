@@ -127,6 +127,7 @@ class _RmsEmaMemo(NamedTuple):
     synthetic_15m_minutes: int = 0
     synthetic_1h_minutes: int = 0
     remote_attempted: bool = False
+    source_fingerprint: Optional[Tuple[Tuple[str, str, Optional[Tuple[int, ...]]], ...]] = None
 
     @property
     def coarse_dependent(self) -> bool:
@@ -2847,7 +2848,7 @@ class CandlestickManager:
                 os.fsync(f.fileno())
             os.replace(tmp_path, path)
         except BaseException:
-            with suppress(FileNotFoundError):
+            with suppress(OSError):
                 os.unlink(tmp_path)
             raise
 
@@ -12579,6 +12580,67 @@ class CandlestickManager:
             )
         )
 
+    def _rms_source_fingerprint(
+        self,
+        symbol: str,
+        start_ts: int,
+        end_ts: int,
+        *,
+        tfs: Tuple[str, ...] = ("1m",),
+    ) -> Tuple[Tuple[str, str, Optional[Tuple[int, ...]]], ...]:
+        keys = tuple(self._date_keys_between(start_ts, end_ts).keys())
+        entries: list[Tuple[str, str, Optional[Tuple[int, ...]]]] = []
+        for tf in tfs:
+            for day_key in keys:
+                path = self._shard_path(symbol, day_key, tf=tf)
+                try:
+                    ident = self._disk_file_identity(path)
+                except OSError:
+                    ident = None
+                entries.append((tf, day_key, ident))
+        return tuple(entries)
+
+    def _rms_source_fingerprint_matches(
+        self,
+        symbol: str,
+        prev_fp: Optional[Tuple[Tuple[str, str, Optional[Tuple[int, ...]]], ...]],
+        start_ts: int,
+        end_ts: int,
+        *,
+        tfs: Tuple[str, ...],
+    ) -> bool:
+        if prev_fp is None:
+            return True
+        prev_map = {(tf, day_key): ident for tf, day_key, ident in prev_fp}
+        current_keys = tuple(self._date_keys_between(start_ts, end_ts).keys())
+        checked: set[Tuple[str, str]] = set()
+        for tf, day_key, old_ident in prev_fp:
+            checked.add((tf, day_key))
+            path = self._shard_path(symbol, day_key, tf=tf)
+            try:
+                cur_ident = self._disk_file_identity(path)
+            except OSError:
+                cur_ident = None
+            if cur_ident != old_ident:
+                return False
+        for tf in tfs:
+            for day_key in current_keys:
+                if (tf, day_key) in checked:
+                    continue
+                path = self._shard_path(symbol, day_key, tf=tf)
+                try:
+                    cur_ident = self._disk_file_identity(path)
+                except OSError:
+                    cur_ident = None
+                if cur_ident is not None and prev_map.get((tf, day_key)) != cur_ident:
+                    return False
+        return True
+
+    def _invalidate_rms_disk_cache(self, symbol: str, *, tfs: Tuple[str, ...]) -> None:
+        self._cache.pop(symbol, None)
+        for tf in tfs:
+            self._invalidate_shard_paths_cache(symbol, tf=tf)
+
     async def get_rms_emas(
         self,
         symbol: str,
@@ -12612,9 +12674,13 @@ class CandlestickManager:
                     self._ensure_symbol_index(symbol, tf=coarse_tf)
         else:
             index = None
+        counts = {span: self.rms_history_candle_count(span) for _, span in requests}
+        lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
+        start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         cached = self._ema_cache.get(symbol, {})
         unchanged_at_cutoff: dict[Tuple[int, bool], bool] = {}
         physical_clean: dict[bool, bool] = {}
+        fp_clean: dict[Tuple[str, ...], bool] = {}
         for scope, span in requests:
             memo = cached.get(self._rms_ema_key(scope, span))
             if memo is None or not 0 <= end_ts - memo[1] <= (
@@ -12626,6 +12692,22 @@ class CandlestickManager:
             if allow_remote_fetch and is_degraded and not memo.remote_attempted:
                 # Let a remote-enabled caller upgrade a cache-only degraded memo.
                 continue
+            memo_fp = memo.source_fingerprint if isinstance(memo, _RmsEmaMemo) else None
+            memo_tfs = ("1m", "15m", "1h") if is_coarse_dependent else ("1m",)
+            if memo_fp is not None:
+                if memo_tfs not in fp_clean:
+                    fp_clean[memo_tfs] = self._rms_source_fingerprint_matches(
+                        symbol, memo_fp, start_ts, end_ts, tfs=memo_tfs
+                    )
+                    if not fp_clean[memo_tfs]:
+                        self._invalidate_rms_disk_cache(symbol, tfs=memo_tfs)
+                elif not self._rms_source_fingerprint_matches(
+                    symbol, memo_fp, start_ts, end_ts, tfs=memo_tfs
+                ):
+                    self._invalidate_rms_disk_cache(symbol, tfs=memo_tfs)
+                    continue
+                if not fp_clean[memo_tfs]:
+                    continue
             previous_end = memo[2]
             if previous_end == end_ts:
                 if is_degraded or memo[1] < end_ts:
@@ -12652,9 +12734,6 @@ class CandlestickManager:
                     result[scope][span] = memo[:2]
         if all(span in result[scope] for scope, span in requests):
             return result
-        counts = {span: self.rms_history_candle_count(span) for _, span in requests}
-        lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
-        start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
         for attempt in range(3):
             attempt_remote = allow_remote_fetch and attempt == 0
@@ -12668,6 +12747,7 @@ class CandlestickManager:
                 # The deadline may have left enough completed history on disk.
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
             gen_1m = self._ema_generation(symbol, "1m")
+            fp_1m = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
             series = self._rms_series(symbol, rows, start_ts, end_ts)
             scores: dict = {}
             completed_1m: list[Tuple[str, float, Tuple[int, int, int]]] = []
@@ -12709,18 +12789,22 @@ class CandlestickManager:
                         result,
                         scores,
                         remote_attempted=allow_remote_fetch,
+                        source_fingerprint=fp_1m,
                     )
                 return result
             supplemented, coarse_gens = await self._rms_supplemented_series(
                 symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
             )
-            # Recheck indexes and source generations after awaiting coarse I/O so
-            # a concurrent 1m repair or coarse correction is never overwritten by
-            # a stale pre-await snapshot.
+            # Recheck indexes, source generations, and shard file identities after
+            # awaiting coarse I/O so a concurrent peer shard rewrite under index-lock
+            # contention is never overwritten by a stale pre-await snapshot.
             self._ensure_symbol_index(symbol)
             for coarse_tf in coarse_gens:
                 self._ensure_symbol_index(symbol, tf=coarse_tf)
-            stale_1m = self._ema_generation(symbol, "1m") != gen_1m
+            fp_1m_after = self._rms_source_fingerprint(symbol, start_ts, end_ts, tfs=("1m",))
+            if fp_1m_after != fp_1m:
+                self._invalidate_rms_disk_cache(symbol, tfs=("1m",))
+            stale_1m = self._ema_generation(symbol, "1m") != gen_1m or fp_1m_after != fp_1m
             stale_coarse = any(
                 self._ema_generation(symbol, coarse_tf) != gen
                 for coarse_tf, gen in coarse_gens.items()
@@ -12729,6 +12813,13 @@ class CandlestickManager:
                 continue
             publish_1m = not stale_1m
             publish_coarse = not (stale_1m or stale_coarse)
+            fp_all = (
+                self._rms_source_fingerprint(
+                    symbol, start_ts, end_ts, tfs=("1m",) + tuple(sorted(coarse_gens))
+                )
+                if coarse_gens
+                else fp_1m_after
+            )
             for scope, span, window in completed_1m:
                 self._store_rms_window(
                     symbol,
@@ -12742,6 +12833,7 @@ class CandlestickManager:
                     scores,
                     remote_attempted=allow_remote_fetch,
                     publish_memo=publish_1m,
+                    source_fingerprint=fp_1m_after,
                 )
             for scope, span in pending:
                 count = counts[span]
@@ -12773,6 +12865,7 @@ class CandlestickManager:
                     scores,
                     remote_attempted=allow_remote_fetch,
                     publish_memo=publish_coarse,
+                    source_fingerprint=fp_all,
                 )
             return result
         return result
@@ -12920,6 +13013,9 @@ class CandlestickManager:
         *,
         remote_attempted: bool = False,
         publish_memo: bool = True,
+        source_fingerprint: Optional[
+            Tuple[Tuple[str, str, Optional[Tuple[int, ...]]], ...]
+        ] = None,
     ) -> None:
         start, stop, missing_count = window
         window_closes = stop - start
@@ -12930,6 +13026,7 @@ class CandlestickManager:
         observation = _RmsEmaMemo(
             float("nan"), source_end, end_ts, missing_count,
             window_closes, count, synthetic_15m, synthetic_1h, remote_attempted,
+            source_fingerprint,
         )
         # I/O can invalidate a memo when candles or gap proofs change.
         cached = self._ema_cache.setdefault(symbol, {})
@@ -12945,6 +13042,7 @@ class CandlestickManager:
             and memo.ideal_closes == count
             and memo.synthetic_15m_minutes == 0
             and memo.synthetic_1h_minutes == 0
+            and memo.source_fingerprint == source_fingerprint
         ):
             value = memo.value
         else:

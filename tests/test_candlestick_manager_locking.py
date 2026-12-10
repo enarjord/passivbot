@@ -1131,3 +1131,72 @@ def test_cache_warmup_accumulator_excludes_contended_index_skips_from_completed_
     assert group["flush"]["contended_index_skips"] == 1
     assert group["flush"]["latest"]["data"]["persisted_rows"] == 10
     assert group["flush"]["latest"]["ts"] == 1_700_000_000_000
+
+
+@pytest.mark.asyncio
+async def test_rms_revalidates_peer_shard_write_under_index_contention_and_atomic_write_preserves_eio(
+    tmp_path, monkeypatch
+):
+    """RMS memos revalidate when a peer updates an indexed shard under contention, and cleanup preserves EIO."""
+    import errno
+    import os
+    import portalocker
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
+
+    symbol = "BTC/USDT:USDT"
+    base_ts = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+    span = 5.0
+    n_rows = 40
+    end_ts = base_ts + (n_rows - 1) * ONE_MIN_MS
+
+    def _make_rows(start_idx: int, count: int, price_fn):
+        arr = np.zeros(count, dtype=CANDLE_DTYPE)
+        for i in range(count):
+            idx = start_idx + i
+            p = float(price_fn(idx))
+            arr[i] = (base_ts + idx * ONE_MIN_MS, p, p, p, p, 1.0)
+        return arr
+
+    cm_reader = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    cm_peer = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    seed = _make_rows(0, n_rows, lambda i: 100.0 + (i % 2) * 1.0)
+    cm_peer._persist_batch(symbol, seed, last_refresh_ms=end_ts + ONE_MIN_MS)
+
+    # 1. Warm current-scope memo on cm_reader, then peer rewrites same shard under index contention.
+    before = await cm_reader.get_rms_emas(
+        symbol, {"current": {span}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    index_lock_path = cm_peer._index_path(symbol, tf="1m") + ".lock"
+    rewritten = _make_rows(0, n_rows, lambda i: 100.0 + i * 2.0)
+    with portalocker.Lock(index_lock_path, timeout=0, fail_when_locked=True):
+        cm_peer._persist_batch(symbol, rewritten, last_refresh_ms=end_ts + ONE_MIN_MS)
+    after = await cm_reader.get_rms_emas(
+        symbol, {"current": {span}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    fresh = CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    expected = await fresh.get_rms_emas(
+        symbol, {"current": {span}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    assert after["current"][span][0] != pytest.approx(before["current"][span][0])
+    assert after["current"][span][0] == pytest.approx(expected["current"][span][0])
+
+    # 2. Forager carry-forward detects same-day peer append under index contention.
+    next_end = end_ts + ONE_MIN_MS
+    await cm_reader.get_rms_emas(
+        symbol, {"forager": {span}}, end_ts=end_ts, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    appended = _make_rows(n_rows, 1, lambda _i: 250.0)
+    with portalocker.Lock(index_lock_path, timeout=0, fail_when_locked=True):
+        cm_peer._persist_batch(symbol, appended, last_refresh_ms=next_end + ONE_MIN_MS)
+    forager_after = await cm_reader.get_rms_emas(
+        symbol, {"forager": {span}}, end_ts=next_end, forager_max_age_ms=600_000, allow_remote_fetch=False
+    )
+    assert forager_after["forager"][span][1] == next_end
+
+    # 3. _atomic_write_bytes preserves original EIO even if .tmp unlink raises EACCES.
+    target = str(tmp_path / "atomic_test.json")
+    monkeypatch.setattr(os, "replace", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EIO, "disk I/O")))
+    monkeypatch.setattr(os, "unlink", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(errno.EACCES, "denied")))
+    with pytest.raises(OSError) as exc_info:
+        cm_reader._atomic_write_bytes(target, b"{}")
+    assert exc_info.value.errno == errno.EIO
