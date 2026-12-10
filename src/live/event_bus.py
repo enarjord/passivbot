@@ -5616,7 +5616,10 @@ class LiveEventPipeline:
             if event.event_type == EventTypes.RISK_INPUT_STATUS:
                 # Finite recovery attempts must remain visible even when the
                 # configured sink fails internally and emit() still succeeds.
-                logging.log(_logging_level(event.level), format_console_event(event))
+                try:
+                    logging.log(_logging_level(event.level), format_console_event(event))
+                except Exception:
+                    pass
             return False
         if isinstance(self.console_sink, ConsoleSummarySink):
             return result is not None
@@ -5640,7 +5643,10 @@ class LiveEventPipeline:
             if name == "console" and event.event_type == EventTypes.RISK_INPUT_STATUS:
                 # Finite recovery attempts must remain visible even when the
                 # configured sink fails internally and emit() still succeeds.
-                logging.log(_logging_level(event.level), format_console_event(event))
+                try:
+                    logging.log(_logging_level(event.level), format_console_event(event))
+                except Exception:
+                    pass
             return None
 
     def _write_sink_in_worker(
@@ -5772,17 +5778,23 @@ class LiveEventPipeline:
                         sink_write_timing.record_monitor_phase_timing(exc.timing)
                     with self._state_lock:
                         self.sink_error_counters["monitor"] += 1
-                    logging.warning(
-                        "[event] failed to emit sink.degraded to monitor: %s",
-                        bounded_exception_type(exc.error),
-                    )
+                    try:
+                        logging.warning(
+                            "[event] failed to emit sink.degraded to monitor: %s",
+                            bounded_exception_type(exc.error),
+                        )
+                    except Exception:
+                        pass
                 except Exception as exc:
                     with self._state_lock:
                         self.sink_error_counters["monitor"] += 1
-                    logging.warning(
-                        "[event] failed to emit sink.degraded to monitor: %s",
-                        bounded_exception_type(exc),
-                    )
+                    try:
+                        logging.warning(
+                            "[event] failed to emit sink.degraded to monitor: %s",
+                            bounded_exception_type(exc),
+                        )
+                    except Exception:
+                        pass
                 finally:
                     if sink_write_timing is not None:
                         sink_write_timing.record(
