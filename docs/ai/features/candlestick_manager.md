@@ -746,9 +746,10 @@ unchanged content.
 
 Index files use compact JSON separators. A complete canonical gap record omits
 `last_retry_at` when it equals `added_at` and `last_contextual_retry_at` when it is
-`0`; loading restores both, and every other record is written unchanged. Readers
-that apply the existing defaults read either form identically. An owned gap list
-reuses its serialized form until a list or record mutation changes its revision;
+`0`. Loading restores omitted defaults, so a legacy record that already matches this
+shape may be rewritten in it; every other record is written unchanged. Readers that
+apply the existing defaults read either form identically. An owned gap list reuses
+its serialized form until a list or record mutation changes its revision;
 unowned lists are serialized on every write.
 
 Recent-range checks and projection signatures select overlapping records before

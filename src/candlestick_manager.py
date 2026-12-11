@@ -12305,10 +12305,12 @@ class CandlestickManager:
         now = self._now_ms()
         tf_key = str(period_ms)
 
-        cache = self._ema_cache.setdefault(symbol, {})
+        # No early cache return: every metric is revalidated against the current
+        # window and `_ema_from_completed_window` reuses cached state only from
+        # an unchanged completed prefix.
+        self._ema_cache.setdefault(symbol, {})
         missing: List[str] = []
-        for metric_key, span in spans_by_metric.items():
-            key = (f"{metric_key}:strict", float(span), tf_key)
+        for metric_key in spans_by_metric:
             missing.append(str(metric_key))
 
         if not missing:
