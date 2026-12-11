@@ -660,7 +660,9 @@ different inode for the same symbol. Apply this rule to every writer sharing the
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index
 lock with tiny bounded async retries on brief lock contention after checking both the disk
-revision and the in-memory index. Cancellation discards the staged file, a competing update
+revision and the in-memory index, whose serialized content identity reuses the
+owned gap serialization. Refresh peers and restarts read the published
+`last_refresh_ms`, so every uncontended empty refresh still publishes it. Cancellation discards the staged file, a competing update
 remains authoritative and skips publication cleanly, and sustained lock contention skips with a
 throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
@@ -740,7 +742,15 @@ The view indexes only factual interval bounds, preserves source record order,
 and invalidates on list/record mutations or shared index replacement. It lives
 with its metadata cohort; no per-window views accumulate. Injected unowned lists
 retain conservative full-scan behavior instead of assuming identity/length proves
-unchanged content. The persisted JSON schema is unchanged.
+unchanged content.
+
+Index files use compact JSON separators. A complete canonical gap record omits
+`last_retry_at` when it equals `added_at` and `last_contextual_retry_at` when it is
+`0`. Loading restores omitted defaults, so a legacy record that already matches this
+shape may be rewritten in it; every other record is written unchanged. Readers that
+apply the existing defaults read either form identically. An owned gap list reuses
+its serialized form until a list or record mutation changes its revision;
+unowned lists are serialized on every write.
 
 Recent-range checks and projection signatures select overlapping records before
 normalizing metadata. Owned records with a complete canonical scalar shape can
@@ -751,7 +761,8 @@ full missing interval widths and excludes
 synthetic candles when determining real coverage. A window without unknown gaps
 skips copying/sorting the retained candle history. This optimization neither
 deletes stale historical gaps nor changes fetch, synthesis, retry or trading policy.
-Full metadata reads and index serialization still scale with total history.
+Full metadata reads still scale with total history, as does gap serialization
+after a gap mutation or for an unowned list.
 Completed-candle health computes aggregate known-gap counts from current metadata and retry
 clocks. The detailed gap summary includes per-gap rows.
 Provisional candle reads build their width-sensitive gap mask directly from current metadata

@@ -7038,7 +7038,8 @@ async def test_native_range_observes_index_update_with_restored_mtime(tmp_path):
     checksum = str(shard["crc32"])
     replacement_digit = "1" if checksum[0] != "1" else "2"
     shard["crc32"] = int(replacement_digit + checksum[1:])
-    assert path.write_bytes(json.dumps(index, sort_keys=True).encode()) == before.st_size
+    payload = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
+    assert path.write_bytes(payload) == before.st_size
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
     result = await manager.get_candles("TEST", start_ts=last - hour, end_ts=last, timeframe="1h")
