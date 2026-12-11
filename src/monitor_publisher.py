@@ -130,13 +130,16 @@ def _atomic_write_json(
     )
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(
-                payload,
-                f,
-                separators=(",", ":"),
-                sort_keys=True,
-                default=_json_default,
-                allow_nan=False,
+            # json.dumps uses the C encoder; json.dump always streams through the
+            # several times slower pure-Python one. Output is byte-identical.
+            f.write(
+                json.dumps(
+                    payload,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                    default=_json_default,
+                    allow_nan=False,
+                )
             )
             f.write("\n")
             f.flush()

@@ -1,11 +1,20 @@
 """Strict monitor JSON must preserve the last usable data when a producer is invalid."""
+import copy
+import enum
+import io
 import json
 import logging
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+from live.event_bus import LIVE_EVENT_ID_KEYS, LiveEvent
+from live.event_query import build_event_report
+from live.performance_report import build_live_performance_report
+from live.smoke_report import build_live_smoke_report
+from monitor_publisher import _atomic_write_json, _json_default
 from test_monitor_publisher import _make_publisher
 
 
@@ -189,3 +198,159 @@ def test_native_diagnostic_with_default_extrema_publishes_as_strict_json(tmp_pat
     assert projected["entry"]["retracement_price"] is None
     assert projected["entry"]["retracement_price_status"] == "unavailable"
     assert projected["entry"]["extrema"]["min_since_open"] == sys.float_info.max
+
+
+class _Text(str):
+    pass
+
+
+class _Level(enum.IntEnum):
+    HIGH = 3
+
+
+def _streamed_json(payload):
+    """The previous snapshot writer: json.dump through the pure-Python encoder."""
+    stream = io.StringIO()
+    json.dump(
+        payload, stream, separators=(",", ":"), sort_keys=True,
+        default=_json_default, allow_nan=False,
+    )
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"b": [], "a": {}, "c": [[], {}, ()], "t": (1, (2, 3))},
+        {"\u00e9": "\u65e5\u672c \U0001f600 \u2028 \x00\x1f\"\\/", "lone": "\ud800"},
+        {"floats": [0.1, -0.0, 1e16, 1e-5, 1e-7, 5e-324, sys.float_info.max, 123456789012345.67]},
+        {"ints": [0, -1, 2**53 + 1, 2**63, -(2**64), 10**40]},
+        {"flags": [True, False, None]},
+        {2: "two", 10: "ten", 1.5: "float", True: "bool"},
+        {None: "none"},
+        {"subclasses": [_Text("x"), _Level.HIGH, np.float64(0.1)]},
+        {"default": [Path("a/b"), np.int64(7), np.float32(1.5), np.array([[1.0], [2.0]]), np.bool_(True)]},
+    ],
+)
+def test_snapshot_bytes_match_the_streaming_encoder(tmp_path, payload):
+    target = tmp_path / "state.json"
+    _atomic_write_json(target, payload)
+    assert target.read_bytes() == (_streamed_json(payload) + "\n").encode("utf-8")
+
+
+def _circular():
+    value = {}
+    value["self"] = value
+    return value
+
+
+@pytest.mark.parametrize(
+    "make_payload",
+    [
+        lambda: {"nan": float("nan")},
+        lambda: {"inf": [np.float64("inf")]},
+        lambda: {"unserializable": object()},
+        lambda: {"mixed": {1: "int", "1": "str"}},
+        lambda: {("tuple", "key"): 1},
+        _circular,
+    ],
+)
+def test_snapshot_rejections_match_the_streaming_encoder(tmp_path, make_payload):
+    target = tmp_path / "state.json"
+    target.write_text("previous")
+    with pytest.raises((TypeError, ValueError)) as expected:
+        _streamed_json(make_payload())
+    with pytest.raises((TypeError, ValueError)) as actual:
+        _atomic_write_json(target, make_payload())
+    # Python versions differ in whether the C encoder repeats the value in its message.
+    assert type(actual.value) is type(expected.value)
+    assert [path.name for path in tmp_path.iterdir()] == ["state.json"]
+    assert target.read_text() == "previous"
+
+
+def _sample_live_events():
+    common = {"exchange": "fake", "user": "tester", "component": "test"}
+    return [
+        LiveEvent("cycle.started", level="debug", cycle_id="cy_1", ts_ms=1000, **common),
+        LiveEvent(
+            "remote_call.failed", level="warning", status="failed", reason_code="timeout",
+            cycle_id="cy_1", remote_call_id="rc_1", symbol="BTC/USDT:USDT",
+            data={"elapsed_ms": 12, "error_type": None, "nested": {"unknown": None}},
+            ts_ms=1001, **common,
+        ),
+        LiveEvent(
+            "cycle.completed", level="debug", status="succeeded", cycle_id="cy_1",
+            data={"elapsed_ms": 40}, ts_ms=1002, **common,
+        ),
+        LiveEvent("bot.stopped", ts_ms=1003),
+    ]
+
+
+def _with_null_envelope_fields(payload):
+    """Rebuild the former envelope, which spelled every unset field as null."""
+    payload = copy.deepcopy(payload)
+    envelope = payload["_live_event"]
+    for key in (
+        "component", "exchange", "user", "bot_id", "symbol", "pside", "side", "order_id",
+        "client_order_id", "status", "reason_code", "message", "raw_ref", "raw_hash",
+    ):
+        envelope.setdefault(key, None)
+    for key in LIVE_EVENT_ID_KEYS:
+        envelope["ids"].setdefault(key, None)
+    return payload
+
+
+def test_monitor_envelope_omits_only_null_fields_and_ids():
+    payload = _sample_live_events()[1].to_monitor_event()[2]
+    envelope = payload["_live_event"]
+    assert None not in [value for key, value in envelope.items() if key != "data"]
+    assert envelope["ids"] == {"cycle_id": "cy_1", "remote_call_id": "rc_1"}
+    # An observed null inside data is a fact, not an unset envelope field.
+    assert envelope["data"] == {"elapsed_ms": 12, "error_type": None, "nested": {"unknown": None}}
+    assert payload["error_type"] is None
+    assert _sample_live_events()[3].to_monitor_event()[2]["_live_event"]["ids"] == {}
+
+
+def _report_without_scan_measurements(value):
+    if isinstance(value, dict):
+        return {
+            key: _report_without_scan_measurements(item)
+            for key, item in value.items()
+            if key != "scan_cost"
+        }
+    if isinstance(value, list):
+        return [_report_without_scan_measurements(item) for item in value]
+    return value
+
+
+def test_readers_treat_absent_and_null_envelope_fields_alike(tmp_path):
+    root = tmp_path / "monitor"
+    events_path = root / "fake" / "tester" / "events" / "current.ndjson"
+    events_path.parent.mkdir(parents=True)
+
+    def reports(null_fields):
+        rows = []
+        for seq, (event, with_nulls) in enumerate(zip(events, null_fields, strict=True), 1):
+            kind, tags, payload = event.to_monitor_event()
+            if with_nulls:
+                payload = _with_null_envelope_fields(payload)
+            rows.append(dict(
+                ts=event.ts_ms, seq=seq, kind=kind, tags=list(tags),
+                exchange="fake", user="tester", payload=payload,
+            ))
+        events_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return _report_without_scan_measurements([
+            build_event_report(root, include_data=True, trace_summary=True, timeline=True),
+            build_event_report(root, cycle_id="cy_1", cycle_trace=True, include_data=True),
+            build_event_report(root, problem_events=True, data_eq="error_type=null"),
+            build_live_performance_report(root),
+            build_live_smoke_report(root, logs_root=None, repo_root=tmp_path),
+        ])
+
+    events = _sample_live_events()
+    previous = reports([True] * 4)
+    assert previous[0]["live_events"] == 4
+    assert previous[2]["query"]["matched_events"] == 1
+    assert reports([False] * 4) == previous
+    assert reports([True, False, True, False]) == previous
