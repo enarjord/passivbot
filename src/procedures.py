@@ -43,11 +43,6 @@ try:
 except:
     print("hjson not found, trying without...")
     pass
-try:
-    import pandas as pd
-except:
-    print("pandas not found, trying without...")
-    pass
 
 from pure_funcs import (
     numpyize,
