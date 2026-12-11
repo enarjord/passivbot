@@ -1344,7 +1344,7 @@ class LiveEvent:
     def to_monitor_event(self) -> tuple[str, tuple[str, ...], dict[str, Any]]:
         canonical_data = _live_event_output_data(self.data)
         payload = dict(canonical_data)
-        payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
+        envelope = {
             "schema_version": self.schema_version,
             "event_id": self.event_id,
             "event_type": self.event_type,
@@ -1365,7 +1365,16 @@ class LiveEvent:
             "data": canonical_data,
             "raw_ref": self.raw_ref,
             "raw_hash": self.raw_hash,
-            "ids": {key: getattr(self, key) for key in LIVE_EVENT_ID_KEYS},
+            "ids": {
+                key: value
+                for key in LIVE_EVENT_ID_KEYS
+                if (value := getattr(self, key)) is not None
+            },
+        }
+        # Readers treat an absent envelope field or id as null. Nulls inside
+        # ``data`` are observations and stay explicit.
+        payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
+            key: value for key, value in envelope.items() if value is not None
         }
         return self.event_type, self.tags, payload
 
