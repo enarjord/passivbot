@@ -324,17 +324,163 @@ def test_kucoin_requires_finite_margin_balance(value):
 
 
 @pytest.mark.asyncio
-async def test_hyperliquid_minimum_cost_reject_reaches_batch_failure_handler(monkeypatch):
+async def test_hyperliquid_minimum_cost_reject_reaches_batch_failure_handler(
+    monkeypatch, caplog
+):
+    import logging as stdlib_logging
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        ListEventSink,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
     bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.exchange = "hyperliquid"
+    bot.user = "hl_01"
+    bot.bot_id = "bot_1"
+    bot.live_event_console_enabled = True
+    sink = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink],
+        monitor_sinks=[],
+        console_sink=ConsoleSummarySink(stdlib_logging.getLogger("test.hl.min_cost")),
+    )
     bot.markets_dict = {SYMBOL: {"info": {"baseId": 7}}}
     bot.min_costs = {SYMBOL: 10.0}
     error = RuntimeError(
         'hyperliquid {"response":{"data":{"statuses":'
-        '[{"error":"Order must have minimum value of $10. asset=7"}]}}}'
+        '[{"error":"Order must have minimum value of $10. asset=7 token=supersecret"}]}}}'
     )
     monkeypatch.setattr(CCXTBot, "execute_order", AsyncMock(side_effect=error))
     bot._handle_order_write_failures = AsyncMock()
     order = {"symbol": SYMBOL}
-    assert await bot.execute_orders([order]) == [error]
-    assert bot.min_costs[SYMBOL] == 11.0
-    bot._handle_order_write_failures.assert_awaited_once_with([("create", order, error)])
+    try:
+        with caplog.at_level("INFO"):
+            assert await bot.execute_orders([order]) == [error]
+        assert bot.min_costs[SYMBOL] == 11.0
+        bot._handle_order_write_failures.assert_awaited_once_with(
+            [("create", order, error)]
+        )
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(sink.events) == 1
+        event = sink.events[0]
+        assert event.event_type == EventTypes.EXECUTION_MIN_COST_ATTRIBUTION
+        assert event.status == "succeeded"
+        assert event.level == "info"
+        assert event.reason_code == ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED
+        assert event.symbol == SYMBOL
+        assert event.data["old_min_cost"] == pytest.approx(10.0)
+        assert event.data["new_min_cost"] == pytest.approx(11.0)
+        assert event.data["attribution"] == "explicit_asset_tag"
+        assert event.data["reported_asset_id"] == 7
+        assert "supersecret" not in repr(event)
+        assert "supersecret" not in caplog.text
+        projected_lines = [
+            r for r in caplog.records if "increased exchange minimum cost" in r.getMessage()
+        ]
+        assert len(projected_lines) == 1
+    finally:
+        assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses_json", "order_symbol", "expected_reason"),
+    [
+        # Malformed asset=1.5 must not prefix-match ETH (asset=1) or fall back to BTC
+        (
+            '[{"error":"Order must have minimum value of $10. asset=1.5"}]',
+            SYMBOL,
+            "min_cost_malformed_asset_tag",
+        ),
+        # Partially malformed multi-tag payload must reject even when first tag matches
+        (
+            '[{"error":"Order must have minimum value of $10. asset=0 asset=bad"}]',
+            SYMBOL,
+            "min_cost_malformed_asset_tag",
+        ),
+        # Conflicting multi-tag payload must reject even when first tag matches submitted order
+        (
+            '[{"error":"Order must have minimum value of $10. asset=0 asset=1"}]',
+            SYMBOL,
+            "min_cost_conflicting_asset_tags",
+        ),
+        # Word-boundary asset=1 glued to sentence period must not be misparsed as untagged
+        (
+            '[{"error":"Order must have minimum value of $10.asset=1"}]',
+            SYMBOL,
+            "min_cost_asset_id_mismatch",
+        ),
+        # Conflicting explicit asset=1 (ETH) on a submitted BTC (baseId=0) order
+        (
+            '[{"error":"Order must have minimum value of $10. asset=1"}]',
+            SYMBOL,
+            "min_cost_asset_id_mismatch",
+        ),
+        # Unknown explicit asset=999999 must not fall back to the submitted BTC symbol
+        (
+            '[{"error":"Order must have minimum value of $10. asset=999999"}]',
+            SYMBOL,
+            "min_cost_asset_id_mismatch",
+        ),
+        # Multi-status untagged rejection list is ambiguous and must not adjust repeatedly
+        (
+            '[{"error":"Order must have minimum value of $10."},{"error":"Order must have minimum value of $10."}]',
+            SYMBOL,
+            "min_cost_ambiguous_untagged_multi_status",
+        ),
+        # Untagged rejection for an unmapped order symbol must warn without mutating min_costs
+        (
+            '[{"error":"Order must have minimum value of $10."}]',
+            "UNKNOWN/USDT:USDT",
+            "min_cost_unattributed_untagged",
+        ),
+    ],
+)
+async def test_hyperliquid_minimum_cost_reject_ignores_malformed_conflicting_unknown_or_ambiguous_statuses(
+    monkeypatch, caplog, statuses_json, order_symbol, expected_reason
+):
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+
+    other_symbol = "ETH/USDT:USDT"
+    bot = HyperliquidBot.__new__(HyperliquidBot)
+    bot.exchange = "hyperliquid"
+    bot.user = "hl_01"
+    bot.bot_id = "bot_1"
+    sink = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(
+        structured_sinks=[sink],
+        monitor_sinks=[],
+    )
+    bot.markets_dict = {
+        SYMBOL: {"info": {"baseId": "0"}},
+        other_symbol: {"info": {"baseId": 1}},
+    }
+    bot.min_costs = {SYMBOL: 10.0, other_symbol: 10.0}
+    error = RuntimeError(
+        f'hyperliquid {{"response":{{"data":{{"statuses":{statuses_json}}}}}}}'
+    )
+    monkeypatch.setattr(CCXTBot, "execute_order", AsyncMock(side_effect=error))
+    bot._handle_order_write_failures = AsyncMock()
+    order = {"symbol": order_symbol}
+
+    try:
+        with caplog.at_level("WARNING"):
+            assert await bot.execute_orders([order]) == [error]
+        assert bot.min_costs == {SYMBOL: 10.0, other_symbol: 10.0}
+        bot._handle_order_write_failures.assert_awaited_once_with(
+            [("create", order, error)]
+        )
+        assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        assert len(sink.events) == 1
+        event = sink.events[0]
+        assert event.event_type == EventTypes.EXECUTION_MIN_COST_ATTRIBUTION
+        assert event.status == "skipped"
+        assert event.level == "warning"
+        assert event.reason_code == expected_reason
+        assert event.data["disposition"] == "ignored"
+        assert f"reason={expected_reason}" in caplog.text
+    finally:
+        assert bot._live_event_pipeline.close(timeout=2.0) is True

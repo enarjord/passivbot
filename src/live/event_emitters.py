@@ -1801,6 +1801,255 @@ def emit_market_snapshot_diagnostic_skipped_event(
         return False
 
 
+_ALLOWED_HIP3_QUOTE_REASON_CODES = frozenset(
+    {
+        ReasonCodes.HIP3_QUOTE_INVALID_CONTEXT,
+        ReasonCodes.HIP3_QUOTE_MALFORMED_IMPACT_PXS,
+        ReasonCodes.HIP3_QUOTE_INVALID_IMPACT_PXS,
+        ReasonCodes.HIP3_QUOTE_CROSSED_IMPACT_PXS,
+        ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_PRICE,
+        ReasonCodes.HIP3_QUOTE_MISSING_USABLE_PRICE,
+        ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_SKIPPED,
+    }
+)
+_ALLOWED_HIP3_QUOTE_FIELDS = ("midPx", "markPx", "oraclePx")
+_ALLOWED_MIN_COST_REASON_CODES = frozenset(
+    {
+        ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED,
+        ReasonCodes.MIN_COST_MALFORMED_ASSET_TAG,
+        ReasonCodes.MIN_COST_CONFLICTING_ASSET_TAGS,
+        ReasonCodes.MIN_COST_ASSET_ID_MISMATCH,
+        ReasonCodes.MIN_COST_UNKNOWN_ASSET_ID,
+        ReasonCodes.MIN_COST_AMBIGUOUS_UNTAGGED_MULTI_STATUS,
+        ReasonCodes.MIN_COST_UNATTRIBUTED_UNTAGGED,
+    }
+)
+_ALLOWED_MIN_COST_ATTRIBUTIONS = frozenset(
+    {"explicit_asset_tag", "single_untagged_order"}
+)
+_DIAGNOSTIC_VENUE_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+def _emit_market_quote_diagnostic_event_unchecked(
+    bot: Any,
+    *,
+    symbol: Any,
+    reason_code: str,
+    status: str = "skipped",
+    venue: str = "hyperliquid",
+    display_symbol: Any = None,
+    skipped_fields: Iterable[str] | None = None,
+    selected_field: str | None = None,
+) -> bool:
+    safe_reason = (
+        reason_code
+        if reason_code in _ALLOWED_HIP3_QUOTE_REASON_CODES
+        else ReasonCodes.HIP3_QUOTE_MISSING_USABLE_PRICE
+    )
+    safe_status = "degraded" if status == "degraded" else "skipped"
+    safe_symbol = _cycle_degraded_bounded_text(symbol, _CYCLE_DEGRADED_SYMBOL_RE)
+    safe_display = _cycle_degraded_bounded_text(
+        display_symbol, _CYCLE_DEGRADED_SYMBOL_RE
+    )
+    safe_venue = (
+        _cycle_degraded_bounded_text(venue, _DIAGNOSTIC_VENUE_RE) or "hyperliquid"
+    )
+    data: dict[str, Any] = {
+        "venue": safe_venue,
+        "disposition": "fallback_used" if safe_status == "degraded" else "rejected",
+    }
+    if safe_display is not None:
+        data["display_symbol"] = safe_display
+    if skipped_fields is not None:
+        safe_skipped = [
+            field for field in skipped_fields if field in _ALLOWED_HIP3_QUOTE_FIELDS
+        ]
+        if safe_skipped:
+            data["skipped_fields"] = safe_skipped
+    if selected_field in _ALLOWED_HIP3_QUOTE_FIELDS:
+        data["selected_field"] = selected_field
+    tags = (
+        (EventTags.MARKET, EventTags.FALLBACK, EventTags.DEGRADED)
+        if safe_status == "degraded"
+        else (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.DEGRADED)
+    )
+    emitted = bot._emit_live_event(
+        EventTypes.MARKET_QUOTE_DIAGNOSTIC,
+        level="debug",
+        component="market.quote",
+        tags=tags,
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=safe_symbol,
+        status=safe_status,
+        reason_code=safe_reason,
+        data=data,
+        require_enqueue=True,
+        defer_sync_sinks_until_enqueued=True,
+    )
+    return emitted is not None
+
+
+def emit_market_quote_diagnostic_event(
+    bot: Any, *args: Any, **kwargs: Any
+) -> bool:
+    try:
+        return _emit_market_quote_diagnostic_event_unchecked(bot, *args, **kwargs)
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit market quote diagnostic event error_type=%s",
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
+def _emit_execution_min_cost_attribution_event_unchecked(
+    bot: Any,
+    *,
+    reason_code: str,
+    status: str,
+    symbol: Any = None,
+    display_symbol: Any = None,
+    venue: str = "hyperliquid",
+    attribution: str | None = None,
+    old_min_cost: float | None = None,
+    new_min_cost: float | None = None,
+    expected_asset_id: int | None = None,
+    reported_asset_id: int | None = None,
+    status_count: int | None = None,
+) -> bool:
+    adjusted = (
+        status == "succeeded" and reason_code == ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED
+    )
+    safe_status = "succeeded" if adjusted else "skipped"
+    safe_level = "info" if adjusted else "warning"
+    safe_reason = (
+        reason_code
+        if reason_code in _ALLOWED_MIN_COST_REASON_CODES
+        else ReasonCodes.MIN_COST_UNATTRIBUTED_UNTAGGED
+    )
+    safe_symbol = _cycle_degraded_bounded_text(symbol, _CYCLE_DEGRADED_SYMBOL_RE)
+    safe_display = _cycle_degraded_bounded_text(
+        display_symbol, _CYCLE_DEGRADED_SYMBOL_RE
+    )
+    safe_venue = (
+        _cycle_degraded_bounded_text(venue, _DIAGNOSTIC_VENUE_RE) or "hyperliquid"
+    )
+    data: dict[str, Any] = {
+        "venue": safe_venue,
+        "disposition": "adjusted" if adjusted else "ignored",
+    }
+    if safe_display is not None:
+        data["display_symbol"] = safe_display
+    if attribution in _ALLOWED_MIN_COST_ATTRIBUTIONS:
+        data["attribution"] = attribution
+    for key, raw_num in (
+        ("old_min_cost", old_min_cost),
+        ("new_min_cost", new_min_cost),
+    ):
+        parsed_num = _cycle_degraded_non_negative_number(raw_num)
+        if parsed_num is not None:
+            data[key] = float(parsed_num)
+    for key, raw_int in (
+        ("expected_asset_id", expected_asset_id),
+        ("reported_asset_id", reported_asset_id),
+        ("status_count", status_count),
+    ):
+        parsed_int = _cycle_degraded_non_negative_int(raw_int)
+        if parsed_int is not None:
+            data[key] = parsed_int
+    tags = (
+        (EventTags.EXECUTION, EventTags.ORDER)
+        if adjusted
+        else (EventTags.EXECUTION, EventTags.ORDER, EventTags.DEGRADED)
+    )
+    emitted = bot._emit_live_event(
+        EventTypes.EXECUTION_MIN_COST_ATTRIBUTION,
+        level=safe_level,
+        component="execution.min_cost",
+        tags=tags,
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=safe_symbol,
+        status=safe_status,
+        reason_code=safe_reason,
+        data=data,
+        require_enqueue=True,
+        defer_sync_sinks_until_enqueued=True,
+    )
+    return emitted is not None
+
+
+def emit_execution_min_cost_attribution_event(
+    bot: Any, *args: Any, **kwargs: Any
+) -> bool:
+    try:
+        return _emit_execution_min_cost_attribution_event_unchecked(
+            bot, *args, **kwargs
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit execution min-cost attribution event error_type=%s",
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
+def emit_market_snapshot_fallback_event(bot: Any, payload: Mapping[str, Any]) -> bool:
+    """Emit bounded structured telemetry for live quote per-symbol fallback transitions."""
+    try:
+        data = dict(payload or {})
+        raw_status = str(data.get("status") or "degraded").strip().lower()
+        if raw_status == "blocked":
+            raw_status = "skipped"
+        if raw_status not in {"degraded", "skipped", "recovered"}:
+            raw_status = "degraded"
+        reason_map = {
+            "degraded": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+            "skipped": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_BLOCKED,
+            "recovered": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_RECOVERED,
+        }
+        level = "info" if raw_status == "recovered" else "warning"
+        tags = (
+            (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.FALLBACK)
+            if raw_status == "recovered"
+            else (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.FALLBACK, EventTags.DEGRADED)
+        )
+        event_data: dict[str, Any] = {
+            "exchange": str(data.get("exchange") or getattr(bot, "exchange", "") or "").strip()[:32],
+            "primary_source": str(data.get("primary_source") or "fetch_tickers").strip()[:32],
+            "fallback_source": str(
+                data.get("fallback_source") or "fetch_fallback_tickers_symbols"
+            ).strip()[:32],
+            "requested_count": max(0, int(data.get("requested_count") or 0)),
+            "recovered_count": max(0, int(data.get("recovered_count") or 0)),
+            "consecutive_count": max(0, int(data.get("consecutive_count") or 0)),
+            "error_type": str(data.get("error_type") or "none").strip()[:64] or "none",
+        }
+        if data.get("budget_limit") is not None:
+            event_data["budget_limit"] = max(0, int(data["budget_limit"]))
+        if data.get("max_age_ms") is not None:
+            event_data["max_age_ms"] = max(0, int(data["max_age_ms"]))
+        return bool(
+            _safe_emit(
+                bot,
+                EventTypes.MARKET_SNAPSHOT_FALLBACK,
+                level=level,
+                component="market.snapshot",
+                tags=tags,
+                cycle_id=current_live_event_cycle_id(bot),
+                status=raw_status,
+                reason_code=reason_map[raw_status],
+                data=event_data,
+            )
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.MARKET_SNAPSHOT_FALLBACK,
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
 def _safe_int_map(value: Any) -> dict[str, int]:
     if not isinstance(value, dict):
         return {}

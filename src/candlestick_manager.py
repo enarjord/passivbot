@@ -523,15 +523,28 @@ class _GapMetadataDict(dict):
 
 
 class _GapMetadataList(list):
-    """Owned metadata with one revision-bound range index, never a retry decision."""
+    """Owned metadata with revision-bound range and JSON views, never a retry decision."""
 
-    __slots__ = ("_revision", "_range_revision", "_range_index")
+    __slots__ = ("_revision", "_range_revision", "_range_index", "_json_revision", "_json")
 
     def __init__(self, values=(), revision=None):
         self._revision = [0, True] if revision is None else revision
         self._range_revision = None
         self._range_index = None
+        self._json_revision = None
+        self._json = None
         super().__init__(_track_gap_value(value, self._revision) for value in values)
+
+    def persisted_json(self) -> str:
+        """Return the compact on-disk JSON, reused until any owned record mutates."""
+        revision, owned = self._revision
+        if not owned:
+            # An adopted external container can change without a revision bump.
+            return _dump_persisted_gaps(self)
+        if self._json_revision != revision:
+            self._json = _dump_persisted_gaps(self)
+            self._json_revision = revision
+        return self._json
 
     def __setitem__(self, key, value):
         value = ([_adopt_gap_value(item, self._revision) for item in value]
@@ -644,6 +657,126 @@ def _track_gap_value(value, revision):
     if isinstance(value, tuple):
         return tuple(_track_gap_value(item, revision) for item in value)
     return value
+
+
+_INDEX_JSON_SEPARATORS = (",", ":")
+
+
+def _compact_persisted_gap(gap):
+    """Omit only keys whose read-time default is clock-independent and equal.
+
+    Only complete canonical records are compacted; ``_expand_persisted_gap_defaults``
+    restores them exactly on load. Every other record is written unchanged.
+    """
+    if not isinstance(gap, dict) or len(gap) != 7:
+        return gap
+    try:
+        start_ts = gap["start_ts"]
+        end_ts = gap["end_ts"]
+        retry_count = gap["retry_count"]
+        reason = gap["reason"]
+        added_at = gap["added_at"]
+        last_retry_at = gap["last_retry_at"]
+        contextual = gap["last_contextual_retry_at"]
+    except KeyError:
+        return gap
+    if not (
+        type(start_ts) is int
+        and type(end_ts) is int
+        and type(retry_count) is int
+        and type(reason) is str
+        and type(added_at) is int
+        and type(last_retry_at) is int
+        and type(contextual) is int
+    ):
+        return gap
+    out = {
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "retry_count": retry_count,
+        "reason": reason,
+        "added_at": added_at,
+    }
+    if last_retry_at != added_at:
+        out["last_retry_at"] = last_retry_at
+    if contextual != 0:
+        out["last_contextual_retry_at"] = contextual
+    return out
+
+
+def _expand_persisted_gap_defaults(gaps) -> None:
+    """Restore keys omitted by ``_compact_persisted_gap`` in freshly loaded JSON.
+
+    Only a compacted canonical shape is expanded. The restored values equal the
+    ``_normalize_gap_entries`` defaults for a record with an integer ``added_at``.
+    """
+    for gap in gaps:
+        if type(gap) is not dict:
+            continue
+        size = len(gap)
+        if size == 7 or size < 5:
+            continue
+        last_retry_at = gap.get("last_retry_at", None)
+        contextual = gap.get("last_contextual_retry_at", None)
+        if size != 5 + (last_retry_at is not None) + (contextual is not None):
+            continue
+        added_at = gap.get("added_at")
+        if not (
+            type(added_at) is int
+            and type(gap.get("start_ts")) is int
+            and type(gap.get("end_ts")) is int
+            and type(gap.get("retry_count")) is int
+            and type(gap.get("reason")) is str
+            and (last_retry_at is None or type(last_retry_at) is int)
+            and (contextual is None or type(contextual) is int)
+        ):
+            continue
+        if last_retry_at is None:
+            gap["last_retry_at"] = added_at
+        if contextual is None:
+            gap["last_contextual_retry_at"] = 0
+
+
+def _dump_persisted_gaps(gaps) -> str:
+    return json.dumps(
+        [_compact_persisted_gap(gap) for gap in gaps],
+        sort_keys=True,
+        separators=_INDEX_JSON_SEPARATORS,
+    )
+
+
+def _dump_candle_index(index) -> bytes:
+    """Serialize an index deterministically, reusing an owned gap list's JSON.
+
+    Equivalent to ``json.dumps(..., sort_keys=True)`` with compact separators
+    after applying ``_compact_persisted_gap`` to every ``meta.known_gaps``
+    record. The output is also the in-memory comparison identity used by the
+    empty-refresh checkpoint.
+    """
+    meta = index.get("meta") if type(index) is dict else None
+    if (
+        type(meta) is not dict
+        or not isinstance(meta.get("known_gaps"), list)
+        or not all(type(key) is str for key in index)
+        or not all(type(key) is str for key in meta)
+    ):
+        return json.dumps(index, sort_keys=True, separators=_INDEX_JSON_SEPARATORS).encode("utf-8")
+
+    def dump(value) -> str:
+        return json.dumps(value, sort_keys=True, separators=_INDEX_JSON_SEPARATORS)
+
+    gaps = meta["known_gaps"]
+    gaps_json = (
+        gaps.persisted_json() if isinstance(gaps, _GapMetadataList) else _dump_persisted_gaps(gaps)
+    )
+    meta_json = "{" + ",".join(
+        f"{dump(key)}:{gaps_json if key == 'known_gaps' else dump(meta[key])}"
+        for key in sorted(meta)
+    ) + "}"
+    return ("{" + ",".join(
+        f"{dump(key)}:{meta_json if key == 'meta' else dump(index[key])}"
+        for key in sorted(index)
+    ) + "}").encode("utf-8")
 
 
 class _KnownGapIndex:
@@ -2795,6 +2928,7 @@ class CandlestickManager:
                     removed=removed,
                 )
             if isinstance(meta.get("known_gaps"), list):
+                _expand_persisted_gap_defaults(meta["known_gaps"])
                 meta["known_gaps"] = _GapMetadataList(meta["known_gaps"])
             if cached_mtime != current_mtime or removed or (existing is None and idx.get("shards")):
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
@@ -3084,7 +3218,7 @@ class CandlestickManager:
                 meta["dirty_rewrite_rev"] = list(disk_r_rev)
             elif existing_r > disk_r:
                 meta.pop("dirty_rewrite_rev", None)
-            payload = json.dumps(idx_obj, sort_keys=True).encode("utf-8")
+            payload = _dump_candle_index(idx_obj)
             try:
                 self._atomic_write_bytes(idx_path, payload)
             except BaseException:
@@ -3129,9 +3263,12 @@ class CandlestickManager:
         async with self._index_stage_slots:
             index = self._ensure_symbol_index(symbol)
             expected_revision = self._index_mtime[key]
-            baseline = json.dumps(index, sort_keys=True)
+            # The serialized form is the content identity checked after staging.
+            # Owned gap metadata reuses its revision-bound JSON in all three
+            # serializations; any in-place record mutation invalidates it.
+            baseline = _dump_candle_index(index)
             updated = {**index, "meta": {**index["meta"], "last_refresh_ms": int(last_refresh_ms)}}
-            payload = json.dumps(updated, sort_keys=True).encode("utf-8")
+            payload = _dump_candle_index(updated)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             write = asyncio.create_task(asyncio.to_thread(_stage_candle_index, path, payload))
             try:
@@ -3183,7 +3320,7 @@ class CandlestickManager:
                         current = self._index.get(key)
                         if (
                             self._index_disk_revision(path) != expected_revision
-                            or json.dumps(current, sort_keys=True) != baseline
+                            or _dump_candle_index(current) != baseline
                         ):
                             self._log(
                                 "debug",
@@ -12168,10 +12305,12 @@ class CandlestickManager:
         now = self._now_ms()
         tf_key = str(period_ms)
 
-        cache = self._ema_cache.setdefault(symbol, {})
+        # No early cache return: every metric is revalidated against the current
+        # window and `_ema_from_completed_window` reuses cached state only from
+        # an unchanged completed prefix.
+        self._ema_cache.setdefault(symbol, {})
         missing: List[str] = []
-        for metric_key, span in spans_by_metric.items():
-            key = (f"{metric_key}:strict", float(span), tf_key)
+        for metric_key in spans_by_metric:
             missing.append(str(metric_key))
 
         if not missing:

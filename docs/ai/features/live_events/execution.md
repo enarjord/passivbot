@@ -376,3 +376,14 @@ connector can prove whether it changed state; failures retain their existing ope
 warning or error. The event route remains structured/monitor-only, and event emission failure must
 log only a bounded exception type, preserve exchange configuration control flow and results, and
 never replace an original configuration exception.
+
+## Minimum-Cost Attribution Diagnostics
+
+`execution.min_cost_attribution` records connector-local exchange minimum-cost updates
+(`status=succeeded`, `level=info`, `reason_code=exchange_min_cost_adjusted`) and rejected
+minimum-cost attributions (`status=skipped`, `level=warning`) for malformed, conflicting,
+mismatched, unknown, or ambiguous untagged rejection statuses. Payloads retain only bounded
+venue, symbol, attribution source, non-negative integer asset IDs or status counts, and finite
+old/new minimum-cost values, omitting raw error payloads and exception text. Console and text
+sinks project the `[order]` message from the event, with a legacy fallback only when the
+structured console pipeline is absent or disabled.

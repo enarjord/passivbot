@@ -170,6 +170,8 @@ class EventTypes:
     HEALTH_SUMMARY = "health.summary"
     RESOURCE_MEMORY_SNAPSHOT = "resource.memory_snapshot"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market.snapshot_diagnostic_skipped"
+    MARKET_QUOTE_DIAGNOSTIC = "market.quote_diagnostic"
+    MARKET_SNAPSHOT_FALLBACK = "market.snapshot_fallback"
     CYCLE_STARTED = "cycle.started"
     CYCLE_COMPLETED = "cycle.completed"
     CYCLE_DEGRADED = "cycle.degraded"
@@ -219,6 +221,7 @@ class EventTypes:
     EXECUTION_CREATE_REJECTED = "execution.create_rejected"
     EXECUTION_CREATE_DEFERRED = "execution.create_deferred"
     EXECUTION_CREATE_SKIPPED = "execution.create_skipped"
+    EXECUTION_MIN_COST_ATTRIBUTION = "execution.min_cost_attribution"
     ORDER_CLOSE_REPLACEMENT_TIMING = "order.close_replacement_timing"
     ENTRY_INITIAL_ELIGIBILITY = "entry.initial_eligibility"
     ORDER_CHURN_EVIDENCE = "order.churn_evidence"
@@ -368,6 +371,23 @@ class ReasonCodes:
     LIMIT_ORDER_CREATE_MARKET_DISTANCE = "limit_order_create_market_distance"
     LOW_BALANCE = "low_balance"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market_snapshot_diagnostic_skipped"
+    HIP3_QUOTE_INVALID_CONTEXT = "hip3_quote_invalid_context"
+    HIP3_QUOTE_MALFORMED_IMPACT_PXS = "hip3_quote_malformed_impact_pxs"
+    HIP3_QUOTE_INVALID_IMPACT_PXS = "hip3_quote_invalid_impact_pxs"
+    HIP3_QUOTE_CROSSED_IMPACT_PXS = "hip3_quote_crossed_impact_pxs"
+    HIP3_QUOTE_INVALID_REFERENCE_PRICE = "hip3_quote_invalid_reference_price"
+    HIP3_QUOTE_MISSING_USABLE_PRICE = "hip3_quote_missing_usable_price"
+    HIP3_QUOTE_INVALID_REFERENCE_SKIPPED = "hip3_quote_invalid_reference_skipped"
+    EXCHANGE_MIN_COST_ADJUSTED = "exchange_min_cost_adjusted"
+    MIN_COST_MALFORMED_ASSET_TAG = "min_cost_malformed_asset_tag"
+    MIN_COST_CONFLICTING_ASSET_TAGS = "min_cost_conflicting_asset_tags"
+    MIN_COST_ASSET_ID_MISMATCH = "min_cost_asset_id_mismatch"
+    MIN_COST_UNKNOWN_ASSET_ID = "min_cost_unknown_asset_id"
+    MIN_COST_AMBIGUOUS_UNTAGGED_MULTI_STATUS = "min_cost_ambiguous_untagged_multi_status"
+    MIN_COST_UNATTRIBUTED_UNTAGGED = "min_cost_unattributed_untagged"
+    MARKET_SNAPSHOT_FALLBACK_USED = "market_snapshot_fallback_used"
+    MARKET_SNAPSHOT_FALLBACK_BLOCKED = "market_snapshot_fallback_blocked"
+    MARKET_SNAPSHOT_FALLBACK_RECOVERED = "market_snapshot_fallback_recovered"
     MIN_EFFECTIVE_COST_BLOCKED = "min_effective_cost_blocked"
     MEMORY_SNAPSHOT = "memory_snapshot"
     NEW_FILL = "new_fill"
@@ -553,6 +573,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.BOT_STOPPED,
     EventTypes.HEALTH_SUMMARY,
     EventTypes.RESOURCE_MEMORY_SNAPSHOT,
+    EventTypes.MARKET_QUOTE_DIAGNOSTIC,
     EventTypes.CYCLE_STARTED,
     EventTypes.CYCLE_COMPLETED,
     EventTypes.CYCLE_DEGRADED,
@@ -599,6 +620,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_CREATE_REJECTED,
     EventTypes.EXECUTION_CREATE_DEFERRED,
     EventTypes.EXECUTION_CREATE_SKIPPED,
+    EventTypes.EXECUTION_MIN_COST_ATTRIBUTION,
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING,
     EventTypes.ENTRY_INITIAL_ELIGIBILITY,
     EventTypes.ORDER_CHURN_EVIDENCE,
@@ -1322,7 +1344,7 @@ class LiveEvent:
     def to_monitor_event(self) -> tuple[str, tuple[str, ...], dict[str, Any]]:
         canonical_data = _live_event_output_data(self.data)
         payload = dict(canonical_data)
-        payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
+        envelope = {
             "schema_version": self.schema_version,
             "event_id": self.event_id,
             "event_type": self.event_type,
@@ -1343,7 +1365,16 @@ class LiveEvent:
             "data": canonical_data,
             "raw_ref": self.raw_ref,
             "raw_hash": self.raw_hash,
-            "ids": {key: getattr(self, key) for key in LIVE_EVENT_ID_KEYS},
+            "ids": {
+                key: value
+                for key in LIVE_EVENT_ID_KEYS
+                if (value := getattr(self, key)) is not None
+            },
+        }
+        # Readers treat an absent envelope field or id as null. Nulls inside
+        # ``data`` are observations and stay explicit.
+        payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
+            key: value for key, value in envelope.items() if value is not None
         }
         return self.event_type, self.tags, payload
 
@@ -1400,6 +1431,10 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HEALTH_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.RESOURCE_MEMORY_SNAPSHOT: EventRoute(console=True, text=True),
     EventTypes.MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED: EventRoute(console=True, text=True),
+    EventTypes.MARKET_QUOTE_DIAGNOSTIC: EventRoute(console=True, text=True),
+    EventTypes.MARKET_SNAPSHOT_FALLBACK: EventRoute(
+        console=True, text=True, throttle_interval_ms=60_000
+    ),
     EventTypes.CYCLE_STARTED: EventRoute(
         console=True, text=True, throttle_interval_ms=60_000
     ),
@@ -1464,6 +1499,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CREATE_REJECTED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CREATE_DEFERRED: EventRoute(console=False, text=False),
     EventTypes.EXECUTION_CREATE_SKIPPED: EventRoute(console=True, text=True),
+    EventTypes.EXECUTION_MIN_COST_ATTRIBUTION: EventRoute(console=True, text=True),
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING: EventRoute(console=False, text=False),
     EventTypes.ENTRY_INITIAL_ELIGIBILITY: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_EVIDENCE: EventRoute(console=False, text=False),
@@ -1618,6 +1654,7 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.BOT_SHUTDOWN_STAGE: "shutdown",
     EventTypes.BOT_STOPPED: "bot",
     EventTypes.HEALTH_SUMMARY: "health",
+    EventTypes.MARKET_QUOTE_DIAGNOSTIC: "market",
     EventTypes.CYCLE_STARTED: "cycle",
     EventTypes.CYCLE_COMPLETED: "cycle",
     EventTypes.CYCLE_DEGRADED: "cycle",
@@ -1631,6 +1668,7 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.EXECUTION_CREATE_HEALTH: "order",
     EventTypes.EXECUTION_CREATE_FAILED: "order",
     EventTypes.EXECUTION_CREATE_REJECTED: "order",
+    EventTypes.EXECUTION_MIN_COST_ATTRIBUTION: "order",
     EventTypes.EXECUTION_CREATE_DEFERRED: "gate",
     EventTypes.EXECUTION_CREATE_SKIPPED: "gate",
     EventTypes.ENTRY_MIN_EFFECTIVE_COST_BLOCKED: "entry",
@@ -1942,6 +1980,174 @@ def format_market_snapshot_diagnostic_console(
     parts.append(
         "error_type=" + _bounded_pre_create_skip_console_token(error_type, limit=24)
     )
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+_ALLOWED_HIP3_QUOTE_REFERENCE_FIELDS = ("midPx", "markPx", "oraclePx")
+_ALLOWED_MIN_COST_ATTRIBUTIONS = frozenset(
+    {"explicit_asset_tag", "single_untagged_order"}
+)
+
+
+def format_market_quote_diagnostic_console(
+    *,
+    symbol: object = None,
+    status: object = "skipped",
+    reason_code: object = None,
+    venue: object = "hyperliquid",
+    skipped_fields: object = None,
+    selected_field: object = None,
+    cycle_id: object = None,
+) -> str:
+    """Project a bounded market-quote diagnostic without raw exchange payloads."""
+    safe_venue = _bounded_pre_create_skip_console_token(venue, limit=24)
+    headline = (
+        "HIP-3 invalid reference skipped"
+        if str(status or "").lower() == "degraded"
+        else "HIP-3 quote rejected"
+    )
+    parts = [f"[market] {safe_venue} {headline} |"]
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    parts.append("symbol=" + _bounded_pre_create_skip_console_token(symbol, limit=48))
+    if isinstance(skipped_fields, (list, tuple)):
+        safe_skipped = [
+            field
+            for field in skipped_fields
+            if field in _ALLOWED_HIP3_QUOTE_REFERENCE_FIELDS
+        ]
+        if safe_skipped:
+            parts.append("skipped_fields=" + ",".join(safe_skipped))
+    if selected_field in _ALLOWED_HIP3_QUOTE_REFERENCE_FIELDS:
+        parts.append(f"selected_field={selected_field}")
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+def format_min_cost_attribution_console(
+    *,
+    status: object,
+    reason_code: object,
+    symbol: object = None,
+    attribution: object = None,
+    old_min_cost: object = None,
+    new_min_cost: object = None,
+    expected_asset_id: object = None,
+    reported_asset_id: object = None,
+    status_count: object = None,
+    cycle_id: object = None,
+) -> str:
+    """Project a bounded minimum-cost attribution diagnostic without raw error text."""
+    adjusted = (
+        str(reason_code or "") == ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED
+        or str(status or "").lower() == "succeeded"
+    )
+    if adjusted:
+        parts = ["[order] increased exchange minimum cost |"]
+        if cycle_id:
+            parts.append(
+                "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+            )
+        parts.append(
+            "symbol=" + _bounded_pre_create_skip_console_token(symbol, limit=48)
+        )
+        if (
+            isinstance(old_min_cost, (int, float))
+            and not isinstance(old_min_cost, bool)
+            and math.isfinite(old_min_cost)
+        ):
+            parts.append(f"old={float(old_min_cost):g}")
+        if (
+            isinstance(new_min_cost, (int, float))
+            and not isinstance(new_min_cost, bool)
+            and math.isfinite(new_min_cost)
+        ):
+            parts.append(f"new={float(new_min_cost):g}")
+        if attribution in _ALLOWED_MIN_COST_ATTRIBUTIONS:
+            parts.append(f"attribution={attribution}")
+        if (
+            isinstance(reported_asset_id, int)
+            and not isinstance(reported_asset_id, bool)
+            and reported_asset_id >= 0
+        ):
+            parts.append(f"reported_asset_id={reported_asset_id}")
+        return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+    parts = ["[order] ignoring minimum-cost rejection |"]
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    if symbol is not None:
+        parts.append(
+            "symbol=" + _bounded_pre_create_skip_console_token(symbol, limit=48)
+        )
+    if (
+        isinstance(expected_asset_id, int)
+        and not isinstance(expected_asset_id, bool)
+        and expected_asset_id >= 0
+    ):
+        parts.append(f"expected_asset_id={expected_asset_id}")
+    if (
+        isinstance(reported_asset_id, int)
+        and not isinstance(reported_asset_id, bool)
+        and reported_asset_id >= 0
+    ):
+        parts.append(f"reported_asset_id={reported_asset_id}")
+    if (
+        isinstance(status_count, int)
+        and not isinstance(status_count, bool)
+        and status_count >= 0
+    ):
+        parts.append(f"status_count={status_count}")
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+def format_market_snapshot_fallback_console(
+    *,
+    data: Mapping[str, Any],
+    status: object = "degraded",
+    reason_code: object = ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+    cycle_id: object = None,
+) -> str:
+    """Project bounded market-snapshot fallback transitions without exception text."""
+    parts = ["[market]", "snapshot_fallback"]
+    safe_status = _bounded_pre_create_skip_console_token(status, limit=16)
+    if safe_status:
+        parts.append(f"status={safe_status}")
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    exchange = _bounded_pre_create_skip_console_token(data.get("exchange"), limit=24)
+    if exchange:
+        parts.append(f"exchange={exchange}")
+    primary = _bounded_pre_create_skip_console_token(data.get("primary_source"), limit=24)
+    if primary:
+        parts.append(f"primary={primary}")
+    requested = data.get("requested_count")
+    recovered = data.get("recovered_count")
+    if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0:
+        if isinstance(recovered, int) and not isinstance(recovered, bool):
+            parts.append(f"recovered={recovered}/{requested}")
+        else:
+            parts.append(f"requested={requested}")
+    consecutive = data.get("consecutive_count")
+    if isinstance(consecutive, int) and not isinstance(consecutive, bool) and consecutive > 0:
+        parts.append(f"consecutive={consecutive}")
+    error_type = _bounded_pre_create_skip_console_token(data.get("error_type"), limit=24)
+    if error_type and error_type != "none":
+        parts.append(f"error_type={error_type}")
     parts.append(
         "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
     )
@@ -3958,6 +4164,39 @@ def format_console_event(event: LiveEvent) -> str:
             reason_code=event.reason_code,
             cycle_id=event.cycle_id,
         )
+    if event.event_type == EventTypes.MARKET_QUOTE_DIAGNOSTIC:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_market_quote_diagnostic_console(
+            symbol=data.get("display_symbol") or event.symbol,
+            status=event.status,
+            reason_code=event.reason_code,
+            venue=data.get("venue") or event.exchange or "hyperliquid",
+            skipped_fields=data.get("skipped_fields"),
+            selected_field=data.get("selected_field"),
+            cycle_id=event.cycle_id,
+        )
+    if event.event_type == EventTypes.EXECUTION_MIN_COST_ATTRIBUTION:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_min_cost_attribution_console(
+            status=event.status,
+            reason_code=event.reason_code,
+            symbol=data.get("display_symbol") or event.symbol,
+            attribution=data.get("attribution"),
+            old_min_cost=data.get("old_min_cost"),
+            new_min_cost=data.get("new_min_cost"),
+            expected_asset_id=data.get("expected_asset_id"),
+            reported_asset_id=data.get("reported_asset_id"),
+            status_count=data.get("status_count"),
+            cycle_id=event.cycle_id,
+        )
+    if event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_market_snapshot_fallback_console(
+            data=data,
+            status=event.status,
+            reason_code=event.reason_code,
+            cycle_id=event.cycle_id,
+        )
     if event.event_type == EventTypes.EMA_FALLBACK_USED:
         return format_ema_fallback_console(event.data)
     if event.event_type == EventTypes.EMA_RMS_READ_FAILED:
@@ -5254,6 +5493,13 @@ class LiveEventPipeline:
                         int(cand.get("count") or 0),
                         tuple(str(s) for s in (cand.get("sample") or ())[:12]),
                     )
+        elif event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+            key = (str(sink_name), event.event_type)
+            ema_change_sig = (
+                str(event.status or ""),
+                str(event.reason_code or ""),
+                str(event.data.get("primary_source") or ""),
+            )
         else:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)

@@ -74,6 +74,10 @@ diagnostic-only: it does not alter event identity, schema fields, routes, sinks,
 trading behavior. It applies only to canonical `LiveEvent.data`; direct legacy `MonitorPublisher`
 history, order, and raw-fill storage contracts remain unchanged.
 
+The persisted `payload._live_event` envelope omits unset (null) fields and null `ids` entries; `ids`
+is always an object. Readers must treat an absent envelope field or id as null. Nulls inside `data`
+are observations and stay explicit.
+
 ## Runtime Identity
 
 Each live `Passivbot` instance creates one immutable runtime identity before its

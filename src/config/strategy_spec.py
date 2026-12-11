@@ -89,8 +89,18 @@ def _strategy_leaf_path(param: dict) -> tuple[str, ...] | None:
     return tuple(str(part) for part in config_path[2:])
 
 
+# Tables derived from the cached native spec. Each entry keeps the spec it was
+# derived from, so clearing or replacing that spec cache rebuilds the table.
+_param_keys_cache: dict[str, tuple[dict, tuple[str, ...]]] = {}
+_defaults_cache: dict[str, tuple[dict, dict]] = {}
+
+
 def get_strategy_param_keys(strategy_kind: str) -> tuple[str, ...]:
-    spec = get_strategy_spec(strategy_kind)
+    normalized_kind = normalize_strategy_kind(strategy_kind)
+    spec = get_strategy_spec(normalized_kind)
+    cached = _param_keys_cache.get(normalized_kind)
+    if cached is not None and cached[0] is spec:
+        return cached[1]
     keys: list[str] = []
     for param in [*spec.get("parameters", []), *spec.get("fixed_parameters", [])]:
         if not isinstance(param, dict):
@@ -98,12 +108,22 @@ def get_strategy_param_keys(strategy_kind: str) -> tuple[str, ...]:
         leaf_path = _strategy_leaf_path(param)
         if leaf_path is not None:
             keys.append(".".join(leaf_path))
-    return tuple(dict.fromkeys(keys))
+    result = tuple(dict.fromkeys(keys))
+    _param_keys_cache[normalized_kind] = (spec, result)
+    return result
 
 
 def get_strategy_defaults(strategy_kind: str) -> dict:
+    return deepcopy(strategy_defaults_view(strategy_kind))
+
+
+def strategy_defaults_view(strategy_kind: str) -> dict:
+    """Return the shared per-side default tree; callers must copy before mutating."""
     normalized_kind = normalize_strategy_kind(strategy_kind)
     spec = get_strategy_spec(normalized_kind)
+    cached = _defaults_cache.get(normalized_kind)
+    if cached is not None and cached[0] is spec:
+        return cached[1]
     result = {pside: {} for pside in BOT_POSITION_SIDES}
     for param in [*spec.get("parameters", []), *spec.get("fixed_parameters", [])]:
         if not isinstance(param, dict):
@@ -118,6 +138,7 @@ def get_strategy_defaults(strategy_kind: str) -> dict:
                 f"{param.get('optimize_key')!r}"
             )
         _set_path(result[pside], leaf_path, param["default"])
+    _defaults_cache[normalized_kind] = (spec, result)
     return result
 
 
