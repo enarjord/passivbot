@@ -493,6 +493,9 @@ full requested range. Missing buckets remain unavailable and required EMA covera
     Gap normalization also preserves proof-specific subranges: verified terminal
     reasons never expand into adjacent retryable minutes, and an overlap gives
     terminal evidence authority only over the timestamps it actually covers.
+    Adjacent records with the same terminal reason at the retry limit merge
+    regardless of their added/retry timestamps, which no decision reads for them;
+    retryable records and terminal records below the limit keep independent epochs.
     Repeated terminal empty-page failures and successful refreshes which make no
     open-tail progress for a forager candle surface use a bounded in-memory retry
     delay without converting missing data into candles. Expected background
@@ -660,7 +663,9 @@ different inode for the same symbol. Apply this rule to every writer sharing the
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index
 lock with tiny bounded async retries on brief lock contention after checking both the disk
-revision and the in-memory index. Cancellation discards the staged file, a competing update
+revision and the in-memory index, whose serialized content identity reuses the
+owned gap serialization. Refresh peers and restarts read the published
+`last_refresh_ms`, so every uncontended empty refresh still publishes it. Cancellation discards the staged file, a competing update
 remains authoritative and skips publication cleanly, and sustained lock contention skips with a
 throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
@@ -740,7 +745,14 @@ The view indexes only factual interval bounds, preserves source record order,
 and invalidates on list/record mutations or shared index replacement. It lives
 with its metadata cohort; no per-window views accumulate. Injected unowned lists
 retain conservative full-scan behavior instead of assuming identity/length proves
-unchanged content. The persisted JSON schema is unchanged.
+unchanged content.
+
+Index files use compact JSON separators. A complete canonical gap record omits
+`last_retry_at` when it equals `added_at` and `last_contextual_retry_at` when it is
+`0`; loading restores both, and every other record is written unchanged. Readers
+that apply the existing defaults read either form identically. An owned gap list
+reuses its serialized form until a list or record mutation changes its revision;
+unowned lists are serialized on every write.
 
 Recent-range checks and projection signatures select overlapping records before
 normalizing metadata. Owned records with a complete canonical scalar shape can
