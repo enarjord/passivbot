@@ -1,4 +1,5 @@
 from copy import deepcopy
+from functools import lru_cache
 from typing import Optional
 
 from .shared_bot import flatten_shared_bot_side
@@ -7,9 +8,9 @@ from .strategy_spec import (
     DEFAULT_STRATEGY_KIND,
     EMA_ANCHOR_STRATEGY_KIND,
     get_all_strategy_defaults,
-    get_strategy_defaults,
     get_strategy_param_keys,
     normalize_strategy_kind,
+    strategy_defaults_view,
 )
 
 
@@ -66,6 +67,7 @@ def _normalize_strategy_side_value(key: str, value, *, strategy_kind: str, pside
     return value
 
 
+@lru_cache(maxsize=1024)
 def _path_parts(key: str) -> tuple[str, ...]:
     return tuple(part for part in key.split(".") if part)
 
@@ -160,7 +162,7 @@ def build_runtime_strategy_side(
 ) -> dict:
     normalized_kind = normalize_strategy_kind(strategy_kind)
     strategy_keys = get_strategy_param_keys(normalized_kind)
-    defaults_by_side = get_strategy_defaults(normalized_kind)
+    defaults_by_side = strategy_defaults_view(normalized_kind)
     side_defaults = (
         defaults_by_side.get(pside, {})
         if pside in BOT_POSITION_SIDES

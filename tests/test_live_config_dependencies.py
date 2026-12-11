@@ -15,7 +15,7 @@ import sys
 blocked = {
     "suite_runner", "backtest", "optimize", "optimization.evaluation_implementation",
     "optimization.backends", "packaging", "deap", "pymoo", "torch", "matplotlib",
-    "pyecharts", "plotly", "dash", "dash_bootstrap_components", "dictdiffer",
+    "pyecharts", "plotly", "dash", "dash_bootstrap_components", "dictdiffer", "pandas",
 }
 class LiveOnlyImports(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -88,6 +88,34 @@ def test_live_config_without_optional_dependencies(legacy, with_scenarios):
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         [sys.executable, "-c", LIVE_CONFIG_COMMAND, str(legacy), str(with_scenarios)],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root / "src")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+LIVE_IMPORT_FOOTPRINT_COMMAND = r"""
+import importlib
+import sys
+
+import passivbot
+
+for name in (
+    "binance", "binance_portfolio", "bitget", "bitunix", "bybit", "ccxt_bot", "gateio",
+    "hyperliquid", "kucoin", "lighter", "okx", "weex",
+):
+    importlib.import_module("exchanges." + name)
+assert "pandas" not in sys.modules, "live import path loaded pandas"
+"""
+
+
+def test_live_import_path_does_not_load_pandas():
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", LIVE_IMPORT_FOOTPRINT_COMMAND],
         cwd=root,
         env={**os.environ, "PYTHONPATH": str(root / "src")},
         capture_output=True,
