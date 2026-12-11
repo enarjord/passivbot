@@ -493,9 +493,6 @@ full requested range. Missing buckets remain unavailable and required EMA covera
     Gap normalization also preserves proof-specific subranges: verified terminal
     reasons never expand into adjacent retryable minutes, and an overlap gives
     terminal evidence authority only over the timestamps it actually covers.
-    Adjacent records with the same terminal reason at the retry limit merge
-    regardless of their added/retry timestamps, which no decision reads for them;
-    retryable records and terminal records below the limit keep independent epochs.
     Repeated terminal empty-page failures and successful refreshes which make no
     open-tail progress for a forager candle surface use a bounded in-memory retry
     delay without converting missing data into candles. Expected background
@@ -763,7 +760,8 @@ full missing interval widths and excludes
 synthetic candles when determining real coverage. A window without unknown gaps
 skips copying/sorting the retained candle history. This optimization neither
 deletes stale historical gaps nor changes fetch, synthesis, retry or trading policy.
-Full metadata reads and index serialization still scale with total history.
+Full metadata reads still scale with total history, as does gap serialization
+after a gap mutation or for an unowned list.
 Completed-candle health computes aggregate known-gap counts from current metadata and retry
 clocks. The detailed gap summary includes per-gap rows.
 Provisional candle reads build their width-sensitive gap mask directly from current metadata

@@ -826,14 +826,6 @@ _GAP_NON_EXPIRING_REASONS = frozenset(
 )
 
 
-def _is_persistent_terminal_gap(gap) -> bool:
-    """Whether retry/epoch fields cannot affect any decision for this record."""
-    return (
-        str(gap.get("reason", GAP_REASON_AUTO)) in _GAP_NON_EXPIRING_REASONS
-        and int(gap.get("retry_count", 0)) >= _GAP_MAX_RETRIES
-    )
-
-
 _FIRST_OHLCV_EXCHANGE_CACHE_ALIASES = {
     "binance": "binanceusdm",
 }
@@ -4859,13 +4851,6 @@ class CandlestickManager:
         reason and retry epoch.  Terminal evidence wins an actual overlap with
         retryable metadata, but neither proof nor cooldown state expands across
         adjacency.
-
-        Persistent terminal segments (a reason in ``_GAP_NON_EXPIRING_REASONS``
-        at the retry limit) are never retried, so their epoch fields carry no
-        behavior.  Adjacent or overlapping segments with the same such reason
-        merge regardless of epoch; the union covers exactly the minutes already
-        proven by that reason.  Without this, re-recording a terminal range with
-        a moving boundary splits it into a new fragment on every call.
         """
         prepared = [
             dict(gap)
@@ -4931,12 +4916,7 @@ class CandlestickManager:
                 and str(gap.get("reason", GAP_REASON_AUTO))
                 == str(previous.get("reason", GAP_REASON_AUTO))
             )
-            # Persistent terminal records have no behavioral retry epoch.
             same_retry_epoch = bool(
-                previous
-                and _is_persistent_terminal_gap(gap)
-                and _is_persistent_terminal_gap(previous)
-            ) or bool(
                 previous
                 and int(gap.get("retry_count", 0))
                 == int(previous.get("retry_count", 0))
