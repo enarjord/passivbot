@@ -110,7 +110,10 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
 Rust may retain an immutable, in-memory checkpoint at the last canonical fill.
 Python checks history coverage, PnL quality and confirmation on every query. Reuse
 requires the same manager, origin, span and identical frozen fill objects in prefix
-order. Rust advances a copy to the query clock. No query advances the checkpoint.
+order. Recheck raw position chains for same-time, same-pair fills, including
+duplicate copies and absent chains. Raw evidence can change in place even when
+the event object is frozen. A changed chain invalidates the checkpoint.
+Rust advances a copy to the query clock. No query advances the checkpoint.
 
 An appended suffix can be canonicalized independently only when all its fills
 are strictly later than the prefix and no identity repeats across the boundary.

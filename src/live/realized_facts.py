@@ -99,6 +99,51 @@ def _chain_helpers():
     return _hyperliquid_fill_position_chain, _unique_position_chain_order
 
 
+def _position_chain(raw, pside, side):
+    chain = None
+    if _has_chain_evidence(raw):
+        chain_for, _ = _chain_helpers()
+        chain = chain_for({"raw": raw, "position_side": pside,
+                           **({"side": side} if side is not _MISSING else {})})
+        if chain is not None:
+            chain = tuple(float(value) for value in chain)
+            if any(not math.isfinite(value) or value < 0.0 for value in chain):
+                chain = None
+    return chain
+
+
+def realized_ordering_proof(events):
+    """Capture mutable evidence that can affect order or duplicate equality.
+
+    For a valid tape, duplicate identities necessarily share time and pair.
+    Watch every member of each repeated block, including absent evidence.
+    A singleton's chain cannot affect its position. A later collision across
+    a checkpoint boundary always requires full canonicalization.
+    """
+    first = {}
+    checks = []
+    for event in events:
+        if event.position_side == "unknown":
+            continue
+        key = event.timestamp, event.symbol, event.position_side
+        if key not in first:
+            first[key] = event
+            continue
+        previous = first[key]
+        if previous is not None:
+            checks.append((previous, _position_chain(previous.raw, previous.position_side, previous.side)))
+            first[key] = None
+        checks.append((event, _position_chain(event.raw, event.position_side, event.side)))
+    return tuple(checks)
+
+
+def realized_ordering_unchanged(checks):
+    return all(
+        _position_chain(event.raw, event.position_side, event.side) == chain
+        for event, chain in checks
+    )
+
+
 def _normalize(event):
     symbol = _text(_field(event, "symbol"), "symbol")
     pside = _field(event, "position_side")
@@ -132,16 +177,7 @@ def _normalize(event):
         return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, None, ("", qty, price))
     if side is not _MISSING and side not in ("buy", "sell"):
         raise RealizedFactsError("realized fill side must be buy or sell")
-    raw = _field(event, "raw", required=False)
-    chain = None
-    if _has_chain_evidence(raw):
-        chain_for, _ = _chain_helpers()
-        chain = chain_for({"raw": raw, "position_side": pside,
-                           **({"side": side} if side is not _MISSING else {})})
-        if chain is not None:
-            chain = tuple(float(value) for value in chain)
-            if any(not math.isfinite(value) or value < 0.0 for value in chain):
-                chain = None
+    chain = _position_chain(_field(event, "raw", required=False), pside, side)
     return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, chain,
                  (side, qty, price))
 

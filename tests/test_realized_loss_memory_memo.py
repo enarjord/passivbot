@@ -392,3 +392,34 @@ def test_rejected_extension_does_not_publish_candidate(monkeypatch):
     assert bot._realized_memory_inputs_memo is None
     monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", native)
     assert bot._get_realized_loss_memory() == _reference(bot)[1]
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_mutated_ordering_evidence_invalidates_checkpoint(append):
+    events = _tape(14, count=0) + [_event("later", BASE_MS + 1, 0.01)]
+    bot, _, clock = _bot(events, BASE_MS)
+    clock[0] = BASE_MS
+    assert bot._get_realized_loss_memory()["proven_pair_chain_count"] == 1
+    info = events[1].raw[0]["data"]["info"]
+    info["startPosition"] = "9"
+    clock[0] += int(append)
+    result = bot._get_realized_loss_memory()
+    assert result == _reference(bot)[1]
+    assert result["drawdown"] == pytest.approx(4.01)
+    assert result["proven_pair_chain_count"] == 0
+    info["startPosition"] = "2"
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+
+
+def test_mutated_duplicate_evidence_in_appended_block_fails_closed():
+    events = [_event("first", BASE_MS, -2.0)]
+    bot, manager, _ = _bot(events, BASE_MS)
+    bot._get_realized_loss_memory()
+    later = _event("later", BASE_MS + 1, 1.0, start=3.0)
+    twin = deepcopy(later)
+    manager._events = events + [later, twin]
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    twin.raw[0]["data"]["info"]["startPosition"] = "9"
+    with pytest.raises(realized_facts.RealizedFactsError, match="conflicting"):
+        bot._get_realized_loss_memory()
+    assert bot._realized_memory_inputs_memo is None
