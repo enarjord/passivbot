@@ -1817,6 +1817,72 @@ async def test_periodic_history_preserves_idle_backoff_while_own_refresh_in_flig
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("already_confirming", [False, True])
+async def test_confirmation_during_fetch_preserves_next_wide_overlap(
+    tmp_path, monkeypatch, already_confirming
+):
+    from datetime import datetime, timezone
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(NOW_MS / 1000, tz=tz or timezone.utc)
+
+    monkeypatch.setattr("fill_events_manager.datetime", Clock)
+    selected, release = asyncio.Event(), asyncio.Event()
+
+    class GatedFetcher(_StubFetcher):
+        async def fetch(self, *args, **kwargs):
+            rows = await super().fetch(*args, **kwargs)
+            if self.block:
+                selected.set()
+                await release.wait()
+            return rows
+
+    fetcher = GatedFetcher([_raw_fill("seed", NOW_MS - 90 * 60_000)])
+    fetcher.block = False
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(NOW_MS - 120 * 60_000)
+    manager.set_history_scope("window")
+    bot = _make_hsl_bot(manager, hsl_enabled=False, cooldown_minutes=15.0)
+    owner = hsl_live.Owner(bot)
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    if already_confirming:
+        bot._request_authoritative_confirmation({"fills"})
+    fetcher.block = True
+    task = asyncio.create_task(owner._refresh_history({}))
+    try:
+        await asyncio.wait_for(selected.wait(), timeout=2.0)
+        expected = 60 if already_confirming else 10
+        assert fetcher.calls[-1] == (NOW_MS - expected * 60_000, None)
+        bot._mark_account_critical_state_dirty(reason="suspected fill")
+        fetcher.events.append(_raw_fill("delayed", NOW_MS - 30 * 60_000))
+        ledger.begin_epoch()
+    finally:
+        fetcher.block = False
+        release.set()
+        completed = await task
+    assert completed is True
+
+    # Publication reached the target, but this request arrived after row selection.
+    assert ledger.surface_epoch("fills") == bot._authoritative_pending_confirmations["fills"] == 2
+    assert [ev.id for ev in manager.get_events()] == ["seed"]
+    assert await owner._refresh_history({}) is True
+    assert fetcher.calls[-1] == (NOW_MS - 60 * 60_000, None)
+    assert [ev.id for ev in manager.get_events()] == ["seed", "delayed"]
+
+    # Discovering the delayed fill itself requests one more account confirmation.
+    ledger.begin_epoch()
+    assert await owner._refresh_history({}) is True
+    assert fetcher.calls[-1] == (NOW_MS - 60 * 60_000, None)
+    assert await owner._refresh_history({}) is True
+    assert fetcher.calls[-1] == (NOW_MS - 10 * 60_000, None)
+
+
+@pytest.mark.asyncio
 async def test_periodic_history_keeps_fast_cadence_for_unresolved_trailing_anchor(tmp_path):
     from live import position_fill_sync
 

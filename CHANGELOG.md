@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Restore the routine fill refresh window (10 minutes by default) once fills confirmation succeeds. Failed, deferred or renewed confirmation requests keep the wider window (60 minutes by default).
+
 - CPU backtests now report the coin index and side in a `ValueError` for nonpositive strategy price EMA spans or unknown Trailing Martingale entry EMA gate modes, including on disabled sides.
 
 - Skip full gap normalization on disjoint forced candle refreshes and coalesce ordered, disjoint ranges without sorting interval boundaries. Shrink and speed up candle `index.json` persistence for symbols with large `known_gaps` histories: omit default-valued `last_retry_at`/`last_contextual_retry_at` keys and use compact JSON separators on write while loading legacy verbose files unchanged; and reuse a revision-bound serialization of the gap list across `_save_index` and the empty-refresh checkpoint's staging and supersede checks. Large gap histories can now use [optional index compression](docs/live.md#optional-candle-index-compression) to reduce repeated writes. Upgrade every cache reader before enabling it and expand indexes before downgrading.
