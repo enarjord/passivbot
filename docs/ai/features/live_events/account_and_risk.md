@@ -191,10 +191,34 @@ aggregated across multiple order IDs, and fills exceeding the submitted quantity
 reports resting orders with unknown reduce-only status or execution type, missing
 remaining quantity, contradictory side, or duplicate client IDs. Lookup diagnostics
 repeat at most once every five minutes. Reservation warnings repeat at most once per
-reason within the same interval. `risk.realized_loss_gate_blocked` emits a warning
-immediately on first block or a material policy change (scope, order type, gate enablement,
-or max-drawdown cap), repeats unchanged steady-state blocks at most once every 30 minutes,
-and resets its throttle state when the block clears.
+reason within the same interval.
+
+Each enabled gate evaluation emits `risk.realized_loss_gate_status` for the native plan,
+before exchange reconciliation. `configured_cap_fraction` is the policy and
+`effective_cap_fraction` is the input supplied to Rust. Unavailable memory carries the
+actual `unavailable_reason`, zero effective allowance and null `remembered_drawdown`,
+`balance_peak`, `budget` and `utilization_ratio`. The next available sample reports
+`memory_recovered` even if closes remain blocked. With memory, budget is the product
+of the binary32 cap and peak. Utilization is binary32 drawdown divided by that budget
+(null at zero budget, possibly above one). Rust computes `allowance_before` with fused
+arithmetic. `remaining_after` deducts accepted projected losses in allocation order,
+clamped to zero. `allocation_overshoot` records excess from executable sizing. These
+amounts use account currency. `trimmed_count` includes only native trims with a binding
+gate and proposed loss above its headroom. It excludes unstuck-bound trims, step-only
+normalization within allowance and unchanged quantities that overshoot.
+
+Each native gate block also emits `risk.realized_loss_gate_blocked` to structured and
+monitor sinks with order identity, projected PnL and native balance before, after, peak
+and floor. During degradation the native peak uses the zero drawdown input and cannot
+measure historical usage. Only the summary reaches console and text. First affected
+plan, changes in affected scope, order type, outcome, count, reason or caps, and clearing
+are immediate. Unchanged summaries repeat after 30 minutes. Memory transitions without
+affected closes stay structured. Without a console sink the same formatter logs locally.
+
+`risk.realized_loss_memory_initialized` reports the approximate zero initializer for
+unknown earlier history once per initialization basis (origin and span). Temporary
+unavailability preserves the basis. Console output includes the UTC origin and describes
+the prefix attenuation separately from economic uncertainty.
 
 Rust classifies held positions at the actual unstuck gates and reports allowance, exposure/EMA
 thresholds, projected post-fill exposure, eligibility and proposal details. Final native orders determine `selected`;
