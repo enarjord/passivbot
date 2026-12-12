@@ -515,7 +515,10 @@ full requested range. Missing buckets remain unavailable and required EMA covera
     incomplete. Complete windows use a vectorized continuity check instead of
     rebuilding every unchanged real row in Python.
     Latest-value EMA calculations use a scalar recurrence rather than allocating
-    a full output series. Full EMA series remain available to callers that need
+    a full output series. For strategy log-range EMAs, Rust can advance the
+    numerator and denominator over 16 or more samples after window validation
+    and synthetic masking. Shorter updates and source-only runs use the same
+    recurrence in Python. Full EMA series remain available to callers that need
     every intermediate value. Live provisional internal-gap tolerance is separate from the
     simulation-only backtest gap tolerance.
 14. KuCoin omits kline buckets with no ticks. For native timeframes above 1m, gaps bounded by real

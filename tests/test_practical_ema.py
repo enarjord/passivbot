@@ -12,6 +12,7 @@ from candlestick_manager import CANDLE_DTYPE, CandlestickManager, ONE_MIN_MS
 def cm(tmp_path, monkeypatch):
     # This suite exercises the independent Python arithmetic/cache contract.
     monkeypatch.setattr(candles, "_RUST_EMA_LAST", None)
+    monkeypatch.setattr(candles, "_RUST_LOG_RANGE_STATE", None)
     return CandlestickManager(exchange=None, exchange_name="test", cache_dir=str(tmp_path))
 
 
@@ -164,6 +165,62 @@ async def test_incremental_log_range_and_series_match_closed_form(cm, monkeypatc
             monkeypatch.setattr(cm, "get_candles", AsyncMock(return_value=arr))
             series = await cm.get_ema_log_range_series("COIN", span, timeframe=timeframe)
             np.testing.assert_allclose(series["ema"], expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize("period", [ONE_MIN_MS, 60 * ONE_MIN_MS])
+def test_native_log_range_matches_python_state_across_suffixes_and_corrections(
+    tmp_path, monkeypatch, period
+):
+    import passivbot_rust as pbr
+    from rust_utils import verify_loaded_runtime_extension
+
+    if getattr(pbr, "__is_stub__", False):
+        pytest.skip("current native Rust EMA required")
+    verify_loaded_runtime_extension()
+    native = candles._RUST_LOG_RANGE_STATE
+    assert native is pbr.log_range_ema_state
+    sizes = []
+
+    def observe(samples, *args):
+        sizes.append(len(samples))
+        return native(samples, *args)
+
+    reference, actual = [
+        CandlestickManager(exchange=None, exchange_name="test", cache_dir=str(tmp_path / name))
+        for name in ("python", "native")
+    ]
+    span = 64.25
+    key = ("log_range", span, str(period))
+    arr = rows(np.ones(97), period=period, start=period)
+    series = np.linspace(0.0, 0.1, 194)[::2]
+    series[[4, 22, 42]] = [np.nan, np.inf, -np.inf]
+    synthetic = {8 * period, 61 * period}
+
+    def compare(n, commit=True):
+        before = deepcopy(actual._ema_bias_state)
+        results = []
+        for manager, implementation in [(reference, None), (actual, observe)]:
+            monkeypatch.setattr(candles, "_RUST_LOG_RANGE_STATE", implementation)
+            results.append(manager._ema_from_completed_window(
+                "COIN", key, arr[:n], span, n * period, 100,
+                values=series[:n], commit=commit, synthesized_ts=synthetic,
+            ))
+        assert results[0] == results[1]
+        assert actual._ema_bias_state == reference._ema_bias_state
+        if not commit:
+            assert actual._ema_bias_state == before
+
+    compare(15)
+    compare(31)
+    compare(68)
+    compare(96, commit=False)
+    compare(96)
+    compare(97)
+    compare(97)
+    arr["h"][10] = 2.0
+    series[10] = math.log(2.0)
+    compare(97)
+    assert sizes == [16, 37, 28, 28, 97]
 
 
 @pytest.mark.asyncio
