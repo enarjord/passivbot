@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- CPU backtests now report the coin index and side in a `ValueError` for nonpositive strategy price EMA spans or unknown Trailing Martingale entry EMA gate modes, including on disabled sides.
+
 - Speed up live strategy log-range EMA warmup and catch-up by processing longer candle windows in Rust. Keep the same bias correction, gap handling and incremental state.
 
 - Stream EMA Anchor tick inputs and compact one-minute hourly ranges on Apple Silicon Metal when needed to fit long optimizer histories within the existing GPU memory limit.

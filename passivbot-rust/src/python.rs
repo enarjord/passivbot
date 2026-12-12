@@ -1678,7 +1678,8 @@ fn run_backtest_core<'py, const ORGANILLO: bool>(
         strategy_params_vec,
         exchange_params,
         &backtest_params,
-    );
+    )
+    .map_err(PyValueError::new_err)?;
     backtest.eligibility = eligibility.as_ref().map(|a| a.as_array());
     backtest.eligibility_rows = eligibility_rows.as_ref().map(|a| a.as_array());
     backtest
@@ -2451,7 +2452,7 @@ fn validate_strategy_py_dict_keys(
             )?;
         } else if child.is_null() {
             // All numeric fields were extracted as f64 above. json! maps
-            // NaN/infinity to null; reject it before backtest serde can panic.
+            // NaN/infinity to null; reject it here to retain the field path.
             return Err(PyValueError::new_err(format!(
                 "{context}.{key} must be finite"
             )));
