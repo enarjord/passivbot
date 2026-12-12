@@ -123,9 +123,11 @@ def expand_tree(root: Path) -> int:
         with os.scandir(parent) as entries:
             for entry in entries:
                 if entry.is_symlink():
-                    failures.append(f"{entry.path} (symlink, expand its target separately)")
+                    failures.append(f"{entry.path} (symlink, restore the real directory before expansion)")
                 elif entry.is_dir():
                     yield Path(entry.path)
+                elif entry.name == "index.json":
+                    failures.append(f"{entry.path} (unexpected depth, specify the OHLCV root)")
 
     count = 0
     for exchange in directories(root):

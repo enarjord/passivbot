@@ -42,8 +42,12 @@ checkout, run
 PYTHONPATH=src python -m candle_index --expand caches/ohlcv
 ```
 
-Use the actual OHLCV root if different. Wait for successful completion before
-starting older software. If interrupted, rerun the command. It skips plain
+Specify the OHLCV root containing the exchange directories. The converter
+does not follow links inside that root. For a linked exchange, timeframe or
+symbol directory, restore the real directory at its usual depth for conversion
+and restore the link layout afterward. Passing an exchange directory as the
+root would miss its indexes. Wait for successful completion before starting
+older software. If interrupted, rerun the command. It skips plain
 indexes and replaces each compressed file atomically. Use the same account
 as the cache writer. The converter preserves file mode and ownership. If an
 index fails to convert, the command reports the path, continues with other

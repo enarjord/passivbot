@@ -195,3 +195,26 @@ def test_downgrade_reports_damage_and_converts_other_files(tmp_path):
         codec.expand_tree(marker.parent)
     assert isinstance(json.loads(path.read_bytes())["meta"], dict)
     assert damaged.read_bytes() == b"{"
+
+
+def test_downgrade_rejects_symlink_and_incomplete_tree(tmp_path):
+    marker = enable(tmp_path)
+    bot = manager(tmp_path)
+    bot._save_known_gaps_enhanced(SYMBOL, records())
+    path = Path(bot._index_path(SYMBOL))
+    raw = path.read_bytes()
+    marker.unlink()
+    exchange = marker.parent / "synthetic"
+    target = tmp_path / "external"
+    exchange.rename(target)
+    exchange.symlink_to(target, target_is_directory=True)
+    with pytest.raises(codec.CandleIndexError, match="symlink"):
+        codec.expand_tree(marker.parent)
+    for partial in (target, path.parent.parent, path.parent):
+        with pytest.raises(codec.CandleIndexError, match="OHLCV root"):
+            codec.expand_tree(partial)
+    assert path.read_bytes() == raw
+    exchange.unlink()
+    target.rename(exchange)
+    assert codec.expand_tree(marker.parent) == 1
+    assert isinstance(json.loads(path.read_bytes())["meta"], dict)
