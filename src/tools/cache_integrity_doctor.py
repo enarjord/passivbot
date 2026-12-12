@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
+from candle_index import CandleIndexError, expand_index
 from ohlcv_store import month_start_ts, rows_in_month, timeframe_to_interval_ms
 
 
@@ -871,6 +872,8 @@ def _inspect_metadata_artifact(path: Path, family: str) -> dict[str, Any] | None
         if family == "fills":
             return _summarize_fill_payload(path, payload)
         if family == "candles":
+            if path.name == "index.json":
+                payload = expand_index(payload)
             return _summarize_candle_payload(path, payload)
         if family == "risk":
             return _summarize_risk_payload(path, payload)
@@ -1412,7 +1415,12 @@ def _scan_root(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
                         family=family,
                     )
                 )
-        metadata_artifact = _inspect_metadata_artifact(entry, family)
+        try:
+            metadata_artifact = _inspect_metadata_artifact(entry, family)
+        except CandleIndexError as exc:
+            family_summary["issue_count"] += 1
+            issues.append(_issue("error", "candle_index_invalid", entry, str(exc), family=family))
+            continue
         if metadata_artifact is not None:
             _merge_metadata(family_summary, metadata_artifact)
     summary["by_extension"] = dict(sorted(by_extension.items()))

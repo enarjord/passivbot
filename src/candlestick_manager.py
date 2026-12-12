@@ -93,6 +93,7 @@ from legacy_data_migrator import (
     normalize_ccxt_volume_to_base,
 )
 import live.ema_timing as ema_timing
+from candle_index import FORMAT, MARKER, CandleIndexError, encode_gaps, load_index
 from candle_shard_io import load_candle_array
 from live.diagnostic_safety import bounded_exception_type
 from utils import (
@@ -536,15 +537,16 @@ class _GapMetadataList(list):
         self._json = None
         super().__init__(_track_gap_value(value, self._revision) for value in values)
 
-    def persisted_json(self) -> str:
+    def persisted_json(self, *, compress=False) -> str:
         """Return the compact on-disk JSON, reused until any owned record mutates."""
         revision, owned = self._revision
+        revision_key = (revision, compress)
         if not owned:
             # An adopted external container can change without a revision bump.
-            return _dump_persisted_gaps(self)
-        if self._json_revision != revision:
-            self._json = _dump_persisted_gaps(self)
-            self._json_revision = revision
+            return _dump_persisted_gaps(self, compress=compress)
+        if self._json_revision != revision_key:
+            self._json = _dump_persisted_gaps(self, compress=compress)
+            self._json_revision = revision_key
         return self._json
 
     def __setitem__(self, key, value):
@@ -738,18 +740,19 @@ def _expand_persisted_gap_defaults(gaps) -> None:
             gap["last_contextual_retry_at"] = 0
 
 
-def _dump_persisted_gaps(gaps) -> str:
-    return json.dumps(
+def _dump_persisted_gaps(gaps, *, compress=False) -> str:
+    raw = json.dumps(
         [_compact_persisted_gap(gap) for gap in gaps],
         sort_keys=True,
         separators=_INDEX_JSON_SEPARATORS,
     )
+    return encode_gaps(raw) if compress else raw
 
 
-def _dump_candle_index(index) -> bytes:
+def _dump_candle_index(index, *, compress=False) -> bytes:
     """Serialize an index deterministically, reusing an owned gap list's JSON.
 
-    Equivalent to ``json.dumps(..., sort_keys=True)`` with compact separators
+    By default equivalent to ``json.dumps(..., sort_keys=True)`` with compact separators
     after applying ``_compact_persisted_gap`` to every ``meta.known_gaps``
     record. The output is also the in-memory comparison identity used by the
     empty-refresh checkpoint.
@@ -768,12 +771,18 @@ def _dump_candle_index(index) -> bytes:
 
     gaps = meta["known_gaps"]
     gaps_json = (
-        gaps.persisted_json() if isinstance(gaps, _GapMetadataList) else _dump_persisted_gaps(gaps)
+        gaps.persisted_json(compress=compress)
+        if isinstance(gaps, _GapMetadataList)
+        else _dump_persisted_gaps(gaps, compress=compress)
     )
     meta_json = "{" + ",".join(
         f"{dump(key)}:{gaps_json if key == 'known_gaps' else dump(meta[key])}"
         for key in sorted(meta)
     ) + "}"
+    if gaps_json.startswith('"'):
+        # Older managers require a mapping here. Never let them mistake a
+        # compressed string for a sequence of gaps and silently drop proof.
+        meta_json = f"[{dump(FORMAT)},{meta_json}]"
     return ("{" + ",".join(
         f"{dump(key)}:{meta_json if key == 'meta' else dump(index[key])}"
         for key in sorted(index)
@@ -1908,6 +1917,7 @@ class CandlestickManager:
         # Startup checks only the current store. Historical conversion is an
         # explicit offline import and never consumes or renames legacy sources.
         ohlcv_cache_base = _ensure_legacy_ohlcv_cache_base(self.cache_dir)
+        self._compress_gaps = (Path(ohlcv_cache_base) / MARKER).is_file()
         GATEIO_CACHE_CUTOFF_DATE = "2026-02-07"
         if self.exchange_name == "gateio" and GATEIO_CACHE_CUTOFF_DATE:
             _quarantine_gateio_cache_if_stale(ohlcv_cache_base, GATEIO_CACHE_CUTOFF_DATE)
@@ -2872,8 +2882,10 @@ class CandlestickManager:
             # Try load from disk
             if current_mtime is not None:
                 try:
-                    with open(idx_path, "r", encoding="utf-8") as f:
-                        idx = json.load(f)
+                    with open(idx_path, "rb") as f:
+                        idx = load_index(f)
+                except CandleIndexError:
+                    raise
                 except FileNotFoundError:
                     pass
                 except Exception as e:  # pragma: no cover
@@ -3219,8 +3231,8 @@ class CandlestickManager:
                 meta["dirty_rewrite_rev"] = list(disk_r_rev)
             elif existing_r > disk_r:
                 meta.pop("dirty_rewrite_rev", None)
-            payload = _dump_candle_index(idx_obj)
             try:
+                payload = _dump_candle_index(idx_obj, compress=self._compress_gaps)
                 self._atomic_write_bytes(idx_path, payload)
             except BaseException:
                 if had_meta_r:
@@ -3267,9 +3279,9 @@ class CandlestickManager:
             # The serialized form is the content identity checked after staging.
             # Owned gap metadata reuses its revision-bound JSON in all three
             # serializations; any in-place record mutation invalidates it.
-            baseline = _dump_candle_index(index)
+            baseline = _dump_candle_index(index, compress=self._compress_gaps)
             updated = {**index, "meta": {**index["meta"], "last_refresh_ms": int(last_refresh_ms)}}
-            payload = _dump_candle_index(updated)
+            payload = _dump_candle_index(updated, compress=self._compress_gaps)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             write = asyncio.create_task(asyncio.to_thread(_stage_candle_index, path, payload))
             try:
@@ -3321,7 +3333,7 @@ class CandlestickManager:
                         current = self._index.get(key)
                         if (
                             self._index_disk_revision(path) != expected_revision
-                            or _dump_candle_index(current) != baseline
+                            or _dump_candle_index(current, compress=self._compress_gaps) != baseline
                         ):
                             self._log(
                                 "debug",

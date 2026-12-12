@@ -403,6 +403,7 @@ class ReasonCodes:
     QUEUE_FULL = "queue_full"
     RANKING_FEATURES_UNAVAILABLE = "ranking_features_unavailable"
     STARTUP_REFRESH_PENDING = "startup_refresh_pending"
+    SELECTION_UNAVAILABLE = "selection_unavailable"
     PERSISTENT_FEATURE_EXCLUSION = "persistent_feature_exclusion"
     NO_ENTRIES_WITH_FREE_SLOTS = "no_entries_with_free_slots"
     NO_RESTING_CLOSE = "no_resting_close"
