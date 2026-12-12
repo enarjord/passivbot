@@ -12160,7 +12160,8 @@ def test_weex_provisional_fill_or_foreign_echo_requests_full_refresh(status, mon
     assert bot.state_change_detected_by_symbol == {"BTC/USDT:USDT"}
 
 
-def test_forager_empty_ranking_outage_is_distinct_from_empty_pool(caplog):
+@pytest.mark.parametrize("recovered", [False, True], ids=["empty_pool", "ranked"])
+def test_forager_ranking_outage_and_recovery_without_incumbents(caplog, recovered):
     bot = _unit_bot()
     sink = ListEventSink()
     bot.exchange, bot.user, bot.bot_id = "binance", "test", "bot"
@@ -12182,7 +12183,10 @@ def test_forager_empty_ranking_outage_is_distinct_from_empty_pool(caplog):
             ])
             for _ in range(2):
                 bot._log_forager_selection_diagnostics(out, symbols)
-            selection.update(ranking_required=False, candidate_count=0, excluded_candidates=[])
+            if recovered:
+                selection.update(eligible_count=2, selected_symbol_indices=[0], excluded_candidates=[])
+            else:
+                selection.update(ranking_required=False, candidate_count=0, excluded_candidates=[])
             bot._log_forager_selection_diagnostics(out, symbols)
         assert bot._live_event_pipeline.flush(timeout=2.0)
         events = [e for e in sink.events if e.event_type == EventTypes.FORAGER_SELECTION]
@@ -12196,6 +12200,8 @@ def test_forager_empty_ranking_outage_is_distinct_from_empty_pool(caplog):
         assert len(lines) == 3
         assert "reason=selection_unavailable" in lines[1]
         assert "reason=selection_changed" in lines[2]
+        assert ("selected=BTC" if recovered else "selected=-") in lines[2]
+        assert events[-1].data["selected_count"] == int(recovered)
     finally:
         bot._live_event_pipeline.close()
 

@@ -13787,7 +13787,10 @@ class Passivbot:
             ) >= self._forager_selection_debug_interval_ms
             first_info = last_info_key is None
             quiet_selection_change = (
-                info_changed and not incumbent_symbols and not event_key
+                info_changed
+                and not incumbent_symbols
+                and not event_key
+                and (first_info or last_info_key[2] == unavailable)
             )
 
             if (
