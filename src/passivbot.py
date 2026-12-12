@@ -12069,10 +12069,8 @@ class Passivbot:
                 pending = dict(
                     getattr(self, "_authoritative_pending_confirmations", {}) or {}
                 )
-                # A pending fills target stays recorded until the account barrier
-                # retires it. Only an unmet target (fills surface epoch below the
-                # requested epoch) keeps the wider confirmation window, matching
-                # hsl_live.Owner._unmet_confirmations.
+                # A satisfied target can remain recorded. Match the HSL owner's
+                # comparison against the fills receipt, even across account epochs.
                 confirmation_refresh = "fills" in pending and int(
                     ledger.surface_epoch("fills")
                 ) < int(pending.get("fills") or 0)
