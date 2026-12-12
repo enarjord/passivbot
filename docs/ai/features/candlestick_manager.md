@@ -776,8 +776,12 @@ coverage masks select overlapping factual records before enhancing retry metadat
 Building a read-cohort gap index selects records from the same freshly checked shard
 index used to identify the metadata. The existing checks after asynchronous work still
 observe external index replacement and missing canonical shards.
-Nonoverlapping row ingestion skips full gap normalization without rewriting the
-index; an actual overlap retains the full-history rewrite and proof/epoch policy.
+Nonoverlapping row ingestion and disjoint forced range clears skip full gap
+normalization on owned indexes. A forced clear removes whole overlapping records,
+while authoritative row ingestion trims only covered minutes. Ordered, disjoint
+minute ranges coalesce in one pass only when reason and all retry metadata agree.
+Overlaps, out-of-order inputs and sub-minute separations retain the boundary sweep
+and terminal proof precedence.
 Selections retain complete outage bounds and the existing owned-record revision,
 external-index replacement and conservative unowned-list behavior. No retry or
 trading permission is cached, and payload/index durability ordering is unchanged.
