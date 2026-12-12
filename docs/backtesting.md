@@ -384,15 +384,18 @@ works offline. It reads saved fills, equity and the cached 1m candles referenced
   as percentages of the balance before each fill;
 - per-coin swimlanes. A run with at most 2,000 fills draws every fill. Larger runs draw
   weekly (or daily) cells of realized PnL. A single-coin run gets one lane per side;
-- a coin view with candles, fills, position-price lines and wallet exposure. Drag to
-  zoom. A fill type with more than 150 marks in view collapses into a notional flow
-  panel unless "All marks" is on;
+- a coin view with candles, fills, average position prices and wallet exposure. Drag to
+  zoom. When an entry or close family has more than 150 fills in view, the chart
+  uses small translucent marks at each fill's time and price. The flow panel sums
+  their notional by candle using only visible fills. Turn on "All marks" to see
+  full-size marks with individual tooltips and hide the flow panel;
 - a fill ledger that groups consecutive fills of one order type, and a sortable
   episode table that opens any episode in the coin view.
 
 Fill marks use shape for intent: triangles are entries (colored by side), circles are
-grid, trailing and EMA-anchor closes, and diamonds are unstuck, auto-reduce and panic
-closes. Closes are colored by PnL sign. A panic close can be an HSL stop or a forced
+strategy closes (grid, trailing and EMA anchor), and diamonds are unstuck, auto-reduce
+and panic closes. Color shows the sign of realized PnL. An EMA-anchor close can
+realize a loss. A panic close can be an HSL stop or a forced
 close of a delisted market; the saved order type does not distinguish them, so the
 report labels both "panic".
 
