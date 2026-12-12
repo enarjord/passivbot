@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Explain live entry pauses by showing the fill-history reason on cooldown-driven `tp_only` transitions and reporting `selection_unavailable` when ranking excludes every forager candidate. Entry permissions and resting-order handling are unchanged (#2483).
+
 - Speed up live strategy log-range EMA warmup and catch-up by processing longer candle windows in Rust. Keep the same bias correction, gap handling and incremental state.
 
 - Stream EMA Anchor tick inputs and compact one-minute hourly ranges on Apple Silicon Metal when needed to fit long optimizer histories within the existing GPU memory limit.

@@ -287,6 +287,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `required_ema_unavailable`
 - `runtime_error`
 - `rust_output_actions`
+- `selection_unavailable`
 - `staged_refresh_progress`
 - `staged_refresh_timing`
 - `startup_error`

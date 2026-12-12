@@ -103,6 +103,10 @@ resetting the timer when the consumer clears or succeeds. Once `fills` is confir
 faults (`fill_history_coverage_unavailable`) and all other non-transient fill-risk reasons
 (`missing_fill_manager`, `pending_realized_pnl`, and `degraded_realized_pnl`) warn immediately.
 
+Entry-cooldown degradation includes `reason_counts` by affected symbol-side pair.
+INFO mode transitions into `tp_only` caused by this restriction group by the current
+pair's fill-history reason. This leaves the immediate entry restriction unchanged.
+
 ## HSL Observations
 
 HSL emits `hsl.status` with `engine=hsl` and one bounded aggregate per
