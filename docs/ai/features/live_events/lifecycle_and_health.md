@@ -107,7 +107,7 @@ deferral. Longer gaps between completed outer cycles carry forward the ordinary 
 reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
 legitimately. When the configured realized-loss gate blocks all planned closes for a side,
 the monitor reports `realized_loss_gate_blocked` and clears the uncovered-close timer.
-The risk warning `risk.realized_loss_gate_blocked` remains visible on initial block, material
+The cycle summary `risk.realized_loss_gate_status` remains visible on initial block, material
 policy change, and 30-minute unchanged reminders (resetting when cleared). The watchdog starts a fresh
 interval when a close becomes eligible again. An admitted close, a close deferred by unavailable
 realized-loss memory, or an independent deferral can still trigger the alarm. Explicit deferrals
