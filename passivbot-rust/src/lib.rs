@@ -244,6 +244,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(hysteresis, m)?)?;
     m.add_function(wrap_pyfunction!(ema_last_py, m)?)?;
+    m.add_function(wrap_pyfunction!(log_range_ema_state_py, m)?)?;
     m.add_function(wrap_pyfunction!(calc_min_entry_qty_py, m)?)?;
     m.add_function(wrap_pyfunction!(panic_limit_price_py, m)?)?;
     m.add_function(wrap_pyfunction!(calc_signed_entry_distance_fraction, m)?)?;

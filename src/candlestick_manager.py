@@ -87,6 +87,7 @@ except ImportError:  # pragma: no cover - editable source-only tooling fallback
     pbr = None
 
 _RUST_EMA_LAST = getattr(pbr, "ema_last", None) if pbr is not None else None
+_RUST_LOG_RANGE_STATE = getattr(pbr, "log_range_ema_state", None)
 
 from legacy_data_migrator import (
     normalize_ccxt_volume_to_base,
@@ -11236,10 +11237,17 @@ class CandlestickManager:
                             if math.isfinite(float(sample)):
                                 value = (1.0 - alpha) * value + alpha * float(sample)
         if bias_corrected:
-            for sample in samples:
-                if math.isfinite(float(sample)):
-                    numerator = alpha * float(sample) + (1.0 - alpha) * numerator
-                    denominator = alpha + (1.0 - alpha) * denominator
+            # Keep short incremental suffixes local. Longer bootstraps reuse
+            # the native bias-corrected recurrence over the same masked samples.
+            if _RUST_LOG_RANGE_STATE is not None and len(samples) >= 16:
+                numerator, denominator = _RUST_LOG_RANGE_STATE(
+                    np.ascontiguousarray(samples, dtype=np.float64), alpha, numerator, denominator
+                )
+            else:
+                for sample in samples:
+                    if math.isfinite(float(sample)):
+                        numerator = alpha * float(sample) + (1.0 - alpha) * numerator
+                        denominator = alpha + (1.0 - alpha) * denominator
             value = numerator / denominator if denominator else float("nan")
             if commit and math.isfinite(value):
                 self._ema_bias_state[symbol, key] = numerator, denominator

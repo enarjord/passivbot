@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Speed up live strategy log-range EMA warmup and catch-up by processing longer candle windows in Rust. Keep the same bias correction, gap handling and incremental state.
+
 - Stream EMA Anchor tick inputs and compact one-minute hourly ranges on Apple Silicon Metal when needed to fit long optimizer histories within the existing GPU memory limit.
 - Reduce live monitor CPU and disk use: `state.latest.json`, checkpoints and `manifest.json` are encoded about three times faster with byte-identical content, and persisted `payload._live_event` envelopes omit null fields and null `ids`, shrinking typical event rows by about 18%. Nulls inside event `data` stay explicit, every event and level is still persisted, and the event query, smoke, performance and incident tools read old, new and mixed segments identically. Custom readers of `payload._live_event` should treat an absent field as null.
 - Skip full gap normalization on disjoint forced candle refreshes and coalesce ordered, disjoint ranges without sorting interval boundaries. Shrink and speed up candle `index.json` persistence for symbols with large `known_gaps` histories: omit default-valued `last_retry_at`/`last_contextual_retry_at` keys and use compact JSON separators on write while loading legacy verbose files unchanged; and reuse a revision-bound serialization of the gap list across `_save_index` and the empty-refresh checkpoint's staging and supersede checks.
