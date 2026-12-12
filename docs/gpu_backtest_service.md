@@ -185,12 +185,12 @@ For ordinary unsliced one-minute caches, GPU memory admission checks the NumPy h
 decoding the payload. Suites, explicit dataset slices and aggregated histories are checked after
 their effective dimensions are known, before price packing. Invariant admission covers resident
 dataset inputs. Live memory checks also cover candidate scratch in `max`. The available host
-RAM threshold guides input transport. Streamed CUDA and Metal replay keep strict integer tick
-arrays on disk and upload each temporal replay range plus previous/next-candle context. The
-admitted footprint includes its maximum window. One-minute hourly ranges use lossless compact
-boundary rows with virtual access at their original indices; full bars and clamped
-market-execution prices remain resident for historical access. Other candle intervals retain
-dense hourly ranges. Smaller histories retain resident
+RAM threshold guides input transport. Streamed CUDA and Metal replay for Trailing Martingale and
+EMA Anchor keep strict integer tick arrays on disk and upload each temporal replay range plus
+previous/next-candle context. The admitted footprint includes its maximum window. One-minute
+hourly ranges use lossless compact boundary rows with virtual access at their original indices;
+full bars and clamped market-execution prices remain resident for historical access. Other candle
+intervals retain dense hourly ranges. Smaller histories retain resident
 inputs when they fit the initial device and host memory budgets. On Linux, unreadable cgroup
 memory limits give CUDA a zero host allowance for resident inputs. The run captures its preference
 before reading cache pages and passes it to the owner thread. After packing, clean read-only
