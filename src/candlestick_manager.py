@@ -87,6 +87,7 @@ except ImportError:  # pragma: no cover - editable source-only tooling fallback
     pbr = None
 
 _RUST_EMA_LAST = getattr(pbr, "ema_last", None) if pbr is not None else None
+_RUST_LOG_RANGE_STATE = getattr(pbr, "log_range_ema_state", None)
 
 from legacy_data_migrator import (
     normalize_ccxt_volume_to_base,
@@ -4857,6 +4858,53 @@ class CandlestickManager:
             for gap in gaps
             if int(gap.get("start_ts", 0)) <= int(gap.get("end_ts", -1))
         ]
+        # Ordered minute ranges need no boundary sort or winner selection.
+        # Sub-minute separations still need the legacy boundary sweep.
+        if any(
+            int(prepared[i]["start_ts"]) < int(prepared[i - 1]["end_ts"]) + ONE_MIN_MS
+            for i in range(1, len(prepared))
+        ):
+            prepared = self._resolve_gap_overlaps(prepared)
+
+        merged: List[GapEntry] = []
+        for gap in prepared:
+            start = int(gap["start_ts"])
+            end = int(gap["end_ts"])
+            added = int(gap.get("added_at", 0))
+            reason = str(gap.get("reason", GAP_REASON_AUTO))
+            retries = int(gap.get("retry_count", 0))
+            last = int(gap.get("last_retry_at", added))
+            contextual = int(gap.get("last_contextual_retry_at", 0))
+            previous = merged[-1] if merged else None
+            if (
+                previous is not None
+                and start == previous["end_ts"] + ONE_MIN_MS
+                and reason == previous["reason"]
+                and retries == previous["retry_count"]
+                and added == previous["added_at"]
+                and last == previous["last_retry_at"]
+                and contextual == previous["last_contextual_retry_at"]
+            ):
+                previous["end_ts"] = end
+            else:
+                merged.append({
+                    "start_ts": start,
+                    "end_ts": end,
+                    "retry_count": retries,
+                    "reason": reason,
+                    "added_at": added,
+                    "last_retry_at": last,
+                    "last_contextual_retry_at": contextual,
+                })
+        idx = self._ensure_symbol_index(symbol)
+        idx["meta"]["known_gaps"] = _GapMetadataList(merged)
+        self._index[symbol] = idx
+        if not defer_index:
+            self._save_index(symbol)
+
+    @staticmethod
+    def _resolve_gap_overlaps(prepared: List[GapEntry]) -> List[GapEntry]:
+        """Resolve overlapping or unsorted inputs into ordered, disjoint segments."""
         boundaries = sorted(
             {
                 boundary
@@ -4906,76 +4954,7 @@ class CandlestickManager:
                     "end_ts": int(segment_end),
                 }
             )
-
-        gaps = sorted(normalized, key=lambda g: g["start_ts"])
-        merged: List[GapEntry] = []
-        for gap in gaps:
-            previous = merged[-1] if merged else None
-            same_reason = bool(
-                previous
-                and str(gap.get("reason", GAP_REASON_AUTO))
-                == str(previous.get("reason", GAP_REASON_AUTO))
-            )
-            same_retry_epoch = bool(
-                previous
-                and int(gap.get("retry_count", 0))
-                == int(previous.get("retry_count", 0))
-                and int(gap.get("added_at", 0))
-                == int(previous.get("added_at", 0))
-                and int(gap.get("last_retry_at", gap.get("added_at", 0)))
-                == int(
-                    previous.get(
-                        "last_retry_at", previous.get("added_at", 0)
-                    )
-                )
-                and int(gap.get("last_contextual_retry_at", 0))
-                == int(previous.get("last_contextual_retry_at", 0))
-            )
-            if (
-                not merged
-                or gap["start_ts"] > merged[-1]["end_ts"] + ONE_MIN_MS
-                or not same_reason
-                or not same_retry_epoch
-            ):
-                merged.append(gap)
-            else:
-                # Merge overlapping gaps, keeping max retry count and earliest added_at
-                prev = merged[-1]
-                merged[-1] = {
-                    "start_ts": prev["start_ts"],
-                    "end_ts": max(prev["end_ts"], gap["end_ts"]),
-                    "retry_count": max(prev.get("retry_count", 0), gap.get("retry_count", 0)),
-                    "reason": prev.get("reason", GAP_REASON_AUTO),
-                    "added_at": min(prev.get("added_at", 0), gap.get("added_at", 0)),
-                    "last_retry_at": max(
-                        prev.get("last_retry_at", prev.get("added_at", 0)),
-                        gap.get("last_retry_at", gap.get("added_at", 0)),
-                    ),
-                    "last_contextual_retry_at": max(
-                        prev.get("last_contextual_retry_at", 0),
-                        gap.get("last_contextual_retry_at", 0),
-                    ),
-                }
-        idx = self._ensure_symbol_index(symbol)
-        idx["meta"]["known_gaps"] = _GapMetadataList([
-            {
-                "start_ts": int(g["start_ts"]),
-                "end_ts": int(g["end_ts"]),
-                "retry_count": int(g.get("retry_count", 0)),
-                "reason": str(g.get("reason", GAP_REASON_AUTO)),
-                "added_at": int(g.get("added_at", 0)),
-                "last_retry_at": int(
-                    g.get("last_retry_at", g.get("added_at", 0))
-                ),
-                "last_contextual_retry_at": int(
-                    g.get("last_contextual_retry_at", 0)
-                ),
-            }
-            for g in merged
-        ])
-        self._index[symbol] = idx
-        if not defer_index:
-            self._save_index(symbol)
+        return normalized
 
     def _trim_known_gaps_covered_by_rows(
         self,
@@ -5693,7 +5672,13 @@ class CandlestickManager:
         Returns:
             Number of gaps cleared
         """
-        gaps = self._get_known_gaps_enhanced(symbol)
+        idx = self._ensure_symbol_index(symbol)
+        if date_range is not None and not self._gap_records_in_range(idx, *date_range):
+            return 0
+        # A hit removes whole records, including any part outside the request.
+        # Normalize the full cohort so legacy and overlapping records still
+        # follow the same proof precedence and retry rules on rewrite.
+        gaps = self._normalize_gap_entries(idx["meta"]["known_gaps"])
         if not gaps:
             return 0
 
@@ -11252,10 +11237,17 @@ class CandlestickManager:
                             if math.isfinite(float(sample)):
                                 value = (1.0 - alpha) * value + alpha * float(sample)
         if bias_corrected:
-            for sample in samples:
-                if math.isfinite(float(sample)):
-                    numerator = alpha * float(sample) + (1.0 - alpha) * numerator
-                    denominator = alpha + (1.0 - alpha) * denominator
+            # Keep short incremental suffixes local. Longer bootstraps reuse
+            # the native bias-corrected recurrence over the same masked samples.
+            if _RUST_LOG_RANGE_STATE is not None and len(samples) >= 16:
+                numerator, denominator = _RUST_LOG_RANGE_STATE(
+                    np.ascontiguousarray(samples, dtype=np.float64), alpha, numerator, denominator
+                )
+            else:
+                for sample in samples:
+                    if math.isfinite(float(sample)):
+                        numerator = alpha * float(sample) + (1.0 - alpha) * numerator
+                        denominator = alpha + (1.0 - alpha) * denominator
             value = numerator / denominator if denominator else float("nan")
             if commit and math.isfinite(value):
                 self._ema_bias_state[symbol, key] = numerator, denominator

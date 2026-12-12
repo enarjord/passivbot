@@ -158,6 +158,74 @@ def test_index_serializer_matches_sorted_json_and_tracks_owned_mutations():
     assert _dump_candle_index(None) == b"null"
 
 
+def test_clear_range_miss_uses_current_owned_index(tmp_path, monkeypatch):
+    manager = make_manager(tmp_path)
+    manager._save_known_gaps_enhanced(SYMBOL, [
+        gap(i, i, GAP_REASON_NO_TRADES) for i in range(0, 4000, 2)
+    ])
+    window = (minute(21), minute(21))
+    with monkeypatch.context() as patch:
+        def unexpected(*args):
+            pytest.fail("a disjoint clear must not normalize or save history")
+
+        patch.setattr(manager, "_normalize_gap_entries", unexpected)
+        patch.setattr(manager, "_save_index", unexpected)
+        assert manager.clear_known_gaps(SYMBOL, date_range=window) == 0
+
+    # A peer replaced the index since the cached miss. A partial overlap
+    # clears the complete proof record and invalidates the dependent EMA.
+    peer = make_manager(tmp_path)
+    peer._save_known_gaps_enhanced(SYMBOL, [gap(20, 22, GAP_REASON_NO_TRADES)])
+    invalidations = []
+    monkeypatch.setattr(manager, "_invalidate_ema_cache",
+                        lambda symbol, timeframe: invalidations.append((symbol, timeframe)))
+    assert manager.clear_known_gaps(SYMBOL, date_range=window) == 1
+    assert (SYMBOL, "1m") in invalidations
+    assert disk_gaps(manager) == []
+
+
+@pytest.mark.parametrize("difference", [
+    {}, {"added_at": NOW}, {"last_retry_at": NOW}, {"last_contextual_retry_at": NOW},
+    {"retry_count": 2}, {"reason": GAP_REASON_FETCH_FAILED},
+])
+def test_linear_gap_coalescing_matches_boundary_sweep(tmp_path, monkeypatch, difference):
+    manager = make_manager(tmp_path)
+    first = gap(0, 2, GAP_REASON_AUTO)
+    second = {**gap(3, 5, GAP_REASON_AUTO), **difference}
+    # Reversed inputs force the overlap sweep without changing the winners.
+    manager._save_known_gaps_enhanced(SYMBOL, [second, first])
+    expected = disk_gaps(manager)
+    assert len(expected) == (2 if difference else 1)
+
+    def unexpected(*args):
+        pytest.fail("ordered disjoint gaps should not rebuild the boundary heap")
+
+    monkeypatch.setattr(manager, "_resolve_gap_overlaps", unexpected)
+    manager._save_known_gaps_enhanced(SYMBOL, [first, second])
+    assert disk_gaps(manager) == expected
+    assert first["end_ts"] == minute(2)
+    assert make_manager(tmp_path)._get_known_gaps_enhanced(SYMBOL) == (
+        [first, second] if difference else [gap(0, 5, GAP_REASON_AUTO)]
+    )
+
+
+def test_ordered_overlaps_and_subminute_offsets_keep_sweep_precedence(tmp_path):
+    manager = make_manager(tmp_path)
+    first = gap(0, 5, GAP_REASON_AUTO)
+    proof = gap(1, 3, GAP_REASON_NO_TRADES)
+    later = gap(2, 4, GAP_REASON_FETCH_FAILED)
+    manager._save_known_gaps_enhanced(SYMBOL, [first, proof, later])
+    assert manager._get_known_gaps_enhanced(SYMBOL) == [
+        gap(0, 0, GAP_REASON_AUTO), proof, gap(4, 4, GAP_REASON_FETCH_FAILED),
+        gap(5, 5, GAP_REASON_AUTO),
+    ]
+    off_grid = {**gap(6, 8, GAP_REASON_MANUAL), "start_ts": minute(6) - 1}
+    manager._save_known_gaps_enhanced(SYMBOL, [first, off_grid])
+    expected = disk_gaps(manager)
+    manager._save_known_gaps_enhanced(SYMBOL, [off_grid, first])
+    assert disk_gaps(manager) == expected
+
+
 def test_partial_clear_keeps_adjacent_proof_from_another_epoch(tmp_path):
     """Records from different epochs stay separate, so a range clear keeps its neighbour."""
     manager = make_manager(tmp_path)
