@@ -231,10 +231,17 @@ zero configured slots is an error; a flat zero-slot scope remains inactive. Reta
 comparison may scan history; this is distinct from replaying the numerical risk fold on
 every query.
 
-A position read preceding a supported partial fill cannot supply a later quote preview's
-quantity or basis. If it disagrees with causal terminal inventory while the scope remains
-exposed, report unavailable until a fresh account cohort reconciles the facts. Keep the retained
-fill facts and boundary, without committing the stale preview.
+A position read preceding a supported fill cannot supply a later quote preview's quantity
+or basis when it disagrees with causal terminal inventory. This applies to partial fills,
+first entries and final exits. When the scope changes between flat and exposed, each pair
+crossing flat must have an applied execution strictly after its position read that explains
+the transition. Quarantined or conflicting revisions cannot establish it. An unexplained
+exposure mismatch remains a preview error.
+
+Report the affected scope as `causal_position_snapshot_precedes_fill` until a fresh account
+cohort reconciles the facts. Retain the fill facts and boundary without committing the stale
+preview. A qualifying final exit starts cooldown at the execution time, even when the
+confirming flat read arrives later.
 
 Target five slow spans of live reconstruction, capped by
 `live.startup.risk_bootstrap_max_lookback_minutes` (default 129600, maximum 90 days). Report actual

@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix a live HSL crash when a first entry or final exit arrives after the position read. The affected scope reports unavailable until account facts reconcile. A qualifying exit keeps its original cooldown deadline.
+
 - Speed up live strategy log-range EMA warmup and catch-up by processing longer candle windows in Rust. Keep the same bias correction, gap handling and incremental state.
 
 - Stream EMA Anchor tick inputs and compact one-minute hourly ranges on Apple Silicon Metal when needed to fit long optimizer histories within the existing GPU memory limit.
