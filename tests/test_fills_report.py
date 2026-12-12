@@ -372,6 +372,15 @@ def test_focused_payload_filters_coins_and_window(tmp_path):
         build_payload(store, candles=candles, coins=("ZZZ",))
 
 
+def test_seed_and_partial_close_keep_the_same_average_price(tmp_path):
+    store, candles = _result(tmp_path)
+    ledger = _ledger()
+    ledger.loc[ledger["coin"] == "BBB", "pprice"] = 50.123456789
+    ledger.to_csv(tmp_path / "fills.csv", index=False)
+    payload = build_payload(store, candles=candles, coins=("BBB",), start_ms=T0 + 7 * MINUTE_MS)
+    assert payload["fills"]["pprice"] == [payload["seed"]["BBB"]["long"][1]]
+
+
 def test_focused_payload_keeps_a_coin_held_through_the_window_without_fills(tmp_path):
     store, candles = _result(tmp_path)
     # BBB is still open after its minute-7 partial close and doesn't trade at 8–9.
