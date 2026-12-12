@@ -452,6 +452,151 @@ def test_partial_fill_stale_quantity_is_unavailable_then_recovers_without_double
     assert evaluate(replay, fresh) == recovered
 
 
+@pytest.mark.parametrize("bootstrap", [False, True])
+@pytest.mark.parametrize("opening", [False, True], ids=["final_exit", "first_entry"])
+def test_native_stale_exposure_is_disposable_across_rebuild_and_recovery(bootstrap, opening):
+    replay = pbr.HslV9Replay()
+    before, after = (0.0, 1.0) if opening else (1.0, 0.0)
+    if not bootstrap:
+        evaluate(replay, facts(1, size=before))
+    cache = replay.cache_info()
+    execution = (
+        fill("entry", 95, 1.0) if opening else fill("exit", 95, -1.0, -10.0, 90.0)
+    )
+    stale = facts(100, size=before, position_at=90)
+    stale["snapshot"]["pairs"][0].update(fills=[execution], fills_at=100, prices={"0": 100.0})
+    blocked = evaluate(replay, stale)
+    assert blocked["unavailable_reason"] == "causal_position_snapshot_precedes_fill"
+    assert blocked["continuity"]["initialized"] is True
+    assert blocked["risk"] is blocked["decision"] is None
+    assert blocked["events"] == []
+    assert blocked["observations"] == blocked["episodes"] == 0
+    assert evaluate(replay, stale) == blocked
+    replay.clear_derived_cache()
+    assert evaluate(replay, stale) == blocked
+    for key in ("committed_events", "advanced_events", "retained_events", "rebuilds"):
+        assert replay.cache_info()[key] == cache[key]
+
+    fresh = facts(101, size=after)
+    fresh["snapshot"]["pairs"][0].update(fills=[execution], fills_at=100, prices={"0": 100.0})
+    recovered = evaluate(replay, fresh)
+    assert recovered["unavailable_reason"] is None
+    assert recovered["decision"]["action"] == ("normal" if opening else "halted")
+    assert recovered["risk"]["exposed"] is opening
+    assert recovered["risk"]["drawdown_memory_usd"] == (0.0 if opening else 10.0)
+    assert recovered["risk"]["cooldown_until"] == (None if opening else 60_095)
+    if not opening:
+        assert recovered["decision"]["flat_at"] == 95
+    assert evaluate(replay, fresh) == recovered
+    replay.clear_derived_cache()
+    assert evaluate(replay, fresh) == recovered
+
+
+@pytest.mark.parametrize("invalid", [dict(balance=1e100), dict(mark=1e100)])
+def test_stale_exit_cannot_mask_out_of_range_preview_inputs(invalid):
+    replay = pbr.HslV9Replay()
+    evaluate(replay, facts(1))
+    before = replay.cache_info()
+    stale = facts(100, position_at=90, **invalid)
+    stale["snapshot"]["pairs"][0]["fills"] = [fill("exit", 95, -1.0)]
+    with pytest.raises(ValueError, match="outside the finite v9 risk domain"):
+        evaluate(replay, stale)
+    assert replay.cache_info() == before
+
+
+def test_portfolio_exit_cannot_explain_another_pairs_exposure_mismatch():
+    def portfolio(now, size):
+        value = facts(now, size=size)
+        value["snapshot"].update(mode="portfolio", pside=None, symbol=None)
+        pairs = value["snapshot"]["pairs"]
+        pairs.append(dict(deepcopy(pairs[0]), symbol="B"))
+        return value
+
+    replay = pbr.HslV9Replay()
+    evaluate(replay, portfolio(1, 1.0))
+    evaluate(replay, portfolio(150, 0.0))
+    before = replay.cache_info()
+    stale = portfolio(200, 1.0)
+    a, b = stale["snapshot"]["pairs"]
+    a["position_at"] = b["position_at"] = 50
+    a["fills"] = [fill("exit-a", 100, -1.0)]
+    with pytest.raises(ValueError, match="preview cannot consume inventory"):
+        evaluate(replay, stale)
+    assert replay.cache_info() == before
+    b["fills"] = [fill("exit-b", 101, -1.0)]
+    assert evaluate(replay, stale)["unavailable_reason"] == "causal_position_snapshot_precedes_fill"
+
+
+@pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("opening", [False, True], ids=["final_exit", "first_entry"])
+def test_owner_position_before_exposure_change_recovers_on_fresh_read(
+    monkeypatch, mode, side, opening
+):
+    from live.hsl_live import Owner
+    from live.hsl_runtime import observe_fills
+    from live.market_snapshot import MarketSnapshot
+    from test_hsl_inputs import event
+    from test_hsl_runtime import NOW, SYMBOL, bot
+    import utils
+
+    executions = []
+    value = bot(mode, side=side, events=executions)
+    held = value.positions[SYMBOL][side]
+    flat = dict(size=0.0, price=0.0)
+    if opening:
+        value.positions[SYMBOL][side] = flat
+    value.approved_coins_minus_ignored_coins = {"long": set(), "short": set()}
+    value.approved_coins_minus_ignored_coins[side].add(SYMBOL)
+    now = NOW
+    monkeypatch.setattr(utils, "utc_ms", lambda: now)
+    value.get_exchange_time = lambda: now
+    value._live_market_snapshot_max_age_ms = lambda: 10_000
+    owner = Owner(value)
+
+    def capture(price):
+        return owner.capture({SYMBOL: MarketSnapshot(SYMBOL, price, price, price, now, "fake")})
+
+    assert capture(100.0).permission(SYMBOL, side)[0] == "normal"
+    now += 1_000
+    delta = held["size"] if opening else -held["size"]
+    price = 100.0 if opening else (90.0 if side == "long" else 110.0)
+    executions.append(
+        event(
+            timestamp=NOW + 500,
+            position_side=side,
+            side="buy" if delta > 0 else "sell",
+            qty=delta,
+            price=price,
+            pnl=0.0 if opening else -100.0,
+            fee_paid=0.0,
+            c_mult=1.0,
+        )
+    )
+    value._hsl_fill_observation = observe_fills(value, (now - 100, now))
+    for _ in range(2):
+        blocked = capture(price)
+        assert blocked.decisions == ()
+        assert blocked.permission(SYMBOL, side) == ("unavailable", None)
+        assert [u.reason for u in blocked.unavailable] == ["causal_position_snapshot_precedes_fill"]
+
+    now += 1
+    value.positions[SYMBOL][side] = held if opening else flat
+    for surface in ("balance", "positions"):
+        value._ensure_freshness_ledger().stamp(surface, now_ms=now)
+    recovered = capture(price)
+    assert not recovered.unavailable
+    assert recovered.permission(SYMBOL, side)[0] == ("normal" if opening else "halted")
+    result = json.loads(recovered.decisions[0].payload)
+    assert result["risk"]["exposed"] is opening
+    assert result["risk"]["drawdown_memory_usd"] == (0.0 if opening else 100.0)
+    if not opening:
+        scope = "portfolio" if mode == "portfolio" else side
+        minutes = value.config["bot"][scope]["risk"]["hsl"]["cooldown_after_red_minutes"]
+        assert result["decision"]["flat_at"] == NOW + 500
+        assert result["risk"]["cooldown_until"] == NOW + 500 + round(minutes * 60_000)
+
+
 def test_live_owner_routes_native_causal_unavailability_without_publishing_old_permission(monkeypatch):
     from live.hsl_candles import Sources
     from live.hsl_inputs import capture_candles

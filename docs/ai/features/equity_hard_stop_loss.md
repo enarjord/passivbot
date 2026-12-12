@@ -80,7 +80,11 @@ Historical candle gaps/coarse projections follow the numerical contract and disc
 approximations. An empty flat pair needs no invented mark or contract multiplier.
 
 Fresh account balance, complete positions, orders and acted-on quotes remain mandatory
-before writes. Historical uncertainty does not create a second fallback controller or
+before writes. A [stale position after a fill](../../v9_risk_model.md#bootstrap-correction-and-restart)
+can make the affected scope unavailable even on first entry or final exit. Rust returns
+`causal_position_snapshot_precedes_fill` without a decision, risk sample or lifecycle events.
+Re-evaluate on the next account read under the existing refresh schedule.
+Historical uncertainty does not create a second fallback controller or
 preserve old permission. Keep protection-first scheduling, shutdown checks, plan receipts
 and connector admission. Bounded position/fill settling applies to history acquisition
 and ordinary writes. Dedicated HSL cancels and reduce-only panic closes use the latest

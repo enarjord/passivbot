@@ -534,6 +534,7 @@ fn attach_grids(input: &mut Input, grids: Vec<PyRef<'_, HslPriceGrid>>) -> Resul
 fn bootstrap_steps(
     ledger: &Ledger,
     reasons: &mut BTreeSet<String>,
+    exposure_fills: &mut BTreeMap<PairKey, i64>,
 ) -> Result<(Vec<Step>, BTreeMap<PairKey, Position>), TapeError> {
     let mut input = ledger.bootstrap()?;
     normalize_admitted(&mut input.snapshot, reasons)?;
@@ -848,7 +849,7 @@ fn bootstrap_steps(
                 }
                 exact_upnl([e.gross_realized, e.fee])?
             } else {
-                forward_fill(p, fill, reasons)?
+                forward_fill(p, fill, reasons, &keys[i], exposure_fills)?
             };
             if !input
                 .budget_observations
@@ -902,6 +903,8 @@ fn forward_fill(
     p: &mut Position,
     fill: &Fill,
     reasons: &mut BTreeSet<String>,
+    pair: &PairKey,
+    exposure_fills: &mut BTreeMap<PairKey, i64>,
 ) -> Result<f64, String> {
     let dir = direction(p);
     let delta = fill.delta.filter(|v| v.is_finite()).unwrap_or_else(|| {
@@ -961,6 +964,11 @@ fn forward_fill(
     if !p.size.is_finite() || !p.basis.is_finite() {
         return Err("nonfinite v9 forward position accounting".into());
     }
+    // Only an applied canonical execution can explain a flat/held mismatch.
+    // Raw crossing evidence also includes conflicting revisions.
+    if (before == 0.0) != (after == 0.0) {
+        exposure_fills.insert(pair.clone(), fill.timestamp);
+    }
     exact_upnl([gross, fee])
 }
 
@@ -1003,8 +1011,9 @@ fn causal_valuation(
 fn event_tape(
     ledger: &Ledger,
     reasons: &mut BTreeSet<String>,
+    exposure_fills: &mut BTreeMap<PairKey, i64>,
 ) -> Result<(Vec<Step>, BTreeMap<PairKey, Position>), TapeError> {
-    let (steps, facts) = event_tape_to(ledger, reasons, None)?;
+    let (steps, facts) = event_tape_to(ledger, reasons, None, exposure_fills)?;
     Ok((steps, facts.positions))
 }
 
@@ -1012,6 +1021,7 @@ fn event_tape_to(
     ledger: &Ledger,
     reasons: &mut BTreeSet<String>,
     through: Option<i64>,
+    exposure_fills: &mut BTreeMap<PairKey, i64>,
 ) -> Result<(Vec<Step>, BoundaryFacts), TapeError> {
     if let Some(boundary) = &ledger.boundary {
         reasons.extend(boundary.reasons.iter().cloned());
@@ -1025,7 +1035,7 @@ fn event_tape_to(
                 boundary.pending_unknown,
             )
         } else {
-            let (steps, positions) = bootstrap_steps(ledger, reasons)?;
+            let (steps, positions) = bootstrap_steps(ledger, reasons, exposure_fills)?;
             let marks = positions.keys().cloned().collect();
             (steps, positions, marks, false)
         };
@@ -1244,7 +1254,7 @@ fn event_tape_to(
                 &mut pending_unknown,
                 reasons,
             )?;
-            let net = forward_fill(positions.get_mut(k).unwrap(), f, reasons)?;
+            let net = forward_fill(positions.get_mut(k).unwrap(), f, reasons, k, exposure_fills)?;
             if !ledger
                 .budgets
                 .get(&(t, ordinal))
@@ -1311,6 +1321,9 @@ fn event_tape_to(
                     }
                 } else {
                     let actual = &account[pair][index].position;
+                    if (p.size == 0.0) != (actual.size == 0.0) {
+                        exposure_fills.remove(pair);
+                    }
                     changed |= p.size != actual.size || p.basis != actual.basis;
                     if p.size != actual.size {
                         reasons.insert("current_quantity_reconciliation".into());
@@ -1377,8 +1390,12 @@ impl HslV9Replay {
         if cutoff < ledger.anchor_now || cutoff <= ledger.origin {
             return Ok(());
         }
-        let (prefix, mut boundary) = match event_tape_to(ledger, &mut BTreeSet::new(), Some(cutoff))
-        {
+        let (prefix, mut boundary) = match event_tape_to(
+            ledger,
+            &mut BTreeSet::new(),
+            Some(cutoff),
+            &mut BTreeMap::new(),
+        ) {
             Ok(prefix) => prefix,
             Err(TapeError::Invalid(error)) => return Err(error),
             Err(TapeError::Unavailable(_)) => return Ok(()),
@@ -1591,7 +1608,8 @@ impl HslV9Replay {
         let ledger = self.ledger.as_mut().unwrap();
         let policy_changed = ledger.policy_key != Ledger::policy_key(&raw);
         ledger.merge(&raw, &input, &mut reasons)?;
-        let (steps, terminal) = match event_tape(ledger, &mut reasons) {
+        let mut exposure_fills = BTreeMap::new();
+        let (steps, terminal) = match event_tape(ledger, &mut reasons, &mut exposure_fills) {
             Ok(steps) => steps,
             Err(TapeError::Invalid(error)) => return Err(error),
             Err(TapeError::Unavailable(reason)) => {
@@ -1652,9 +1670,21 @@ impl HslV9Replay {
         // A partial execution can leave both snapshots exposed while changing
         // their UPNL. A quote preview cannot apply the older account quantity
         // after the newer economic fill; that would debit the same loss twice.
-        // Exposure mismatches retain the existing atomic preview validation.
-        let stale_quantity = held(&current) == held(&terminal)
-            && selected.iter().any(|pair| {
+        // When gross exposure changes, require a strictly later execution
+        // for every pair crossing flat. Unexplained previews remain fatal.
+        let exposure_changed = held(&current) != held(&terminal);
+        let stale_quantity = if exposure_changed {
+            selected.iter().all(|pair| {
+                let k = key(&pair.symbol, pair.position.pside);
+                terminal.get(&k).is_some_and(|p| {
+                    (p.size == 0.0) == (pair.position.size == 0.0)
+                        || exposure_fills
+                            .get(&k)
+                            .is_some_and(|&at| pair.position_at < at)
+                })
+            })
+        } else {
+            selected.iter().any(|pair| {
                 let k = key(&pair.symbol, pair.position.pside);
                 terminal.get(&k).is_some_and(|p| {
                     (p.size != pair.position.size || p.basis != pair.position.basis)
@@ -1664,8 +1694,51 @@ impl HslV9Replay {
                                 && f.timestamp <= input.snapshot.now
                         })
                 })
-            });
+            })
+        };
+        let append = self.cache_valid
+            && !policy_changed
+            && steps.len() >= self.steps.len()
+            && steps[..self.steps.len()] == self.steps;
+        let first = if append {
+            self.steps.len()
+        } else {
+            usize::from(ledger.boundary.is_some())
+        };
+        let preview_event = || -> Result<Event, String> {
+            Ok(Event {
+                timestamp_ms: input.snapshot.now,
+                budget: budget(
+                    input.snapshot.balance,
+                    &input.snapshot.mode,
+                    input.slots,
+                    input.scale_budget_with_excess_allowance,
+                    input.exposure_budget.as_ref(),
+                )?,
+                upnl: upnl(&current)?,
+                net_realized_pnl: 0.0,
+                exposed: held(&current),
+            })
+        };
         if stale_quantity {
+            if exposure_changed {
+                // Preserve errors in the economic fold without committing it
+                // or asking preview to consume an inventory transition.
+                let mut check = if append {
+                    self.recorder.clone()
+                } else {
+                    self.boundary_recorder.clone().unwrap_or_default()
+                };
+                for step in &steps[first..] {
+                    step.apply(&policy, &mut check)?;
+                }
+                // Preview would reject the inventory mismatch before narrowing
+                // its inputs. Keep the same finite binary32 input contract.
+                let event = preview_event()?;
+                if !(event.budget as f32).is_finite() || !(event.upnl as f32).is_finite() {
+                    return Err("HSL preview input is outside the finite v9 risk domain".into());
+                }
+            }
             self.checkpoint(&policy, &current.keys().cloned().collect())?;
             self.cache_valid = false;
             return Ok(Output {
@@ -1679,15 +1752,6 @@ impl HslV9Replay {
                 episodes: 0,
             });
         }
-        let append = self.cache_valid
-            && !policy_changed
-            && steps.len() >= self.steps.len()
-            && steps[..self.steps.len()] == self.steps;
-        let first = if append {
-            self.steps.len()
-        } else {
-            usize::from(ledger.boundary.is_some())
-        };
         if !append {
             self.recorder = self.boundary_recorder.clone().unwrap_or_default();
             self.rebuilds += 1;
@@ -1700,23 +1764,7 @@ impl HslV9Replay {
         self.cache_valid = true;
         let selected_keys = current.keys().cloned().collect();
         self.checkpoint(&policy, &selected_keys)?;
-        let current_budget = budget(
-            input.snapshot.balance,
-            &input.snapshot.mode,
-            input.slots,
-            input.scale_budget_with_excess_allowance,
-            input.exposure_budget.as_ref(),
-        )?;
-        let preview = self.recorder.state.preview(
-            &policy,
-            Event {
-                timestamp_ms: input.snapshot.now,
-                budget: current_budget,
-                upnl: upnl(&current)?,
-                net_realized_pnl: 0.0,
-                exposed: held(&current),
-            },
-        )?;
+        let preview = self.recorder.state.preview(&policy, preview_event()?)?;
         let mut report = self.recorder.clone();
         report.record(&preview);
         let (red_at, flat_at) = if preview.action == crate::hsl_intent::Action::Normal {
@@ -2744,15 +2792,150 @@ mod tests {
         let first = facts(1, 0, 100.0);
         run(&mut replay, first.clone());
         let committed = replay.steps.clone();
+        let advances = replay.advances;
+        let observations = replay.recorder.observations;
         let mut stale = facts(60001, 0, 100.0);
         stale["snapshot"]["pairs"][0]["position_at"] = json!(59999);
         stale["snapshot"]["pairs"][0]["fills"] =
             json!([execution("exit", 60000, Some(-1.0), 0.0, 0)]);
-        assert!(replay
-            .consume(stale.clone(), serde_json::from_value(stale).unwrap())
-            .is_err());
+        let blocked = run(&mut replay, stale.clone());
+        assert_eq!(
+            blocked.unavailable_reason.as_deref(),
+            Some("causal_position_snapshot_precedes_fill")
+        );
+        assert!(blocked.risk.is_none() && blocked.decision.is_none());
+        assert!(blocked.events.is_empty());
+        assert_eq!((blocked.observations, blocked.episodes), (0, 0));
+        assert!(blocked.continuity.as_ref().unwrap().initialized);
+        replay.clear_derived_cache();
+        assert_eq!(
+            serde_json::to_value(run(&mut replay, stale)).unwrap(),
+            serde_json::to_value(blocked).unwrap()
+        );
         assert_eq!(replay.steps, committed);
+        assert_eq!(replay.advances, advances);
+        assert_eq!(replay.recorder.observations, observations);
         assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(replay.cache_info()["retained_fills"], 1);
+
+        // A later position read can recover without a new fill receipt.
+        let mut fresh = facts(60002, 0, 100.0);
+        fresh["snapshot"]["pairs"][0]["fills_at"] = json!(59999);
+        fresh["snapshot"]["pairs"][0]["position"]["size"] = json!(0.0);
+        fresh["snapshot"]["pairs"][0]["position"]["basis"] = json!(0.0);
+        let recovered = run(&mut replay, fresh.clone());
+        assert_eq!(recovered.unavailable_reason, None);
+        assert_eq!(recovered.decision.as_ref().unwrap().action, Action::Normal);
+        assert!(!recovered.risk.as_ref().unwrap().exposed);
+        assert_eq!(recovered.risk.as_ref().unwrap().cooldown_until, None);
+        assert!(replay
+            .steps
+            .iter()
+            .any(|s| s.timestamp == 60000 && !s.exposed));
+        replay.clear_derived_cache();
+        assert_eq!(
+            serde_json::to_value(run(&mut replay, fresh)).unwrap(),
+            serde_json::to_value(recovered).unwrap()
+        );
+    }
+
+    #[test]
+    fn unexplained_exposure_mismatch_is_still_an_atomic_preview_error() {
+        let mut replay = HslV9Replay::default();
+        let first = facts(1, 0, 100.0);
+        run(&mut replay, first.clone());
+        let mut flat = facts(150, 0, 100.0);
+        flat["snapshot"]["pairs"][0]["position"]["size"] = json!(0.0);
+        flat["snapshot"]["pairs"][0]["position"]["basis"] = json!(0.0);
+        run(&mut replay, flat);
+        let committed = replay.steps.clone();
+        let info = replay.cache_info();
+
+        // The later account observation flattens the position. Neither raw
+        // conflicting variants nor an unsupported or partial fill explains it.
+        let exit = execution("exit", 100, Some(-1.0), 0.0, 0);
+        for (cut, fills) in [
+            (200, json!([])),
+            (99, json!([exit])),
+            (
+                200,
+                json!([exit, execution("exit", 100, Some(1.0), 0.0, 0)]),
+            ),
+            (
+                200,
+                json!([exit, execution("exit", 201, Some(-1.0), 0.0, 0)]),
+            ),
+            (200, json!([execution("zero", 100, Some(0.0), 0.0, 0)])),
+            (200, json!([execution("partial", 100, Some(-0.5), 0.0, 0)])),
+        ] {
+            let mut older = facts(200, 0, 100.0);
+            let pair = &mut older["snapshot"]["pairs"][0];
+            pair["position_at"] = json!(50);
+            pair["fills_at"] = json!(cut);
+            pair["fills"] = fills;
+            let error = replay
+                .consume(older.clone(), serde_json::from_value(older).unwrap())
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "v9 HSL preview cannot consume inventory or cashflow facts"
+            );
+            assert_eq!(replay.steps, committed);
+            assert_eq!(replay.cache_info(), info);
+            assert_eq!(replay.ledger.as_ref().unwrap().last_now, 150);
+            assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        }
+    }
+
+    #[test]
+    fn equal_clock_execution_does_not_prove_a_stale_position() {
+        let mut replay = HslV9Replay::default();
+        run(&mut replay, facts(100, 0, 100.0));
+        let before = replay.cache_info();
+        let mut later = facts(200, 0, 100.0);
+        later["snapshot"]["pairs"][0]["position_at"] = json!(100);
+        later["snapshot"]["pairs"][0]["fills"] =
+            json!([execution("exit", 100, Some(-1.0), 0.0, 0)]);
+        let error = replay
+            .consume(later.clone(), serde_json::from_value(later).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "v9 HSL preview cannot consume inventory or cashflow facts"
+        );
+        assert_eq!(replay.cache_info(), before);
+    }
+
+    #[test]
+    fn stale_position_cannot_mask_invalid_fill_economics_or_budget() {
+        let mut replay = HslV9Replay::default();
+        run(&mut replay, facts(1, 0, 100.0));
+        let before = replay.cache_info();
+        let mut stale = facts(200, 0, 100.0);
+        stale["snapshot"]["pairs"][0]["position_at"] = json!(50);
+        stale["snapshot"]["pairs"][0]["fills"] =
+            json!([execution("exit", 100, Some(-1.0), -1e100, 0)]);
+        let error = replay
+            .consume(
+                stale.clone(),
+                serde_json::from_value(stale.clone()).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "HSL realized PnL is outside the finite v9 risk domain"
+        );
+        stale["snapshot"]["pairs"][0]["fills"][0]["realized"] = json!(0.0);
+        stale["scale_budget_with_excess_allowance"] = json!(true);
+        let error = replay
+            .consume(stale.clone(), serde_json::from_value(stale).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "HSL budget scaling requires current exposure configuration"
+        );
+        assert_eq!(replay.cache_info(), before);
+        assert_eq!(replay.ledger.as_ref().unwrap().last_now, 1);
     }
 
     #[test]
@@ -3227,7 +3410,7 @@ mod tests {
         let input: Input = serde_json::from_value(later.clone()).unwrap();
         ledger.merge(&later, &input, &mut reasons).unwrap();
 
-        let (steps, positions) = event_tape(&ledger, &mut reasons).unwrap();
+        let (steps, positions) = event_tape(&ledger, &mut reasons, &mut BTreeMap::new()).unwrap();
         assert_eq!(positions.values().next().unwrap().size, 1.0);
         // The anchor fill and zero-delta fill do not cross the first source
         // endpoint. A conflicted nonzero raw fill crosses the later one.
