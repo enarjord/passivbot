@@ -102,6 +102,8 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `risk.realized_close_recovery`
 - `risk.realized_close_reservation_expired`
 - `risk.realized_loss_gate_blocked`
+- `risk.realized_loss_gate_status`
+- `risk.realized_loss_memory_initialized`
 - `runtime.started`
 - `rust_orchestrator.called`
 - `rust_orchestrator.returned`
