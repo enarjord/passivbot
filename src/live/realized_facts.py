@@ -120,6 +120,14 @@ def realized_ordering_proof(events):
     A singleton's chain cannot affect its position. A later collision across
     a checkpoint boundary always requires full canonicalization.
     """
+    from fill_events_manager import _CompactFillRaw, _stored_fill_raw
+
+    def capture(event):
+        stored = _stored_fill_raw(event)
+        if type(stored) is _CompactFillRaw:
+            return event, stored
+        return event, _position_chain(stored, event.position_side, event.side)
+
     first = {}
     checks = []
     for event in events:
@@ -131,20 +139,30 @@ def realized_ordering_proof(events):
             continue
         previous = first[key]
         if previous is not None:
-            checks.append((previous, _position_chain(previous.raw, previous.position_side, previous.side)))
+            checks.append(capture(previous))
             first[key] = None
-        checks.append((event, _position_chain(event.raw, event.position_side, event.side)))
+        checks.append(capture(event))
     return tuple(checks)
 
 
 def realized_ordering_unchanged(checks):
-    return all(
-        _position_chain(event.raw, event.position_side, event.side) == chain
-        for event, chain in checks
-    )
+    from fill_events_manager import _CompactFillRaw, _stored_fill_raw
+
+    for event, proof in checks:
+        stored = _stored_fill_raw(event)
+        if type(proof) is _CompactFillRaw:
+            # Public raw access replaces immutable storage with a mutable list.
+            # Rebuild once on that transition, even if its contents still match.
+            if stored is not proof:
+                return False
+        elif type(stored) is _CompactFillRaw or (
+            _position_chain(stored, event.position_side, event.side) != proof
+        ):
+            return False
+    return True
 
 
-def _normalize(event):
+def _normalize(event, raw_reader=None):
     symbol = _text(_field(event, "symbol"), "symbol")
     pside = _field(event, "position_side")
     if pside not in ("long", "short", "unknown"):
@@ -177,12 +195,17 @@ def _normalize(event):
         return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, None, ("", qty, price))
     if side is not _MISSING and side not in ("buy", "sell"):
         raise RealizedFactsError("realized fill side must be buy or sell")
-    chain = _position_chain(_field(event, "raw", required=False), pside, side)
+    raw = (
+        raw_reader(event)
+        if raw_reader is not None and not isinstance(event, Mapping)
+        else _field(event, "raw", required=False)
+    )
+    chain = _position_chain(raw, pside, side)
     return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, chain,
                  (side, qty, price))
 
 
-def canonical_realized_facts(events: Iterable[object]) -> RealizedFacts:
+def canonical_realized_facts(events: Iterable[object], *, raw_reader=None) -> RealizedFacts:
     """Return individual Rust payloads plus stable ordering diagnostics.
 
     At one timestamp, symbol/position-side blocks are sorted lexically. Within
@@ -195,7 +218,7 @@ def canonical_realized_facts(events: Iterable[object]) -> RealizedFacts:
     unique = {}
     duplicate_count = 0
     for event in events:
-        fill = _normalize(event)
+        fill = _normalize(event, raw_reader)
         previous = unique.get(fill.key)
         if previous is not None:
             if previous != fill:

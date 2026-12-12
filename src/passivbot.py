@@ -12817,7 +12817,7 @@ class Passivbot:
             # Only independent, strictly later cohorts compose. Rust checks
             # timestamps and identities against the validated prefix.
             suffix = events[len(prefix.events):]
-            tail = canonical_realized_facts(suffix)
+            tail = canonical_realized_facts(suffix, raw_reader=_read_fill_raw)
             extended = prefix.replay.extend_later(json.dumps(tail.fills, allow_nan=False), now_ms)
             if extended is not None:
                 return _RealizedMemoryInputs(
@@ -12829,7 +12829,7 @@ class Passivbot:
                     proven_pair_chain_count=prefix.proven_pair_chain_count + tail.proven_pair_chain_count,
                 )
 
-        ordered = canonical_realized_facts(events)
+        ordered = canonical_realized_facts(events, raw_reader=_read_fill_raw)
         payload = json.dumps({
             "start": origin, "now": now_ms, "known_origin": origin == 0,
             "memory_ema_span_minutes": span, "fills": ordered.fills,

@@ -77,7 +77,8 @@ def _reference(bot):
     span = bot.config["bot"]["portfolio"]["risk"]["loss_realization"]["memory_ema_span_minutes"]
     origin = bot._realized_memory_origin_ms
     events = bot._pnls_manager.get_events(start_ms=origin, end_ms=now_ms)
-    ordered = realized_facts.canonical_realized_facts(events)
+    # A public raw read on a reference row must not materialize the live tape.
+    ordered = realized_facts.canonical_realized_facts(deepcopy(events))
     payload = json.dumps({
         "start": origin, "now": now_ms, "known_origin": origin == 0,
         "memory_ema_span_minutes": span, "fills": list(ordered.fills),
@@ -95,9 +96,9 @@ def spies(monkeypatch):
     canonical = realized_facts.canonical_realized_facts
     native = module.pbr.RealizedMemoryReplay
 
-    def counted(events):
+    def counted(events, **kwargs):
         calls["canonical"] += 1
-        return canonical(events)
+        return canonical(events, **kwargs)
 
     def captured(payload):
         calls["payloads"].append(payload)
@@ -423,3 +424,28 @@ def test_mutated_duplicate_evidence_in_appended_block_fails_closed():
     with pytest.raises(realized_facts.RealizedFactsError, match="conflicting"):
         bot._get_realized_loss_memory()
     assert bot._realized_memory_inputs_memo is None
+
+
+def test_repeated_fill_queries_preserve_compaction_and_detect_materialization(monkeypatch):
+    from fill_events_manager import _CompactFillRaw, _stored_fill_raw
+
+    events = _tape(14, count=0)
+    bot, manager, clock = _bot(events, BASE_MS)
+    initial = bot._get_realized_loss_memory()
+    later = _event("later", clock[0], 0.01)
+    _ = later.raw
+    stored = [_stored_fill_raw(row) for row in events]
+    assert all(type(raw) is _CompactFillRaw for raw in stored)
+    with monkeypatch.context() as patch:
+        def unexpected_expansion(self):
+            pytest.fail("unchanged compact ordering evidence was decompressed")
+        patch.setattr(_CompactFillRaw, "expand", unexpected_expansion)
+        assert bot._get_realized_loss_memory() == initial
+        manager._events = events + [later]
+        assert bot._get_realized_loss_memory()["fills"] == 3
+    assert all(_stored_fill_raw(row) is raw for row, raw in zip(events, stored))
+    info = events[1].raw[0]["data"]["info"]
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    info["startPosition"] = "9"
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    assert bot._realized_loss_memory_diagnostics["proven_pair_chain_count"] == 0

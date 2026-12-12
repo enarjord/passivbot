@@ -56,13 +56,32 @@ def bot_for(events, origin):
     return bot, manager
 
 
-def measure(count, repeats, known_origin):
+def paired_tape(count):
+    """Same-time sell pairs with a unique position chain on each timestamp."""
     events = synthetic_tape(count)
+    for index, event in enumerate(events):
+        row = event.to_dict()
+        row.update(
+            timestamp=1_700_000_000_000 + 1_000 * (index // 2),
+            symbol="A/USDT:USDT", position_side="long", side="sell",
+            raw=[{"source": "fetch_my_trades", "data": {
+                "side": "sell", "amount": 1.0, "price": 100.0,
+                "info": {"startPosition": str(3 - index % 2)},
+            }}],
+        )
+        events[index] = FillEvent.from_dict(row)
+    return events
+
+
+def measure(count, repeats, known_origin, paired=False):
+    events = paired_tape(count) if paired else synthetic_tape(count)
     copy = [FillEvent.from_dict(event.to_dict()) for event in events]
     bot, manager = bot_for(events, 0 if known_origin else events[0].timestamp - 60_000)
     clock = [events[-1].timestamp + 60_000]
     bot.get_exchange_time = lambda: clock[0]
     expected = bot._get_realized_loss_memory()
+    if paired:
+        assert expected["proven_pair_chain_count"] == count // 2
     result = {}
     for name, tapes in (("unchanged", [events]), ("changed", [copy, events])):
         samples = []
@@ -93,12 +112,14 @@ def main():
     parser.add_argument("--fills", type=int, nargs="+", default=[10_000, 50_000])
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--known-origin", action="store_true")
+    parser.add_argument("--paired", action="store_true",
+                        help="Use same-time pairs with raw position evidence")
     args = parser.parse_args()
     if min(args.fills + [args.repeats]) <= 0:
         parser.error("counts must be positive")
     logging.disable(logging.WARNING)
     for count in args.fills:
-        result = measure(count, args.repeats, args.known_origin)
+        result = measure(count, args.repeats, args.known_origin, args.paired)
         print(f"fills={count} unchanged_ms={result['unchanged']:.1f} "
               f"changed_ms={result['changed']:.1f} append_ms={result['append']:.1f}")
 

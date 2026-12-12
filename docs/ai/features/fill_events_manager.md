@@ -112,7 +112,9 @@ Python checks history coverage, PnL quality and confirmation on every query. Reu
 requires the same manager, origin, span and identical frozen fill objects in prefix
 order. Recheck raw position chains for same-time, same-pair fills, including
 duplicate copies and absent chains. Raw evidence can change in place even when
-the event object is frozen. A changed chain invalidates the checkpoint.
+the event object is frozen. Compare immutable compact raw storage by identity
+without decompressing it on reuse. Materializing that storage or changing a
+mutable chain invalidates the checkpoint.
 Rust advances a copy to the query clock. No query advances the checkpoint.
 
 An appended suffix can be canonicalized independently only when all its fills
