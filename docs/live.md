@@ -18,6 +18,34 @@ Exchange-specific setup is available for [Lighter](exchanges/lighter.md),
 [Hyperliquid](hyperliquid_guide.md), including [stock perpetuals](stock_perps.md).
 For HSL-enabled deployments, follow the [HSL live checklist](hsl_live_validation.md).
 
+## Optional candle index compression
+
+Large one-minute gap histories can dominate disk writes even when a refresh
+changes only a timestamp. Compression is off by default. It affects how the
+cache stores gap metadata and leaves the candle shards and retry rules unchanged.
+
+**Upgrade all readers and writers sharing this cache first.** Older versions
+cannot read compressed indexes. Custom tools can call `candle_index.expand_index`
+on the parsed JSON to recover the ordinary mapping.
+
+To enable compression, create an empty file named `.compress-known-gaps` in
+the OHLCV root (normally `caches/ohlcv`) before starting the bot. Each manager
+checks once at startup. Existing files are converted on their next ordinary
+save if the gap array is between 64 KiB and 16 MiB and compression saves space.
+Removing the file and restarting turns off compression for future writes.
+
+Before downgrading, stop all users of the cache, remove the marker and use
+the current version to expand any remaining compressed indexes. From a source
+checkout, run
+
+```bash
+PYTHONPATH=src python -m candle_index --expand caches/ohlcv
+```
+
+Use the actual OHLCV root if different. Wait for successful completion before
+starting older software. If interrupted, rerun the command. It skips plain
+indexes and replaces each compressed file atomically.
+
 ## Logging
 
 `passivbot live` now writes its console log stream to a timestamped file under `logs/` by default.

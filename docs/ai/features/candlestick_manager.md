@@ -755,6 +755,24 @@ apply the existing defaults read either form identically. An owned gap list reus
 its serialized form until a list or record mutation changes its revision;
 unowned lists are serialized on every write.
 
+A regular `.compress-known-gaps` marker in the OHLCV root at manager startup
+opts writers into [gap compression](../../live.md#optional-candle-index-compression).
+For a compact gap array of 64 KiB through 16 MiB, use zlib level 1 and base64
+only if the resulting JSON string is smaller. Store that string in the metadata
+mapping's `known_gaps` field and wrap the mapping as
+`"meta": ["candle-gaps-zlib-v1", {...}]`. The tagged pair prevents an older
+manager from interpreting a string as missing gap evidence. All other fields
+and the single-file commit protocol are unchanged. Cache only the latest
+serialization per owned list, keyed by revision and compression mode.
+The same representation drives empty-refresh supersede checks.
+
+Every updated manager reads either representation without needing the marker.
+Decode before setting defaults, interpreting coverage or repairing files.
+Reject unknown envelopes, incomplete or trailing streams, decoded content
+over 16 MiB and non-array payloads. A tagged decoding error propagates from
+the manager and prevents automatic repair by the candle doctor. Offline
+expansion holds the index lock and fsyncs a temporary file before replacement.
+
 Recent-range checks and projection signatures select overlapping records before
 normalizing metadata. Owned records with a complete canonical scalar shape can
 reuse that validation while the metadata revision still matches. Legacy defaults
