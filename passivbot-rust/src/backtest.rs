@@ -677,30 +677,68 @@ fn parse_strategy_params_pair(
     raw: &StrategyParamsPairValue,
     bot_params: &BotParamsPair,
 ) -> Result<StrategyParamsPair, String> {
+    use crate::strategies::StrategySide;
+
+    let parse_side = |side| {
+        let (value, bot) = match side {
+            StrategySide::Long => (&raw.long, &bot_params.long),
+            StrategySide::Short => (&raw.short, &bot_params.short),
+        };
+        let params = parse_strategy_params(strategy_kind, side, Some(value), bot).map_err(|err| {
+            // Serde reports the enum variants without the field name.
+            match value.pointer("/entry/ema_gate_mode") {
+                Some(mode) => format!("{err} (entry.ema_gate_mode={mode})"),
+                None => err,
+            }
+        })?;
+        // Both sides are bootstrapped and published, even when entries are disabled.
+        let (a, b) = strategy_price_ema_spans_minutes(&params);
+        for (index, span) in [a, b].into_iter().enumerate() {
+            if !span.is_finite() || span <= 0.0 {
+                return Err(format!(
+                    "ema_span_{index}_minutes must be finite and positive, got {span}"
+                ));
+            }
+        }
+        let middle = (a * b).sqrt();
+        if !middle.is_finite() || middle <= 0.0 {
+            return Err(
+                "geometric mean of ema_span_0_minutes and ema_span_1_minutes must be finite and positive"
+                    .to_string(),
+            );
+        }
+        Ok(params)
+    };
     Ok(StrategyParamsPair {
-        long: parse_strategy_params(
-            strategy_kind,
-            crate::strategies::StrategySide::Long,
-            Some(&raw.long),
-            &bot_params.long,
-        )?,
-        short: parse_strategy_params(
-            strategy_kind,
-            crate::strategies::StrategySide::Short,
-            Some(&raw.short),
-            &bot_params.short,
-        )?,
+        long: parse_side(StrategySide::Long).map_err(|err| format!("long: {err}"))?,
+        short: parse_side(StrategySide::Short).map_err(|err| format!("short: {err}"))?,
     })
+}
+
+fn price_spans(strategy: &StrategyParams) -> [f64; 3] {
+    let (a, b) = strategy_price_ema_spans_minutes(strategy);
+    let mut spans = [a, b, (a * b).sqrt()];
+    spans.sort_by(f64::total_cmp);
+    spans
 }
 
 #[cfg(test)]
 fn test_trailing_martingale_params_value_from_flat(bot_params: &BotParams) -> serde_json::Value {
+    // Flat unit-test fixtures leave unused strategy pairs at BotParams::default().
+    // Give those fixtures an explicit one-minute band in their native test packet.
+    let (ema_span_0_minutes, ema_span_1_minutes) = match (
+        bot_params.ema_span_0_minutes,
+        bot_params.ema_span_1_minutes,
+    ) {
+        (0.0, 0.0) => (1.0, 1.0),
+        spans => spans,
+    };
     crate::strategies::TrailingMartingaleParams {
         log_range_ema_span_1h_candles: bot_params.entry_log_range_ema_span_1h_candles,
         log_range_ema_span_minutes: bot_params.entry_log_range_ema_span_minutes,
         entry: crate::strategies::TrailingMartingaleEntryParams {
-            ema_span_0_minutes: bot_params.ema_span_0_minutes,
-            ema_span_1_minutes: bot_params.ema_span_1_minutes,
+            ema_span_0_minutes,
+            ema_span_1_minutes,
             reentry_qty_multiplier: bot_params.entry_grid_reentry_qty_multiplier,
             ema_gate_mode: crate::strategies::EmaGateMode::Initial,
             initial_ema_distance_fraction: bot_params.entry_initial_ema_distance_fraction,
@@ -950,18 +988,14 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
 
                 {
                     let strategy = &self.strategy_params[idx].long;
-                    let (span0, span1) = strategy_price_ema_spans_minutes(strategy);
-                    let mut spans = [span0, span1, (span0 * span1).sqrt()];
-                    spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let spans = price_spans(strategy);
                     for (span, value) in spans.into_iter().zip(self.emas[idx].long.into_iter()) {
                         m1.close.push((span, value));
                     }
                 }
                 {
                     let strategy = &self.strategy_params[idx].short;
-                    let (span0, span1) = strategy_price_ema_spans_minutes(strategy);
-                    let mut spans = [span0, span1, (span0 * span1).sqrt()];
-                    spans.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let spans = price_spans(strategy);
                     for (span, value) in spans.into_iter().zip(self.emas[idx].short.into_iter()) {
                         m1.close.push((span, value));
                     }
@@ -1341,6 +1375,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             exchange_params_list,
             backtest_params,
         )
+        .expect("valid test strategy parameters")
     }
 
     pub fn new_with_strategy_params(
@@ -1351,7 +1386,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         strategy_params: Vec<StrategyParamsPairValue>,
         exchange_params_list: Vec<ExchangeParams>,
         backtest_params: &BacktestParams,
-    ) -> Self {
+    ) -> Result<Self, String> {
         assert!(
             backtest_params.maker_fee_fraction.is_finite(),
             "backtest maker_fee_fraction must be finite"
@@ -1572,9 +1607,12 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         let strategy_params_parsed: Vec<StrategyParamsPair> = strategy_params
             .iter()
             .zip(bot_params.iter())
-            .map(|(raw, bp)| parse_strategy_params_pair(strategy_kind, raw, bp))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap_or_else(|err| panic!("failed to parse strategy params for backtest: {err}"));
+            .enumerate()
+            .map(|(idx, (raw, bp))| {
+                parse_strategy_params_pair(strategy_kind, raw, bp)
+                    .map_err(|err| format!("strategy_params[{idx}].{err}"))
+            })
+            .collect::<Result<_, _>>()?;
 
         // init bot params
         let configured_n_positions = EffectiveNPositions {
@@ -1664,7 +1702,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             backtest_params.dynamic_wel_by_tradability,
             backtest_params.side_activation,
         );
-        BacktestEngine {
+        Ok(BacktestEngine {
             eligibility: None,
             eligibility_rows: None,
             hlcvs,
@@ -1807,7 +1845,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             last_raw_account_equity: None,
             core_actual_end_timestamp_ms: None,
             // EMAs already initialized in `emas`; no rolling buffers needed
-        }
+        })
     }
 
     pub fn liquidated(&self) -> bool {
@@ -3842,12 +3880,6 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             let interval = self.backtest_params.candle_interval_minutes as f64;
             let strategies = &self.strategy_params[i];
             let bots = &self.bot_params[i];
-            let price_spans = |strategy: &StrategyParams| {
-                let (a, b) = strategy_price_ema_spans_minutes(strategy);
-                let mut spans = [a, b, (a * b).sqrt()];
-                spans.sort_by(f64::total_cmp);
-                spans
-            };
             let band = |rates: [f64; 3], spans: [f64; 3]| {
                 std::array::from_fn(|z| {
                     self.bootstrap_market_ema(i, k, rates[z], 0, spans[z] / interval)
@@ -4225,17 +4257,8 @@ fn calc_ema_alphas(
     };
 
     // EMA spans are in minutes. Divide by interval to get number of candle periods.
-    let (long_span_0, long_span_1) = strategy_price_ema_spans_minutes(&strategy_params_pair.long);
-    let mut ema_spans_long = [long_span_0, long_span_1, (long_span_0 * long_span_1).sqrt()];
-    ema_spans_long.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-    let (short_span_0, short_span_1) = strategy_price_ema_spans_minutes(&strategy_params_pair.short);
-    let mut ema_spans_short = [
-        short_span_0,
-        short_span_1,
-        (short_span_0 * short_span_1).sqrt(),
-    ];
-    ema_spans_short.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let ema_spans_long = price_spans(&strategy_params_pair.long);
+    let ema_spans_short = price_spans(&strategy_params_pair.short);
 
     // Price EMAs - spans are in minutes, convert to candle periods
     let ema_alphas_long = ema_spans_long.map(|x| clamp_alpha(2.0 / (x / interval_f + 1.0)));
@@ -4410,6 +4433,29 @@ mod tests {
             market_order_slippage_fraction: 0.0005,
             limit_order_fill_buffer_fraction: 0.0,
             candle_interval_minutes: interval,
+        }
+    }
+
+    #[test]
+    fn strategy_initialization_rejects_invalid_price_bands_before_sorting() {
+        let bot = BotParamsPair::default();
+        let mut raw = test_strategy_params_pair_value_from_flat(&bot);
+        for (a, b, field) in [
+            (0.0, 0.0, "ema_span_0_minutes"),
+            (-1.0, -2.0, "ema_span_0_minutes"),
+            (1.25, -2.0, "ema_span_1_minutes"),
+            (1e300, 1e300, "geometric mean"),
+            (1e-300, 1e-300, "geometric mean"),
+        ] {
+            raw.short["entry"]["ema_span_0_minutes"] = serde_json::json!(a);
+            raw.short["entry"]["ema_span_1_minutes"] = serde_json::json!(b);
+            let err = parse_strategy_params_pair(
+                crate::strategies::StrategyKind::TrailingMartingale,
+                &raw,
+                &bot,
+            )
+            .unwrap_err();
+            assert!(err.contains("short") && err.contains(field), "{err}");
         }
     }
 

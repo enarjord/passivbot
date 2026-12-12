@@ -265,7 +265,7 @@ def test_unavailable_paths_run_every_cycle_and_are_never_cached(unsafe, spies):
     # Coverage and confirmation gaps leave the tape unchanged: a would-be hit.
     same_tape = unsafe in ("coverage", "unconfirmed")
     _assert_unavailable_memory(bot, reason)
-    assert bot._realized_loss_memory_diagnostics == {"now": clock[0], "drawdown": None}
+    assert bot._realized_loss_memory_diagnostics == {"now": clock[0], "drawdown": None, "unavailable_reason": reason}
     # Unavailability is never cached. A matching memo survives; a superseded tape
     # or a missing manager releases it.
     assert bot._realized_memory_inputs_memo is (memo if same_tape else None)

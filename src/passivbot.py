@@ -74,6 +74,7 @@ from live import (
     planning_gates,
     reconciler,
     state_refresh,
+    loss_gate_diagnostics,
     unstuck_diagnostics,
 )
 from live.create_failure_guard import CreateFailureGuard
@@ -1069,9 +1070,6 @@ class Passivbot:
         live_event_emitters.emit_fills_ingested_summary_event
     )
     _emit_risk_mode_changed_event = live_event_emitters.emit_risk_mode_changed_event
-    _emit_realized_loss_gate_blocked_event = (
-        live_event_emitters.emit_realized_loss_gate_blocked_event
-    )
     _emit_entry_cooldown_delta_anchored_event = (
         live_event_emitters.emit_entry_cooldown_delta_anchored_event
     )
@@ -1899,12 +1897,6 @@ class Passivbot:
         self._trailing_tail_projection_counts: dict[tuple[str, str], int] = {}
         self._orchestrator_trailing_projection_contexts: dict[str, dict[str, dict]] = {}
 
-        # Realized-loss gate logging throttle
-        self._loss_gate_last_log_ms = {}
-        self._loss_gate_active_state = {}
-        self._loss_gate_log_interval_ms = (
-            live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS
-        )
         # Effective min-cost gate logging throttle
         self._min_effective_cost_last_log_ms = {}
         self._min_effective_cost_log_interval_ms = 60 * 60 * 1000  # 1 hour
@@ -9792,6 +9784,8 @@ class Passivbot:
                 getattr(self, "_hsl_mode_override_reasons", {}).get((side, symbol))
                 if transition.endswith("manual") else None
             )
+            if transition.endswith("tp_only"):
+                cause = getattr(self, "_cooldown_mode_override_reasons", {}).get((side, symbol))
             key = (change_type, side, transition, suffix, cause)
             groups.setdefault(key, []).append((elm, symbol))
         for (change_type, side, transition, suffix, cause), rows in groups.items():
@@ -12760,7 +12754,8 @@ class Passivbot:
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
-        reasons = set()
+        reasons = {}
+        self._cooldown_mode_override_reasons = reasons
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12781,13 +12776,14 @@ class Passivbot:
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
-                    reasons.add(reason)
+                    reasons[(side, symbol)] = reason
         if blocked:
-            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
-            reason = non_transient[0] if non_transient else sorted(reasons)[0]
+            counts = Counter(reasons.values())
+            non_transient = sorted(counts.keys() - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(counts)[0]
             self._report_fill_risk_degradation(
                 "entry_cooldown", reason,
-                affected_count=len(blocked), affected=blocked[:8],
+                affected_count=len(blocked), affected=blocked[:8], reason_counts=dict(counts),
             )
         else:
             self._clear_fill_risk_degradation("entry_cooldown")
@@ -12795,7 +12791,9 @@ class Passivbot:
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
         # Admission uses the decision cutoff even when the loss budget is zero.
-        self._realized_loss_memory_diagnostics = {"now": now_ms, "drawdown": None}
+        self._realized_loss_memory_diagnostics = {
+            "now": now_ms, "drawdown": None, "unavailable_reason": reason,
+        }
         return None
 
     def _reusable_realized_memory_inputs(self, events, origin, span) -> _RealizedMemoryInputs | None:
@@ -12925,15 +12923,10 @@ class Passivbot:
             # Frozen scalar fields and the separately checked ordering proof
             # cover the facts used by the validated replay.
             self._realized_memory_inputs_memo = inputs
-        previous = getattr(self, "_realized_loss_memory_diagnostics", None)
-        if not known_origin and (
-            previous is None or previous.get("start") != origin or previous["span_minutes"] != span
-        ):
-            logging.warning(
-                "[risk] realized-loss memory uses an approximate zero initializer "
-                "for unknown history before %s | span_minutes=%s prefix_attenuation=%s "
-                "(attenuation is not an economic error bound)",
-                origin, span, memory["prefix_attenuation"],
+        if not known_origin:
+            run_diagnostic_step(
+                "realized-loss memory initialization",
+                lambda: loss_gate_diagnostics.observe_initializer(self, memory),
             )
         self._clear_fill_risk_degradation("realized_loss_memory")
         self._realized_loss_memory_diagnostics = memory
@@ -13157,113 +13150,6 @@ class Passivbot:
                 if candidates:
                     out[symbol][pside] = max(candidates)
         return out
-
-    def _log_realized_loss_gate_blocks(
-        self, out: dict, idx_to_symbol: dict[int, str]
-    ) -> None:
-        """Emit visible warnings for close orders blocked by realized-loss gate."""
-        if not isinstance(out, dict):
-            return
-        diagnostics = out.get("diagnostics", {})
-        blocks = (
-            diagnostics.get("loss_gate_blocks", [])
-            if isinstance(diagnostics, dict)
-            else []
-        )
-        last_log_map = getattr(self, "_loss_gate_last_log_ms", None)
-        if not isinstance(last_log_map, dict):
-            last_log_map = {}
-            self._loss_gate_last_log_ms = last_log_map
-        active_state_map = getattr(self, "_loss_gate_active_state", None)
-        if not isinstance(active_state_map, dict):
-            active_state_map = {}
-            self._loss_gate_active_state = active_state_map
-        if not isinstance(blocks, list) or not blocks:
-            last_log_map.clear()
-            active_state_map.clear()
-            return
-        valid_blocks = []
-        active_keys = set()
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            symbol = idx_to_symbol.get(int(block.get("symbol_idx", -1)), "unknown")
-            pside = str(block.get("pside", "unknown"))
-            order_type = str(block.get("order_type", "unknown"))
-            throttle_key = f"{symbol}:{pside}:{order_type}"
-            active_keys.add(throttle_key)
-            valid_blocks.append((block, symbol, pside, order_type, throttle_key))
-        for stale_key in list(last_log_map):
-            if stale_key not in active_keys:
-                last_log_map.pop(stale_key, None)
-        for stale_key in list(active_state_map):
-            if stale_key not in active_keys:
-                active_state_map.pop(stale_key, None)
-        if not valid_blocks:
-            return
-        emit_blocked_event = getattr(
-            self, "_emit_realized_loss_gate_blocked_event", None
-        )
-        pipeline = getattr(self, "_live_event_pipeline", None)
-        structured_console_available = bool(
-            callable(emit_blocked_event)
-            and Passivbot._live_event_console_available(self)
-            and getattr(pipeline, "console_sink", None) is not None
-        )
-        interval_ms = getattr(
-            self,
-            "_loss_gate_log_interval_ms",
-            live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS,
-        )
-        now_ms = utc_ms()
-        for block, symbol, pside, order_type, throttle_key in valid_blocks:
-            loss_gate_enabled = bool(block["loss_gate_enabled"])
-            max_drawdown_fraction = block["loss_gate_max_drawdown_fraction"]
-            material_state = (
-                loss_gate_enabled,
-                live_event_emitters._safe_float(max_drawdown_fraction),
-            )
-            previous_state = active_state_map.get(throttle_key)
-            last_log_ms = last_log_map.get(throttle_key)
-            material_change = previous_state != material_state
-            reminder_due = last_log_ms is None or (now_ms - last_log_ms) >= interval_ms
-            if not material_change and not reminder_due:
-                continue
-            last_log_map[throttle_key] = now_ms
-            active_state_map[throttle_key] = material_state
-            qty = float(block.get("qty", 0.0) or 0.0)
-            price = float(block.get("price", 0.0) or 0.0)
-            projected_pnl = float(block.get("projected_pnl", 0.0) or 0.0)
-            projected_balance = float(block.get("projected_balance_after", 0.0) or 0.0)
-            balance_floor = float(block.get("balance_floor", 0.0) or 0.0)
-            if not structured_console_available:
-                logging.warning(
-                    "[risk] order blocked by realized-loss gate | %s %s %s qty=%.10g price=%.10g "
-                    "projected_pnl=%.6f projected_balance=%.6f floor=%.6f loss_gate_max_drawdown_fraction=%.6f | "
-                    "adjust bot.portfolio.risk.loss_realization.loss_gate to change behavior",
-                    Passivbot._log_symbol(symbol),
-                    pside,
-                    order_type,
-                    qty,
-                    price,
-                    projected_pnl,
-                    projected_balance,
-                    balance_floor,
-                    max_drawdown_fraction,
-                )
-            if callable(emit_blocked_event):
-                emit_blocked_event(
-                    symbol=symbol,
-                    pside=pside,
-                    order_type=order_type,
-                    qty=qty,
-                    price=price,
-                    projected_pnl=projected_pnl,
-                    projected_balance=projected_balance,
-                    balance_floor=balance_floor,
-                    loss_gate_enabled=block["loss_gate_enabled"],
-                    loss_gate_max_drawdown_fraction=max_drawdown_fraction,
-                )
 
     def _log_min_effective_cost_blocks(
         self, out: dict, idx_to_symbol: dict[int, str]
@@ -13723,6 +13609,13 @@ class Passivbot:
             entry_health = health[pside]
             persistent = entry_health["persistent_exclusions"]
             deferral_reason = selection["deferral_reason"]
+            unavailable = (
+                selection["ranking_required"]
+                and not deferral_reason
+                and selection["candidate_count"] > 0
+                and selection["eligible_count"] == 0
+                and not selected_symbols
+            )
             reason_code = "rust_orchestrator_selection"
             if entry_health["stall_warning_due"]:
                 reason_code = ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
@@ -13730,6 +13623,8 @@ class Passivbot:
                 reason_code = ReasonCodes.PERSISTENT_FEATURE_EXCLUSION
             elif deferral_reason:
                 reason_code = deferral_reason
+            elif unavailable:
+                reason_code = ReasonCodes.SELECTION_UNAVAILABLE
             exclusions = health_inputs[pside]["excluded_candidates"]
             status = "succeeded" if selected_symbols else "skipped"
             if deferral_reason:
@@ -13771,7 +13666,7 @@ class Passivbot:
             )
             # Empty eligibility has no selection to change when only capacity
             # changes. Retain the real slot count in the durable/debug payload.
-            info_key = (selected_set_key, slots_to_fill if selected_symbols else None)
+            info_key = (selected_set_key, slots_to_fill if selected_symbols else None, unavailable)
             debug_key = (info_key, score_key)
             state = self._forager_selection_log_state.setdefault(pside, {})
             last_info_key = state.get("info_key")
@@ -13795,7 +13690,10 @@ class Passivbot:
             ) >= self._forager_selection_debug_interval_ms
             first_info = last_info_key is None
             quiet_selection_change = (
-                info_changed and not incumbent_symbols and not event_key
+                info_changed
+                and not incumbent_symbols
+                and not event_key
+                and (first_info or last_info_key[2] == unavailable)
             )
 
             if (
@@ -13812,6 +13710,8 @@ class Passivbot:
                     if replacement_changed
                     else "selection_changed" if info_changed else "periodic"
                 )
+                if unavailable:
+                    reason = ReasonCodes.SELECTION_UNAVAILABLE
                 logging.info(
                     Passivbot._format_forager_selection_summary(
                         pside=pside,
@@ -19046,7 +18946,14 @@ class Passivbot:
             "observe held entry availability",
             lambda: held_entry_availability.observe(self, out, input_dict, idx_to_symbol),
         )
-        self._log_realized_loss_gate_blocks(out, idx_to_symbol)
+        if loss_gate_enabled:
+            run_diagnostic_step(
+                "observe realized-loss gate",
+                lambda: loss_gate_diagnostics.observe(
+                    self, diagnostics, idx_to_symbol, input_dict,
+                    configured_loss_gate_cap, self._realized_loss_memory_diagnostics,
+                ),
+            )
         if hasattr(self, "_log_min_effective_cost_blocks"):
             self._log_min_effective_cost_blocks(out, idx_to_symbol)
         else:

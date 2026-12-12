@@ -198,6 +198,8 @@ _RISK_ACTIVITY_EVENT_TYPES = {
     "risk.mode_changed",
     "risk.entry_cooldown_delta_anchored",
     "risk.realized_loss_gate_blocked",
+    "risk.realized_loss_gate_status",
+    "risk.realized_loss_memory_initialized",
     "hsl.transition",
     "hsl.status",
     "hsl.red_triggered",

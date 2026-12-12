@@ -873,8 +873,10 @@ def test_route_table_keeps_data_events_off_console_by_default():
     assert DEFAULT_ROUTES[EventTypes.UNSTUCK_STATUS].text is True
     assert DEFAULT_ROUTES[EventTypes.UNSTUCK_SELECTION].console is True
     assert DEFAULT_ROUTES[EventTypes.UNSTUCK_SELECTION].text is True
-    assert DEFAULT_ROUTES[EventTypes.REALIZED_LOSS_GATE_BLOCKED].console is True
-    assert DEFAULT_ROUTES[EventTypes.REALIZED_LOSS_GATE_BLOCKED].text is True
+    assert not DEFAULT_ROUTES[EventTypes.REALIZED_LOSS_GATE_BLOCKED].console
+    assert not DEFAULT_ROUTES[EventTypes.REALIZED_LOSS_GATE_BLOCKED].text
+    for kind in (EventTypes.REALIZED_LOSS_GATE_STATUS, EventTypes.REALIZED_LOSS_MEMORY_INITIALIZED):
+        assert DEFAULT_ROUTES[kind].console and DEFAULT_ROUTES[kind].text
 
 
 def test_bot_ready_remains_durable_when_human_sinks_are_suppressed():
