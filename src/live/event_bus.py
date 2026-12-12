@@ -271,6 +271,8 @@ class EventTypes:
     UNSTUCK_STATUS = "unstuck.status"
     UNSTUCK_SELECTION = "unstuck.selection"
     RISK_ENTRY_COOLDOWN_DELTA_ANCHORED = "risk.entry_cooldown_delta_anchored"
+    REALIZED_LOSS_GATE_STATUS = "risk.realized_loss_gate_status"
+    REALIZED_LOSS_MEMORY_INITIALIZED = "risk.realized_loss_memory_initialized"
     REALIZED_LOSS_GATE_BLOCKED = "risk.realized_loss_gate_blocked"
     SINK_DEGRADED = "sink.degraded"
 
@@ -403,6 +405,7 @@ class ReasonCodes:
     QUEUE_FULL = "queue_full"
     RANKING_FEATURES_UNAVAILABLE = "ranking_features_unavailable"
     STARTUP_REFRESH_PENDING = "startup_refresh_pending"
+    SELECTION_UNAVAILABLE = "selection_unavailable"
     PERSISTENT_FEATURE_EXCLUSION = "persistent_feature_exclusion"
     NO_ENTRIES_WITH_FREE_SLOTS = "no_entries_with_free_slots"
     NO_RESTING_CLOSE = "no_resting_close"
@@ -665,6 +668,8 @@ PHASE1_EVENT_TYPES = {
     EventTypes.UNSTUCK_STATUS,
     EventTypes.UNSTUCK_SELECTION,
     EventTypes.RISK_ENTRY_COOLDOWN_DELTA_ANCHORED,
+    EventTypes.REALIZED_LOSS_GATE_STATUS,
+    EventTypes.REALIZED_LOSS_MEMORY_INITIALIZED,
     EventTypes.REALIZED_LOSS_GATE_BLOCKED,
     EventTypes.SINK_DEGRADED,
 }
@@ -1557,7 +1562,9 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.RISK_ENTRY_COOLDOWN_DELTA_ANCHORED: EventRoute(
         console=False, text=False
     ),
-    EventTypes.REALIZED_LOSS_GATE_BLOCKED: EventRoute(console=True, text=True),
+    EventTypes.REALIZED_LOSS_GATE_BLOCKED: EventRoute(),
+    EventTypes.REALIZED_LOSS_GATE_STATUS: EventRoute(console=True, text=True),
+    EventTypes.REALIZED_LOSS_MEMORY_INITIALIZED: EventRoute(console=True, text=True),
     EventTypes.SINK_DEGRADED: EventRoute(console=True, text=True),
 }
 
@@ -1695,6 +1702,8 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.UNSTUCK_STATUS: "unstuck",
     EventTypes.UNSTUCK_SELECTION: "unstuck",
     EventTypes.REALIZED_LOSS_GATE_BLOCKED: "risk",
+    EventTypes.REALIZED_LOSS_GATE_STATUS: "risk",
+    EventTypes.REALIZED_LOSS_MEMORY_INITIALIZED: "risk",
     EventTypes.SINK_DEGRADED: "logging",
 }
 
@@ -4048,7 +4057,47 @@ def format_hsl_status_console(data: Mapping) -> str:
     return " ".join(parts)
 
 
+def format_loss_gate_summary(data: Mapping[str, Any]) -> str:
+    if "initialization" in data:
+        start = datetime.fromtimestamp(data["start_ms"] / 1000, timezone.utc)
+        return (
+            f"[risk] realized-loss memory uses an approximate zero initializer at {start:%Y-%m-%d %H:%M:%S} UTC"
+            f" | earlier history unknown span={data['span_minutes']:g}m"
+            f" attenuation={data['prefix_attenuation']:.4g} (not an economic error bound)"
+        )
+    parts = ["[risk] loss gate"]
+    if data["memory_recovered"]:
+        parts.append("memory recovered")
+    if data["affected_closes_cleared"]:
+        parts.append("no affected closes")
+    parts.append(f"configured={data['configured_cap_fraction'] * 100:.8g}%")
+    parts.append(f"effective={data['effective_cap_fraction'] * 100:.8g}%")
+    if data["unavailable_reason"]:
+        parts.append(f"memory={data['unavailable_reason']} used=unknown")
+    elif data["utilization_ratio"] is not None:
+        parts.append(f"used={data['utilization_ratio'] * 100:.8g}%")
+    parts.append(
+        f"allowance={data['allowance_before']:.6g}->{data['remaining_after']:.6g}"
+    )
+    if data["allocation_overshoot"]:
+        parts.append(f"overshoot={data['allocation_overshoot']:.5g}")
+    parts.append(f"blocked={data['blocked_count']} trimmed={data['trimmed_count']}")
+    line = " ".join(parts)
+    symbols = [symbol.split("/")[0][:16] for symbol in data["symbols"]]
+    while symbols:
+        extra = data["symbol_count"] - len(symbols)
+        sample = ",".join(symbols) + (f" +{extra} more" if extra else "")
+        if len(line) + len(sample) < 240:
+            return f"{line} {sample}"
+        symbols.pop()
+    return line
+
+
 def format_console_event(event: LiveEvent) -> str:
+    if event.event_type in {
+        EventTypes.REALIZED_LOSS_GATE_STATUS, EventTypes.REALIZED_LOSS_MEMORY_INITIALIZED,
+    }:
+        return format_loss_gate_summary(event.data)
     if event.event_type == EventTypes.MALFORMED_OPEN_ORDERS:
         data = event.data
         sample = ",".join(

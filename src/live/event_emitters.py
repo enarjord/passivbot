@@ -5985,54 +5985,6 @@ def emit_risk_mode_changed_event(
         )
 
 
-REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS = 30 * 60 * 1000
-
-
-def emit_realized_loss_gate_blocked_event(
-    bot: Any,
-    *,
-    symbol: str,
-    pside: str,
-    order_type: str,
-    qty: float,
-    price: float,
-    projected_pnl: float,
-    projected_balance: float,
-    balance_floor: float,
-    loss_gate_enabled: bool,
-    loss_gate_max_drawdown_fraction: float | None,
-) -> None:
-    try:
-        bot._emit_live_event(
-            EventTypes.REALIZED_LOSS_GATE_BLOCKED,
-            level="warning",
-            component="risk.realized_loss_gate",
-            tags=(EventTags.RISK, EventTags.ORDER, EventTags.GATE),
-            cycle_id=bot._current_live_event_cycle_id(),
-            symbol=str(symbol),
-            pside=str(pside),
-            status="deferred",
-            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
-            data={
-                "order_type": str(order_type),
-                "qty": _safe_float(qty),
-                "price": _safe_float(price),
-                "projected_pnl": _safe_float(projected_pnl),
-                "projected_balance_after": _safe_float(projected_balance),
-                "balance_floor": _safe_float(balance_floor),
-                "loss_gate_enabled": loss_gate_enabled,
-                "loss_gate_max_drawdown_fraction": _safe_float(loss_gate_max_drawdown_fraction),
-            },
-        )
-    except Exception as exc:
-        logging.debug(
-            "[event] failed to emit realized loss gate event pside=%s symbol=%s: %s",
-            pside,
-            symbol,
-            _bounded_exception_type(exc),
-        )
-
-
 def emit_entry_cooldown_delta_anchored_event(
     bot: Any,
     *,

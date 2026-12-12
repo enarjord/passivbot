@@ -206,6 +206,10 @@ isolation, caller propagation, connector calls, or trading behavior.
 
 Rust-owned `forager.selection` events report the candidate and eligible counts, whether ranking
 was required, sampled exclusions with feature and reason, and any startup deferral.
+When ranking is required and every candidate is excluded, the event and INFO selection
+summary report `selection_unavailable`. Warning reasons take precedence on the event.
+A change into or out of this condition is visible even if both selections are empty.
+Startup deferral and an empty candidate pool do not count as ranking outages.
 The event warns when a symbol is excluded for the same reason across ten consecutive plans.
 It also warns when a side with free slots and candidates has neither a working initial
 entry nor a newly opened position for `logging.forager_no_entries_warning_minutes`. This includes

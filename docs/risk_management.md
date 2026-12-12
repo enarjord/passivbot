@@ -228,6 +228,15 @@ headroom. A binding venue minimum can exceed the configured cap on a small
 account. Resting and unresolved closes can defer a replacement until their
 remaining execution and fills are confirmed.
 
+The live loss gate summary shows the configured and effective caps. If fill history
+is unavailable, the effective cap drops to zero and usage is unknown. For example,
+`fills_unconfirmed` means fill confirmation is pending. With memory available,
+`used` measures remembered drawdown against the budget. `allowance` shows spending
+room before and after the planned closes. A positive `overshoot` reports projected
+loss above that room after executable sizing. These are projections before submission.
+The event stream retains each blocked order and reports memory recovery even when
+the restored budget is already exhausted.
+
 The shared decay span lives at
 `bot.portfolio.risk.loss_realization.memory_ema_span_minutes`. The
 [v8 migration guide](v8_to_v9_migration.md) explains conversion of the released

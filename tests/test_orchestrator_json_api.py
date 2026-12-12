@@ -4763,6 +4763,12 @@ def test_loss_gate_reprojects_wel_reducer_after_dust_normalization():
     assert row["headroom_after"] == 0.0
     assert row["overshoot"] <= 0.11
 
+    from live.loss_gate_diagnostics import _budget
+
+    budget = _budget(inp, {"drawdown": 0.0}, out["diagnostics"]["close_allocations"])
+    assert budget["allowance_before"] == row["headroom_before"]
+    assert budget["remaining_after"] == row["headroom_after"]
+    assert budget["allocation_overshoot"] == row["overshoot"]
 
 
 def test_loss_gate_allocates_same_touch_reducers_in_stable_symbol_order():
