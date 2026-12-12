@@ -81,3 +81,92 @@ def test_empty_active_coin_set(native):
     params.update(coins=[], inception_timestamps_ms=[], active_coin_indices=[])
     with pytest.raises(ValueError, match="bot_params must contain at least one coin"):
         native.run_backtest(candles, btc, [], [], [], params)
+
+
+def _price_params(strategy):
+    return strategy.get("entry", strategy)
+
+
+def _strategy_payload(kind, *, invalid_side=None):
+    from backtest import build_backtest_payload
+    from config import prepare_config
+    from tools.gpu_parity import build_parser, fixture_inputs
+
+    args = build_parser().parse_args(
+        ["--fixture", kind, "--sides", "long", "--bars", "512", "--coins", "2"]
+    )
+    config, candles, markets, btc, stamps = fixture_inputs(args)
+    coins = config["backtest"].pop("coins")
+    for side in ("long", "short"):
+        price = _price_params(config["bot"][side]["strategy"][kind])
+        price["ema_span_0_minutes"] = -2.5 if side == invalid_side else 2.5
+        price["ema_span_1_minutes"] = 7.25
+    config = prepare_config(config, verbose=False)
+    config["backtest"]["coins"] = coins
+    payload = build_backtest_payload(candles, markets, config, "binance", btc, stamps)
+    assert payload.backtest_params["side_activation"] == {"long": True, "short": False}
+    return payload
+
+
+def _run_strategy(native, payload, bundled):
+    args = (
+        payload.bot_params_list,
+        payload.strategy_params_list,
+        payload.exchange_params,
+        payload.backtest_params,
+    )
+    if bundled:
+        return native.run_backtest_bundle(payload.bundle, *args)
+    return native.run_backtest(payload.bundle.hlcvs, payload.bundle.btc_usd, *args)
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("kind", ["trailing_martingale", "ema_anchor"])
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_negative_price_span_from_prepared_config(native, bundled, kind, side):
+    payload = _strategy_payload(kind, invalid_side=side)
+    with pytest.raises(ValueError, match=rf"strategy_params\[0\]\.{side}.*ema_span_0_minutes"):
+        _run_strategy(native, payload, bundled)
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("kind", ["trailing_martingale", "ema_anchor"])
+@pytest.mark.parametrize("value", [0.0, -1.0])
+def test_invalid_second_price_span_on_later_coin(native, bundled, kind, value):
+    payload = _strategy_payload(kind)
+    _price_params(payload.strategy_params_list[1]["short"])["ema_span_1_minutes"] = value
+    with pytest.raises(ValueError, match=r"strategy_params\[1\]\.short.*ema_span_1_minutes"):
+        _run_strategy(native, payload, bundled)
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_invalid_gate_mode(native, bundled, side):
+    payload = _strategy_payload("trailing_martingale")
+    payload.strategy_params_list[1][side]["entry"]["ema_gate_mode"] = "invalid_gate"
+    with pytest.raises(
+        ValueError, match=rf"strategy_params\[1\]\.{side}.*entry\.ema_gate_mode.*invalid_gate"
+    ):
+        _run_strategy(native, payload, bundled)
+
+
+@pytest.mark.parametrize("kind", ["trailing_martingale", "ema_anchor"])
+def test_fractional_price_spans_and_gate_modes(native, kind):
+    payload = _strategy_payload(kind)
+    modes = ["disabled", "all", "reentry", "initial"] if kind == "trailing_martingale" else [None]
+    for mode in modes:
+        for pair in payload.strategy_params_list:
+            for strategy in pair.values():
+                price = _price_params(strategy)
+                assert (price["ema_span_0_minutes"], price["ema_span_1_minutes"]) == (2.5, 7.25)
+                if mode is not None:
+                    price["ema_gate_mode"] = mode
+        expected = _run_strategy(native, payload, False)
+        assert len(expected[0]) > 0
+        np.testing.assert_equal(_run_strategy(native, payload, True), expected)
+        if mode == "initial":
+            for pair in payload.strategy_params_list:
+                for strategy in pair.values():
+                    del strategy["entry"]["ema_gate_mode"]
+            for bundled in (False, True):
+                np.testing.assert_equal(_run_strategy(native, payload, bundled), expected)

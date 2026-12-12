@@ -255,6 +255,12 @@ run, pass CLI overrides such as `passivbot backtest -s BTC -sd 2025`. An explici
 supplies its own activation and coin approval. See [Config Workflow](config_workflow.md) for
 how to copy and customize the starter.
 
+CPU backtests initialize price EMAs for both sides, including a disabled side. Use positive,
+finite `ema_span_0_minutes` and `ema_span_1_minutes` under Trailing Martingale’s `entry` or
+directly under `ema_anchor`. Fractional minutes are supported. If initialization reports
+`strategy_params[1].short`, check the short settings and overrides for the second coin in the
+backtest packet.
+
 ## Backtest Results
 
 The terminal summary aligns canonical metric names and values in a table, using five

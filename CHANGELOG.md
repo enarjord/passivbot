@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- CPU backtests now report the coin index and side in a `ValueError` for nonpositive strategy price EMA spans or unknown Trailing Martingale entry EMA gate modes, including on disabled sides.
+
 - Skip full gap normalization on disjoint forced candle refreshes and coalesce ordered, disjoint ranges without sorting interval boundaries. Shrink and speed up candle `index.json` persistence for symbols with large `known_gaps` histories: omit default-valued `last_retry_at`/`last_contextual_retry_at` keys and use compact JSON separators on write while loading legacy verbose files unchanged; and reuse a revision-bound serialization of the gap list across `_save_index` and the empty-refresh checkpoint's staging and supersede checks. Large gap histories can now use [optional index compression](docs/live.md#optional-candle-index-compression) to reduce repeated writes. Upgrade every cache reader before enabling it and expand indexes before downgrading.
 
 - Explain live entry pauses by showing the fill-history reason on cooldown-driven `tp_only` transitions and reporting `selection_unavailable` when ranking excludes every forager candidate. Entry permissions and resting-order handling are unchanged (#2483).

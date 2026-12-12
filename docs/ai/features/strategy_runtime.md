@@ -199,6 +199,12 @@ also uses minutes and requires completed one-minute candles. Hourly log-range in
 counts of calendar-hour candle samples, independent of the base candle interval. Renaming does
 not rescale values or round derived spans; native strategy IDs use the same explicit units.
 
+The native CPU backtest initializes both price EMA bands for every coin, including disabled
+sides. Both configured spans and their computed geometric mean must be finite and positive.
+Parse each side once with the Rust strategy parser and validate the spans before sorting.
+Raw and bundled calls report span validation and strategy parser errors as `ValueError` before simulation.
+Omitting `entry.ema_gate_mode` from a native Trailing Martingale packet retains `initial`.
+
 ## Side Age Admission
 
 `bot.<side>.universe.minimum_coin_age_days` is fixed, finite nonnegative policy, with float
