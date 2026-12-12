@@ -4,6 +4,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import zlib
 
@@ -41,8 +42,15 @@ def load_index(handle):
 
 def expand_index(index):
     """Decode before any migration, default insertion, repair or gap filtering."""
-    if not isinstance(index, dict) or not isinstance(index.get("meta"), list):
+    if not isinstance(index, dict):
         return index
+    for key, value in index.items():
+        if key != "meta" and isinstance(value, list) and value and value[0] == FORMAT:
+            raise CandleIndexError("Misplaced compressed candle metadata")
+    if not isinstance(index.get("meta"), list):
+        return index
+    if not isinstance(index.get("shards", {}), dict):
+        raise CandleIndexError("Invalid shard mapping in compressed candle index")
     envelope = index["meta"]
     if len(envelope) != 2 or envelope[0] != FORMAT or not isinstance(envelope[1], dict):
         raise CandleIndexError("Unsupported candle index metadata envelope")
@@ -68,18 +76,37 @@ def expand_file(path: Path) -> bool:
     """Restore one tagged index offline, preserving the original on failure."""
     import portalocker
 
+    if path.is_symlink():
+        raise CandleIndexError("Refusing to replace a symlink")
+    with path.open("rb") as source:
+        original = os.fstat(source.fileno())
+        index = json.load(source)
+    expanded = expand_index(index)
+    if expanded is index:
+        return False
     with portalocker.Lock(str(path) + ".lock", timeout=0, fail_when_locked=True):
-        index = json.loads(path.read_text(encoding="utf-8"))
-        expanded = expand_index(index)
-        if expanded is index:
-            return False
+        current = path.lstat()
+        if (
+            not os.path.samestat(original, current)
+            or original.st_ctime_ns != current.st_ctime_ns
+            or original.st_mtime_ns != current.st_mtime_ns
+        ):
+            raise CandleIndexError("Index changed before expansion")
         staged = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
         try:
             with staged:
                 payload = json.dumps(expanded, separators=(",", ":"), sort_keys=True)
                 staged.write(payload.encode("utf-8"))
                 staged.flush()
-                os.fsync(staged.fileno())
+                # Replacement must leave the previous account able to read its proof.
+                fd = staged.fileno()
+                target = os.fstat(fd)
+                if (target.st_uid, target.st_gid) != (original.st_uid, original.st_gid):
+                    if not hasattr(os, "fchown"):
+                        raise CandleIndexError("Cannot preserve candle index owner")
+                    os.fchown(fd, original.st_uid, original.st_gid)
+                os.chmod(staged.name, stat.S_IMODE(original.st_mode))
+                os.fsync(fd)
             os.replace(staged.name, path)
         finally:
             Path(staged.name).unlink(missing_ok=True)
@@ -88,10 +115,16 @@ def expand_file(path: Path) -> bool:
 
 def expand_tree(root: Path) -> int:
     """Traverse the exchange/timeframe/symbol layout without hiding scan errors."""
+    import portalocker
+
+    failures = []
+
     def directories(parent):
         with os.scandir(parent) as entries:
             for entry in entries:
-                if entry.is_dir():
+                if entry.is_symlink():
+                    failures.append(f"{entry.path} (symlink, expand its target separately)")
+                elif entry.is_dir():
                     yield Path(entry.path)
 
     count = 0
@@ -100,10 +133,18 @@ def expand_tree(root: Path) -> int:
             for symbol in directories(timeframe):
                 path = symbol / "index.json"
                 try:
-                    path.stat()
+                    path.lstat()
                 except FileNotFoundError:
                     continue
-                count += expand_file(path)
+                except OSError as exc:
+                    failures.append(f"{path} ({type(exc).__name__})")
+                    continue
+                try:
+                    count += expand_file(path)
+                except (ValueError, OSError, RecursionError, portalocker.LockException) as exc:
+                    failures.append(f"{path} ({type(exc).__name__})")
+    if failures:
+        raise CandleIndexError("Failed to expand candle indexes:\n" + "\n".join(failures))
     return count
 
 

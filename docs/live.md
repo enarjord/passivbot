@@ -44,7 +44,12 @@ PYTHONPATH=src python -m candle_index --expand caches/ohlcv
 
 Use the actual OHLCV root if different. Wait for successful completion before
 starting older software. If interrupted, rerun the command. It skips plain
-indexes and replaces each compressed file atomically.
+indexes and replaces each compressed file atomically. Use the same account
+as the cache writer. The converter preserves file mode and ownership. If an
+index fails to convert, the command reports the path, continues with other
+indexes and exits unsuccessfully. Restore damaged metadata from a trusted
+matching cache backup or rebuild it from verified history before retrying.
+Do not discard gap records to force a downgrade.
 
 ## Logging
 

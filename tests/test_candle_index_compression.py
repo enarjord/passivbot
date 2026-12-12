@@ -144,3 +144,54 @@ def test_failed_expansion_leaves_original(tmp_path, monkeypatch):
         codec.expand_file(path)
     assert set(path.parent.iterdir()) == before
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("damage", ["misplaced", "shards"])
+def test_tagged_proof_cannot_be_ignored_or_repaired_away(tmp_path, damage):
+    enable(tmp_path)
+    bot = manager(tmp_path)
+    bot._save_known_gaps_enhanced(SYMBOL, records())
+    path = Path(bot._index_path(SYMBOL))
+    index = json.loads(path.read_bytes())
+    if damage == "misplaced":
+        index["mdta"] = index.pop("meta")
+    else:
+        index["shards"] = []
+    raw = json.dumps(index)
+    path.write_text(raw)
+    issues, _ = candle_doctor.scan_symbol(str(path.parent), "synthetic", "1m", SYMBOL, True)
+    assert path.read_text() == raw
+    assert len(issues) == 1 and not issues[0].fixable
+    with pytest.raises(codec.CandleIndexError):
+        manager(tmp_path)._ensure_symbol_index(SYMBOL)
+    with pytest.raises(codec.CandleIndexError):
+        codec.expand_file(path)
+
+
+def test_expansion_preserves_access(tmp_path):
+    enable(tmp_path)
+    bot = manager(tmp_path)
+    bot._save_known_gaps_enhanced(SYMBOL, records())
+    path = Path(bot._index_path(SYMBOL))
+    path.chmod(0o640)
+    before = path.stat()
+    assert codec.expand_file(path)
+    after = path.stat()
+    assert (after.st_uid, after.st_gid, after.st_mode) == (
+        before.st_uid, before.st_gid, before.st_mode
+    )
+
+
+def test_downgrade_reports_damage_and_converts_other_files(tmp_path):
+    marker = enable(tmp_path)
+    bot = manager(tmp_path)
+    bot._save_known_gaps_enhanced(SYMBOL, records())
+    path = Path(bot._index_path(SYMBOL))
+    damaged = path.parent.parent / "BROKEN" / "index.json"
+    damaged.parent.mkdir()
+    damaged.write_bytes(b"{")
+    marker.unlink()
+    with pytest.raises(codec.CandleIndexError, match="BROKEN"):
+        codec.expand_tree(marker.parent)
+    assert isinstance(json.loads(path.read_bytes())["meta"], dict)
+    assert damaged.read_bytes() == b"{"
