@@ -5955,7 +5955,7 @@ async def test_update_pnls_confirmation_overlap_follows_fills_surface_epoch(
     assert _overlap_ms(bot) == int(expected_minutes * 60_000)
     assert summaries[-1]["overlap_minutes"] == expected_minutes
     assert summaries[-1]["refresh_mode"] == expected_mode
-    # the owner of pending confirmations (not the fill refresh) retires them
+    # Window selection preserves the recorded target.
     assert bot._authoritative_pending_confirmations == {"fills": pending_epoch}
 
 
@@ -6021,6 +6021,29 @@ async def test_update_pnls_failed_confirmation_refresh_keeps_confirmation_overla
     assert await bot.update_pnls() is True
     assert failing.await_args.kwargs["last_refresh_overlap_ms"] == 60 * 60_000
     assert bot.freshness_ledger.surface_epoch("fills") == 2
+
+
+@pytest.mark.asyncio
+async def test_explicit_range_and_failed_retry_cannot_consume_wide_overlap():
+    bot = _overlap_unit_bot()
+    bot._request_authoritative_confirmation({"fills"})
+    bot.freshness_ledger.begin_epoch()
+    assert await bot.update_pnls(since_ms=0) is True
+    bot._pnls_manager.refresh.assert_awaited_once()
+    assert bot.freshness_ledger.surface_epoch("fills") == 1
+
+    latest = bot._pnls_manager.refresh_latest
+    latest.side_effect = RuntimeError("fixture refresh failure")
+    with pytest.raises(RuntimeError, match="fixture refresh failure"):
+        await bot.update_pnls()
+    latest.side_effect = None
+    assert await bot.update_pnls() is True
+    assert await bot.update_pnls() is True
+    assert [call.kwargs["last_refresh_overlap_ms"] for call in latest.await_args_list] == [
+        60 * 60_000,
+        60 * 60_000,
+        10 * 60_000,
+    ]
 
 
 @pytest.mark.asyncio

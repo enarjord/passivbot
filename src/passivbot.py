@@ -1560,6 +1560,7 @@ class Passivbot:
         self.recent_order_cancellations = []
         self._authoritative_refresh_plan_surfaces = set()
         self._authoritative_pending_confirmations = {}
+        self._fills_overlap_request = None
         self._trailing_fill_refresh_started_generation = 0
         self._trailing_fill_fetch_generation = 0
         self._trailing_fill_refresh_generation = 0
@@ -10493,6 +10494,10 @@ class Passivbot:
                 wave=current_wave,
                 min_epoch=min_epoch,
             )
+        if "fills" in requested:
+            # Publication can advance the fills epoch for an already running read.
+            # Even a repeated request for the same epoch needs a later wide read.
+            self._fills_overlap_request = object()
         for surface in requested:
             prev = int(self._authoritative_pending_confirmations.get(surface, 0) or 0)
             self._authoritative_pending_confirmations[surface] = max(prev, target_epoch)
@@ -11970,6 +11975,7 @@ class Passivbot:
                 coverage_required and age_limit is not None and not coverage_ready
             )
             fill_fetch_completed = False
+            overlap_request = None
             degraded_repair_attempted = False
             history_scope = str(coverage_status.get("history_scope", "unknown"))
             repair_degraded = getattr(
@@ -12069,11 +12075,13 @@ class Passivbot:
                 pending = dict(
                     getattr(self, "_authoritative_pending_confirmations", {}) or {}
                 )
-                # A satisfied target can remain recorded. Match the HSL owner's
-                # comparison against the fills receipt, even across account epochs.
-                confirmation_refresh = "fills" in pending and int(
-                    ledger.surface_epoch("fills")
-                ) < int(pending.get("fills") or 0)
+                # A satisfied target can remain recorded. Snapshot the request
+                # before choosing the range so a later one survives this read.
+                overlap_request = getattr(self, "_fills_overlap_request", None)
+                confirmation_refresh = "fills" in pending and (
+                    overlap_request is not None
+                    or ledger.surface_epoch("fills") < int(pending["fills"] or 0)
+                )
                 refresh_mode = (
                     "incremental_confirm"
                     if confirmation_refresh
@@ -12109,6 +12117,9 @@ class Passivbot:
                 if effective_since_ms is None and fallback_since_ms is not None:
                     effective_since_ms = fallback_since_ms
                 if effective_since_ms is not None:
+                    # An explicit history range can bypass the overlap entirely.
+                    # Leave the request for the next ordinary incremental fetch.
+                    overlap_request = None
                     refresh_mode = "incremental_bounded"
                     bounded_start_ms = max(0, int(effective_since_ms))
                     refresh_for_lookback = getattr(
@@ -12326,6 +12337,12 @@ class Passivbot:
                     else:
                         self._cached_fill_events_signature = None
                 self._record_authoritative_surface("fills", fill_signature)
+                if (
+                    overlap_request is not None
+                    and self._fills_overlap_request is overlap_request
+                    and fill_fetch_completed
+                ):
+                    self._fills_overlap_request = None
                 recovery = getattr(
                     getattr(self, "cca", None), "ordinary_create_recovery", None
                 )
