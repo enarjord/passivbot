@@ -125,14 +125,19 @@
 6. Remote-fetch diagnostics retain only bounded exception type, URL hash, parameter keys,
    operation/stage, symbol/timeframe, attempt/status/timing, and correlation. Manager callbacks,
    HLCV progress logs, archive fetch/day logs, structured events, and fake-live traces do not retain
-   exception text or repr, raw request URLs, or request-parameter values. This diagnostic boundary
+   exception text or repr, raw request URLs, or request-parameter values. Local caller-budget
+   expiry during CCXT OHLCV fetches emits `stage=budget_expired` (`budget_expired=True`) without
+   starting transport failure cooldown, while genuine exchange/transport timeouts retain
+   `stage=error`; see `live_events/market_data.md`. This diagnostic boundary
    must not alter retry, rate-limit classification, exception propagation, or cache behavior.
 7. Local storage diagnostics for migration, cleanup, locks, indexes, shards, disk/cache health,
    inception metadata, and deferred index writes retain bounded exception type instead of exception
    text, repr, or exception-value traceback. Redaction must not alter cache contents, migration and
    cleanup behavior, lock handling, retries, fallbacks, or exception propagation.
-   The periodic disk-coverage audit stamps its check timestamp before auditing; an audit failure is
-   type-only and does not prevent the regular market refresh or normal cycle sleep.
+   The periodic disk-coverage audit stamps its check timestamp before auditing, deduplicates
+   unchanged persistent historical gaps per `(symbol, timeframe)` (see `live_events/market_data.md`),
+   and an audit failure is type-only and does not prevent the regular market refresh or normal cycle
+   sleep.
 8. Direct live lifecycle diagnostics for completed-close fallback, startup/index/background
    warmup, forager refresh, active refresh, and refresh-cap handling retain bounded exception type
    instead of exception text or exception-value traceback. Redaction must not alter warmup,
@@ -510,7 +515,10 @@ full requested range. Missing buckets remain unavailable and required EMA covera
     incomplete. Complete windows use a vectorized continuity check instead of
     rebuilding every unchanged real row in Python.
     Latest-value EMA calculations use a scalar recurrence rather than allocating
-    a full output series. Full EMA series remain available to callers that need
+    a full output series. For strategy log-range EMAs, Rust can advance the
+    numerator and denominator over 16 or more samples after window validation
+    and synthetic masking. Shorter updates and source-only runs use the same
+    recurrence in Python. Full EMA series remain available to callers that need
     every intermediate value. Live provisional internal-gap tolerance is separate from the
     simulation-only backtest gap tolerance.
 14. KuCoin omits kline buckets with no ticks. For native timeframes above 1m, gaps bounded by real
@@ -638,9 +646,14 @@ and release are nonblocking operations in the owning task, with no worker-thread
 handoff that can complete acquisition after cancellation. Historical callers keep
 their existing unbounded acquisition policy unless they explicitly install a budget.
 Protective HSL scheduling retains its independent current-fact requirements.
-A contended candle index write lock fails immediately through the existing persistence
-error path. The lock holder retains its atomic write. A later acquisition can retry the
-write without blocking the event loop on the lock.
+A contended candle index write lock (verified contention at lock acquisition via `AlreadyLocked`
+or `EAGAIN`/`EWOULDBLOCK`, inspecting wrapped OS causes) does not block the event loop or crash
+live callers: synchronous `_save_index` skips the cache-index write immediately, emits a bounded
+structured `cache.flush.completed` (`candle_index_write_contended`) warning event and throttled
+warning, while the lock holder retains its atomic write and already-persisted `.npy` shards remain
+independently discoverable and safely merged at their canonical shard path under the fetch lock.
+Non-contention OS errors (such as wrapped `EIO`) and write-body failures still propagate and clean
+up staged temporary files.
 Fetch-lock backoff applies only to acquiring that lock. Errors in the protected operation
 propagate after its fetch lock is released.
 Fetch-lock files persist across release and restart. The OS releases ownership on process
@@ -649,8 +662,12 @@ different inode for the same symbol. Apply this rule to every writer sharing the
 
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index
-lock after checking both the disk revision and the in-memory index. Cancellation
-discards the staged file, and a competing update remains authoritative. Gap repair
+lock with tiny bounded async retries on brief lock contention after checking both the disk
+revision and the in-memory index, whose serialized content identity reuses the
+owned gap serialization. Refresh peers and restarts read the published
+`last_refresh_ms`, so every uncontended empty refresh still publishes it. Cancellation discards the staged file, a competing update
+remains authoritative and skips publication cleanly, and sustained lock contention skips with a
+throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
 
 Trailing reconstruction still requires a completed candle beginning strictly after
@@ -728,7 +745,15 @@ The view indexes only factual interval bounds, preserves source record order,
 and invalidates on list/record mutations or shared index replacement. It lives
 with its metadata cohort; no per-window views accumulate. Injected unowned lists
 retain conservative full-scan behavior instead of assuming identity/length proves
-unchanged content. The persisted JSON schema is unchanged.
+unchanged content.
+
+Index files use compact JSON separators. A complete canonical gap record omits
+`last_retry_at` when it equals `added_at` and `last_contextual_retry_at` when it is
+`0`. Loading restores omitted defaults, so a legacy record that already matches this
+shape may be rewritten in it; every other record is written unchanged. Readers that
+apply the existing defaults read either form identically. An owned gap list reuses
+its serialized form until a list or record mutation changes its revision;
+unowned lists are serialized on every write.
 
 Recent-range checks and projection signatures select overlapping records before
 normalizing metadata. Owned records with a complete canonical scalar shape can
@@ -739,7 +764,8 @@ full missing interval widths and excludes
 synthetic candles when determining real coverage. A window without unknown gaps
 skips copying/sorting the retained candle history. This optimization neither
 deletes stale historical gaps nor changes fetch, synthesis, retry or trading policy.
-Full metadata reads and index serialization still scale with total history.
+Full metadata reads still scale with total history, as does gap serialization
+after a gap mutation or for an unowned list.
 Completed-candle health computes aggregate known-gap counts from current metadata and retry
 clocks. The detailed gap summary includes per-gap rows.
 Provisional candle reads build their width-sensitive gap mask directly from current metadata
@@ -750,8 +776,12 @@ coverage masks select overlapping factual records before enhancing retry metadat
 Building a read-cohort gap index selects records from the same freshly checked shard
 index used to identify the metadata. The existing checks after asynchronous work still
 observe external index replacement and missing canonical shards.
-Nonoverlapping row ingestion skips full gap normalization without rewriting the
-index; an actual overlap retains the full-history rewrite and proof/epoch policy.
+Nonoverlapping row ingestion and disjoint forced range clears skip full gap
+normalization on owned indexes. A forced clear removes whole overlapping records,
+while authoritative row ingestion trims only covered minutes. Ordered, disjoint
+minute ranges coalesce in one pass only when reason and all retry metadata agree.
+Overlaps, out-of-order inputs and sub-minute separations retain the boundary sweep
+and terminal proof precedence.
 Selections retain complete outage bounds and the existing owned-record revision,
 external-index replacement and conservative unowned-list behavior. No retry or
 trading permission is cached, and payload/index durability ordering is unchanged.

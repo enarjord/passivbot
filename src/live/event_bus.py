@@ -170,6 +170,8 @@ class EventTypes:
     HEALTH_SUMMARY = "health.summary"
     RESOURCE_MEMORY_SNAPSHOT = "resource.memory_snapshot"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market.snapshot_diagnostic_skipped"
+    MARKET_QUOTE_DIAGNOSTIC = "market.quote_diagnostic"
+    MARKET_SNAPSHOT_FALLBACK = "market.snapshot_fallback"
     CYCLE_STARTED = "cycle.started"
     CYCLE_COMPLETED = "cycle.completed"
     CYCLE_DEGRADED = "cycle.degraded"
@@ -219,6 +221,7 @@ class EventTypes:
     EXECUTION_CREATE_REJECTED = "execution.create_rejected"
     EXECUTION_CREATE_DEFERRED = "execution.create_deferred"
     EXECUTION_CREATE_SKIPPED = "execution.create_skipped"
+    EXECUTION_MIN_COST_ATTRIBUTION = "execution.min_cost_attribution"
     ORDER_CLOSE_REPLACEMENT_TIMING = "order.close_replacement_timing"
     ENTRY_INITIAL_ELIGIBILITY = "entry.initial_eligibility"
     ORDER_CHURN_EVIDENCE = "order.churn_evidence"
@@ -335,6 +338,7 @@ class ReasonCodes:
     AUTHORITATIVE_CONFIRMATION_TIMEOUT = "authoritative_confirmation_timeout"
     BALANCE_CHANGED = "balance_changed"
     CANDLE_DISK_FLUSH_COMPLETED = "candle_disk_flush_completed"
+    CANDLE_INDEX_WRITE_CONTENDED = "candle_index_write_contended"
     CANDLE_DISK_LOAD_COMPLETED = "candle_disk_load_completed"
     OHLC_ENVELOPE_REPAIRED = "ohlc_envelope_repaired"
     CONNECTOR_CALL_STARTED = "connector_call_started"
@@ -367,6 +371,23 @@ class ReasonCodes:
     LIMIT_ORDER_CREATE_MARKET_DISTANCE = "limit_order_create_market_distance"
     LOW_BALANCE = "low_balance"
     MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED = "market_snapshot_diagnostic_skipped"
+    HIP3_QUOTE_INVALID_CONTEXT = "hip3_quote_invalid_context"
+    HIP3_QUOTE_MALFORMED_IMPACT_PXS = "hip3_quote_malformed_impact_pxs"
+    HIP3_QUOTE_INVALID_IMPACT_PXS = "hip3_quote_invalid_impact_pxs"
+    HIP3_QUOTE_CROSSED_IMPACT_PXS = "hip3_quote_crossed_impact_pxs"
+    HIP3_QUOTE_INVALID_REFERENCE_PRICE = "hip3_quote_invalid_reference_price"
+    HIP3_QUOTE_MISSING_USABLE_PRICE = "hip3_quote_missing_usable_price"
+    HIP3_QUOTE_INVALID_REFERENCE_SKIPPED = "hip3_quote_invalid_reference_skipped"
+    EXCHANGE_MIN_COST_ADJUSTED = "exchange_min_cost_adjusted"
+    MIN_COST_MALFORMED_ASSET_TAG = "min_cost_malformed_asset_tag"
+    MIN_COST_CONFLICTING_ASSET_TAGS = "min_cost_conflicting_asset_tags"
+    MIN_COST_ASSET_ID_MISMATCH = "min_cost_asset_id_mismatch"
+    MIN_COST_UNKNOWN_ASSET_ID = "min_cost_unknown_asset_id"
+    MIN_COST_AMBIGUOUS_UNTAGGED_MULTI_STATUS = "min_cost_ambiguous_untagged_multi_status"
+    MIN_COST_UNATTRIBUTED_UNTAGGED = "min_cost_unattributed_untagged"
+    MARKET_SNAPSHOT_FALLBACK_USED = "market_snapshot_fallback_used"
+    MARKET_SNAPSHOT_FALLBACK_BLOCKED = "market_snapshot_fallback_blocked"
+    MARKET_SNAPSHOT_FALLBACK_RECOVERED = "market_snapshot_fallback_recovered"
     MIN_EFFECTIVE_COST_BLOCKED = "min_effective_cost_blocked"
     MEMORY_SNAPSHOT = "memory_snapshot"
     NEW_FILL = "new_fill"
@@ -382,6 +403,7 @@ class ReasonCodes:
     QUEUE_FULL = "queue_full"
     RANKING_FEATURES_UNAVAILABLE = "ranking_features_unavailable"
     STARTUP_REFRESH_PENDING = "startup_refresh_pending"
+    SELECTION_UNAVAILABLE = "selection_unavailable"
     PERSISTENT_FEATURE_EXCLUSION = "persistent_feature_exclusion"
     NO_ENTRIES_WITH_FREE_SLOTS = "no_entries_with_free_slots"
     NO_RESTING_CLOSE = "no_resting_close"
@@ -427,6 +449,9 @@ class ReasonCodes:
     ORDER_WRITE_SIGNER_REJECTED = "order_write_signer_rejected"
     TRANSPORT_WRITE_RETRY_DEFERRED = "transport_write_retry_deferred"
     TRANSPORT_WRITE_CLASSIFIER_FAILED = "transport_write_classifier_failed"
+    TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED = (
+        "transient_exchange_error_retry_exhausted"
+    )
     REALIZED_LOSS_GATE_BLOCKED = "realized_loss_gate_blocked"
     REALIZED_CLOSE_ADMISSION_DEFERRED = "realized_close_admission_deferred"
     REALIZED_CLOSE_ORDER_EVIDENCE_UNAVAILABLE = "realized_close_order_evidence_unavailable"
@@ -549,6 +574,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.BOT_STOPPED,
     EventTypes.HEALTH_SUMMARY,
     EventTypes.RESOURCE_MEMORY_SNAPSHOT,
+    EventTypes.MARKET_QUOTE_DIAGNOSTIC,
     EventTypes.CYCLE_STARTED,
     EventTypes.CYCLE_COMPLETED,
     EventTypes.CYCLE_DEGRADED,
@@ -595,6 +621,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_CREATE_REJECTED,
     EventTypes.EXECUTION_CREATE_DEFERRED,
     EventTypes.EXECUTION_CREATE_SKIPPED,
+    EventTypes.EXECUTION_MIN_COST_ATTRIBUTION,
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING,
     EventTypes.ENTRY_INITIAL_ELIGIBILITY,
     EventTypes.ORDER_CHURN_EVIDENCE,
@@ -1318,7 +1345,7 @@ class LiveEvent:
     def to_monitor_event(self) -> tuple[str, tuple[str, ...], dict[str, Any]]:
         canonical_data = _live_event_output_data(self.data)
         payload = dict(canonical_data)
-        payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
+        envelope = {
             "schema_version": self.schema_version,
             "event_id": self.event_id,
             "event_type": self.event_type,
@@ -1339,7 +1366,16 @@ class LiveEvent:
             "data": canonical_data,
             "raw_ref": self.raw_ref,
             "raw_hash": self.raw_hash,
-            "ids": {key: getattr(self, key) for key in LIVE_EVENT_ID_KEYS},
+            "ids": {
+                key: value
+                for key in LIVE_EVENT_ID_KEYS
+                if (value := getattr(self, key)) is not None
+            },
+        }
+        # Readers treat an absent envelope field or id as null. Nulls inside
+        # ``data`` are observations and stay explicit.
+        payload[LIVE_EVENT_MONITOR_PAYLOAD_KEY] = {
+            key: value for key, value in envelope.items() if value is not None
         }
         return self.event_type, self.tags, payload
 
@@ -1396,6 +1432,10 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.HEALTH_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.RESOURCE_MEMORY_SNAPSHOT: EventRoute(console=True, text=True),
     EventTypes.MARKET_SNAPSHOT_DIAGNOSTIC_SKIPPED: EventRoute(console=True, text=True),
+    EventTypes.MARKET_QUOTE_DIAGNOSTIC: EventRoute(console=True, text=True),
+    EventTypes.MARKET_SNAPSHOT_FALLBACK: EventRoute(
+        console=True, text=True, throttle_interval_ms=60_000
+    ),
     EventTypes.CYCLE_STARTED: EventRoute(
         console=True, text=True, throttle_interval_ms=60_000
     ),
@@ -1460,6 +1500,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CREATE_REJECTED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CREATE_DEFERRED: EventRoute(console=False, text=False),
     EventTypes.EXECUTION_CREATE_SKIPPED: EventRoute(console=True, text=True),
+    EventTypes.EXECUTION_MIN_COST_ATTRIBUTION: EventRoute(console=True, text=True),
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING: EventRoute(console=False, text=False),
     EventTypes.ENTRY_INITIAL_ELIGIBILITY: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_EVIDENCE: EventRoute(console=False, text=False),
@@ -1614,6 +1655,7 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.BOT_SHUTDOWN_STAGE: "shutdown",
     EventTypes.BOT_STOPPED: "bot",
     EventTypes.HEALTH_SUMMARY: "health",
+    EventTypes.MARKET_QUOTE_DIAGNOSTIC: "market",
     EventTypes.CYCLE_STARTED: "cycle",
     EventTypes.CYCLE_COMPLETED: "cycle",
     EventTypes.CYCLE_DEGRADED: "cycle",
@@ -1627,6 +1669,7 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.EXECUTION_CREATE_HEALTH: "order",
     EventTypes.EXECUTION_CREATE_FAILED: "order",
     EventTypes.EXECUTION_CREATE_REJECTED: "order",
+    EventTypes.EXECUTION_MIN_COST_ATTRIBUTION: "order",
     EventTypes.EXECUTION_CREATE_DEFERRED: "gate",
     EventTypes.EXECUTION_CREATE_SKIPPED: "gate",
     EventTypes.ENTRY_MIN_EFFECTIVE_COST_BLOCKED: "entry",
@@ -1938,6 +1981,174 @@ def format_market_snapshot_diagnostic_console(
     parts.append(
         "error_type=" + _bounded_pre_create_skip_console_token(error_type, limit=24)
     )
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+_ALLOWED_HIP3_QUOTE_REFERENCE_FIELDS = ("midPx", "markPx", "oraclePx")
+_ALLOWED_MIN_COST_ATTRIBUTIONS = frozenset(
+    {"explicit_asset_tag", "single_untagged_order"}
+)
+
+
+def format_market_quote_diagnostic_console(
+    *,
+    symbol: object = None,
+    status: object = "skipped",
+    reason_code: object = None,
+    venue: object = "hyperliquid",
+    skipped_fields: object = None,
+    selected_field: object = None,
+    cycle_id: object = None,
+) -> str:
+    """Project a bounded market-quote diagnostic without raw exchange payloads."""
+    safe_venue = _bounded_pre_create_skip_console_token(venue, limit=24)
+    headline = (
+        "HIP-3 invalid reference skipped"
+        if str(status or "").lower() == "degraded"
+        else "HIP-3 quote rejected"
+    )
+    parts = [f"[market] {safe_venue} {headline} |"]
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    parts.append("symbol=" + _bounded_pre_create_skip_console_token(symbol, limit=48))
+    if isinstance(skipped_fields, (list, tuple)):
+        safe_skipped = [
+            field
+            for field in skipped_fields
+            if field in _ALLOWED_HIP3_QUOTE_REFERENCE_FIELDS
+        ]
+        if safe_skipped:
+            parts.append("skipped_fields=" + ",".join(safe_skipped))
+    if selected_field in _ALLOWED_HIP3_QUOTE_REFERENCE_FIELDS:
+        parts.append(f"selected_field={selected_field}")
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+def format_min_cost_attribution_console(
+    *,
+    status: object,
+    reason_code: object,
+    symbol: object = None,
+    attribution: object = None,
+    old_min_cost: object = None,
+    new_min_cost: object = None,
+    expected_asset_id: object = None,
+    reported_asset_id: object = None,
+    status_count: object = None,
+    cycle_id: object = None,
+) -> str:
+    """Project a bounded minimum-cost attribution diagnostic without raw error text."""
+    adjusted = (
+        str(reason_code or "") == ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED
+        or str(status or "").lower() == "succeeded"
+    )
+    if adjusted:
+        parts = ["[order] increased exchange minimum cost |"]
+        if cycle_id:
+            parts.append(
+                "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+            )
+        parts.append(
+            "symbol=" + _bounded_pre_create_skip_console_token(symbol, limit=48)
+        )
+        if (
+            isinstance(old_min_cost, (int, float))
+            and not isinstance(old_min_cost, bool)
+            and math.isfinite(old_min_cost)
+        ):
+            parts.append(f"old={float(old_min_cost):g}")
+        if (
+            isinstance(new_min_cost, (int, float))
+            and not isinstance(new_min_cost, bool)
+            and math.isfinite(new_min_cost)
+        ):
+            parts.append(f"new={float(new_min_cost):g}")
+        if attribution in _ALLOWED_MIN_COST_ATTRIBUTIONS:
+            parts.append(f"attribution={attribution}")
+        if (
+            isinstance(reported_asset_id, int)
+            and not isinstance(reported_asset_id, bool)
+            and reported_asset_id >= 0
+        ):
+            parts.append(f"reported_asset_id={reported_asset_id}")
+        return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+    parts = ["[order] ignoring minimum-cost rejection |"]
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    if symbol is not None:
+        parts.append(
+            "symbol=" + _bounded_pre_create_skip_console_token(symbol, limit=48)
+        )
+    if (
+        isinstance(expected_asset_id, int)
+        and not isinstance(expected_asset_id, bool)
+        and expected_asset_id >= 0
+    ):
+        parts.append(f"expected_asset_id={expected_asset_id}")
+    if (
+        isinstance(reported_asset_id, int)
+        and not isinstance(reported_asset_id, bool)
+        and reported_asset_id >= 0
+    ):
+        parts.append(f"reported_asset_id={reported_asset_id}")
+    if (
+        isinstance(status_count, int)
+        and not isinstance(status_count, bool)
+        and status_count >= 0
+    ):
+        parts.append(f"status_count={status_count}")
+    parts.append(
+        "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
+    )
+    return " ".join(parts)[:_MARKET_SNAPSHOT_DIAGNOSTIC_CONSOLE_RECORD_LIMIT]
+
+
+def format_market_snapshot_fallback_console(
+    *,
+    data: Mapping[str, Any],
+    status: object = "degraded",
+    reason_code: object = ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+    cycle_id: object = None,
+) -> str:
+    """Project bounded market-snapshot fallback transitions without exception text."""
+    parts = ["[market]", "snapshot_fallback"]
+    safe_status = _bounded_pre_create_skip_console_token(status, limit=16)
+    if safe_status:
+        parts.append(f"status={safe_status}")
+    if cycle_id:
+        parts.append(
+            "cycle=" + _bounded_pre_create_skip_console_token(cycle_id, limit=32)
+        )
+    exchange = _bounded_pre_create_skip_console_token(data.get("exchange"), limit=24)
+    if exchange:
+        parts.append(f"exchange={exchange}")
+    primary = _bounded_pre_create_skip_console_token(data.get("primary_source"), limit=24)
+    if primary:
+        parts.append(f"primary={primary}")
+    requested = data.get("requested_count")
+    recovered = data.get("recovered_count")
+    if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0:
+        if isinstance(recovered, int) and not isinstance(recovered, bool):
+            parts.append(f"recovered={recovered}/{requested}")
+        else:
+            parts.append(f"requested={requested}")
+    consecutive = data.get("consecutive_count")
+    if isinstance(consecutive, int) and not isinstance(consecutive, bool) and consecutive > 0:
+        parts.append(f"consecutive={consecutive}")
+    error_type = _bounded_pre_create_skip_console_token(data.get("error_type"), limit=24)
+    if error_type and error_type != "none":
+        parts.append(f"error_type={error_type}")
     parts.append(
         "reason=" + _bounded_pre_create_skip_console_token(reason_code, limit=64)
     )
@@ -3026,12 +3237,17 @@ def _hsl_status_operator_visible(event: LiveEvent) -> bool:
     return str(data.get("tier") or "").lower() == "red"
 
 
+FILLS_REFRESH_SLOW_WARNING_MS = 30_000
+RESTING_CLOSE_PRESERVED_REMINDER_MS = 30 * 60 * 1000
+_THROTTLE_STATE_MAX_KEYS = 512
+
+
 def _operator_sink_event_visible(event: LiveEvent) -> bool:
     data = event.data if isinstance(event.data, Mapping) else {}
     if data.get("operator_visible") is False:
         return False
     if event.event_type == EventTypes.FILLS_REFRESH_SUMMARY:
-        return (_data_int(data, "elapsed_ms") or 0) >= 10_000
+        return (_data_int(data, "elapsed_ms") or 0) >= FILLS_REFRESH_SLOW_WARNING_MS
     if event.event_type == EventTypes.STATE_REFRESH_TIMING:
         return (
             data.get("summary") is True or _state_refresh_timing_wall_ms(data) >= 10_000
@@ -3444,12 +3660,17 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
         recovered_windows = _data_int(data, "recovered_windows") or 0
         dropped_windows = _data_int(data, "dropped_windows") or 0
         pending_unavailable_windows = _data_int(data, "pending_unavailable_windows") or 0
+        pending_bridged_windows = _data_int(data, "pending_bridged_windows") or 0
         if transition == "unavailable" or (unavailable_windows > 0 and recovered_windows == 0):
             return (
                 f"[ema] RMS directionality best-effort windows now unavailable | "
                 f"unavailable={unavailable_windows or cleared} sample={symbol}"
             )
-        if transition == "partial_cleared" or pending_unavailable_windows > 0:
+        if (
+            transition == "partial_cleared"
+            or pending_unavailable_windows > 0
+            or pending_bridged_windows > 0
+        ):
             parts = []
             if recovered_windows:
                 parts.append(f"recovered={recovered_windows}")
@@ -3459,6 +3680,8 @@ def format_rms_degraded_inputs_console(data: Mapping[str, Any]) -> str:
                 parts.append(f"cleared={cleared}")
             if pending_unavailable_windows:
                 parts.append(f"pending_unavailable={pending_unavailable_windows}")
+            if pending_bridged_windows:
+                parts.append(f"pending_bridged={pending_bridged_windows}")
             parts.append(f"sample={symbol}")
             return (
                 "[ema] RMS directionality best-effort windows partially cleared | "
@@ -3942,6 +4165,39 @@ def format_console_event(event: LiveEvent) -> str:
             reason_code=event.reason_code,
             cycle_id=event.cycle_id,
         )
+    if event.event_type == EventTypes.MARKET_QUOTE_DIAGNOSTIC:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_market_quote_diagnostic_console(
+            symbol=data.get("display_symbol") or event.symbol,
+            status=event.status,
+            reason_code=event.reason_code,
+            venue=data.get("venue") or event.exchange or "hyperliquid",
+            skipped_fields=data.get("skipped_fields"),
+            selected_field=data.get("selected_field"),
+            cycle_id=event.cycle_id,
+        )
+    if event.event_type == EventTypes.EXECUTION_MIN_COST_ATTRIBUTION:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_min_cost_attribution_console(
+            status=event.status,
+            reason_code=event.reason_code,
+            symbol=data.get("display_symbol") or event.symbol,
+            attribution=data.get("attribution"),
+            old_min_cost=data.get("old_min_cost"),
+            new_min_cost=data.get("new_min_cost"),
+            expected_asset_id=data.get("expected_asset_id"),
+            reported_asset_id=data.get("reported_asset_id"),
+            status_count=data.get("status_count"),
+            cycle_id=event.cycle_id,
+        )
+    if event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+        data = event.data if isinstance(event.data, Mapping) else {}
+        return format_market_snapshot_fallback_console(
+            data=data,
+            status=event.status,
+            reason_code=event.reason_code,
+            cycle_id=event.cycle_id,
+        )
     if event.event_type == EventTypes.EMA_FALLBACK_USED:
         return format_ema_fallback_console(event.data)
     if event.event_type == EventTypes.EMA_RMS_READ_FAILED:
@@ -4079,19 +4335,17 @@ class ConsoleSummarySink:
             self.logger.log(logging.DEBUG, format_console_event(event))
             return None
         message = format_console_event(event)
+        replaced_detail = None
         if state is not None and key in self._replaced_hsl:
             count, age = self._replaced_hsl[key]
-            message += f" replaced_samples={count} max_sample_age={age / 1000.:.1f}s"
+            replaced_detail = f"{count} max_sample_age={age / 1000.:.1f}s"
 
         def emit(text):
             if state is not None:
-                main, separator, detail = text.partition(' replaced_samples=')
                 # Equivalent historical replacement churn remains durable detail.
                 # Do not spend another INFO record on unchanged observation ages.
-                for line in split_health_console(main, '[risk]'):
+                for line in split_health_console(text, '[risk]'):
                     self.logger.log(_logging_level(event.level), line)
-                if separator:
-                    self.logger.log(logging.DEBUG, '[risk] prior observations replaced; count=' + detail)
             else:
                 if len(text) > 170 and event.level not in ('debug', 'trace'):
                     prefix = text.split(' ', 1)[0]
@@ -4114,6 +4368,14 @@ class ConsoleSummarySink:
             )
             if written is not None:
                 self._replaced_hsl.pop(key, None)
+                if replaced_detail is not None:
+                    try:
+                        self.logger.log(
+                            logging.DEBUG,
+                            '[risk] prior observations replaced; count=' + replaced_detail,
+                        )
+                    except Exception:
+                        pass
             return written
         counts = event.data.get("filter_counts")
         cancel_first_only = (
@@ -5089,24 +5351,53 @@ class LiveEventPipeline:
             route.console
             and self.console_sink is not None
             and _console_sink_event_visible(live_event)
-            and self._should_emit_throttled_sink("console", live_event, route)
         ):
-            console_delivered = self._write_console_sink(live_event)
+            allowed, finish_console = self._check_throttled_sink(
+                "console", live_event, route
+            )
+            if allowed:
+                try:
+                    console_delivered = self._write_console_sink(live_event)
+                finally:
+                    if finish_console is not None:
+                        finish_console(console_delivered)
         self._record_console_delivery(live_event.event_id, console_delivered)
         if (
             route.text
             and self.text_sink is not None
             and _operator_sink_event_visible(live_event)
-            and self._should_emit_throttled_sink("text", live_event, route)
         ):
-            self._write_sink("text", self.text_sink, live_event)
+            allowed, finish_text = self._check_throttled_sink(
+                "text", live_event, route
+            )
+            if allowed:
+                text_delivered = False
+                try:
+                    text_delivered = self._write_text_sink(live_event)
+                finally:
+                    if finish_text is not None:
+                        finish_text(text_delivered)
 
     def _should_emit_throttled_sink(
         self, sink_name: str, event: LiveEvent, route: EventRoute
     ) -> bool:
+        allowed, finish = self._check_throttled_sink(sink_name, event, route)
+        if allowed and finish is not None:
+            finish(True)
+        return allowed
+
+    def _check_throttled_sink(
+        self, sink_name: str, event: LiveEvent, route: EventRoute
+    ):
         interval_ms = int(route.throttle_interval_ms or 0)
         if event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED and event.reason_code == ReasonCodes.REALIZED_CLOSE_ADMISSION_DEFERRED:
             interval_ms = 900_000
+        is_loss_gate_resting_close = bool(
+            event.event_type == EventTypes.RESTING_CLOSE_PRESERVED
+            and event.reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+        )
+        if is_loss_gate_resting_close:
+            interval_ms = RESTING_CLOSE_PRESERVED_REMINDER_MS
         is_ema_managed_or_held = bool(
             event.event_type == EventTypes.EMA_UNAVAILABLE
             and (
@@ -5141,7 +5432,7 @@ class LiveEventPipeline:
         ):
             # These observers already limit warnings by episode or condition,
             # and error-level Rust orchestrator failures must never be hidden.
-            return True
+            return True, None
         ema_change_sig: Any = None
         if event.event_type == EventTypes.RUST_ORCHESTRATOR_RETURNED:
             key = (
@@ -5149,6 +5440,44 @@ class LiveEventPipeline:
                 event.event_type,
                 event.level,
                 str(event.data.get("action") or ""),
+            )
+        elif is_loss_gate_resting_close:
+            key = (
+                str(sink_name),
+                event.event_type,
+                str(event.symbol or ""),
+                str(event.pside or ""),
+                str(event.reason_code or ""),
+            )
+            if "orders_digest" in event.data:
+                orders_sig: Any = str(event.data.get("orders_digest") or "")
+            else:
+                orders_sig = tuple(
+                    sorted(
+                        (
+                            (
+                                row.get("id"),
+                                _data_number(row, "qty"),
+                                _data_number(row, "price"),
+                            )
+                            for row in (event.data.get("orders") or ())
+                            if isinstance(row, Mapping)
+                        ),
+                        key=lambda r: (
+                            r[0] is None,
+                            "" if r[0] is None else str(r[0]),
+                            r[1] is None,
+                            0.0 if r[1] is None else float(r[1]),
+                            r[2] is None,
+                            0.0 if r[2] is None else float(r[2]),
+                        ),
+                    )
+                )
+            ema_change_sig = (
+                _data_number(event.data, "position_qty"),
+                _data_int(event.data, "order_count"),
+                _data_number(event.data, "remaining_qty"),
+                orders_sig,
             )
         elif event.event_type == EventTypes.EMA_UNAVAILABLE:
             primary_group = _ema_unavailable_console_group(event.data)
@@ -5165,39 +5494,80 @@ class LiveEventPipeline:
                         int(cand.get("count") or 0),
                         tuple(str(s) for s in (cand.get("sample") or ())[:12]),
                     )
+        elif event.event_type == EventTypes.MARKET_SNAPSHOT_FALLBACK:
+            key = (str(sink_name), event.event_type)
+            ema_change_sig = (
+                str(event.status or ""),
+                str(event.reason_code or ""),
+                str(event.data.get("primary_source") or ""),
+            )
         else:
             key = (str(sink_name), event.event_type)
         now_ms = int(event.ts_ms)
-        with self._state_lock:
-            if is_ema_managed_or_held and ema_transition in {
-                "entered",
-                "changed",
-                "cleared",
-                "reminder",
-            }:
-                self._throttle_last_emit_ms[key] = now_ms
-                if ema_change_sig is not None:
-                    self._throttle_last_signature[key] = (
-                        "transition_changed",
-                        ema_change_sig[0],
-                    )
+        is_ema_transition = bool(
+            is_ema_managed_or_held
+            and ema_transition in {"entered", "changed", "cleared", "reminder"}
+        )
+        stored_sig = (
+            ("transition_changed", ema_change_sig[0])
+            if is_ema_transition and ema_change_sig is not None
+            else ema_change_sig
+        )
+
+        def _matches_previous(prev_ms: Any, prev_sig: Any) -> bool:
+            if prev_ms is None or now_ms - int(prev_ms) >= interval_ms:
+                return False
+            if ema_change_sig is None or prev_sig == ema_change_sig:
                 return True
-            last_ms = self._throttle_last_emit_ms.get(key)
-            if last_ms is not None and now_ms - int(last_ms) < interval_ms:
-                prev_sig = self._throttle_last_signature.get(key)
-                if ema_change_sig is None or prev_sig == ema_change_sig:
-                    return False
-                if (
-                    isinstance(prev_sig, tuple)
-                    and len(prev_sig) == 2
-                    and prev_sig[0] == "transition_changed"
-                    and prev_sig[1] == ema_change_sig[0]
+            return (
+                isinstance(prev_sig, tuple)
+                and len(prev_sig) == 2
+                and prev_sig[0] == "transition_changed"
+                and prev_sig[1] == ema_change_sig[0]
+            )
+
+        in_flight = self.__dict__.setdefault("_throttle_in_flight", {})
+        token = object()
+        with self._state_lock:
+            if not is_ema_transition:
+                if _matches_previous(
+                    self._throttle_last_emit_ms.get(key),
+                    self._throttle_last_signature.get(key),
                 ):
-                    return False
-            self._throttle_last_emit_ms[key] = now_ms
-            if ema_change_sig is not None:
-                self._throttle_last_signature[key] = ema_change_sig
-        return True
+                    return False, None
+                active_list = in_flight.get(key)
+                if active_list and any(
+                    _matches_previous(ts, sig) for ts, sig, _ in active_list
+                ):
+                    return False, None
+            in_flight.setdefault(key, []).append((now_ms, stored_sig, token))
+
+        def _finish(delivered: bool) -> None:
+            with self._state_lock:
+                active_list = in_flight.get(key)
+                if active_list:
+                    remaining = [entry for entry in active_list if entry[2] is not token]
+                    if remaining:
+                        in_flight[key] = remaining
+                    else:
+                        in_flight.pop(key, None)
+                if not delivered:
+                    return
+                if (
+                    key not in self._throttle_last_emit_ms
+                    and len(self._throttle_last_emit_ms) >= _THROTTLE_STATE_MAX_KEYS
+                ):
+                    oldest_key = min(
+                        self._throttle_last_emit_ms,
+                        key=lambda k: int(self._throttle_last_emit_ms[k]),
+                    )
+                    self._throttle_last_emit_ms.pop(oldest_key, None)
+                    self._throttle_last_signature.pop(oldest_key, None)
+                self._throttle_last_emit_ms[key] = now_ms
+                if stored_sig is not None:
+                    self._throttle_last_signature[key] = stored_sig
+
+        return True, _finish
 
     def flush(self, timeout: float = 2.0) -> bool:
         deadline = time.monotonic() + max(0.0, timeout)
@@ -5530,11 +5900,24 @@ class LiveEventPipeline:
             if event.event_type == EventTypes.RISK_INPUT_STATUS:
                 # Finite recovery attempts must remain visible even when the
                 # configured sink fails internally and emit() still succeeds.
-                logging.log(_logging_level(event.level), format_console_event(event))
+                try:
+                    logging.log(_logging_level(event.level), format_console_event(event))
+                except Exception:
+                    pass
             return False
         if isinstance(self.console_sink, ConsoleSummarySink):
             return result is not None
         return True
+
+    def _write_text_sink(self, event: LiveEvent) -> bool:
+        if self.text_sink is None:
+            return False
+        try:
+            self.text_sink.write(event)
+            return True
+        except Exception as exc:
+            self._handle_sink_failure("text", exc)
+            return False
 
     def _write_sink(self, name: str, sink: LiveEventSink, event: LiveEvent) -> Any:
         try:
@@ -5544,7 +5927,10 @@ class LiveEventPipeline:
             if name == "console" and event.event_type == EventTypes.RISK_INPUT_STATUS:
                 # Finite recovery attempts must remain visible even when the
                 # configured sink fails internally and emit() still succeeds.
-                logging.log(_logging_level(event.level), format_console_event(event))
+                try:
+                    logging.log(_logging_level(event.level), format_console_event(event))
+                except Exception:
+                    pass
             return None
 
     def _write_sink_in_worker(
@@ -5634,13 +6020,18 @@ class LiveEventPipeline:
         ).with_context(self.context)
         with self._state_lock:
             self.degraded_events.append(degraded)
-        logging.warning("[event] %s | reason=%s", message, reason_code)
+        console_projected = False
         if self.console_sink is not None:
             try:
-                self.console_sink.write(degraded)
+                console_projected = self.console_sink.write(degraded) is not None
             except Exception:
                 with self._state_lock:
                     self.sink_error_counters["console"] += 1
+        if not console_projected:
+            try:
+                logging.warning("[event] %s | reason=%s", message, reason_code)
+            except Exception:
+                pass
         if reason_code != "monitor_sink_failed":
             disable_rotation = (
                 reason_code == ReasonCodes.MONITOR_COMPRESSION_QUEUE_FULL
@@ -5671,17 +6062,23 @@ class LiveEventPipeline:
                         sink_write_timing.record_monitor_phase_timing(exc.timing)
                     with self._state_lock:
                         self.sink_error_counters["monitor"] += 1
-                    logging.warning(
-                        "[event] failed to emit sink.degraded to monitor: %s",
-                        bounded_exception_type(exc.error),
-                    )
+                    try:
+                        logging.warning(
+                            "[event] failed to emit sink.degraded to monitor: %s",
+                            bounded_exception_type(exc.error),
+                        )
+                    except Exception:
+                        pass
                 except Exception as exc:
                     with self._state_lock:
                         self.sink_error_counters["monitor"] += 1
-                    logging.warning(
-                        "[event] failed to emit sink.degraded to monitor: %s",
-                        bounded_exception_type(exc),
-                    )
+                    try:
+                        logging.warning(
+                            "[event] failed to emit sink.degraded to monitor: %s",
+                            bounded_exception_type(exc),
+                        )
+                    except Exception:
+                        pass
                 finally:
                     if sink_write_timing is not None:
                         sink_write_timing.record(
@@ -5717,9 +6114,12 @@ def emit_event(
         except Exception:
             raw_event_type = None
         event_type = bounded_diagnostic_event_type(raw_event_type)
-        logging.debug(
-            "[event] failed to emit %s error_type=%s",
-            event_type,
-            bounded_exception_type(exc),
-        )
+        try:
+            logging.debug(
+                "[event] failed to emit %s error_type=%s",
+                event_type,
+                bounded_exception_type(exc),
+            )
+        except Exception:
+            pass
         return None

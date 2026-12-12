@@ -242,13 +242,7 @@ Live health distinguishes three stages:
 A flat candidate with unavailable ranking features remains visible as a forager
 candidate but is marked `forager.rankable=false`; this is distinct from an
 active symbol losing a required strategy input. The Rust payload still fails
-closed for an unrankable candidate.
-A flat incumbent (a symbol with a resting entry order) whose ranking feature is
-merely missing (`missing_volume`, `missing_log_range`, `missing_ema_bands`,
-`missing_rms`) keeps a slot that healthy ranked candidates leave free, so a transient data
-outage cannot empty the selection and move every symbol to `tp_only`. Invalid
-values and RMS warm-up stay excluded, non-incumbents are never retained, and the
-exclusion remains reported in `excluded_candidates`. Monitor health must preserve that stage
+closed for an unrankable candidate. Monitor health must preserve that stage
 distinction so operators do not mistake a bounded candidate-ranking exclusion
 for an exchange market becoming intrinsically nontradable. Before the current
 EMA bundle completes—or after a replacement bundle fails—eligible candidates
@@ -628,6 +622,10 @@ authoritative 1m endpoint within scope age. Ranking uses an authoritative-ending
 whose end is within the existing forager age allowance checked at the final cutoff.
 Current-scope cooldown requires the latest completed minute (within its bounded 20-second
 minute-rollover grace window after `:00`) and reads a scope-specific cache.
+Degraded-input transition alerts (`ema.rms_degraded_inputs`) debounce transient `degraded -> unavailable`
+flickers for 30 seconds and bridged-only kind flaps (including sole-`bridged` entry blips and `bridged`
+additions/clearances on already degraded windows) for 90 seconds, while keeping non-bridged kind changes,
+sustained bridged degradation, sustained unavailability, and full recoveries from reported degradation immediate.
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 

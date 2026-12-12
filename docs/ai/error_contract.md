@@ -255,8 +255,17 @@ denial, or uncertain, inexact, or rejected placement stops the wave. Request ful
 after the wave if any member entered transport. On restart recover each submitted member
 independently and hold ordinary creates until all pending attempts are resolved.
 
-The live execution owner backs off transport failures, including exchange backpressure,
-with an interruptible bounded schedule and logs persistent outages. A valid request-local
+The live execution owner backs off transport failures, including exchange backpressure and
+classified transient upstream read-surface `ExchangeError` glitches (with explicit `Retry-After`
+or transient server/availability evidence, strictly isolated to read boundaries and never write
+paths or malformed-payload errors),
+with an interruptible bounded schedule and logs persistent outages. Sustained consecutive
+transient `ExchangeError` read failures on account refresh, startup protection, or ordinary
+preparation emit a structured `risk.input.status` (`transient_exchange_error_retry_exhausted`)
+escalation event and escalate to the outer restart policy after bounded retries, while
+authentication/permission (`AuthenticationError`, `PermissionDenied`, `AccountSuspended`,
+`AccountNotEnabled`), request/contract (`BadRequest`, `ValueError`, `RuntimeError`), write-path,
+and malformed-output failures continue to fail fast. A valid request-local
 HTTP `Retry-After` on a current I/O transport failure can extend that wait. The owner
 uses a monotonic deadline and does not retry the failed cycle before it expires. Ordinary
 readiness deferrals keep their existing cadence. An outage does not authorize action on an
@@ -267,7 +276,7 @@ Ordinary preparation may omit a flat symbol without resting orders when its quot
 The minimum-cost eligibility refresh clears the missing symbol's previous value and uses the
 available prices for the rest. Missing quotes for held symbols or resting orders defer the
 ordinary plan. Portfolio HSL still requires current quotes for its scope. Protection refreshes its own inputs on schedule.
-Exchange backpressure, explicit request-local retry delays and nonce errors retain their
+Exchange backpressure, explicit request-local retry delays and nonce/time-sync errors retain their
 owner-level recovery policies.
 
 A missing, invalid or stale pre-create quote defers creations for its symbol. Account
@@ -358,7 +367,10 @@ bit-identical to Rust. Backtests are unchanged. Best-effort and provisional scor
 1m repair and coarse supplementation eligible, canonical 1m and coarse updates invalidate affected
 degraded scores (and concurrent 1m repairs prevent publishing stale pre-await snapshots), and the
 event stream reports each degraded window's source breakdown and lookback (debouncing brief
-`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability).
+`degraded -> unavailable` transitions for 30 seconds before clearing or warning on unavailability, and
+bridged-only kind flaps—including sole-`bridged` blips and `bridged` additions/clearances on degraded
+windows—for 90 seconds while preserving immediate reporting for non-bridged kind transitions and full
+recoveries from reported degradation).
 
 Protective panic and reduce-only actions may proceed when their own account-critical and
 symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
@@ -464,6 +476,7 @@ violate an explicit ownership or safety policy.
 |---|---|---|---|
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
+| Live market quote snapshots | Fail closed (`MarketSnapshotUnavailable`) | Bounded sequential per-symbol ticker fallback on transient primary bulk or symbol-batch failure only when the venue supplies valid native quotes (generic CCXT requires native market ID match and positive finite `bid`, `ask`, and `last` with `bid <= ask`; Binance `bookTicker` uses the venue's native `bid`/`ask` midpoint as `last`, matching its primary bulk policy; venues whose single-ticker responses lack real book quotes, such as WEEX and Lighter, opt out); capped at 20 symbols per failed primary wave and serialized (`asyncio.Lock`) with immediate propagation of exchange-directed backoffs (`RateLimitExceeded`, `DDoSProtection`, `OnMaintenance`, `InvalidNonce`, or positive `Retry-After`) to the bot owner, requiring valid age-eligible local receipts, and recovering per affected symbol when primary fetches return usable quotes | `market.snapshot_fallback` events (`used` / `blocked` / `recovered` with consecutive count, console-throttled on unchanged repeats), `docs/ai/generated/live_event_registry.md`, and regression tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
 | Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero, and at most one already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order is preserved account-wide on an eligible side while configured auto-unstuck is transiently deferred by unavailable realized PnL. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |

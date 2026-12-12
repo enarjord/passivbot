@@ -1046,6 +1046,38 @@ pub fn ema_last_py(values: PyReadonlyArray1<'_, f64>, span: f64) -> PyResult<f64
     Ok(ema_last_f64(values, span))
 }
 
+/// Continue the strategy log-range EMA over the caller's validated window.
+/// Keep the two weights separate so a subsequent suffix starts at the same state.
+fn log_range_ema_state(
+    values: &[f64],
+    alpha: f64,
+    mut numerator: f64,
+    mut denominator: f64,
+) -> (f64, f64) {
+    for &value in values {
+        update_bias_corrected_ema(value, alpha, &mut numerator, &mut denominator);
+    }
+    (numerator, denominator)
+}
+
+#[pyfunction(name = "log_range_ema_state")]
+pub fn log_range_ema_state_py(
+    values: PyReadonlyArray1<'_, f64>,
+    alpha: f64,
+    numerator: f64,
+    denominator: f64,
+) -> PyResult<(f64, f64)> {
+    if !(alpha > f64::MIN_POSITIVE && alpha <= 1.0) {
+        return Err(PyValueError::new_err("invalid log-range EMA alpha"));
+    }
+    Ok(log_range_ema_state(
+        values.as_slice()?,
+        alpha,
+        numerator,
+        denominator,
+    ))
+}
+
 /// Absolute difference divided by the absolute reference, on scale one.
 /// A zero reference retains the existing zero/positive-infinity convention.
 #[pyfunction]
@@ -1377,6 +1409,17 @@ mod tests {
         super::GpuMarketPriceStep::new(step)
             .ok_or("GPU market price steps must be finite and nonnegative")?
             .execution_ticks(close, slippage)
+    }
+
+    #[test]
+    fn log_range_continuation_keeps_weights_and_skips_unavailable_samples() {
+        let values = [f64::NAN, 1.0, 3.0, f64::INFINITY, 5.0];
+        let first = super::log_range_ema_state(&values[..3], 0.5, 0.0, 0.0);
+        assert_eq!(first, (1.75, 0.75));
+        let next = super::log_range_ema_state(&values[3..], 0.5, first.0, first.1);
+        assert_eq!(next, (3.375, 0.875));
+        assert_eq!(next, super::log_range_ema_state(&values, 0.5, 0.0, 0.0));
+        assert_eq!(next, super::log_range_ema_state(&[], 0.5, next.0, next.1));
     }
 
     #[test]

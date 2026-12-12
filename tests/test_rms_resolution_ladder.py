@@ -2143,6 +2143,357 @@ def test_degraded_inputs_debounce_transient_unavailable_while_preserving_genuine
     assert "inputs complete again" in format_rms_degraded_inputs_console(events[-1]["data"])
 
 
+def _quality_fixture(
+    *,
+    exact_1m=60,
+    synthetic_15m=0,
+    synthetic_1h=0,
+    bridged=0,
+    lookback=COUNT,
+    ideal=COUNT,
+):
+    return {
+        "exact_1m_minutes": exact_1m,
+        "synthetic_15m_minutes": synthetic_15m,
+        "synthetic_1h_minutes": synthetic_1h,
+        "bridged_minutes": bridged,
+        "lookback_minutes": lookback,
+        "ideal_lookback_minutes": ideal,
+    }
+
+
+def test_degraded_inputs_debounce_transient_bridged_kind_flaps(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "forager", SPAN)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    synth_15m_bridged = _quality_fixture(exact_1m=59, synthetic_15m=COUNT - 60, bridged=1)
+
+    # Initial steady ('synthetic_15m',) emits immediately.
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 1
+    assert (events[0]["level"], events[0]["data"]["transition"], events[0]["data"]["kinds"]) == (
+        "warning", "entered", ["synthetic_15m"],
+    )
+
+    # Single-minute transient flap ('synthetic_15m',) -> ('synthetic_15m', 'bridged') -> ('synthetic_15m',)
+    # within the debounce window emits zero extra warnings.
+    clock[0] = 10.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    clock[0] = 70.0  # 60s elapsed (< 90s bridged debounce)
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    clock[0] = 75.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 1
+
+    # Sustained ('synthetic_15m', 'bridged') past debounce promotes and emits one warning.
+    clock[0] = 100.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    clock[0] = 100.0 + rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS - 1.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 1
+    clock[0] = 100.0 + rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 2
+    assert (events[-1]["level"], events[-1]["data"]["transition"], events[-1]["data"]["kinds"]) == (
+        "warning", "entered", ["bridged", "synthetic_15m"],
+    )
+
+    # Brief clearance of 'bridged' back to ('synthetic_15m',) and return within debounce
+    # emits zero extra warnings.
+    clock[0] = 250.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    clock[0] = 310.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 2
+
+    # Sustained clearance of 'bridged' past debounce settles once back to ['synthetic_15m'].
+    clock[0] = 320.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    clock[0] = 320.0 + rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 3
+    assert (events[-1]["level"], events[-1]["data"]["transition"], events[-1]["data"]["kinds"]) == (
+        "warning", "entered", ["synthetic_15m"],
+    )
+
+
+def test_degraded_inputs_debounce_transient_sole_bridged_and_report_sustained_recovery(
+    monkeypatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "current", SPAN)
+    other_key = ("ETH/USDT:USDT", "forager", SPAN)
+    bridged_only = _quality_fixture(exact_1m=COUNT - 1, bridged=1)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+
+    # Transient exact -> ('bridged',) -> exact blip within debounce emits zero events.
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    clock[0] = 60.0
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    clock[0] = 65.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
+    assert events == []
+
+    # A pending sole-bridged blip does not trigger its own warning, and another window's
+    # recovery reports partial_cleared (status=degraded) while bridged inputs remain active.
+    clock[0] = 100.0
+    rms_directionality._record_degraded_inputs(bot, {other_key: synth_15m}, {})
+    assert len(events) == 1
+    clock[0] = 110.0
+    rms_directionality._record_degraded_inputs(
+        bot, {key: bridged_only, other_key: synth_15m}, {}
+    )
+    assert len(events) == 1
+    clock[0] = 120.0
+    rms_directionality._record_degraded_inputs(
+        bot, {key: bridged_only}, {}, complete={other_key}
+    )
+    assert len(events) == 2
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "degraded", "partial_cleared",
+    )
+    assert events[-1]["data"]["pending_bridged_windows"] == 1
+    assert events[-1]["data"]["degraded_windows"] == 0
+    assert events[-1]["data"]["kinds"] == []
+
+    # If the pending sole-bridged window becomes unavailable, a transient blip emits
+    # nothing immediately, and persistent unavailability (>= 30s) emits the outage
+    # warning and clears the pending bridged state.
+    clock[0] = 130.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert len(events) == 2
+    clock[0] = 130.0 + rms_directionality.DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert len(events) == 3
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "warning", "unavailable", "unavailable",
+    )
+
+    # Sustained sole-bridged lasting >= debounce emits warning, and recovery reports immediately.
+    clock[0] = 200.0
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    clock[0] = 200.0 + rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS - 1.0
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    assert len(events) == 3
+    clock[0] = 200.0 + rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    assert len(events) == 4
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "warning", "degraded", "entered",
+    )
+    assert events[-1]["data"]["kinds"] == ["bridged"]
+    assert events[-1]["data"]["degraded_windows"] == 1
+    assert "bridged=1" in format_rms_degraded_inputs_console(events[-1]["data"])
+
+    clock[0] += 1.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
+    assert len(events) == 5
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "recovered", "cleared",
+    )
+    assert "inputs complete again" in format_rms_degraded_inputs_console(events[-1]["data"])
+
+
+def test_degraded_inputs_non_bridged_transitions_still_emit_immediately(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "forager", SPAN)
+    bridged_only = _quality_fixture(exact_1m=COUNT - 1, bridged=1)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    synth_1h = _quality_fixture(exact_1m=60, synthetic_15m=100, synthetic_1h=COUNT - 160)
+    short_q = _quality_fixture(exact_1m=60, lookback=60)
+    synth_15m_bridged = _quality_fixture(exact_1m=59, synthetic_15m=COUNT - 60, bridged=1)
+
+    # Pending sole-bridged escalates immediately when a non-bridged kind appears.
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    assert events == []
+    clock[0] = 1.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 1
+    assert events[-1]["data"]["kinds"] == ["bridged", "synthetic_15m"]
+
+    # Non-bridged kind transitions (synthetic_15m -> synthetic_1h -> short_lookback -> complete)
+    # all emit immediately without waiting for debounce.
+    clock[0] = 2.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_1h}, {})
+    assert len(events) == 2
+    assert events[-1]["data"]["kinds"] == ["synthetic_15m", "synthetic_1h"]
+
+    clock[0] = 3.0
+    rms_directionality._record_degraded_inputs(bot, {key: short_q}, {})
+    assert len(events) == 3
+    assert events[-1]["data"]["kinds"] == ["short_lookback"]
+
+    clock[0] = 4.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 4
+    assert events[-1]["data"]["kinds"] == ["synthetic_15m"]
+
+    clock[0] = 5.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
+    assert len(events) == 5
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "recovered", "cleared",
+    )
+
+
+def test_degraded_inputs_pending_sole_bridged_emits_outage_after_unavailable_debounce(
+    monkeypatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "current", SPAN)
+    bridged_only = _quality_fixture(exact_1m=COUNT - 1, bridged=1)
+
+    # Exact at t=0, sole-bridged at t=1 (inside 90s debounce), unavailable at t=5, 35, 500.
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
+    clock[0] = 1.0
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    assert events == []
+
+    clock[0] = 5.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert events == []
+
+    clock[0] = 35.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert len(events) == 1
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "warning", "unavailable", "unavailable",
+    )
+    assert events[-1]["data"]["unavailable_windows"] == 1
+
+    # Persistently unavailable at t=500 does not repeat.
+    clock[0] = 500.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert len(events) == 1
+
+    # Brief outage (<30s) followed by return to exact clears silently.
+    clock[0] = 600.0
+    rms_directionality._record_degraded_inputs(bot, {key: bridged_only}, {})
+    clock[0] = 605.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    clock[0] = 615.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key})
+    assert len(events) == 1
+
+
+def test_degraded_inputs_reminder_uses_observed_kinds_consistent_with_source_breakdown(
+    monkeypatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "forager", SPAN)
+    synth_15m_bridged = _quality_fixture(exact_1m=59, synthetic_15m=COUNT - 60, bridged=1)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+
+    # Report synthetic_15m+bridged at t=0, clear gap 20s before reminder is due.
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 1
+    assert events[-1]["data"]["kinds"] == ["bridged", "synthetic_15m"]
+
+    clock[0] = rms_directionality.DEGRADED_REMINDER_SECONDS - 20.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 1
+
+    clock[0] = rms_directionality.DEGRADED_REMINDER_SECONDS
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 2
+    assert events[-1]["data"]["transition"] == "reminder"
+    assert events[-1]["data"]["kinds"] == ["synthetic_15m"]
+    assert events[-1]["data"]["samples"][0]["kinds"] == ["synthetic_15m"]
+    assert events[-1]["data"]["samples"][0]["bridged_minutes"] == 0
+
+    # Reminder must not prematurely commit the pending bridge clearance: if bridged
+    # returns within the debounce window, no spurious transition warning fires.
+    clock[0] = rms_directionality.DEGRADED_REMINDER_SECONDS + 10.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    clock[0] = rms_directionality.DEGRADED_REMINDER_SECONDS + 120.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 2
+
+    # Inverse flap: gap appears 20s before next reminder -> reminder reports bridged + bridged_minutes=1.
+    next_rem = 2 * rms_directionality.DEGRADED_REMINDER_SECONDS
+    clock[0] = next_rem - 20.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 2
+
+    clock[0] = next_rem
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 3
+    assert events[-1]["data"]["transition"] == "reminder"
+    assert events[-1]["data"]["kinds"] == ["bridged", "synthetic_15m"]
+    assert events[-1]["data"]["samples"][0]["kinds"] == ["synthetic_15m", "bridged"]
+    assert events[-1]["data"]["samples"][0]["bridged_minutes"] == 1
+
+
+def test_degraded_inputs_mixed_scope_recovery_reports_partial_cleared_while_sole_bridged_pending(
+    monkeypatch,
+):
+    from live.event_bus import format_rms_degraded_inputs_console
+
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    forager_key = (SYMBOL, "forager", SPAN)
+    current_key = (SYMBOL, "current", SPAN)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    bridged_only = _quality_fixture(exact_1m=COUNT - 1, bridged=1)
+
+    rms_directionality._record_degraded_inputs(bot, {forager_key: synth_15m}, {})
+    assert len(events) == 1
+
+    # Current window enters sole-bridged inside its 90s debounce while forager recovers.
+    clock[0] = 10.0
+    rms_directionality._record_degraded_inputs(
+        bot,
+        {current_key: bridged_only},
+        {},
+        complete={forager_key},
+    )
+    assert len(events) == 2
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "degraded", "partial_cleared",
+    )
+    assert events[-1]["data"]["recovered_windows"] == 1
+    assert events[-1]["data"]["pending_bridged_windows"] == 1
+    console_line = format_rms_degraded_inputs_console(events[-1]["data"])
+    assert "partially cleared" in console_line
+    assert "pending_bridged=1" in console_line
+    assert "complete again" not in console_line
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_coarse", [False, True])
 async def test_current_rms_rollover_grace_prefers_newest_endpoint_with_shifted_leading_gap(
@@ -2422,3 +2773,221 @@ async def test_current_rms_rollover_grace_expiry_at_20s_rereads_cached_fresh_can
     finally:
         pipeline.close()
         manager.close()
+
+
+def test_degraded_inputs_emits_final_clear_after_partial_cleared_pending_bridged(monkeypatch):
+    from live.event_bus import format_rms_degraded_inputs_console
+
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key_forager = ("ETH/USDT:USDT", "forager", SPAN)
+    key_current = (SYMBOL, "current", SPAN)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    bridged_only = _quality_fixture(exact_1m=COUNT - 1, bridged=1)
+
+    # 1. Final exact recovery after partial_cleared(pending_bridged_windows=1).
+    rms_directionality._record_degraded_inputs(bot, {key_forager: synth_15m}, {})
+    assert len(events) == 1
+    clock[0] = 10.0
+    rms_directionality._record_degraded_inputs(
+        bot, {key_current: bridged_only}, {}, complete={key_forager}
+    )
+    assert len(events) == 2
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "degraded", "partial_cleared",
+    )
+    assert events[-1]["data"]["pending_bridged_windows"] == 1
+
+    clock[0] = 20.0
+    rms_directionality._record_degraded_inputs(
+        bot, {}, {}, complete={key_forager, key_current}
+    )
+    assert len(events) == 3
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "recovered", "cleared",
+    )
+    assert events[-1]["data"]["recovered_windows"] == 1
+    assert "inputs complete again" in format_rms_degraded_inputs_console(events[-1]["data"])
+
+    # 2. Final scope drop after partial_cleared(pending_unavailable_windows=1 for pending bridged).
+    clock[0] = 100.0
+    rms_directionality._record_degraded_inputs(bot, {key_forager: synth_15m}, {})
+    clock[0] = 105.0
+    rms_directionality._record_degraded_inputs(
+        bot, {key_forager: synth_15m, key_current: bridged_only}, {}
+    )
+    clock[0] = 110.0
+    rms_directionality._record_degraded_inputs(
+        bot, {}, {}, complete={key_forager}, unavailable={key_current}
+    )
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "degraded", "partial_cleared",
+    )
+    assert events[-1]["data"]["pending_unavailable_windows"] == 1
+
+    clock[0] = 120.0
+    rms_directionality._record_degraded_inputs(bot, {}, {})
+    assert (events[-1]["level"], events[-1]["status"], events[-1]["data"]["transition"]) == (
+        "info", "cleared", "dropped",
+    )
+    assert events[-1]["data"]["dropped_windows"] == 1
+
+    # 3. Isolated, unreported sole-bridged blip still emits zero events on recovery or scope drop.
+    baseline_len = len(events)
+    clock[0] = 200.0
+    rms_directionality._record_degraded_inputs(bot, {key_current: bridged_only}, {})
+    clock[0] = 210.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, complete={key_current})
+    clock[0] = 220.0
+    rms_directionality._record_degraded_inputs(bot, {key_current: bridged_only}, {})
+    clock[0] = 230.0
+    rms_directionality._record_degraded_inputs(bot, {}, {})
+    assert len(events) == baseline_len
+
+
+def test_degraded_inputs_preserves_pending_bridge_timer_across_brief_outage_on_reported_window(
+    monkeypatch,
+):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "current", SPAN)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    synth_15m_bridged = _quality_fixture(exact_1m=59, synthetic_15m=COUNT - 60, bridged=1)
+    debounce = rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+
+    # 1. Adding bridged on an already-reported synthetic_15m window survives a 10s outage.
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 1
+    clock[0] = 1.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 1
+    clock[0] = 50.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert len(events) == 1
+    clock[0] = 60.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 1
+    clock[0] = 1.0 + debounce
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 2
+    assert events[-1]["data"]["kinds"] == ["bridged", "synthetic_15m"]
+
+    # 2. Clearing bridged on an already-reported synthetic_15m+bridged window survives a 10s outage.
+    clock[0] = 1000.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    baseline_len = len(events)
+    clock[0] = 1001.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == baseline_len
+    clock[0] = 1050.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    assert len(events) == baseline_len
+    clock[0] = 1060.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == baseline_len
+    clock[0] = 1001.0 + debounce
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == baseline_len + 1
+    assert events[-1]["data"]["kinds"] == ["synthetic_15m"]
+
+
+def test_degraded_inputs_expires_bridge_timer_when_return_lands_at_outage_deadline(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key = (SYMBOL, "current", SPAN)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    synth_15m_bridged = _quality_fixture(exact_1m=59, synthetic_15m=COUNT - 60, bridged=1)
+    bridged_only = _quality_fixture(exact_1m=COUNT - 1, bridged=1)
+    debounce = rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+    unavail_debounce = rms_directionality.DEGRADED_UNAVAILABLE_DEBOUNCE_SECONDS
+
+    # 1. Adding bridged: return at exactly t = 50 + unavail_debounce (80) resets timer to t=80.
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m}, {})
+    assert len(events) == 1
+    clock[0] = 1.0
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    clock[0] = 50.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key})
+    clock[0] = 50.0 + unavail_debounce
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    # At t = 1 + debounce (91), only 11s have elapsed since return -> MUST NOT warn yet.
+    clock[0] = 1.0 + debounce
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 1
+    # At t = 80 + debounce (170), full debounce elapsed since return -> warns now.
+    clock[0] = 50.0 + unavail_debounce + debounce
+    rms_directionality._record_degraded_inputs(bot, {key: synth_15m_bridged}, {})
+    assert len(events) == 2
+    assert events[-1]["data"]["kinds"] == ["bridged", "synthetic_15m"]
+
+    # 2. Sole-bridged entry: return at outage deadline also resets timer.
+    key2 = ("ETH/USDT:USDT", "forager", SPAN)
+    clock[0] = 1000.0
+    rms_directionality._record_degraded_inputs(bot, {key2: bridged_only}, {}, complete={key})
+    baseline = len(events)
+    clock[0] = 1050.0
+    rms_directionality._record_degraded_inputs(bot, {}, {}, unavailable={key2})
+    clock[0] = 1050.0 + unavail_debounce
+    rms_directionality._record_degraded_inputs(bot, {key2: bridged_only}, {})
+    clock[0] = 1000.0 + debounce
+    rms_directionality._record_degraded_inputs(bot, {key2: bridged_only}, {})
+    assert len(events) == baseline
+    clock[0] = 1050.0 + unavail_debounce + debounce
+    rms_directionality._record_degraded_inputs(bot, {key2: bridged_only}, {})
+    assert len(events) == baseline + 1
+
+
+def test_degraded_inputs_preserves_pending_debounce_across_unrelated_window_emissions(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rms_directionality.time, "monotonic", lambda: clock[0])
+    events = []
+    bot = SimpleNamespace(
+        _live_event_pipeline=SimpleNamespace(emit=lambda event, **kwargs: events.append(event) or event),
+        _live_event_console_available=lambda: True,
+    )
+    key_a = (SYMBOL, "current", SPAN)
+    key_b = ("ETH/USDT:USDT", "forager", SPAN)
+    synth_15m = _quality_fixture(exact_1m=60, synthetic_15m=COUNT - 60)
+    synth_15m_bridged = _quality_fixture(exact_1m=59, synthetic_15m=COUNT - 60, bridged=1)
+    debounce = rms_directionality.DEGRADED_BRIDGED_DEBOUNCE_SECONDS
+
+    # A reports synthetic_15m at t=0, adds bridged transiently at t=10, B enters at t=20,
+    # then A returns to synthetic_15m at t=30. B's event must NOT commit A's transient bridged.
+    rms_directionality._record_degraded_inputs(bot, {key_a: synth_15m}, {})
+    assert len(events) == 1
+    clock[0] = 10.0
+    rms_directionality._record_degraded_inputs(bot, {key_a: synth_15m_bridged}, {})
+    assert len(events) == 1
+    clock[0] = 20.0
+    rms_directionality._record_degraded_inputs(
+        bot, {key_a: synth_15m_bridged, key_b: synth_15m}, {}
+    )
+    assert len(events) == 2
+    # Emitted payload for A still reflects observed kinds consistent with bridged_minutes=1.
+    sample_a = next(s for s in events[-1]["data"]["samples"] if s["symbol"] == SYMBOL)
+    assert "bridged" in sample_a["kinds"] and sample_a["bridged_minutes"] == 1
+    # A settles back to synthetic_15m at t=30 -> no extra warning at t=30+debounce!
+    clock[0] = 30.0
+    rms_directionality._record_degraded_inputs(
+        bot, {key_a: synth_15m, key_b: synth_15m}, {}
+    )
+    clock[0] = 30.0 + debounce
+    rms_directionality._record_degraded_inputs(
+        bot, {key_a: synth_15m, key_b: synth_15m}, {}
+    )
+    assert len(events) == 2

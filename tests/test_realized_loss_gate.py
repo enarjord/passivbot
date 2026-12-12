@@ -186,9 +186,14 @@ def _make_replay_fill(
 
 def _make_bot_for_logging():
     """Return a Passivbot instance with throttle state initialized."""
+    import live.event_emitters as live_event_emitters
+
     bot = object.__new__(Passivbot)
     bot._loss_gate_last_log_ms = {}
-    bot._loss_gate_log_interval_ms = 5 * 60 * 1000
+    bot._loss_gate_active_state = {}
+    bot._loss_gate_log_interval_ms = (
+        live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS
+    )
     return bot
 
 
@@ -651,14 +656,14 @@ class TestGetRealizedMemories:
 
     def test_gate_and_unstuck_use_one_replay_and_span(self, monkeypatch):
         import passivbot as module
-        native = module.pbr.realized_memory_v9
+        native = module.pbr.RealizedMemoryReplay
         calls = []
 
         def replay(payload):
             calls.append(json.loads(payload))
             return native(payload)
 
-        monkeypatch.setattr(module.pbr, "realized_memory_v9", replay)
+        monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", replay)
         bot = _make_bot_with_events([_make_fill_event(-15.0)])
         bot._unstuck_uses_realized_pnl = lambda: True
         bot.get_exchange_time = lambda: 60_000
@@ -820,14 +825,18 @@ class TestGetRealizedMemories:
     def test_malformed_producer_initialization_is_fatal(self, monkeypatch, field, value):
         import passivbot as module
         from passivbot import FatalBotException
-        native = module.pbr.realized_memory_v9
+        native = module.pbr.RealizedMemoryReplay
 
-        def corrupt(payload):
-            result = json.loads(native(payload))
-            result[field] = value
-            return json.dumps(result)
+        class CorruptReplay:
+            def __init__(self, payload):
+                self.replay = native(payload)
 
-        monkeypatch.setattr(module.pbr, "realized_memory_v9", corrupt)
+            def at(self, now):
+                result = json.loads(self.replay.at(now))
+                result[field] = value
+                return json.dumps(result)
+
+        monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", CorruptReplay)
         bot = _make_bot_with_events([_make_fill_event(-20.0)])
         with pytest.raises(FatalBotException, match="invalid v9 realized-loss memory producer"):
             bot._get_realized_loss_memory()
@@ -1219,6 +1228,103 @@ class TestLogRealizedLossGateBlocks:
             bot._log_realized_loss_gate_blocks(out, idx_to_symbol)
         assert " BTC long " in caplog.text
         assert " SUI long " in caplog.text
+
+    def test_steady_state_reminder_cadence_material_change_and_reset_on_clear(
+        self, monkeypatch
+    ):
+        import live.event_emitters as live_event_emitters
+
+        assert live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS == 30 * 60 * 1000
+
+        bot = _make_bot_for_logging()
+        structured_sink = ListEventSink()
+        console_sink = ListEventSink()
+        bot.bot_id = "bot_loss_gate"
+        bot.exchange = "binance"
+        bot.user = "binance_01"
+        bot.live_event_console_enabled = True
+        bot._live_event_current_cycle_id = "cy_loss_gate"
+        bot._live_event_pipeline = LiveEventPipeline(
+            structured_sinks=[structured_sink],
+            monitor_sinks=[],
+            console_sink=console_sink,
+        )
+        now_ms = [1_000_000]
+        monkeypatch.setattr("passivbot.utc_ms", lambda: now_ms[0])
+
+        def _make_block(*, price=80.0, projected_pnl=-200.0, max_dd=0.01, enabled=True):
+            return {
+                "symbol_idx": 0,
+                "pside": "long",
+                "order_type": "close_auto_reduce_wel_long",
+                "qty": -1.5,
+                "price": price,
+                "projected_pnl": projected_pnl,
+                "projected_balance_after": 9800.0,
+                "balance_floor": 9900.0,
+                "loss_gate_enabled": enabled,
+                "loss_gate_max_drawdown_fraction": max_dd,
+            }
+
+        idx_to_symbol = {0: "BTCUSDT"}
+        try:
+            # 1. Initial block emits immediately.
+            bot._log_realized_loss_gate_blocks(
+                {"diagnostics": {"loss_gate_blocks": [_make_block()]}},
+                idx_to_symbol,
+            )
+            # 2. Unchanged steady-state repeats at 5m, 15m, and 29m59s (even with price/PnL jitter) are suppressed.
+            for delta_ms, price, pnl in (
+                (5 * 60 * 1000, 80.5, -198.0),
+                (15 * 60 * 1000, 79.8, -201.0),
+                (30 * 60 * 1000 - 1, 80.1, -199.5),
+            ):
+                now_ms[0] = 1_000_000 + delta_ms
+                bot._log_realized_loss_gate_blocks(
+                    {"diagnostics": {"loss_gate_blocks": [_make_block(price=price, projected_pnl=pnl)]}},
+                    idx_to_symbol,
+                )
+            # 3. At 30m, persistent unchanged block emits one reminder warning.
+            now_ms[0] = 1_000_000 + 30 * 60 * 1000
+            bot._log_realized_loss_gate_blocks(
+                {"diagnostics": {"loss_gate_blocks": [_make_block()]}},
+                idx_to_symbol,
+            )
+            # 4. Material policy state change (e.g. degraded cap 0.0 -> active cap) emits immediately at +2m.
+            now_ms[0] += 2 * 60 * 1000
+            bot._log_realized_loss_gate_blocks(
+                {"diagnostics": {"loss_gate_blocks": [_make_block(max_dd=0.0)]}},
+                idx_to_symbol,
+            )
+            # 5. Clearing the block resets throttle state so a subsequent re-entry at +1m emits immediately.
+            now_ms[0] += 30 * 1000
+            bot._log_realized_loss_gate_blocks(
+                {"diagnostics": {"loss_gate_blocks": []}},
+                idx_to_symbol,
+            )
+            now_ms[0] += 30 * 1000
+            bot._log_realized_loss_gate_blocks(
+                {"diagnostics": {"loss_gate_blocks": [_make_block(max_dd=0.0)]}},
+                idx_to_symbol,
+            )
+            assert bot._live_event_pipeline.flush(timeout=2.0) is True
+        finally:
+            assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+        events = [
+            e
+            for e in structured_sink.events
+            if e.event_type == EventTypes.REALIZED_LOSS_GATE_BLOCKED
+        ]
+        assert len(events) == 4
+        assert all(e.level == "warning" for e in events)
+        assert [e.data["loss_gate_max_drawdown_fraction"] for e in events] == [
+            pytest.approx(0.01),
+            pytest.approx(0.01),
+            pytest.approx(0.0),
+            pytest.approx(0.0),
+        ]
+        assert console_sink.events == events
 
 
 class TestEntryCooldownDeltaGuardEvents:

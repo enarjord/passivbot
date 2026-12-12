@@ -22,7 +22,7 @@ count. An all-pending batch must not present its known PnL as zero. The legacy d
 fallback only when the structured live-event console is disabled or its pipeline is absent. Runtime
 sink degradation remains isolated by the event pipeline and must not activate dual writing.
 
-Refreshes lasting at least 10 seconds produce a console warning at most once per 15 minutes.
+Refreshes lasting at least 30 seconds produce a console warning at most once per 15 minutes.
 
 A completed fill refresh can attach `refresh_work` to its structured summary. It counts received
 rows, normalized duplicates, applied or ignored overlap rows, PnL observations, duplicate days
@@ -120,9 +120,14 @@ confirmation, reconciliation, and retry scheduling unchanged.
   (`close_suppressed`), or the position closes, with the suppressed duration. Observation never
   changes the plan.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
-  It includes held quantity, total remaining quantity, order count and up to 12 resting orders
+  It includes held quantity, total remaining quantity, order count, and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
-  project to operator console and text logs.
+  project to operator console and text logs. Degraded realized-loss-gate preservations
+  (`reason_code=realized_loss_gate_blocked`) emit at `INFO` to structured and monitor sinks on
+  every decision with a bounded digest of the full preserved order set (`orders_digest`), while
+  console and text projection throttle unchanged full-set signatures across transient
+  degraded-budget flaps to 30 minutes; `close_unavailable` and degraded-unstuck preservations
+  retain `WARNING`.
 
 ## Order-Replacement Churn
 
@@ -201,15 +206,22 @@ isolation, caller propagation, connector calls, or trading behavior.
 
 Rust-owned `forager.selection` events report the candidate and eligible counts, whether ranking
 was required, sampled exclusions with feature and reason, and any startup deferral.
+When ranking is required and every candidate is excluded, the event and INFO selection
+summary report `selection_unavailable`. Warning reasons take precedence on the event.
+A change into or out of this condition is visible even if both selections are empty.
+Startup deferral and an empty candidate pool do not count as ranking outages.
 The event warns when a symbol is excluded for the same reason across ten consecutive plans.
 It also warns when a side with free slots and candidates has neither a working initial
 entry nor a newly opened position for `logging.forager_no_entries_warning_minutes`. This includes
 sides whose candidates are all excluded. Startup deferral, active cooldown on every selected
-candidate, and saturated effective TWEL entry headroom (exposure at or above the per-side native
+candidate, and saturated effective TWEL entry headroom—exposure at or above the per-side native
 `gate_entries_by_twel` cap `min(raw_twel, raw_twel * threshold_ratio)` when
-`risk_twel_enforcer_threshold_ratio > 0`, including when the TWEL reducer is disabled, or zero
-effective cap) reset the stall timer. The monitor snapshot exposes an active entry stall. These
-observations do not affect order permissions.
+`risk_twel_enforcer_threshold_ratio > 0` (including when the TWEL reducer is disabled), zero
+effective cap, or (when Rust planned no flat-symbol entry for that side) remaining headroom
+(after held positions and any closer planned held-position entries) strictly below the smallest
+price-independent exchange minimum notional exposure (`exchange.min_cost / balance`) among
+selected (or flat tradable) candidates—reset the stall timer. The monitor snapshot exposes an
+active entry stall. These observations do not affect order permissions.
 
 Completed normal live plans emit `entry.initial_eligibility` to structured and monitor sinks. The
 producer observes the existing Rust plan, reconciliation, and local pre-connector filters; it does
@@ -368,3 +380,14 @@ connector can prove whether it changed state; failures retain their existing ope
 warning or error. The event route remains structured/monitor-only, and event emission failure must
 log only a bounded exception type, preserve exchange configuration control flow and results, and
 never replace an original configuration exception.
+
+## Minimum-Cost Attribution Diagnostics
+
+`execution.min_cost_attribution` records connector-local exchange minimum-cost updates
+(`status=succeeded`, `level=info`, `reason_code=exchange_min_cost_adjusted`) and rejected
+minimum-cost attributions (`status=skipped`, `level=warning`) for malformed, conflicting,
+mismatched, unknown, or ambiguous untagged rejection statuses. Payloads retain only bounded
+venue, symbol, attribution source, non-negative integer asset IDs or status counts, and finite
+old/new minimum-cost values, omitting raw error payloads and exception text. Console and text
+sinks project the `[order]` message from the event, with a legacy fallback only when the
+structured console pipeline is absent or disabled.

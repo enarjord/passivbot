@@ -177,6 +177,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hsl_v9_live::hsl_v9_evaluate, m)?)?;
     m.add_function(wrap_pyfunction!(hsl_v9_live::hsl_v9_evaluate_grids, m)?)?;
     m.add_class::<hsl_v9_live::HslV9Replay>()?;
+    m.add_class::<hsl_v9_live::RealizedMemoryReplay>()?;
     m.add_function(wrap_pyfunction!(hsl_v9_live::realized_memory_v9, m)?)?;
     m.add_function(wrap_pyfunction!(
         hsl_v9_live::calc_auto_unstuck_allowance_v9,
@@ -244,6 +245,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(hysteresis, m)?)?;
     m.add_function(wrap_pyfunction!(ema_last_py, m)?)?;
+    m.add_function(wrap_pyfunction!(log_range_ema_state_py, m)?)?;
     m.add_function(wrap_pyfunction!(calc_min_entry_qty_py, m)?)?;
     m.add_function(wrap_pyfunction!(panic_limit_price_py, m)?)?;
     m.add_function(wrap_pyfunction!(calc_signed_entry_distance_fraction, m)?)?;

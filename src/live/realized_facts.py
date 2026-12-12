@@ -99,7 +99,70 @@ def _chain_helpers():
     return _hyperliquid_fill_position_chain, _unique_position_chain_order
 
 
-def _normalize(event):
+def _position_chain(raw, pside, side):
+    chain = None
+    if _has_chain_evidence(raw):
+        chain_for, _ = _chain_helpers()
+        chain = chain_for({"raw": raw, "position_side": pside,
+                           **({"side": side} if side is not _MISSING else {})})
+        if chain is not None:
+            chain = tuple(float(value) for value in chain)
+            if any(not math.isfinite(value) or value < 0.0 for value in chain):
+                chain = None
+    return chain
+
+
+def realized_ordering_proof(events):
+    """Capture mutable evidence that can affect order or duplicate equality.
+
+    For a valid tape, duplicate identities necessarily share time and pair.
+    Watch every member of each repeated block, including absent evidence.
+    A singleton's chain cannot affect its position. A later collision across
+    a checkpoint boundary always requires full canonicalization.
+    """
+    from fill_events_manager import _CompactFillRaw, _stored_fill_raw
+
+    def capture(event):
+        stored = _stored_fill_raw(event)
+        if type(stored) is _CompactFillRaw:
+            return event, stored
+        return event, _position_chain(stored, event.position_side, event.side)
+
+    first = {}
+    checks = []
+    for event in events:
+        if event.position_side == "unknown":
+            continue
+        key = event.timestamp, event.symbol, event.position_side
+        if key not in first:
+            first[key] = event
+            continue
+        previous = first[key]
+        if previous is not None:
+            checks.append(capture(previous))
+            first[key] = None
+        checks.append(capture(event))
+    return tuple(checks)
+
+
+def realized_ordering_unchanged(checks):
+    from fill_events_manager import _CompactFillRaw, _stored_fill_raw
+
+    for event, proof in checks:
+        stored = _stored_fill_raw(event)
+        if type(proof) is _CompactFillRaw:
+            # Public raw access replaces immutable storage with a mutable list.
+            # Rebuild once on that transition, even if its contents still match.
+            if stored is not proof:
+                return False
+        elif type(stored) is _CompactFillRaw or (
+            _position_chain(stored, event.position_side, event.side) != proof
+        ):
+            return False
+    return True
+
+
+def _normalize(event, raw_reader=None):
     symbol = _text(_field(event, "symbol"), "symbol")
     pside = _field(event, "position_side")
     if pside not in ("long", "short", "unknown"):
@@ -132,21 +195,17 @@ def _normalize(event):
         return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, None, ("", qty, price))
     if side is not _MISSING and side not in ("buy", "sell"):
         raise RealizedFactsError("realized fill side must be buy or sell")
-    raw = _field(event, "raw", required=False)
-    chain = None
-    if _has_chain_evidence(raw):
-        chain_for, _ = _chain_helpers()
-        chain = chain_for({"raw": raw, "position_side": pside,
-                           **({"side": side} if side is not _MISSING else {})})
-        if chain is not None:
-            chain = tuple(float(value) for value in chain)
-            if any(not math.isfinite(value) or value < 0.0 for value in chain):
-                chain = None
+    raw = (
+        raw_reader(event)
+        if raw_reader is not None and not isinstance(event, Mapping)
+        else _field(event, "raw", required=False)
+    )
+    chain = _position_chain(raw, pside, side)
     return _Fill((symbol, pside, identity), timestamp, pnl, fee, net, chain,
                  (side, qty, price))
 
 
-def canonical_realized_facts(events: Iterable[object]) -> RealizedFacts:
+def canonical_realized_facts(events: Iterable[object], *, raw_reader=None) -> RealizedFacts:
     """Return individual Rust payloads plus stable ordering diagnostics.
 
     At one timestamp, symbol/position-side blocks are sorted lexically. Within
@@ -159,7 +218,7 @@ def canonical_realized_facts(events: Iterable[object]) -> RealizedFacts:
     unique = {}
     duplicate_count = 0
     for event in events:
-        fill = _normalize(event)
+        fill = _normalize(event, raw_reader)
         previous = unique.get(fill.key)
         if previous is not None:
             if previous != fill:

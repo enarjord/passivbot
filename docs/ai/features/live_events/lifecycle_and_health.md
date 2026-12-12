@@ -107,7 +107,8 @@ deferral. Longer gaps between completed outer cycles carry forward the ordinary 
 reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
 legitimately. When the configured realized-loss gate blocks all planned closes for a side,
 the monitor reports `realized_loss_gate_blocked` and clears the uncovered-close timer.
-The risk warning `risk.realized_loss_gate_blocked` remains visible. The watchdog starts a fresh
+The risk warning `risk.realized_loss_gate_blocked` remains visible on initial block, material
+policy change, and 30-minute unchanged reminders (resetting when cleared). The watchdog starts a fresh
 interval when a close becomes eligible again. An admitted close, a close deferred by unavailable
 realized-loss memory, or an independent deferral can still trigger the alarm. Explicit deferrals
 and unavailable close inputs keep their blocking reasons. Otherwise the alarm uses
@@ -126,6 +127,9 @@ chain is a readability and volume decision, not a public/privacy boundary. Trace
 entirely observability-only: hostile or malformed exception accessors produce a bounded
 `projection_failed` detail instead of replacing the original error, its counter update,
 restart-threshold handling, startup propagation, or backoff.
+Terminal `bot.stopped` events emitted for `startup_error` or `runtime_error` (`status=failed`)
+use `level=error`, while graceful (`shutdown_gracefully`) and aborted (`status=skipped`) stops
+remain at `level=info`.
 
 Equivalent repeats use `health.summary` with the execution-error-burst reason. Its latest-failure
 fields are `latest_error_type`, optional `latest_status`, `latest_code`, and `latest_endpoint`; it

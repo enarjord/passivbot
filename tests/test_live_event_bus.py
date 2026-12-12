@@ -4836,15 +4836,74 @@ def test_authoritative_duration_is_numeric_only_and_context_scoped():
 
 
 def test_slow_fill_refresh_console_threshold_and_throttle():
+    from live.event_bus import FILLS_REFRESH_SLOW_WARNING_MS
+
+    assert FILLS_REFRESH_SLOW_WARNING_MS == 30_000
     console = ListEventSink()
     structured = ListEventSink()
     pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
-    for stamp, elapsed in ((1, 9999), (2, 10000), (3, 20000), (900002, 10000)):
-        pipeline.emit(LiveEvent(EventTypes.FILLS_REFRESH_SUMMARY, ts_ms=stamp,
-                                level="warning", data={"elapsed_ms": elapsed}))
+    for stamp, elapsed in (
+        (1, 12_000),
+        (2, 29_999),
+        (3, 30_000),
+        (4, 45_000),
+        (900_003, 30_000),
+    ):
+        pipeline.emit(
+            LiveEvent(
+                EventTypes.FILLS_REFRESH_SUMMARY,
+                ts_ms=stamp,
+                level="warning",
+                data={"elapsed_ms": elapsed},
+            )
+        )
     assert pipeline.close(timeout=2)
-    assert [event.ts_ms for event in console.events] == [2, 900002]
-    assert len(structured.events) == 4
+    assert [event.ts_ms for event in console.events] == [3, 900_003]
+    assert len(structured.events) == 5
+
+
+def test_emit_fills_refresh_summary_slow_warning_threshold_aligned_to_30s():
+    from types import SimpleNamespace
+
+    structured = ListEventSink()
+    console = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[structured], console_sink=console)
+    bot = SimpleNamespace(
+        exchange="binance",
+        user="test_user",
+        bot_id="bot_fills",
+        _live_event_current_cycle_id="cy_fills",
+        _live_event_pipeline=pipeline,
+        _emit_live_event=lambda kind, **kw: pipeline.emit(LiveEvent(kind, **kw)),
+    )
+    for elapsed_ms, caller_level in (
+        (12_000, "info"),
+        (29_999, "debug"),
+        (30_000, "info"),
+        (50_000, "error"),
+    ):
+        live_event_emitters.emit_fills_refresh_summary_event(
+            bot,
+            source="periodic",
+            refresh_mode="incremental",
+            status="succeeded" if caller_level != "error" else "failed",
+            reason_code="fills_refresh_succeeded" if caller_level != "error" else "fill_refresh_failed",
+            elapsed_ms=elapsed_ms,
+            lookback=30.0,
+            history_scope="window",
+            event_count_before=10,
+            event_count_after=10,
+            new_count=0,
+            level=caller_level,
+        )
+    assert pipeline.close(timeout=2)
+    assert [(e.data["elapsed_ms"], e.level) for e in structured.events] == [
+        (12_000, "info"),
+        (29_999, "debug"),
+        (30_000, "warning"),
+        (50_000, "error"),
+    ]
+    assert [e.data["elapsed_ms"] for e in console.events] == [30_000]
 
 
 def test_realized_close_warning_throttle_preserves_other_skip_reasons():
@@ -5217,3 +5276,122 @@ def test_pipeline_compression_backpressure_diagnostic_does_not_rotate_or_loop_wh
 
     assert pipeline.close(timeout=5.0) is True
     publisher.close(timeout=5.0)
+
+
+def test_throttle_cap_applies_to_managed_ema_transitions_and_degraded_warns_once(caplog):
+    """Managed EMA transitions respect the 512-key throttle cap and _record_degraded warns once."""
+    import logging
+    from live.event_bus import (
+        ConsoleSummarySink,
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+        _THROTTLE_STATE_MAX_KEYS,
+    )
+
+    logger = logging.getLogger("test.event_bus.r2_slim")
+    logger.setLevel(logging.INFO)
+    logger.propagate = True
+    pipeline = LiveEventPipeline(
+        console_sink=ConsoleSummarySink(logger=logger),
+    )
+    try:
+        for i in range(_THROTTLE_STATE_MAX_KEYS):
+            pipeline._throttle_last_emit_ms[
+                (
+                    "console",
+                    EventTypes.RESTING_CLOSE_PRESERVED,
+                    f"S{i}",
+                    "long",
+                    ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+                )
+            ] = 1_000 + i
+        ema_ev = LiveEvent(
+            EventTypes.EMA_UNAVAILABLE,
+            level="warning",
+            source="live",
+            component="strategy",
+            status="degraded",
+            ts_ms=2_000_000,
+            data={
+                "action": "scope_consumers_in_rust",
+                "transition": "entered",
+                "candidate_unavailable": {"count": 1, "sample": ["BTC/USDT:USDT"]},
+            },
+        )
+        route = pipeline.routes[ema_ev.event_type]
+        assert pipeline._should_emit_throttled_sink("console", ema_ev, route) is True
+        assert len(pipeline._throttle_last_emit_ms) == _THROTTLE_STATE_MAX_KEYS
+
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            pipeline._record_degraded(
+                reason_code="queue_overflow", message="live event queue full"
+            )
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+    finally:
+        pipeline.close(timeout=2.0)
+
+
+def test_failed_text_sink_does_not_arm_throttle_and_degraded_warning_fault_keeps_monitor_alive(
+    monkeypatch,
+):
+    """Failed text writes leave throttle unarmed, and logging faults in _record_degraded still deliver to monitor."""
+    import logging
+    from live.event_bus import (
+        EventTypes,
+        LiveEvent,
+        LiveEventPipeline,
+        ReasonCodes,
+    )
+
+    text_calls = 0
+    fail_text = True
+    monitor_events: list[LiveEvent] = []
+
+    class _TextSink:
+        def write(self, event: LiveEvent) -> None:
+            nonlocal text_calls
+            text_calls += 1
+            if fail_text:
+                raise OSError("disk temporarily full")
+
+    class _MonitorSink:
+        def write(self, event: LiveEvent) -> None:
+            monitor_events.append(event)
+
+    pipeline = LiveEventPipeline(
+        console_sink=None,
+        text_sink=_TextSink(),
+        monitor_sinks=[_MonitorSink()],
+    )
+    try:
+        ev = LiveEvent(
+            EventTypes.RESTING_CLOSE_PRESERVED,
+            level="info",
+            source="live",
+            component="execution",
+            symbol="BTC/USDT:USDT",
+            pside="long",
+            reason_code=ReasonCodes.REALIZED_LOSS_GATE_BLOCKED,
+            ts_ms=10_000,
+            data={"position_qty": 1.0, "order_count": 1, "remaining_qty": 1.0, "orders_digest": "abc"},
+        )
+        pipeline.emit(ev)
+        assert text_calls == 1
+        fail_text = False
+        pipeline.emit(ev)
+        assert text_calls == 2, "failed text write must not arm 30m throttle"
+        # Next identical repeat AFTER successful text write IS throttled.
+        pipeline.emit(ev)
+        assert text_calls == 2
+
+        # Fallback logging.warning raising ValueError (closed stderr) must still deliver to monitor sink.
+        monkeypatch.setattr(logging, "warning", lambda *a, **k: (_ for _ in ()).throw(ValueError("I/O operation on closed file")))
+        monitor_events.clear()
+        pipeline._record_degraded(reason_code="queue_overflow", message="queue full")
+        assert any(e.reason_code == "queue_overflow" for e in monitor_events)
+    finally:
+        pipeline.close(timeout=2.0)

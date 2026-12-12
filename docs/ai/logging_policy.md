@@ -148,7 +148,10 @@ scope state. Account-generation changes and concurrent input or scope warnings k
 severity, including in the console fallback. Both observations remain durable. Equivalent degraded
 observations get an event-driven repeat summary at most every five minutes. No reminder is generated
 without a new observation. Presentation state is bounded,
-resets on restart, and advances its delivery checkpoint only after a successful sink write.
+resets on restart, and advances its delivery checkpoint only when the sink write returns without raising
+(errors handled internally by standard Python `logging` handlers via `Handler.handleError()` follow
+normal stdlib logging semantics without per-handler replay tracking; structured and monitor sinks
+remain durable).
 
 ### Incident Projection
 
@@ -267,7 +270,7 @@ tracebacks. See `features/equity_hard_stop_loss.md` for the episode and terminal
 
 ## Console Health And Refresh Boundaries
 
-Fill refreshes lasting at least 10 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Order-wave summaries include bounded filter counts and symbol samples.
+Fill refreshes lasting at least 30 seconds and close submissions deferred by realized-close admission each warn at most once per 15 minutes. Unchanged persistent `risk.realized_loss_gate_blocked` warnings repeat at most once every 30 minutes (emitting immediately on initial block or material policy change and resetting when cleared), and degraded realized-loss-gate resting-close preservations (`order.resting_close_preserved` with `reason_code=realized_loss_gate_blocked`) emit at INFO to structured and monitor sinks while console and text projection throttle unchanged full-set preservation signatures for 30 minutes. Order-wave summaries include bounded filter counts and symbol samples.
 
 The periodic heartbeat reports current open orders, last-loop duration, account observation age,
 and held close coverage (resting, waiting on a proven native trailing diagnostic, blocked by

@@ -29,6 +29,7 @@ import weakref
 import passivbot_rust as pbr
 import logging
 import math
+import operator
 import re
 from pathlib import Path
 from cli_utils import (
@@ -48,6 +49,7 @@ from candlestick_manager import (
 )
 from bitget_fill_history import BITGET_UTA_RETENTION_MS
 from fill_events_manager import (
+    FillEvent,
     FillEventCacheContractError,
     FillEventsManager,
     FillRefreshWork,
@@ -113,6 +115,7 @@ from live.console_health import (
 from live.event_bus import (
     ConsoleSummarySink,
     EventTypes,
+    FILLS_REFRESH_SLOW_WARNING_MS,
     format_ema_unavailable_console,
     format_entry_distance_percent,
     format_forager_eligibility_console,
@@ -252,6 +255,26 @@ class _OrchestratorEmaSpanRequirements:
     m1_lr_spans: list[float]
     required_forager_volume_spans: set[float]
     required_forager_m1_lr_spans: set[float]
+
+
+@dataclass(frozen=True)
+class _RealizedMemoryInputs:
+    """Canonical realized-memory fill input derived from one exact fill sequence.
+
+    ``events`` holds the source FillEvent objects so identity comparison cannot
+    alias a recycled object. Mutable raw ordering evidence is checked separately.
+    """
+
+    manager: object
+    origin: int
+    events: tuple
+    span: float
+    replay: pbr.RealizedMemoryReplay
+    ordering_proof: tuple
+    fill_count: int
+    ordering_reasons: tuple[str, ...]
+    ambiguous_cohort_count: int
+    proven_pair_chain_count: int
 
 
 @dataclass
@@ -1107,6 +1130,12 @@ class Passivbot:
     _emit_market_snapshot_diagnostic_skipped_event = (
         live_event_emitters.emit_market_snapshot_diagnostic_skipped_event
     )
+    _emit_market_quote_diagnostic_event = (
+        live_event_emitters.emit_market_quote_diagnostic_event
+    )
+    _emit_execution_min_cost_attribution_event = (
+        live_event_emitters.emit_execution_min_cost_attribution_event
+    )
     _emit_execution_loop_error_burst_event = (
         live_event_emitters.emit_execution_loop_error_burst_event
     )
@@ -1715,12 +1744,19 @@ class Passivbot:
             fetch_tickers=getattr(self, "fetch_tickers", None),
             fetch_tickers_for_symbols=getattr(self, "fetch_tickers_for_symbols", None),
             fetch_market_tickers_for_symbols=getattr(self, "fetch_market_tickers_for_symbols", None),
+            fetch_fallback_tickers_for_symbols=getattr(
+                self, "fetch_fallback_tickers_for_symbols", None
+            ),
             ticker_strategy=self._market_snapshot_ticker_strategy(),
         )
         if self.monitor_publisher is not None or self._live_event_pipeline is not None:
             self.cm.set_persist_batch_observer(self._handle_candle_persist_event)
+            self.market_snapshot_provider.set_fallback_observer(
+                self._handle_market_snapshot_fallback_event
+            )
         if self._live_event_pipeline is not None:
             self.cm.set_disk_load_observer(self._handle_candle_disk_load_event)
+            self.cm.set_index_contention_observer(self._handle_candle_index_contention_event)
             self.cm.set_ohlc_repair_observer(self._handle_candle_ohlc_repair_event)
             if hasattr(self.ccp, "set_ohlc_repair_observer"):
                 self.ccp.set_ohlc_repair_observer(self._handle_candle_ohlc_repair_event)
@@ -1810,6 +1846,7 @@ class Passivbot:
             tail_slack_hours = 0.0
         self.candle_disk_check_tail_slack_hour_ms = int(tail_slack_hours * 60 * 60_000)
         self._candle_disk_check_last_ms = 0
+        self._candle_disk_coverage_unhealthy_state: dict[tuple[str, str], dict[str, Any]] = {}
         disapproved_mode = self.live_value("disapproved_position_mode")
         self.PB_mode_stop = {"long": disapproved_mode, "short": disapproved_mode}
 
@@ -1863,7 +1900,10 @@ class Passivbot:
 
         # Realized-loss gate logging throttle
         self._loss_gate_last_log_ms = {}
-        self._loss_gate_log_interval_ms = 5 * 60 * 1000  # 5 minutes
+        self._loss_gate_active_state = {}
+        self._loss_gate_log_interval_ms = (
+            live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS
+        )
         # Effective min-cost gate logging throttle
         self._min_effective_cost_last_log_ms = {}
         self._min_effective_cost_log_interval_ms = 60 * 60 * 1000  # 1 hour
@@ -5445,6 +5485,157 @@ class Passivbot:
                 )
                 self.first_timestamps[symbol] = None
 
+    @staticmethod
+    def _normalize_coverage_missing_spans(
+        spans: Any,
+        *,
+        step_ms: int,
+    ) -> tuple[tuple[int, int], ...]:
+        step = max(1, int(step_ms or ONE_MIN_MS))
+        parsed: list[tuple[int, int]] = []
+        try:
+            iterable = list(spans or [])
+        except TypeError:
+            iterable = []
+        for item in iterable:
+            try:
+                lo_raw, hi_raw = item
+                lo = int(lo_raw)
+                hi = int(hi_raw)
+            except Exception:
+                continue
+            if hi < lo:
+                lo, hi = hi, lo
+            parsed.append((lo, hi))
+        if not parsed:
+            return ()
+        parsed.sort()
+        merged: list[tuple[int, int]] = [parsed[0]]
+        for lo, hi in parsed[1:]:
+            prev_lo, prev_hi = merged[-1]
+            if lo <= prev_hi + step:
+                merged[-1] = (prev_lo, max(prev_hi, hi))
+            else:
+                merged.append((lo, hi))
+        return tuple(merged)
+
+    @staticmethod
+    def _coverage_spans_covered_by(
+        current_spans: tuple[tuple[int, int], ...],
+        previous_spans: tuple[tuple[int, int], ...],
+    ) -> bool:
+        if not current_spans or not previous_spans:
+            return False
+        prev_idx = 0
+        prev_len = len(previous_spans)
+        for lo, hi in current_spans:
+            while prev_idx < prev_len and previous_spans[prev_idx][1] < lo:
+                prev_idx += 1
+            if prev_idx >= prev_len:
+                return False
+            prev_lo, prev_hi = previous_spans[prev_idx]
+            if not (prev_lo <= lo and hi <= prev_hi):
+                return False
+        return True
+
+    def _emit_candle_coverage_audit_result(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        step_ms: int,
+        start_ts: int,
+        end_ts: int,
+        report: Optional[Dict[str, Any]],
+        unhealthy_state: Dict[tuple[str, str], Dict[str, Any]],
+        audited_scopes: set[tuple[str, str]],
+    ) -> None:
+        scope_key = (str(symbol), str(timeframe))
+        audited_scopes.add(scope_key)
+        report_in = dict(report or {})
+        ok = bool(report_in.get("ok", False))
+        prev = unhealthy_state.get(scope_key)
+        if ok:
+            if prev is not None:
+                unhealthy_state.pop(scope_key, None)
+                self._emit_candle_coverage_checked_event(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    report=report,
+                    context="required_disk_audit",
+                    required=True,
+                    level_override="info",
+                    status_override="recovered",
+                    transition="cleared",
+                    suppressed_audits=int(prev.get("suppressed_audits", 0) or 0),
+                )
+            else:
+                self._emit_candle_coverage_checked_event(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    report=report,
+                    context="required_disk_audit",
+                    required=True,
+                )
+            return
+
+        step = max(1, int(step_ms or ONE_MIN_MS))
+        aligned_end_ts = (int(end_ts) // step) * step
+        normalized_spans = Passivbot._normalize_coverage_missing_spans(
+            report_in.get("missing_spans"),
+            step_ms=step,
+        )
+        touches_tail = any(hi >= aligned_end_ts for _lo, hi in normalized_spans)
+        unchanged_historical = (
+            prev is not None
+            and bool(normalized_spans)
+            and not touches_tail
+            and Passivbot._coverage_spans_covered_by(
+                normalized_spans,
+                tuple(prev.get("spans") or ()),
+            )
+        )
+        if unchanged_historical:
+            suppressed = int(prev.get("suppressed_audits", 0) or 0) + 1
+            unhealthy_state[scope_key] = {
+                "spans": normalized_spans,
+                "suppressed_audits": suppressed,
+            }
+            self._emit_candle_coverage_checked_event(
+                symbol=symbol,
+                timeframe=timeframe,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                report=report,
+                context="required_disk_audit",
+                required=True,
+                level_override="debug",
+                status_override="degraded",
+                transition="unchanged",
+                suppressed_audits=suppressed,
+            )
+            return
+
+        transition = "entered" if prev is None else "changed"
+        unhealthy_state[scope_key] = {
+            "spans": normalized_spans,
+            "suppressed_audits": 0,
+        }
+        self._emit_candle_coverage_checked_event(
+            symbol=symbol,
+            timeframe=timeframe,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            report=report,
+            context="required_disk_audit",
+            required=True,
+            transition=transition,
+        )
+
     async def audit_required_candle_disk_coverage(
         self, symbols: Optional[Iterable[str]] = None
     ) -> None:
@@ -5454,6 +5645,11 @@ class Passivbot:
                 return
         except Exception:
             return
+
+        unhealthy_state = getattr(self, "_candle_disk_coverage_unhealthy_state", None)
+        if not isinstance(unhealthy_state, dict):
+            unhealthy_state = {}
+            self._candle_disk_coverage_unhealthy_state = unhealthy_state
 
         # Only log for symbols that are actively relevant to the live bot.
         def _should_log_symbol(sym: str) -> bool:
@@ -5500,6 +5696,8 @@ class Passivbot:
             symbols_by_side[pside] = syms
         symbol_list = sorted(set().union(*symbols_by_side.values()))
         if not symbol_list:
+            if symbol_filter is None:
+                unhealthy_state.clear()
             return
 
         forager_enabled = {
@@ -5544,6 +5742,7 @@ class Passivbot:
         )
         end_final = max(0, int(end_final) - tail_slack_ms)
         end_final_hour = max(0, int(end_final_hour) - tail_slack_hour_ms)
+        audited_scopes: set[tuple[str, str]] = set()
 
         for sym in symbol_list:
             win = int(per_symbol_win.get(sym, 0) or 0)
@@ -5557,14 +5756,15 @@ class Passivbot:
                     timeframe="1m",
                     log_level=log_level,
                 )
-                self._emit_candle_coverage_checked_event(
+                self._emit_candle_coverage_audit_result(
                     symbol=sym,
                     timeframe="1m",
+                    step_ms=ONE_MIN_MS,
                     start_ts=start_ts,
                     end_ts=int(end_final),
                     report=report,
-                    context="required_disk_audit",
-                    required=True,
+                    unhealthy_state=unhealthy_state,
+                    audited_scopes=audited_scopes,
                 )
             warm_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
             if warm_hours > 0 and end_final_hour > 0:
@@ -5577,15 +5777,21 @@ class Passivbot:
                     timeframe="1h",
                     log_level=log_level,
                 )
-                self._emit_candle_coverage_checked_event(
+                self._emit_candle_coverage_audit_result(
                     symbol=sym,
                     timeframe="1h",
+                    step_ms=60 * ONE_MIN_MS,
                     start_ts=start_ts,
                     end_ts=int(end_final_hour),
                     report=report,
-                    context="required_disk_audit",
-                    required=True,
+                    unhealthy_state=unhealthy_state,
+                    audited_scopes=audited_scopes,
                 )
+
+        if symbol_filter is None:
+            for stale_key in list(unhealthy_state):
+                if stale_key not in audited_scopes:
+                    unhealthy_state.pop(stale_key, None)
 
     def _required_candle_windows_by_symbol(
         self, symbols: Optional[Iterable[str]] = None
@@ -6550,6 +6756,14 @@ class Passivbot:
     def _handle_candle_ohlc_repair_event(self, payload: dict[str, Any]) -> None:
         """Emit bounded OHLC envelope repair telemetry into the centralized event stream."""
         live_event_emitters.emit_candle_ohlc_envelope_repaired_event(self, payload)
+
+    def _handle_candle_index_contention_event(self, payload: dict[str, Any]) -> None:
+        """Emit bounded candle-index lock contention telemetry into the centralized event stream."""
+        live_event_emitters.emit_candle_index_write_contended_event(self, payload)
+
+    def _handle_market_snapshot_fallback_event(self, payload: dict[str, Any]) -> None:
+        """Emit bounded live-quote per-symbol fallback transitions into the centralized event stream."""
+        live_event_emitters.emit_market_snapshot_fallback_event(self, payload)
 
     def _handle_candle_disk_load_event(self, payload: dict[str, Any]) -> None:
         """Emit summarized candle disk-load events without flooding monitor storage."""
@@ -9577,6 +9791,8 @@ class Passivbot:
                 getattr(self, "_hsl_mode_override_reasons", {}).get((side, symbol))
                 if transition.endswith("manual") else None
             )
+            if transition.endswith("tp_only"):
+                cause = getattr(self, "_cooldown_mode_override_reasons", {}).get((side, symbol))
             key = (change_type, side, transition, suffix, cause)
             groups.setdefault(key, []).append((elm, symbol))
         for (change_type, side, transition, suffix, cause), rows in groups.items():
@@ -12150,7 +12366,7 @@ class Passivbot:
                 logging.INFO
                 if new_events
                 or blocking_or_confirmation_refresh
-                or elapsed_ms >= 30_000
+                or elapsed_ms >= FILLS_REFRESH_SLOW_WARNING_MS
                 else logging.DEBUG
             )
             logging.debug(
@@ -12525,7 +12741,8 @@ class Passivbot:
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
-        reasons = set()
+        reasons = {}
+        self._cooldown_mode_override_reasons = reasons
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12546,13 +12763,14 @@ class Passivbot:
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
-                    reasons.add(reason)
+                    reasons[(side, symbol)] = reason
         if blocked:
-            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
-            reason = non_transient[0] if non_transient else sorted(reasons)[0]
+            counts = Counter(reasons.values())
+            non_transient = sorted(counts.keys() - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(counts)[0]
             self._report_fill_risk_degradation(
                 "entry_cooldown", reason,
-                affected_count=len(blocked), affected=blocked[:8],
+                affected_count=len(blocked), affected=blocked[:8], reason_counts=dict(counts),
             )
         else:
             self._clear_fill_risk_degradation("entry_cooldown")
@@ -12563,20 +12781,88 @@ class Passivbot:
         self._realized_loss_memory_diagnostics = {"now": now_ms, "drawdown": None}
         return None
 
+    def _reusable_realized_memory_inputs(self, events, origin, span) -> _RealizedMemoryInputs | None:
+        """Prove a complete frozen prefix. Corrections and reloads require a fresh replay."""
+        memo = getattr(self, "_realized_memory_inputs_memo", None)
+        if memo is None:
+            return None
+        if (
+            memo.manager is self._pnls_manager
+            and memo.origin == origin
+            and memo.span == span
+            and len(memo.events) <= len(events)
+            and all(map(operator.is_, memo.events, events))
+        ):
+            if len(memo.events) != len(events):
+                # Superseded even if the new history fails a readiness check.
+                self._realized_memory_inputs_memo = None
+            return memo
+        self._realized_memory_inputs_memo = None
+        return None
+
+    def _build_realized_memory_inputs(
+        self, events, origin, span, now_ms, prefix: _RealizedMemoryInputs | None
+    ) -> _RealizedMemoryInputs:
+        from live.realized_facts import (
+            canonical_realized_facts, realized_ordering_proof, realized_ordering_unchanged,
+        )
+
+        def proof(rows):
+            if all(type(row) is FillEvent for row in rows):
+                return realized_ordering_proof(rows)
+            return ()
+
+        if prefix is not None and not realized_ordering_unchanged(prefix.ordering_proof):
+            self._realized_memory_inputs_memo = None
+            prefix = None
+        if prefix is not None and len(prefix.events) == len(events):
+            return prefix
+        if prefix is not None:
+            # Only independent, strictly later cohorts compose. Rust checks
+            # timestamps and identities against the validated prefix.
+            suffix = events[len(prefix.events):]
+            tail = canonical_realized_facts(suffix, raw_reader=_read_fill_raw)
+            extended = prefix.replay.extend_later(json.dumps(tail.fills, allow_nan=False), now_ms)
+            if extended is not None:
+                return _RealizedMemoryInputs(
+                    manager=self._pnls_manager, origin=origin, span=span, events=tuple(events),
+                    ordering_proof=prefix.ordering_proof + proof(suffix),
+                    replay=extended, fill_count=prefix.fill_count + len(tail.fills),
+                    ordering_reasons=tuple(sorted(set(prefix.ordering_reasons).union(tail.reasons))),
+                    ambiguous_cohort_count=prefix.ambiguous_cohort_count + tail.ambiguous_cohort_count,
+                    proven_pair_chain_count=prefix.proven_pair_chain_count + tail.proven_pair_chain_count,
+                )
+
+        ordered = canonical_realized_facts(events, raw_reader=_read_fill_raw)
+        payload = json.dumps({
+            "start": origin, "now": now_ms, "known_origin": origin == 0,
+            "memory_ema_span_minutes": span, "fills": ordered.fills,
+        }, allow_nan=False)
+        return _RealizedMemoryInputs(
+            manager=self._pnls_manager, origin=origin, span=span, events=tuple(events),
+            replay=pbr.RealizedMemoryReplay(payload),
+            ordering_proof=proof(events),
+            fill_count=len(ordered.fills),
+            ordering_reasons=ordered.reasons,
+            ambiguous_cohort_count=ordered.ambiguous_cohort_count,
+            proven_pair_chain_count=ordered.proven_pair_chain_count,
+        )
+
     def _get_realized_loss_memory(self) -> dict | None:
         """Replay the account's canonical net-realized fills from the fixed origin."""
         if not self._orchestrator_uses_realized_pnl():
+            self._realized_memory_inputs_memo = None
             self._clear_fill_risk_degradation("realized_loss_memory")
             self._realized_loss_memory_diagnostics = None
             return None
         now_ms = int(self.get_exchange_time())
         if getattr(self, "_pnls_manager", None) is None:
+            self._realized_memory_inputs_memo = None
             return self._unavailable_realized_loss_memory(now_ms, "missing_fill_manager")
-        from live.realized_facts import canonical_realized_facts
-
         span, _, _ = require_loss_realization_policy(self.config)
         origin = self._realized_memory_start_ms(now_ms)
         events = self._pnls_manager.get_events(start_ms=origin, end_ms=now_ms)
+        reusable = self._reusable_realized_memory_inputs(events, origin, span)
         try:
             self._assert_pnl_history_safe_for_risk(
                 events, context="account realized-loss memory", start_ms=origin, end_ms=now_ms,
@@ -12585,25 +12871,20 @@ class Passivbot:
             return self._unavailable_realized_loss_memory(now_ms, exc.reason_code)
         if not self._fills_confirmed_for_risk():
             return self._unavailable_realized_loss_memory(now_ms, "fills_unconfirmed")
-        ordered = canonical_realized_facts(events)
+        from live.realized_facts import RealizedFactsError
+
         known_origin = origin == 0
         initialization = "known_zero_origin" if known_origin else "unknown_prefix_zero"
-        payload = {
-            "start": origin,
-            "now": now_ms,
-            "known_origin": known_origin,
-            "memory_ema_span_minutes": span,
-            "fills": list(ordered.fills),
-        }
         try:
-            memory = json.loads(pbr.realized_memory_v9(json.dumps(payload, allow_nan=False)))
+            inputs = self._build_realized_memory_inputs(events, origin, span, now_ms, reusable)
+            memory = json.loads(inputs.replay.at(now_ms))
             if (
                 not isinstance(memory, dict)
                 or type(memory["start"]) is not int or memory["start"] != origin
                 or type(memory["now"]) is not int or memory["now"] != now_ms
                 or type(memory["drawdown"]) not in (int, float)
                 or not math.isfinite(memory["drawdown"]) or memory["drawdown"] < 0
-                or type(memory["fills"]) is not int or memory["fills"] != len(ordered.fills)
+                or type(memory["fills"]) is not int or memory["fills"] != inputs.fill_count
                 or type(memory["unknown_prefix"]) is not bool
                 or memory["unknown_prefix"] == known_origin
                 or memory["initialization"] != initialization
@@ -12615,12 +12896,18 @@ class Passivbot:
                 or memory["span_minutes"] != span
             ):
                 raise ValueError("invalid realized-loss memory envelope")
+        except RealizedFactsError:
+            raise
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise FatalBotException("invalid v9 realized-loss memory producer output") from exc
 
-        memory["ordering_reasons"] = list(ordered.reasons)
-        memory["ambiguous_cohort_count"] = ordered.ambiguous_cohort_count
-        memory["proven_pair_chain_count"] = ordered.proven_pair_chain_count
+        memory["ordering_reasons"] = list(inputs.ordering_reasons)
+        memory["ambiguous_cohort_count"] = inputs.ambiguous_cohort_count
+        memory["proven_pair_chain_count"] = inputs.proven_pair_chain_count
+        if inputs is not reusable and all(type(event) is FillEvent for event in inputs.events):
+            # Frozen scalar fields and the separately checked ordering proof
+            # cover the facts used by the validated replay.
+            self._realized_memory_inputs_memo = inputs
         previous = getattr(self, "_realized_loss_memory_diagnostics", None)
         if not known_origin and (
             previous is None or previous.get("start") != origin or previous["span_minutes"] != span
@@ -12858,9 +13145,44 @@ class Passivbot:
         self, out: dict, idx_to_symbol: dict[int, str]
     ) -> None:
         """Emit visible warnings for close orders blocked by realized-loss gate."""
-        diagnostics = out.get("diagnostics", {}) if isinstance(out, dict) else {}
-        blocks = diagnostics.get("loss_gate_blocks", [])
+        if not isinstance(out, dict):
+            return
+        diagnostics = out.get("diagnostics", {})
+        blocks = (
+            diagnostics.get("loss_gate_blocks", [])
+            if isinstance(diagnostics, dict)
+            else []
+        )
+        last_log_map = getattr(self, "_loss_gate_last_log_ms", None)
+        if not isinstance(last_log_map, dict):
+            last_log_map = {}
+            self._loss_gate_last_log_ms = last_log_map
+        active_state_map = getattr(self, "_loss_gate_active_state", None)
+        if not isinstance(active_state_map, dict):
+            active_state_map = {}
+            self._loss_gate_active_state = active_state_map
         if not isinstance(blocks, list) or not blocks:
+            last_log_map.clear()
+            active_state_map.clear()
+            return
+        valid_blocks = []
+        active_keys = set()
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            symbol = idx_to_symbol.get(int(block.get("symbol_idx", -1)), "unknown")
+            pside = str(block.get("pside", "unknown"))
+            order_type = str(block.get("order_type", "unknown"))
+            throttle_key = f"{symbol}:{pside}:{order_type}"
+            active_keys.add(throttle_key)
+            valid_blocks.append((block, symbol, pside, order_type, throttle_key))
+        for stale_key in list(last_log_map):
+            if stale_key not in active_keys:
+                last_log_map.pop(stale_key, None)
+        for stale_key in list(active_state_map):
+            if stale_key not in active_keys:
+                active_state_map.pop(stale_key, None)
+        if not valid_blocks:
             return
         emit_blocked_event = getattr(
             self, "_emit_realized_loss_gate_blocked_event", None
@@ -12871,24 +13193,32 @@ class Passivbot:
             and Passivbot._live_event_console_available(self)
             and getattr(pipeline, "console_sink", None) is not None
         )
+        interval_ms = getattr(
+            self,
+            "_loss_gate_log_interval_ms",
+            live_event_emitters.REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS,
+        )
         now_ms = utc_ms()
-        for block in blocks:
-            if not isinstance(block, dict):
+        for block, symbol, pside, order_type, throttle_key in valid_blocks:
+            loss_gate_enabled = bool(block["loss_gate_enabled"])
+            max_drawdown_fraction = block["loss_gate_max_drawdown_fraction"]
+            material_state = (
+                loss_gate_enabled,
+                live_event_emitters._safe_float(max_drawdown_fraction),
+            )
+            previous_state = active_state_map.get(throttle_key)
+            last_log_ms = last_log_map.get(throttle_key)
+            material_change = previous_state != material_state
+            reminder_due = last_log_ms is None or (now_ms - last_log_ms) >= interval_ms
+            if not material_change and not reminder_due:
                 continue
-            symbol = idx_to_symbol.get(int(block.get("symbol_idx", -1)), "unknown")
-            pside = str(block.get("pside", "unknown"))
-            order_type = str(block.get("order_type", "unknown"))
-            throttle_key = f"{symbol}:{pside}:{order_type}"
-            last_log_ms = self._loss_gate_last_log_ms.get(throttle_key, 0)
-            if (now_ms - last_log_ms) < self._loss_gate_log_interval_ms:
-                continue
-            self._loss_gate_last_log_ms[throttle_key] = now_ms
+            last_log_map[throttle_key] = now_ms
+            active_state_map[throttle_key] = material_state
             qty = float(block.get("qty", 0.0) or 0.0)
             price = float(block.get("price", 0.0) or 0.0)
             projected_pnl = float(block.get("projected_pnl", 0.0) or 0.0)
             projected_balance = float(block.get("projected_balance_after", 0.0) or 0.0)
             balance_floor = float(block.get("balance_floor", 0.0) or 0.0)
-            max_drawdown_fraction = block["loss_gate_max_drawdown_fraction"]
             if not structured_console_available:
                 logging.warning(
                     "[risk] order blocked by realized-loss gate | %s %s %s qty=%.10g price=%.10g "
@@ -13195,8 +13525,16 @@ class Passivbot:
         if not isinstance(selections, list) or not selections:
             self._forager_health_state = {}
             return
+        selected_indices_by_pside = {
+            selection["pside"]: list(selection.get("selected_symbol_indices") or ())
+            for selection in selections
+            if isinstance(selection, dict) and selection.get("pside") in ("long", "short")
+        }
+        planned_orders = out.get("orders") if isinstance(out, dict) else None
         twel_saturated = forager_health.twel_saturated_from_orchestrator_input(
-            orchestrator_input
+            orchestrator_input,
+            selected_symbol_indices=selected_indices_by_pside,
+            planned_orders=planned_orders,
         )
         health_inputs = {
             selection["pside"]: {
@@ -13368,6 +13706,13 @@ class Passivbot:
             entry_health = health[pside]
             persistent = entry_health["persistent_exclusions"]
             deferral_reason = selection["deferral_reason"]
+            unavailable = (
+                selection["ranking_required"]
+                and not deferral_reason
+                and selection["candidate_count"] > 0
+                and selection["eligible_count"] == 0
+                and not selected_symbols
+            )
             reason_code = "rust_orchestrator_selection"
             if entry_health["stall_warning_due"]:
                 reason_code = ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
@@ -13375,6 +13720,8 @@ class Passivbot:
                 reason_code = ReasonCodes.PERSISTENT_FEATURE_EXCLUSION
             elif deferral_reason:
                 reason_code = deferral_reason
+            elif unavailable:
+                reason_code = ReasonCodes.SELECTION_UNAVAILABLE
             exclusions = health_inputs[pside]["excluded_candidates"]
             status = "succeeded" if selected_symbols else "skipped"
             if deferral_reason:
@@ -13416,7 +13763,7 @@ class Passivbot:
             )
             # Empty eligibility has no selection to change when only capacity
             # changes. Retain the real slot count in the durable/debug payload.
-            info_key = (selected_set_key, slots_to_fill if selected_symbols else None)
+            info_key = (selected_set_key, slots_to_fill if selected_symbols else None, unavailable)
             debug_key = (info_key, score_key)
             state = self._forager_selection_log_state.setdefault(pside, {})
             last_info_key = state.get("info_key")
@@ -13457,6 +13804,8 @@ class Passivbot:
                     if replacement_changed
                     else "selection_changed" if info_changed else "periodic"
                 )
+                if unavailable:
+                    reason = ReasonCodes.SELECTION_UNAVAILABLE
                 logging.info(
                     Passivbot._format_forager_selection_summary(
                         pside=pside,

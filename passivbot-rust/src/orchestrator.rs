@@ -2805,39 +2805,6 @@ mod core {
         Ok(())
     }
 
-    /// A flat incumbent (a symbol with a resting entry) whose ranking features are
-    /// transiently missing keeps its slot instead of being dropped from the selection.
-    /// Dropping it would turn a data outage into a trading-state change: the symbol
-    /// leaves `normal`, and its resting entries are cancelled. Only free slots are
-    /// used, so healthy ranked candidates always take precedence. Invalid values and
-    /// RMS warm-up stay excluded; the exclusions remain reported unchanged.
-    fn retain_incumbents_with_missing_ranking_features(
-        selection: &mut ForagerSelectionResult,
-        exclusions: &[ForagerExclusionDiagnostic],
-        cfg: &ForagerSelectionConfig,
-    ) {
-        let mut free = cfg.slots_to_fill.saturating_sub(selection.selected_indices.len());
-        for exclusion in exclusions {
-            if free == 0 {
-                break;
-            }
-            let transient = matches!(
-                exclusion.reason,
-                ForagerExclusionReason::MissingVolume
-                    | ForagerExclusionReason::MissingLogRange
-                    | ForagerExclusionReason::MissingEmaBands
-                    | ForagerExclusionReason::MissingRms
-            );
-            if transient
-                && cfg.incumbent_indices.contains(&exclusion.symbol_idx)
-                && !selection.selected_indices.contains(&exclusion.symbol_idx)
-            {
-                selection.selected_indices.push(exclusion.symbol_idx);
-                free -= 1;
-            }
-        }
-    }
-
     fn select_forager_for_side(
         input: &OrchestratorInput,
         candidate_indices: &[usize],
@@ -2888,7 +2855,7 @@ mod core {
             derived_cache,
             features,
             diagnostics,
-            (!deferred).then_some(&mut exclusions),
+            (collect_live_diagnostics && !deferred).then_some(&mut exclusions),
         )?;
         let (selection, eligible_count, deferral_reason) = if deferred {
             (
@@ -2897,9 +2864,8 @@ mod core {
                 Some(ForagerRankingDeferralReason::StartupRefreshPending),
             )
         } else {
-            let mut selection = select_eligible_forager_candidates(features, &cfg)
+            let selection = select_eligible_forager_candidates(features, &cfg)
                 .map_err(map_forager_selection_error)?;
-            retain_incumbents_with_missing_ranking_features(&mut selection, &exclusions, &cfg);
             (selection, candidate_count - exclusions.len(), None)
         };
         if collect_live_diagnostics {
@@ -6918,44 +6884,6 @@ mod core {
                     OrchestratorError::MissingEma { symbol_idx: 2 },
                 );
             }
-        }
-
-        #[test]
-        fn forager_incumbent_with_missing_ranking_feature_keeps_its_slot() {
-            // Symbols 0 and 1 are flat incumbents with resting entries; 2 is a healthy challenger.
-            let mut input = forager_rms_input(&[0.1, 0.2, 0.3]);
-            input.global.global_bot_params.long.n_positions = 2;
-            input.global.global_bot_params.long.total_wallet_exposure_limit_ratio = 2.0;
-            input.forager_hysteresis = Some(crate::orchestrator::ForagerHysteresisState {
-                incumbent_long: [0, 1].into_iter().collect(),
-                ..Default::default()
-            });
-            for idx in [0, 1] {
-                input.symbols[idx].emas.m1.signed_rms_directionality.clear();
-                input.symbols[idx].rms_directionality_unavailable.forager.push(1.0);
-            }
-
-            let output = super::compute_ideal_orders(&input).unwrap();
-            let selection = &output.diagnostics.forager_selections[0];
-            // The healthy candidate is ranked first; one incumbent keeps the remaining slot.
-            assert_eq!(selection.selected_symbol_indices, [2, 0]);
-            assert_eq!(selection.excluded_candidates.len(), 2);
-
-            // With room for everyone, ranking is not required and all candidates stay selected.
-            input.global.global_bot_params.long.n_positions = 3;
-            input.global.global_bot_params.long.total_wallet_exposure_limit_ratio = 3.0;
-            let output = super::compute_ideal_orders(&input).unwrap();
-            assert_eq!(
-                output.diagnostics.forager_selections[0].selected_symbol_indices,
-                [0, 1, 2]
-            );
-            input.global.global_bot_params.long.n_positions = 2;
-            input.global.global_bot_params.long.total_wallet_exposure_limit_ratio = 2.0;
-
-            // A non-incumbent with a missing feature is still dropped.
-            input.forager_hysteresis = None;
-            let output = super::compute_ideal_orders(&input).unwrap();
-            assert_eq!(output.diagnostics.forager_selections[0].selected_symbol_indices, [2]);
         }
 
         #[test]

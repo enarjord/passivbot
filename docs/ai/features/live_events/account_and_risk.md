@@ -103,6 +103,10 @@ resetting the timer when the consumer clears or succeeds. Once `fills` is confir
 faults (`fill_history_coverage_unavailable`) and all other non-transient fill-risk reasons
 (`missing_fill_manager`, `pending_realized_pnl`, and `degraded_realized_pnl`) warn immediately.
 
+Entry-cooldown degradation includes `reason_counts` by affected symbol-side pair.
+INFO mode transitions into `tp_only` caused by this restriction group by the current
+pair's fill-history reason. This leaves the immediate entry restriction unchanged.
+
 ## HSL Observations
 
 HSL emits `hsl.status` with `engine=hsl` and one bounded aggregate per
@@ -187,7 +191,10 @@ aggregated across multiple order IDs, and fills exceeding the submitted quantity
 reports resting orders with unknown reduce-only status or execution type, missing
 remaining quantity, contradictory side, or duplicate client IDs. Lookup diagnostics
 repeat at most once every five minutes. Reservation warnings repeat at most once per
-reason within the same interval.
+reason within the same interval. `risk.realized_loss_gate_blocked` emits a warning
+immediately on first block or a material policy change (scope, order type, gate enablement,
+or max-drawdown cap), repeats unchanged steady-state blocks at most once every 30 minutes,
+and resets its throttle state when the block clears.
 
 Rust classifies held positions at the actual unstuck gates and reports allowance, exposure/EMA
 thresholds, projected post-fill exposure, eligibility and proposal details. Final native orders determine `selected`;

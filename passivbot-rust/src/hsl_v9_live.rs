@@ -269,53 +269,101 @@ struct RealizedInput {
     fills: Vec<RealizedFill>,
 }
 
-fn validate_realized_facts(start: i64, now: i64, fills: &[RealizedFill]) -> Result<bool, String> {
-    if start < 0 || start > now {
-        return Err("invalid v9 realized-memory interval".into());
-    }
-    let mut previous = start;
-    let mut identities = BTreeSet::new();
-    let mut same_time = false;
-    for (i, fill) in fills.iter().enumerate() {
-        if fill.timestamp < previous
-            || fill.timestamp > now
-            || fill.identity.is_empty()
-            || !identities.insert(&fill.identity)
-            || !fill.net.is_finite()
-        {
-            return Err("unordered, duplicate, nonfinite or future v9 realized fill".into());
-        }
-        same_time |= i > 0 && fill.timestamp == previous;
-        previous = fill.timestamp;
-    }
-    Ok(same_time)
+/// A validated canonical prefix, frozen at the final fill, never at a query.
+/// A late fill can precede the previous query clock without requiring an inverse EMA.
+#[pyclass(frozen)]
+#[derive(Clone)]
+pub struct RealizedMemoryReplay {
+    memory: hsl_decay::RealizedMemory,
+    identities: std::collections::HashSet<String>,
+    last_fill: Option<i64>,
+    same_time: bool,
+    start: i64,
+    span: f64,
+    known_origin: bool,
 }
 
-fn fold_realized_memory(
-    span_minutes: f64,
-    start: i64,
-    now: i64,
-    known_origin: bool,
-    fills: &[RealizedFill],
-    same_time: bool,
-) -> Result<serde_json::Value, String> {
-    let policy = Policy::new(span_minutes, 1.0, 1.0, 0)?;
-    let mut memory = hsl_decay::RealizedMemory::new(span_minutes, start)?;
-    for fill in fills {
-        memory.fill(fill.timestamp, fill.net)?;
+impl RealizedMemoryReplay {
+    fn build(input: RealizedInput) -> Result<Self, String> {
+        let mut replay = Self {
+            memory: hsl_decay::RealizedMemory::new(input.memory_ema_span_minutes, input.start)?,
+            identities: std::collections::HashSet::with_capacity(input.fills.len()),
+            last_fill: None,
+            same_time: false,
+            start: input.start,
+            span: input.memory_ema_span_minutes,
+            known_origin: input.known_origin,
+        };
+        replay.consume(input.fills, input.now)?;
+        Ok(replay)
     }
-    memory.advance_to(now)?;
-    let minutes = now.div_euclid(60_000) - start.div_euclid(60_000);
-    // Diagnostic attenuation only, not the state-update arithmetic graph.
-    let attenuation = (policy.slow_beta as f64).powf(minutes as f64);
-    Ok(serde_json::json!({
-        "drawdown": memory.drawdown(), "start": start, "now": now,
-        "span_minutes": span_minutes,
-        "fills": fills.len(), "unknown_prefix": !known_origin,
-        "initial_drawdown": 0.0,
-        "initialization": if known_origin { "known_zero_origin" } else { "unknown_prefix_zero" },
-        "prefix_attenuation": attenuation, "same_time_order_from_canonical_manager": same_time,
-    }))
+
+    fn consume(&mut self, fills: Vec<RealizedFill>, now: i64) -> Result<(), String> {
+        if self.last_fill.unwrap_or(self.start) > now {
+            return Err("invalid v9 realized-memory interval".into());
+        }
+        for fill in fills {
+            if fill.timestamp < self.last_fill.unwrap_or(self.start)
+                || fill.timestamp > now
+                || fill.identity.is_empty()
+                || !self.identities.insert(fill.identity)
+                || !fill.net.is_finite()
+            {
+                return Err("unordered, duplicate, nonfinite or future v9 realized fill".into());
+            }
+            self.same_time |= self.last_fill == Some(fill.timestamp);
+            self.memory.fill(fill.timestamp, fill.net)?;
+            self.last_fill = Some(fill.timestamp);
+        }
+        Ok(())
+    }
+
+    fn output(&self, now: i64) -> Result<String, String> {
+        let policy = Policy::new(self.span, 1.0, 1.0, 0)?;
+        let mut memory = self.memory.clone();
+        memory.advance_to(now)?;
+        let minutes = now.div_euclid(60_000) - self.start.div_euclid(60_000);
+        // Diagnostic attenuation only, not the state-update arithmetic graph.
+        let attenuation = (policy.slow_beta as f64).powf(minutes as f64);
+        Ok(serde_json::json!({
+            "drawdown": memory.drawdown(), "start": self.start, "now": now,
+            "span_minutes": self.span,
+            "fills": self.identities.len(), "unknown_prefix": !self.known_origin,
+            "initial_drawdown": 0.0,
+            "initialization": if self.known_origin { "known_zero_origin" } else { "unknown_prefix_zero" },
+            "prefix_attenuation": attenuation, "same_time_order_from_canonical_manager": self.same_time,
+        }).to_string())
+    }
+}
+
+#[pymethods]
+impl RealizedMemoryReplay {
+    #[new]
+    fn new(input_json: &str) -> PyResult<Self> {
+        let input: RealizedInput =
+            serde_json::from_str(input_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Self::build(input).map_err(PyValueError::new_err)
+    }
+
+    /// Return None when canonicalization must consider the complete cohort or
+    /// compare repeated evidence across the prefix boundary.
+    fn extend_later(&self, fills_json: &str, now: i64) -> PyResult<Option<Self>> {
+        let fills: Vec<RealizedFill> =
+            serde_json::from_str(fills_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if fills.iter().any(|fill| {
+            self.last_fill.is_some_and(|last| fill.timestamp <= last)
+                || self.identities.contains(&fill.identity)
+        }) {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        next.consume(fills, now).map_err(PyValueError::new_err)?;
+        Ok(Some(next))
+    }
+
+    fn at(&self, now: i64) -> PyResult<String> {
+        self.output(now).map_err(PyValueError::new_err)
+    }
 }
 
 /// Evaluate a single continuous realized-loss filter over canonical ordered facts.
@@ -324,18 +372,10 @@ fn fold_realized_memory(
 pub fn realized_memory_v9(input_json: &str) -> PyResult<String> {
     let input: RealizedInput =
         serde_json::from_str(input_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let same_time = validate_realized_facts(input.start, input.now, &input.fills)
-        .map_err(PyValueError::new_err)?;
-    let output = fold_realized_memory(
-        input.memory_ema_span_minutes,
-        input.start,
-        input.now,
-        input.known_origin,
-        &input.fills,
-        same_time,
-    )
-    .map_err(PyValueError::new_err)?;
-    serde_json::to_string(&output).map_err(|e| PyValueError::new_err(e.to_string()))
+    let now = input.now;
+    RealizedMemoryReplay::build(input)
+        .map_err(PyValueError::new_err)?
+        .at(now)
 }
 
 #[pyfunction]
@@ -452,6 +492,48 @@ mod tests {
         // known netloss201 then one decay and current UPNL loss100 are separate.
         assert_eq!(risk.drawdown_memory_usd, 200.5);
         assert_eq!(risk.signal_raw_fraction, (200.5_f32 / 600.5_f32) as f64);
+    }
+
+    #[test]
+    fn realized_checkpoint_stays_at_the_last_fill_across_clock_changes() {
+        let input = json!({"start":0,"now":240000,"known_origin":true,
+            "memory_ema_span_minutes":3.0,
+            "fills":[{"identity":"loss","timestamp":1000,"net":-20.0}]});
+        let prefix = RealizedMemoryReplay::new(&input.to_string()).unwrap();
+        let at = |r: &RealizedMemoryReplay, now| -> Value {
+            serde_json::from_str(&r.at(now).unwrap()).unwrap()
+        };
+        assert_eq!(at(&prefix, 240000)["drawdown"], json!(1.25));
+        assert_eq!(at(&prefix, 60000)["drawdown"], json!(10.0));
+        assert!(prefix.at(999).is_err());
+        let next = prefix
+            .extend_later(
+                r#"[{"identity":"gain","timestamp":60000,"net":7},
+                    {"identity":"fee","timestamp":60000,"net":-1}]"#,
+                240000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(at(&next, 240000)["drawdown"], json!(0.5));
+        assert_eq!(at(&next, 240000)["fills"], json!(3));
+        assert_eq!(at(&next, 240000)["same_time_order_from_canonical_manager"], json!(true));
+        assert_eq!(at(&prefix, 240000)["drawdown"], json!(1.25));
+        for tail in [
+            r#"[{"identity":"late","timestamp":1000,"net":1}]"#,
+            r#"[{"identity":"backfill","timestamp":999,"net":1}]"#,
+            r#"[{"identity":"loss","timestamp":2000,"net":1}]"#,
+        ] {
+            assert!(prefix.extend_later(tail, 240000).unwrap().is_none());
+        }
+        for tail in [
+            r#"[{"identity":"future","timestamp":240001,"net":1}]"#,
+            r#"[{"identity":"a","timestamp":2000,"net":1},{"identity":"a","timestamp":3000,"net":1}]"#,
+            r#"[{"identity":"a","timestamp":3000,"net":1},{"identity":"b","timestamp":2000,"net":1}]"#,
+            r#"[{"identity":"a","timestamp":3000,"net":1e100}]"#,
+        ] {
+            assert!(prefix.extend_later(tail, 240000).is_err());
+            assert_eq!(at(&prefix, 240000)["drawdown"], json!(1.25));
+        }
     }
 
     #[test]

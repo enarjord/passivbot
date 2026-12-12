@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_left
 import calendar
+import errno
 import hashlib
 import heapq
 import inspect
@@ -86,6 +87,7 @@ except ImportError:  # pragma: no cover - editable source-only tooling fallback
     pbr = None
 
 _RUST_EMA_LAST = getattr(pbr, "ema_last", None) if pbr is not None else None
+_RUST_LOG_RANGE_STATE = getattr(pbr, "log_range_ema_state", None)
 
 from legacy_data_migrator import (
     normalize_ccxt_volume_to_base,
@@ -294,6 +296,8 @@ def sanitize_remote_fetch_diagnostic(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if "error_type" in data:
         data["error_type"] = _bounded_remote_fetch_error_type(data["error_type"])
+    if "budget_expired" in data and not isinstance(data["budget_expired"], bool):
+        data.pop("budget_expired", None)
     return data
 
 
@@ -325,6 +329,51 @@ class OhlcvTerminalEmptyPage(OhlcvFetchError):
 
 
 _LOCK_STALE_SECONDS = 180.0
+_INDEX_LOCK_CONTENTION_ERRORS = (portalocker.exceptions.LockException, BlockingIOError)
+_LOCK_CONTENTION_ERRNOS = (
+    frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES})
+    if os.name == "nt"
+    else frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
+)
+_EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS = 3
+_EMPTY_REFRESH_CHECKPOINT_LOCK_RETRY_BASE_SECONDS = 0.01
+
+
+def _is_index_lock_contention(exc: BaseException) -> bool:
+    """Return True only when a lock-acquisition failure represents peer contention.
+
+    Portalocker wraps arbitrary ``flock`` OS errors (such as ``EIO``) inside
+    ``AlreadyLocked`` -> ``LockException``. Inspect wrapped ``OSError`` causes
+    so real storage/filesystem errors always propagate instead of being masked.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    saw_os_errno = False
+    matched_contention_errno = False
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(current, OSError) and current.errno is not None:
+            saw_os_errno = True
+            if current.errno in _LOCK_CONTENTION_ERRNOS:
+                matched_contention_errno = True
+            else:
+                return False
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        for arg in getattr(current, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    if matched_contention_errno:
+        return True
+    return not saw_os_errno and isinstance(
+        exc, (portalocker.exceptions.AlreadyLocked, BlockingIOError)
+    )
 
 
 def _stage_candle_index(path: str, payload: bytes) -> str:
@@ -475,15 +524,28 @@ class _GapMetadataDict(dict):
 
 
 class _GapMetadataList(list):
-    """Owned metadata with one revision-bound range index, never a retry decision."""
+    """Owned metadata with revision-bound range and JSON views, never a retry decision."""
 
-    __slots__ = ("_revision", "_range_revision", "_range_index")
+    __slots__ = ("_revision", "_range_revision", "_range_index", "_json_revision", "_json")
 
     def __init__(self, values=(), revision=None):
         self._revision = [0, True] if revision is None else revision
         self._range_revision = None
         self._range_index = None
+        self._json_revision = None
+        self._json = None
         super().__init__(_track_gap_value(value, self._revision) for value in values)
+
+    def persisted_json(self) -> str:
+        """Return the compact on-disk JSON, reused until any owned record mutates."""
+        revision, owned = self._revision
+        if not owned:
+            # An adopted external container can change without a revision bump.
+            return _dump_persisted_gaps(self)
+        if self._json_revision != revision:
+            self._json = _dump_persisted_gaps(self)
+            self._json_revision = revision
+        return self._json
 
     def __setitem__(self, key, value):
         value = ([_adopt_gap_value(item, self._revision) for item in value]
@@ -596,6 +658,126 @@ def _track_gap_value(value, revision):
     if isinstance(value, tuple):
         return tuple(_track_gap_value(item, revision) for item in value)
     return value
+
+
+_INDEX_JSON_SEPARATORS = (",", ":")
+
+
+def _compact_persisted_gap(gap):
+    """Omit only keys whose read-time default is clock-independent and equal.
+
+    Only complete canonical records are compacted; ``_expand_persisted_gap_defaults``
+    restores them exactly on load. Every other record is written unchanged.
+    """
+    if not isinstance(gap, dict) or len(gap) != 7:
+        return gap
+    try:
+        start_ts = gap["start_ts"]
+        end_ts = gap["end_ts"]
+        retry_count = gap["retry_count"]
+        reason = gap["reason"]
+        added_at = gap["added_at"]
+        last_retry_at = gap["last_retry_at"]
+        contextual = gap["last_contextual_retry_at"]
+    except KeyError:
+        return gap
+    if not (
+        type(start_ts) is int
+        and type(end_ts) is int
+        and type(retry_count) is int
+        and type(reason) is str
+        and type(added_at) is int
+        and type(last_retry_at) is int
+        and type(contextual) is int
+    ):
+        return gap
+    out = {
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "retry_count": retry_count,
+        "reason": reason,
+        "added_at": added_at,
+    }
+    if last_retry_at != added_at:
+        out["last_retry_at"] = last_retry_at
+    if contextual != 0:
+        out["last_contextual_retry_at"] = contextual
+    return out
+
+
+def _expand_persisted_gap_defaults(gaps) -> None:
+    """Restore keys omitted by ``_compact_persisted_gap`` in freshly loaded JSON.
+
+    Only a compacted canonical shape is expanded. The restored values equal the
+    ``_normalize_gap_entries`` defaults for a record with an integer ``added_at``.
+    """
+    for gap in gaps:
+        if type(gap) is not dict:
+            continue
+        size = len(gap)
+        if size == 7 or size < 5:
+            continue
+        last_retry_at = gap.get("last_retry_at", None)
+        contextual = gap.get("last_contextual_retry_at", None)
+        if size != 5 + (last_retry_at is not None) + (contextual is not None):
+            continue
+        added_at = gap.get("added_at")
+        if not (
+            type(added_at) is int
+            and type(gap.get("start_ts")) is int
+            and type(gap.get("end_ts")) is int
+            and type(gap.get("retry_count")) is int
+            and type(gap.get("reason")) is str
+            and (last_retry_at is None or type(last_retry_at) is int)
+            and (contextual is None or type(contextual) is int)
+        ):
+            continue
+        if last_retry_at is None:
+            gap["last_retry_at"] = added_at
+        if contextual is None:
+            gap["last_contextual_retry_at"] = 0
+
+
+def _dump_persisted_gaps(gaps) -> str:
+    return json.dumps(
+        [_compact_persisted_gap(gap) for gap in gaps],
+        sort_keys=True,
+        separators=_INDEX_JSON_SEPARATORS,
+    )
+
+
+def _dump_candle_index(index) -> bytes:
+    """Serialize an index deterministically, reusing an owned gap list's JSON.
+
+    Equivalent to ``json.dumps(..., sort_keys=True)`` with compact separators
+    after applying ``_compact_persisted_gap`` to every ``meta.known_gaps``
+    record. The output is also the in-memory comparison identity used by the
+    empty-refresh checkpoint.
+    """
+    meta = index.get("meta") if type(index) is dict else None
+    if (
+        type(meta) is not dict
+        or not isinstance(meta.get("known_gaps"), list)
+        or not all(type(key) is str for key in index)
+        or not all(type(key) is str for key in meta)
+    ):
+        return json.dumps(index, sort_keys=True, separators=_INDEX_JSON_SEPARATORS).encode("utf-8")
+
+    def dump(value) -> str:
+        return json.dumps(value, sort_keys=True, separators=_INDEX_JSON_SEPARATORS)
+
+    gaps = meta["known_gaps"]
+    gaps_json = (
+        gaps.persisted_json() if isinstance(gaps, _GapMetadataList) else _dump_persisted_gaps(gaps)
+    )
+    meta_json = "{" + ",".join(
+        f"{dump(key)}:{gaps_json if key == 'known_gaps' else dump(meta[key])}"
+        for key in sorted(meta)
+    ) + "}"
+    return ("{" + ",".join(
+        f"{dump(key)}:{meta_json if key == 'meta' else dump(index[key])}"
+        for key in sorted(index)
+    ) + "}").encode("utf-8")
 
 
 class _KnownGapIndex:
@@ -1632,6 +1814,7 @@ class CandlestickManager:
         ] = None
         self._index_stage_slots = asyncio.Semaphore(2)
         self._disk_load_observer: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._index_contention_observer: Optional[Callable[[Dict[str, Any]], None]] = None
         # Summary tracking for strict gap warnings (logged once per 15 min instead of per-event)
         self._strict_gaps_summary: Dict[str, int] = {}  # symbol -> missing count
         self._strict_gaps_summary_last_log: float = 0.0
@@ -2287,6 +2470,7 @@ class CandlestickManager:
             idx["shards"] = shards
             key = f"{symbol}::{tf_norm}"
             self._index[key] = idx
+            self.__dict__.setdefault("_pending_dirty_kind", {})[key] = "rewrite"
             self._save_index(symbol, tf=tf_norm)
         except Exception:
             return
@@ -2502,6 +2686,22 @@ class CandlestickManager:
             # Observability hooks must never break cache loading or trading.
             return
 
+    def set_index_contention_observer(
+        self,
+        observer: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> None:
+        self._index_contention_observer = observer
+
+    def _emit_index_contention_observer(self, payload: Dict[str, Any]) -> None:
+        observer = self._index_contention_observer
+        if observer is None:
+            return
+        try:
+            observer(payload)
+        except Exception:
+            # Observability hooks must never break cache loading or trading.
+            return
+
     # ----- Paths and index -----
 
     def _symbol_dir(
@@ -2635,6 +2835,37 @@ class CandlestickManager:
             current_mtime = self._index_disk_revision(idx_path)
         except OSError:
             current_mtime = None
+        append_path = f"{idx_path}.dirty.append"
+        rewrite_path = f"{idx_path}.dirty.rewrite"
+        append_rev = self._index_disk_revision(append_path)
+        rewrite_rev = self._index_disk_revision(rewrite_path)
+        dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+        prev_append_rev, prev_rewrite_rev = dirty_cache.get(key, (None, None))
+        append_changed = append_rev is not None and append_rev != prev_append_rev
+        rewrite_changed = rewrite_rev is not None and rewrite_rev != prev_rewrite_rev
+        if append_changed or rewrite_changed:
+            state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+            prev_append_ns, prev_rewrite_ns = state_cache.get(key, (0, 0))
+            new_append_ns = prev_append_ns
+            new_rewrite_ns = prev_rewrite_ns
+            if append_changed:
+                a_ns = self._read_dirty_channel_ns(append_path)
+                if a_ns > new_append_ns:
+                    new_append_ns = a_ns
+            if rewrite_changed:
+                r_ns = self._read_dirty_channel_ns(rewrite_path)
+                if r_ns > new_rewrite_ns:
+                    new_rewrite_ns = r_ns
+            dirty_cache[key] = (
+                append_rev if append_rev is not None else prev_append_rev,
+                rewrite_rev if rewrite_rev is not None else prev_rewrite_rev,
+            )
+            state_cache[key] = (new_append_ns, new_rewrite_ns)
+            self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+            if tf_norm == "1m":
+                self._cache.pop(symbol, None)
+            if rewrite_changed:
+                self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
 
         if existing is None or cached_mtime != current_mtime:
             idx = {"shards": {}, "meta": {}}
@@ -2698,13 +2929,51 @@ class CandlestickManager:
                     removed=removed,
                 )
             if isinstance(meta.get("known_gaps"), list):
+                _expand_persisted_gap_defaults(meta["known_gaps"])
                 meta["known_gaps"] = _GapMetadataList(meta["known_gaps"])
             if cached_mtime != current_mtime or removed or (existing is None and idx.get("shards")):
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
-            if existing is not None and self._ema_index_content(existing) != self._ema_index_content(idx):
-                # Another writer changed or removed historical source content.
-                # Its continuation cannot be proven from our bounded EMA window.
-                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+            idx_meta = idx.get("meta") or {}
+            idx_rewrite_ns = int(idx_meta.get("dirty_rewrite_ns") or 0)
+            idx_rewrite_rev_raw = idx_meta.get("dirty_rewrite_rev")
+            idx_rewrite_rev = (
+                tuple(int(x) for x in idx_rewrite_rev_raw)
+                if isinstance(idx_rewrite_rev_raw, (list, tuple)) and idx_rewrite_rev_raw
+                else None
+            )
+            state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+            prev_a, prev_r = state_cache.get(key, (0, 0))
+            newer_rewrite = idx_rewrite_ns > prev_r
+            if newer_rewrite:
+                state_cache[key] = (prev_a, idx_rewrite_ns)
+            if existing is not None and (
+                newer_rewrite
+                or self._ema_index_content(existing) != self._ema_index_content(idx)
+            ):
+                old_shards, old_gaps = self._ema_index_content(existing)
+                new_shards, new_gaps = self._ema_index_content(idx)
+                cur_a_rev, cur_r_rev = dirty_cache.get(key, (None, None))
+                already_consumed_rewrite = (
+                    not newer_rewrite
+                    and not removed
+                    and old_gaps == new_gaps
+                    and set(existing.get("shards") or {}).issubset(idx.get("shards") or {})
+                    and idx_rewrite_rev is not None
+                    and cur_r_rev is not None
+                    and idx_rewrite_rev == cur_r_rev
+                    and idx_rewrite_ns > 0
+                    and idx_rewrite_ns <= prev_r
+                )
+                if already_consumed_rewrite:
+                    if tf_norm == "1m":
+                        self._cache.pop(symbol, None)
+                    self._invalidate_rms_ema_cache(symbol, timeframe=tf_norm)
+                else:
+                    # Another writer changed or removed historical source content.
+                    # Its continuation cannot be proven from our bounded EMA window.
+                    if tf_norm == "1m":
+                        self._cache.pop(symbol, None)
+                    self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             elif existing is None and idx.get("shards") and symbol in self._ema_cache:
                 self._invalidate_ema_cache(symbol, timeframe=tf_norm)
             self._index[key] = idx
@@ -2775,11 +3044,16 @@ class CandlestickManager:
     def _atomic_write_bytes(self, path: str, data: bytes) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp_path = f"{path}.tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            raise
 
     def _index_write_lock(self, index_path: str):
         os.makedirs(os.path.dirname(index_path), exist_ok=True)
@@ -2796,29 +3070,206 @@ class CandlestickManager:
             return None
         return CandlestickManager._disk_stat_identity(stat)
 
+    @staticmethod
+    def _read_dirty_channel_ns(path: str) -> int:
+        """Read a monotonic nanosecond timestamp from one dirty marker channel.
+
+        Returns ``0`` only when the marker file does not exist; real filesystem
+        errors (such as ``EIO``) propagate so callers never mistake a read
+        failure for an absent rewrite signal.
+        """
+        try:
+            with open(path, "r", encoding="ascii") as f:
+                text = f.read().strip()
+        except FileNotFoundError:
+            return 0
+        if not text:
+            return 0
+        try:
+            return int(text.split()[0])
+        except ValueError:
+            return time.time_ns()
+
+    def _write_dirty_channel(self, path: str) -> Tuple[Optional[tuple[int, ...]], int]:
+        """Atomically advance one lock-free dirty marker channel file."""
+        prev_ns = self._read_dirty_channel_ns(path)
+        now_ns = max(time.time_ns(), prev_ns + 1)
+        tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp_path, "wb") as f:
+                f.write(f"{now_ns}\n".encode("ascii"))
+            os.replace(tmp_path, path)
+            rev = self._index_disk_revision(path)
+            return rev, now_ns
+        except OSError:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+
+    def _touch_index_dirty_marker(
+        self, idx_path: str, *, kind: str = "rewrite"
+    ) -> Tuple[Optional[tuple[int, ...]], int, Optional[tuple[int, ...]], int]:
+        """Atomically bump independent append/rewrite dirty marker channels.
+
+        Append-only writes only touch ``index.json.dirty.append`` and never read
+        or replace ``index.json.dirty.rewrite``, so concurrent appends (or read
+        errors) can never overwrite a peer's rewrite signal.
+        """
+        append_rev: Optional[tuple[int, ...]] = None
+        append_ns = 0
+        rewrite_rev: Optional[tuple[int, ...]] = None
+        rewrite_ns = 0
+        if kind == "rewrite":
+            rewrite_rev, rewrite_ns = self._write_dirty_channel(f"{idx_path}.dirty.rewrite")
+        append_rev, append_ns = self._write_dirty_channel(f"{idx_path}.dirty.append")
+        return append_rev, append_ns, rewrite_rev, rewrite_ns
+
     def _save_index(
         self, symbol: str, timeframe: Optional[str] = None, *, tf: Optional[str] = None
-    ) -> None:
+    ) -> bool:
         tf_norm = self._normalize_timeframe_arg(timeframe, tf)
         key = f"{symbol}::{tf_norm}"
         idx_path = self._index_path(symbol, timeframe=timeframe, tf=tf_norm)
-        payload = json.dumps(self._index[key], sort_keys=True).encode("utf-8")
-        with self._index_write_lock(idx_path):
-            self._atomic_write_bytes(idx_path, payload)
+        lock = self._index_write_lock(idx_path)
+        pending_dirty = self.__dict__.setdefault("_pending_dirty_kind", {})
+        try:
+            lock.__enter__()
+        except _INDEX_LOCK_CONTENTION_ERRORS as exc:
+            if not _is_index_lock_contention(exc):
+                raise
+            dirty_kind = pending_dirty.get(key)
+            if dirty_kind in {"append", "rewrite"}:
+                append_rev, new_append, rewrite_rev, new_rewrite = self._touch_index_dirty_marker(
+                    idx_path, kind=dirty_kind
+                )
+                pending_dirty.pop(key, None)
+                dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+                prev_a_rev, prev_r_rev = dirty_cache.get(key, (None, None))
+                dirty_cache[key] = (
+                    append_rev if append_rev is not None else prev_a_rev,
+                    rewrite_rev if rewrite_rev is not None else prev_r_rev,
+                )
+                state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                prev_a, prev_r = state_cache.get(key, (0, 0))
+                state_cache[key] = (max(prev_a, new_append), max(prev_r, new_rewrite))
+            err_type = bounded_exception_type(exc)
+            self._emit_index_contention_observer(
+                {
+                    "symbol": symbol,
+                    "timeframe": tf_norm,
+                    "operation": "save_index",
+                    "error_type": err_type,
+                }
+            )
+            self._throttled_warning(
+                f"index_write_contended:{key}",
+                "index_write_contended",
+                symbol=symbol,
+                timeframe=tf_norm,
+                error_type=err_type,
+            )
+            return False
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            idx_obj = self._index[key]
+            meta = idx_obj.setdefault("meta", {})
+            pending_kind = pending_dirty.get(key)
+            current_idx_rev = self._index_disk_revision(idx_path)
+            expected_idx_rev = self._index_mtime.get(key)
+            if current_idx_rev is not None and current_idx_rev != expected_idx_rev:
+                # A peer replaced index.json since this manager last loaded or saved it.
+                # Preserve the peer's newer index rather than overwriting it with a stale
+                # in-memory snapshot; signal any local durable shard changes through the
+                # lock-free dirty channels and invalidate local caches so the next read
+                # reloads the peer's index.
+                if pending_kind in {"append", "rewrite"}:
+                    append_rev, new_append, rewrite_rev, new_rewrite = (
+                        self._touch_index_dirty_marker(idx_path, kind=pending_kind)
+                    )
+                    pending_dirty.pop(key, None)
+                    dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+                    prev_a_rev, prev_r_rev = dirty_cache.get(key, (None, None))
+                    dirty_cache[key] = (
+                        append_rev if append_rev is not None else prev_a_rev,
+                        rewrite_rev if rewrite_rev is not None else prev_r_rev,
+                    )
+                    state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+                    prev_a, prev_r = state_cache.get(key, (0, 0))
+                    state_cache[key] = (max(prev_a, new_append), max(prev_r, new_rewrite))
+                self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
+                self._invalidate_ema_cache(symbol, timeframe=tf_norm)
+                return False
+            rewrite_path = f"{idx_path}.dirty.rewrite"
+            disk_r_rev = self._index_disk_revision(rewrite_path)
+            disk_r = self._read_dirty_channel_ns(rewrite_path)
+            had_meta_r = "dirty_rewrite_ns" in meta
+            prev_meta_r = meta.get("dirty_rewrite_ns")
+            had_meta_rev = "dirty_rewrite_rev" in meta
+            prev_meta_rev = meta.get("dirty_rewrite_rev")
+            existing_r = int(prev_meta_r or 0)
+            if pending_kind == "rewrite":
+                new_r = max(time.time_ns(), disk_r + 1, existing_r + 1)
+                meta["dirty_rewrite_ns"] = new_r
+                meta.pop("dirty_rewrite_rev", None)
+            elif disk_r > 0 and disk_r_rev is not None and disk_r >= existing_r:
+                meta["dirty_rewrite_ns"] = disk_r
+                meta["dirty_rewrite_rev"] = list(disk_r_rev)
+            elif existing_r > disk_r:
+                meta.pop("dirty_rewrite_rev", None)
+            payload = _dump_candle_index(idx_obj)
+            try:
+                self._atomic_write_bytes(idx_path, payload)
+            except BaseException:
+                if had_meta_r:
+                    meta["dirty_rewrite_ns"] = prev_meta_r
+                else:
+                    meta.pop("dirty_rewrite_ns", None)
+                if had_meta_rev:
+                    meta["dirty_rewrite_rev"] = prev_meta_rev
+                else:
+                    meta.pop("dirty_rewrite_rev", None)
+                raise
+            pending_dirty.pop(key, None)
+            dirty_cache = self.__dict__.setdefault("_index_dirty_rev", {})
+            prev_a_rev, prev_r_rev = dirty_cache.get(key, (None, None))
+            state_cache = self.__dict__.setdefault("_index_dirty_state", {})
+            prev_a, prev_r = state_cache.get(key, (0, 0))
+            if disk_r_rev is not None and disk_r_rev != prev_r_rev:
+                # A peer published a rewrite under contention before this flush completed;
+                # invalidate local continuation state before acknowledging the peer's marker.
+                self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
+                if tf_norm == "1m":
+                    self._cache.pop(symbol, None)
+                self._invalidate_scalar_ema_cache(symbol, timeframe=tf_norm)
+                dirty_cache[key] = (prev_a_rev, disk_r_rev)
+            if meta.get("dirty_rewrite_ns"):
+                state_cache[key] = (prev_a, max(prev_r, int(meta["dirty_rewrite_ns"])))
             self._index_mtime[key] = None
             with suppress(OSError):
                 self._index_mtime[key] = self._index_disk_revision(idx_path)
+            return True
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            lock.__exit__(*exc_info)
 
-    async def _save_empty_refresh_checkpoint(self, symbol: str, last_refresh_ms: int) -> None:
+    async def _save_empty_refresh_checkpoint(self, symbol: str, last_refresh_ms: int) -> bool:
         """Stage the index off-loop, publishing only against its original revision."""
         key = f"{symbol}::1m"
         path = self._index_path(symbol, tf="1m")
         async with self._index_stage_slots:
             index = self._ensure_symbol_index(symbol)
             expected_revision = self._index_mtime[key]
-            baseline = json.dumps(index, sort_keys=True)
+            # The serialized form is the content identity checked after staging.
+            # Owned gap metadata reuses its revision-bound JSON in all three
+            # serializations; any in-place record mutation invalidates it.
+            baseline = _dump_candle_index(index)
             updated = {**index, "meta": {**index["meta"], "last_refresh_ms": int(last_refresh_ms)}}
-            payload = json.dumps(updated, sort_keys=True).encode("utf-8")
+            payload = _dump_candle_index(updated)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             write = asyncio.create_task(asyncio.to_thread(_stage_candle_index, path, payload))
             try:
@@ -2836,21 +3287,62 @@ class CandlestickManager:
                         os.unlink(write.result())
                 raise
             try:
-                with self._index_write_lock(path):
-                    current = self._index.get(key)
-                    if (
-                        self._index_disk_revision(path) != expected_revision
-                        or json.dumps(current, sort_keys=True) != baseline
-                    ):
-                        raise portalocker.exceptions.LockException(
-                            "candle index changed during refresh checkpoint staging"
+                for attempt in range(_EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS):
+                    lock = self._index_write_lock(path)
+                    try:
+                        lock.__enter__()
+                    except _INDEX_LOCK_CONTENTION_ERRORS as exc:
+                        if not _is_index_lock_contention(exc):
+                            raise
+                        if attempt + 1 < _EMPTY_REFRESH_CHECKPOINT_LOCK_ATTEMPTS:
+                            await asyncio.sleep(
+                                _EMPTY_REFRESH_CHECKPOINT_LOCK_RETRY_BASE_SECONDS * (attempt + 1)
+                            )
+                            continue
+                        err_type = bounded_exception_type(exc)
+                        self._emit_index_contention_observer(
+                            {
+                                "symbol": symbol,
+                                "timeframe": "1m",
+                                "operation": "save_empty_refresh_checkpoint",
+                                "error_type": err_type,
+                            }
                         )
-                    os.replace(staged, path)
-                    self._index[key] = updated
-                    self._index[symbol] = updated
-                    self._index_mtime[key] = None
-                    with suppress(OSError):
-                        self._index_mtime[key] = self._index_disk_revision(path)
+                        self._throttled_warning(
+                            f"index_write_contended:{key}",
+                            "index_write_contended",
+                            symbol=symbol,
+                            timeframe="1m",
+                            error_type=err_type,
+                        )
+                        return False
+                    exc_info: tuple[Any, Any, Any] = (None, None, None)
+                    try:
+                        current = self._index.get(key)
+                        if (
+                            self._index_disk_revision(path) != expected_revision
+                            or _dump_candle_index(current) != baseline
+                        ):
+                            self._log(
+                                "debug",
+                                "empty_refresh_checkpoint_superseded",
+                                symbol=symbol,
+                                timeframe="1m",
+                            )
+                            return False
+                        os.replace(staged, path)
+                        self._index[key] = updated
+                        self._index[symbol] = updated
+                        self._index_mtime[key] = None
+                        with suppress(OSError):
+                            self._index_mtime[key] = self._index_disk_revision(path)
+                        return True
+                    except BaseException:
+                        exc_info = sys.exc_info()
+                        raise
+                    finally:
+                        lock.__exit__(*exc_info)
+                return False
             finally:
                 with suppress(FileNotFoundError):
                     os.unlink(staged)
@@ -3676,6 +4168,7 @@ class CandlestickManager:
             return False
         arr = np.sort(_ensure_dtype(arr), order="ts")
         tf_norm = self._normalize_timeframe_arg(timeframe, tf)
+        self._ensure_symbol_index(symbol, tf=tf_norm)
         shard_paths = self._iter_shard_paths(symbol, tf=tf_norm)
         shards_saved = []
 
@@ -3695,27 +4188,57 @@ class CandlestickManager:
                 except FileNotFoundError:
                     existing = np.empty((0,), dtype=CANDLE_DTYPE)
             else:
-                path = shard_paths.get(key)
-                if path and reuse_unchanged_shards:
+                # Another manager may have persisted this day's shard while
+                # skipping index publication under lock contention. Always
+                # resolve the canonical target path under the fetch lock before
+                # merging so a stale cached directory listing cannot clobber it.
+                path = shard_paths.get(key) or self._shard_path(symbol, key, tf=tf_norm)
+                if reuse_unchanged_shards:
                     try:
                         existing_identity = self._disk_file_identity(path)
                     except OSError:
                         pass
                     else:
                         existing = self._load_shard(path)
-                elif path and os.path.exists(path):
+                elif os.path.exists(path):
                     existing = self._load_shard(path)
             merged = self._merge_overwrite(existing, chunk)
+            unchanged_content = existing.size > 0 and existing.tobytes() == merged.tobytes()
             unchanged_identity = (
                 existing_identity
-                if existing_identity is not None and existing.tobytes() == merged.tobytes()
+                if existing_identity is not None and unchanged_content
                 else None
+            )
+            idx_cur = self._ensure_symbol_index(symbol, tf=tf_norm)
+            idx_last_final = int((idx_cur.get("meta") or {}).get("last_final_ts", 0) or 0)
+            for _sinfo in (idx_cur.get("shards") or {}).values():
+                if isinstance(_sinfo, dict):
+                    _smax = int(_sinfo.get("max_ts", 0) or 0)
+                    if _smax > idx_last_final:
+                        idx_last_final = _smax
+            has_later_day_shard = any(str(d) > str(key) for d in shard_paths)
+            is_append_only = (
+                unchanged_content
+                or (
+                    not has_later_day_shard
+                    and existing.size == 0
+                    and (idx_last_final <= 0 or int(merged[0]["ts"]) > idx_last_final)
+                )
+                or (
+                    not has_later_day_shard
+                    and existing.size > 0
+                    and merged.size > existing.size
+                    and bool(np.array_equal(merged[: existing.size], existing))
+                    and (idx_last_final <= 0 or int(merged[existing.size]["ts"]) > idx_last_final)
+                )
             )
             # Defer index write for all but the last shard (or all if defer_index=True)
             should_defer = defer_index or not is_last
             if self._save_shard(
                 symbol, key, merged, tf=tf_norm, defer_index=should_defer,
                 unchanged_file_identity=unchanged_identity,
+                is_append_only=is_append_only,
+                unchanged_content=unchanged_content,
             ):
                 shard_paths[key] = self._shard_path(symbol, key, tf=tf_norm)
                 shards_saved.append(key)
@@ -3757,16 +4280,6 @@ class CandlestickManager:
         defer_index: bool,
     ) -> None:
         """Commit the REST shards and their metadata before publishing the runtime batch."""
-        if not defer_index:
-            observed_start = (
-                self._get_inception_ts(symbol) if last_refresh_ms is None else None
-            )
-            if observed_start is None or int(rows[0]["ts"]) < observed_start:
-                # Preserve the early contention check formerly made by the
-                # refresh or inception metadata save before touching shards.
-                with self._index_write_lock(self._index_path(symbol, tf="1m")):
-                    pass
-
         try:
             shards_saved = self._save_range_incremental(
                 symbol, rows, timeframe="1m", defer_index=True, reuse_unchanged_shards=True
@@ -4345,6 +4858,53 @@ class CandlestickManager:
             for gap in gaps
             if int(gap.get("start_ts", 0)) <= int(gap.get("end_ts", -1))
         ]
+        # Ordered minute ranges need no boundary sort or winner selection.
+        # Sub-minute separations still need the legacy boundary sweep.
+        if any(
+            int(prepared[i]["start_ts"]) < int(prepared[i - 1]["end_ts"]) + ONE_MIN_MS
+            for i in range(1, len(prepared))
+        ):
+            prepared = self._resolve_gap_overlaps(prepared)
+
+        merged: List[GapEntry] = []
+        for gap in prepared:
+            start = int(gap["start_ts"])
+            end = int(gap["end_ts"])
+            added = int(gap.get("added_at", 0))
+            reason = str(gap.get("reason", GAP_REASON_AUTO))
+            retries = int(gap.get("retry_count", 0))
+            last = int(gap.get("last_retry_at", added))
+            contextual = int(gap.get("last_contextual_retry_at", 0))
+            previous = merged[-1] if merged else None
+            if (
+                previous is not None
+                and start == previous["end_ts"] + ONE_MIN_MS
+                and reason == previous["reason"]
+                and retries == previous["retry_count"]
+                and added == previous["added_at"]
+                and last == previous["last_retry_at"]
+                and contextual == previous["last_contextual_retry_at"]
+            ):
+                previous["end_ts"] = end
+            else:
+                merged.append({
+                    "start_ts": start,
+                    "end_ts": end,
+                    "retry_count": retries,
+                    "reason": reason,
+                    "added_at": added,
+                    "last_retry_at": last,
+                    "last_contextual_retry_at": contextual,
+                })
+        idx = self._ensure_symbol_index(symbol)
+        idx["meta"]["known_gaps"] = _GapMetadataList(merged)
+        self._index[symbol] = idx
+        if not defer_index:
+            self._save_index(symbol)
+
+    @staticmethod
+    def _resolve_gap_overlaps(prepared: List[GapEntry]) -> List[GapEntry]:
+        """Resolve overlapping or unsorted inputs into ordered, disjoint segments."""
         boundaries = sorted(
             {
                 boundary
@@ -4394,76 +4954,7 @@ class CandlestickManager:
                     "end_ts": int(segment_end),
                 }
             )
-
-        gaps = sorted(normalized, key=lambda g: g["start_ts"])
-        merged: List[GapEntry] = []
-        for gap in gaps:
-            previous = merged[-1] if merged else None
-            same_reason = bool(
-                previous
-                and str(gap.get("reason", GAP_REASON_AUTO))
-                == str(previous.get("reason", GAP_REASON_AUTO))
-            )
-            same_retry_epoch = bool(
-                previous
-                and int(gap.get("retry_count", 0))
-                == int(previous.get("retry_count", 0))
-                and int(gap.get("added_at", 0))
-                == int(previous.get("added_at", 0))
-                and int(gap.get("last_retry_at", gap.get("added_at", 0)))
-                == int(
-                    previous.get(
-                        "last_retry_at", previous.get("added_at", 0)
-                    )
-                )
-                and int(gap.get("last_contextual_retry_at", 0))
-                == int(previous.get("last_contextual_retry_at", 0))
-            )
-            if (
-                not merged
-                or gap["start_ts"] > merged[-1]["end_ts"] + ONE_MIN_MS
-                or not same_reason
-                or not same_retry_epoch
-            ):
-                merged.append(gap)
-            else:
-                # Merge overlapping gaps, keeping max retry count and earliest added_at
-                prev = merged[-1]
-                merged[-1] = {
-                    "start_ts": prev["start_ts"],
-                    "end_ts": max(prev["end_ts"], gap["end_ts"]),
-                    "retry_count": max(prev.get("retry_count", 0), gap.get("retry_count", 0)),
-                    "reason": prev.get("reason", GAP_REASON_AUTO),
-                    "added_at": min(prev.get("added_at", 0), gap.get("added_at", 0)),
-                    "last_retry_at": max(
-                        prev.get("last_retry_at", prev.get("added_at", 0)),
-                        gap.get("last_retry_at", gap.get("added_at", 0)),
-                    ),
-                    "last_contextual_retry_at": max(
-                        prev.get("last_contextual_retry_at", 0),
-                        gap.get("last_contextual_retry_at", 0),
-                    ),
-                }
-        idx = self._ensure_symbol_index(symbol)
-        idx["meta"]["known_gaps"] = _GapMetadataList([
-            {
-                "start_ts": int(g["start_ts"]),
-                "end_ts": int(g["end_ts"]),
-                "retry_count": int(g.get("retry_count", 0)),
-                "reason": str(g.get("reason", GAP_REASON_AUTO)),
-                "added_at": int(g.get("added_at", 0)),
-                "last_retry_at": int(
-                    g.get("last_retry_at", g.get("added_at", 0))
-                ),
-                "last_contextual_retry_at": int(
-                    g.get("last_contextual_retry_at", 0)
-                ),
-            }
-            for g in merged
-        ])
-        self._index[symbol] = idx
-        if not defer_index:
-            self._save_index(symbol)
+        return normalized
 
     def _trim_known_gaps_covered_by_rows(
         self,
@@ -5181,7 +5672,13 @@ class CandlestickManager:
         Returns:
             Number of gaps cleared
         """
-        gaps = self._get_known_gaps_enhanced(symbol)
+        idx = self._ensure_symbol_index(symbol)
+        if date_range is not None and not self._gap_records_in_range(idx, *date_range):
+            return 0
+        # A hit removes whole records, including any part outside the request.
+        # Normalize the full cohort so legacy and overlapping records still
+        # follow the same proof precedence and retry rules on rewrite.
+        gaps = self._normalize_gap_entries(idx["meta"]["known_gaps"])
         if not gaps:
             return 0
 
@@ -6405,6 +6902,8 @@ class CandlestickManager:
             # Wait for global rate limit backoff if one is active
             await self._apply_rate_limit_backoff()
             request_timeout = None
+            start_emitted = False
+            entered_exchange_fetch = False
             try:
                 params: Dict[str, Any] = {}
                 request_limit = int(limit)
@@ -6443,6 +6942,7 @@ class CandlestickManager:
                     params.setdefault("category", "linear")
 
                 await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
+                remaining_budget = self._remote_fetch_time_remaining()
                 t0 = time.monotonic()
                 self._emit_remote_fetch(
                     {
@@ -6457,6 +6957,7 @@ class CandlestickManager:
                         "params": dict(params),
                     }
                 )
+                start_emitted = True
                 self._log(
                     "debug",
                     "ccxt_fetch_ohlcv",
@@ -6477,6 +6978,7 @@ class CandlestickManager:
                             # global backoff; honour it now instead of firing
                             # immediately after the semaphore unblocks.
                             await self._apply_rate_limit_backoff()
+                            entered_exchange_fetch = True
                             res = await ex.fetch_ohlcv(
                                 symbol,
                                 timeframe=tf_norm,
@@ -6485,6 +6987,7 @@ class CandlestickManager:
                                 params=params,
                             )
                     else:
+                        entered_exchange_fetch = True
                         res = await ex.fetch_ohlcv(
                             symbol,
                             timeframe=tf_norm,
@@ -6534,20 +7037,50 @@ class CandlestickManager:
                 raw_err_type = type(e).__name__
                 err_type = bounded_exception_type(e)
                 elapsed_ms = int((time.monotonic() - t0) * 1000) if "t0" in locals() else None
-                self._emit_remote_fetch(
-                    {
-                        "kind": "ccxt_fetch_ohlcv",
-                        "stage": "error",
-                        "exchange": str(self._ex_id),
-                        "symbol": symbol,
-                        "tf": tf_norm,
-                        "since_ts": int(since_ms),
-                        "attempt": int(attempt + 1),
-                        "elapsed_ms": elapsed_ms,
-                        "params": dict(params) if "params" in locals() else None,
-                        "error_type": err_type,
-                    }
+                budget_expired = bool(
+                    request_timeout is not None and request_timeout.expired()
                 )
+                if (
+                    not budget_expired
+                    and not entered_exchange_fetch
+                    and isinstance(e, TimeoutError)
+                ):
+                    try:
+                        self._remote_fetch_time_remaining()
+                    except TimeoutError:
+                        budget_expired = True
+                if start_emitted:
+                    if budget_expired:
+                        self._emit_remote_fetch(
+                            {
+                                "kind": "ccxt_fetch_ohlcv",
+                                "stage": "budget_expired",
+                                "budget_expired": True,
+                                "exchange": str(self._ex_id),
+                                "symbol": symbol,
+                                "tf": tf_norm,
+                                "since_ts": int(since_ms),
+                                "attempt": int(attempt + 1),
+                                "elapsed_ms": elapsed_ms,
+                                "params": dict(params) if "params" in locals() else None,
+                                "error_type": err_type,
+                            }
+                        )
+                    else:
+                        self._emit_remote_fetch(
+                            {
+                                "kind": "ccxt_fetch_ohlcv",
+                                "stage": "error",
+                                "exchange": str(self._ex_id),
+                                "symbol": symbol,
+                                "tf": tf_norm,
+                                "since_ts": int(since_ms),
+                                "attempt": int(attempt + 1),
+                                "elapsed_ms": elapsed_ms,
+                                "params": dict(params) if "params" in locals() else None,
+                                "error_type": err_type,
+                            }
+                        )
                 msg_l = str(e).lower()
                 is_rate_limit = isinstance(e, RateLimitExceeded) or any(
                     marker in msg_l for marker in ("rate limit", "too many", "429", "10006")
@@ -6568,9 +7101,11 @@ class CandlestickManager:
                 except TimeoutError:
                     # Cancellation by this caller's timeout yielded no transport
                     # result. An actual connector failure still starts cooldown.
-                    if request_timeout is not None and not request_timeout.expired():
+                    if not budget_expired and request_timeout is not None and not request_timeout.expired():
                         self._defer_rest_failure(fetch_range)
                     raise
+                if budget_expired:
+                    raise TimeoutError("live candle acquisition budget expired") from e
                 if exhausted:
                     self._defer_rest_failure(fetch_range)
                 action = "exhausted" if exhausted else "retry"
@@ -7223,6 +7758,7 @@ class CandlestickManager:
                 idx = self._ensure_symbol_index(symbol, tf=tf_norm)
                 idx.setdefault("shards", {}).pop(day_key, None)
                 self._index[f"{symbol}::{tf_norm}"] = idx
+                self.__dict__.setdefault("_pending_dirty_kind", {})[f"{symbol}::{tf_norm}"] = "rewrite"
                 self._save_index(symbol, tf=tf_norm)
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
         if removed:
@@ -10701,10 +11237,17 @@ class CandlestickManager:
                             if math.isfinite(float(sample)):
                                 value = (1.0 - alpha) * value + alpha * float(sample)
         if bias_corrected:
-            for sample in samples:
-                if math.isfinite(float(sample)):
-                    numerator = alpha * float(sample) + (1.0 - alpha) * numerator
-                    denominator = alpha + (1.0 - alpha) * denominator
+            # Keep short incremental suffixes local. Longer bootstraps reuse
+            # the native bias-corrected recurrence over the same masked samples.
+            if _RUST_LOG_RANGE_STATE is not None and len(samples) >= 16:
+                numerator, denominator = _RUST_LOG_RANGE_STATE(
+                    np.ascontiguousarray(samples, dtype=np.float64), alpha, numerator, denominator
+                )
+            else:
+                for sample in samples:
+                    if math.isfinite(float(sample)):
+                        numerator = alpha * float(sample) + (1.0 - alpha) * numerator
+                        denominator = alpha + (1.0 - alpha) * denominator
             value = numerator / denominator if denominator else float("nan")
             if commit and math.isfinite(value):
                 self._ema_bias_state[symbol, key] = numerator, denominator
@@ -11754,10 +12297,12 @@ class CandlestickManager:
         now = self._now_ms()
         tf_key = str(period_ms)
 
-        cache = self._ema_cache.setdefault(symbol, {})
+        # No early cache return: every metric is revalidated against the current
+        # window and `_ema_from_completed_window` reuses cached state only from
+        # an unchanged completed prefix.
+        self._ema_cache.setdefault(symbol, {})
         missing: List[str] = []
-        for metric_key, span in spans_by_metric.items():
-            key = (f"{metric_key}:strict", float(span), tf_key)
+        for metric_key in spans_by_metric:
             missing.append(str(metric_key))
 
         if not missing:
@@ -12346,31 +12891,272 @@ class CandlestickManager:
             _synthesized_ts_out=synthesized_ts,
         ), synthesized_ts
 
-    def _rms_physical_sources_clean(
-        self, symbol: str, index: Optional[dict], *, check_coarse: bool = False
+    def _rms_window_day_keys(
+        self,
+        symbol: str,
+        start_ts: int,
+        end_ts: int,
+        tf: str,
+        *,
+        index: Optional[dict] = None,
+    ) -> Tuple[str, ...]:
+        """Return sorted UTC YYYY-MM-DD keys for shards that can contribute to [start_ts, end_ts]."""
+        tf_ms = max(ONE_MIN_MS, int(_tf_to_ms(tf)))
+        earliest = max(0, int(start_ts) - tf_ms)
+        if tf == "1m" and hasattr(self, "_index"):
+            for known_start, known_end in self._rms_no_trade_spans(symbol):
+                if known_start <= start_ts <= known_end:
+                    earliest = min(earliest, max(0, int(known_start) - ONE_MIN_MS))
+                    break
+        return tuple(sorted(self._date_keys_between(earliest, max(earliest, int(end_ts)))))
+
+    def _rms_shard_stat_fingerprint(
+        self,
+        symbol: str,
+        tf: str,
+        *,
+        day_keys: Optional[Iterable[str]] = None,
+    ) -> Tuple[Tuple[str, int, int, int], ...]:
+        """Return a stable (day, ino, mtime_ns, size) tuple for canonical disk shards in scope."""
+        if not getattr(self, "cache_dir", None):
+            return ()
+        items: list[Tuple[str, int, int, int]] = []
+        if day_keys is not None:
+            for day in sorted(set(day_keys)):
+                try:
+                    st = os.stat(self._shard_path(symbol, day, tf=tf))
+                except OSError:
+                    continue
+                items.append((day, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            return tuple(items)
+        paths = self._iter_shard_paths(symbol, tf=tf, refresh=True)
+        if not paths:
+            return ()
+        for day in sorted(paths):
+            try:
+                st = os.stat(paths[day])
+            except OSError:
+                continue
+            items.append((day, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+        return tuple(items)
+
+    def _record_rms_shard_fingerprint(
+        self,
+        symbol: str,
+        tf: str,
+        *,
+        fp: Optional[Tuple[Tuple[str, int, int, int], ...]] = None,
+        day_keys: Optional[Iterable[str]] = None,
+    ) -> None:
+        fps = getattr(self, "_rms_shard_fingerprints", None)
+        if fps is None:
+            fps = {}
+            self._rms_shard_fingerprints = fps
+        resolved_fp = (
+            fp
+            if fp is not None
+            else self._rms_shard_stat_fingerprint(symbol, tf, day_keys=day_keys)
+        )
+        fp_map = {entry[0]: entry for entry in resolved_fp}
+        if day_keys is None:
+            fps[(symbol, tf)] = fp_map
+            return
+        by_day = fps.setdefault((symbol, tf), {})
+        for day in day_keys:
+            by_day[day] = fp_map.get(day)
+
+    def _update_local_rms_shard_fingerprint(
+        self,
+        symbol: str,
+        tf: str,
+        date_key: str,
+        shard_path: str,
+        *,
+        pre_stat: Optional[Tuple[str, int, int, int]] = None,
+    ) -> None:
+        """Advance only an uncorrupted locally written day entry; preserve peer-rewrite detection on mismatch."""
+        fps = getattr(self, "_rms_shard_fingerprints", None)
+        if not fps or (symbol, tf) not in fps:
+            return
+        by_day = fps[(symbol, tf)]
+        if date_key not in by_day:
+            if pre_stat is not None:
+                self._invalidate_rms_ema_cache(symbol, timeframe=tf)
+            return
+        if by_day[date_key] != pre_stat:
+            # A peer already modified or created this day shard externally before our
+            # local save/reuse. Do not bless the post-save identity: invalidate RMS memos
+            # and keep the fingerprint mismatch so the next RMS read reloads disk state.
+            self._invalidate_rms_ema_cache(symbol, timeframe=tf)
+            return
+        try:
+            st = os.stat(shard_path)
+        except OSError:
+            return
+        by_day[date_key] = (date_key, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+    def _invalidate_scalar_ema_cache(
+        self, symbol: str, *, timeframe: Optional[str] = None
+    ) -> None:
+        """Drop ordinary scalar EMA continuations for symbol without disturbing RMS memos."""
+        cache = self._ema_cache.get(symbol)
+        if not cache:
+            return
+        tf_ms = _tf_to_ms(timeframe) if timeframe is not None else None
+        retained = {}
+        for key, value in cache.items():
+            if isinstance(value, _RmsEmaMemo):
+                retained[key] = value
+                continue
+            if tf_ms is not None and isinstance(key, tuple) and len(key) >= 3 and int(key[2]) != tf_ms:
+                retained[key] = value
+                continue
+        if len(retained) == len(cache):
+            return
+        bias_state = getattr(self, "_ema_bias_state", None)
+        if bias_state is not None:
+            for key in cache.keys() - retained.keys():
+                bias_state.pop((symbol, key), None)
+        inputs = self._ema_inputs.get(symbol, {})
+        if retained:
+            self._ema_cache[symbol] = retained
+            self._ema_inputs[symbol] = {
+                key: value for key, value in inputs.items() if key in retained
+            }
+        else:
+            self._ema_cache.pop(symbol, None)
+            self._ema_inputs.pop(symbol, None)
+
+    def _invalidate_rms_ema_cache(
+        self, symbol: str, *, timeframe: Optional[str] = None
+    ) -> None:
+        """Drop affected _RmsEmaMemo entries without disturbing ordinary scalar EMA continuations."""
+        cache = self._ema_cache.get(symbol)
+        if not cache:
+            return
+        tf_ms = _tf_to_ms(timeframe) if timeframe is not None else None
+        is_rms_coarse = tf_ms in _RMS_SUPPLEMENT_COARSE_TF_MS
+        retained = {}
+        for key, value in cache.items():
+            if not isinstance(value, _RmsEmaMemo):
+                retained[key] = value
+                continue
+            if is_rms_coarse and not value.coarse_dependent:
+                retained[key] = value
+                continue
+        if len(retained) == len(cache):
+            return
+        bias_state = getattr(self, "_ema_bias_state", None)
+        if bias_state is not None:
+            for key in cache.keys() - retained.keys():
+                bias_state.pop((symbol, key), None)
+        inputs = self._ema_inputs.get(symbol, {})
+        if retained:
+            self._ema_cache[symbol] = retained
+            self._ema_inputs[symbol] = {
+                key: value for key, value in inputs.items() if key in retained
+            }
+        else:
+            self._ema_cache.pop(symbol, None)
+            self._ema_inputs.pop(symbol, None)
+
+    def _rms_shard_fingerprint_changed(
+        self,
+        symbol: str,
+        tf: str,
+        *,
+        day_keys: Optional[Iterable[str]] = None,
+        current_fp: Optional[Tuple[Tuple[str, int, int, int], ...]] = None,
     ) -> bool:
-        """Check whether disk contains unindexed or legacy shards outside index metadata."""
+        fps = getattr(self, "_rms_shard_fingerprints", None)
+        if not fps or (symbol, tf) not in fps:
+            return False
+        recorded = fps[(symbol, tf)]
+        fp = (
+            current_fp
+            if current_fp is not None
+            else self._rms_shard_stat_fingerprint(symbol, tf, day_keys=day_keys)
+        )
+        fp_map = {entry[0]: entry for entry in fp}
+        if day_keys is None:
+            return fp_map != {k: v for k, v in recorded.items() if v is not None}
+        for day in day_keys:
+            cur = fp_map.get(day)
+            if day in recorded:
+                if cur != recorded[day]:
+                    return True
+            elif cur is not None:
+                return True
+        return False
+
+    def _rms_physical_sources_clean(
+        self,
+        symbol: str,
+        index: Optional[dict],
+        *,
+        check_coarse: bool = False,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+        scoped_fps: Optional[Dict[str, Tuple[Tuple[str, int, int, int], ...]]] = None,
+        day_keys_by_tf: Optional[Dict[str, Tuple[str, ...]]] = None,
+    ) -> bool:
+        """Check whether disk contains unindexed, legacy, or rewritten shards in scope."""
         if not hasattr(self, "_shard_paths_cache") or not hasattr(
             self, "_legacy_shard_paths_cache"
         ):
             return True
         if index is None:
             index = self._ensure_symbol_index(symbol, tf="1m")
-        shards_1m = index.get("shards") or {}
-        if self._get_legacy_shard_paths(symbol, "1m", refresh=True):
-            return False
-        if self._iter_shard_paths(symbol, tf="1m", refresh=True).keys() - shards_1m.keys():
+
+        def _tf_clean(tf: str, idx: Optional[dict]) -> bool:
+            shards = (idx or {}).get("shards") or {}
+            if start_ts is not None and end_ts is not None:
+                days = (
+                    day_keys_by_tf.get(tf)
+                    if day_keys_by_tf is not None
+                    else None
+                )
+                if days is None:
+                    days = self._rms_window_day_keys(symbol, start_ts, end_ts, tf, index=idx)
+                    if day_keys_by_tf is not None:
+                        day_keys_by_tf[tf] = days
+                for legacy_dir in self._legacy_shard_dirs(symbol, tf):
+                    if os.path.isdir(legacy_dir):
+                        for day in days:
+                            if os.path.exists(os.path.join(legacy_dir, f"{day}.npy")):
+                                return False
+                fp = scoped_fps.get(tf) if scoped_fps is not None else None
+                if fp is None:
+                    fp = self._rms_shard_stat_fingerprint(symbol, tf, day_keys=days)
+                    if scoped_fps is not None:
+                        scoped_fps[tf] = fp
+                recorded_tf = (getattr(self, "_rms_shard_fingerprints", None) or {}).get(
+                    (symbol, tf)
+                ) or {}
+                for entry in fp:
+                    if entry[0] not in shards and recorded_tf.get(entry[0]) != entry:
+                        self._invalidate_shard_paths_cache(symbol, tf=tf)
+                        return False
+                if self._rms_shard_fingerprint_changed(
+                    symbol, tf, day_keys=days, current_fp=fp
+                ):
+                    self._invalidate_shard_paths_cache(symbol, tf=tf)
+                    return False
+                return True
+            if self._get_legacy_shard_paths(symbol, tf, refresh=True):
+                return False
+            if self._iter_shard_paths(symbol, tf=tf, refresh=True).keys() - shards.keys():
+                return False
+            if self._rms_shard_fingerprint_changed(symbol, tf):
+                return False
+            return True
+
+        if not _tf_clean("1m", index):
             return False
         if check_coarse:
             for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
                 coarse_index = self._ensure_symbol_index(symbol, tf=coarse_tf)
-                coarse_shards = coarse_index.get("shards") or {}
-                if self._get_legacy_shard_paths(symbol, coarse_tf, refresh=True):
-                    return False
-                if (
-                    self._iter_shard_paths(symbol, tf=coarse_tf, refresh=True).keys()
-                    - coarse_shards.keys()
-                ):
+                if not _tf_clean(coarse_tf, coarse_index):
                     return False
         return True
 
@@ -12382,6 +13168,9 @@ class CandlestickManager:
         end_ts: int,
         *,
         check_coarse: bool = False,
+        start_ts: Optional[int] = None,
+        scoped_fps: Optional[Dict[str, Tuple[Tuple[str, int, int, int], ...]]] = None,
+        day_keys_by_tf: Optional[Dict[str, Tuple[str, ...]]] = None,
     ) -> bool:
         """Check whether advancing the cutoff can reveal a better complete window."""
         shards = index.get("shards")
@@ -12395,7 +13184,15 @@ class CandlestickManager:
             return False
         # A known legacy or unindexed shard may contain rows beyond the
         # timestamp represented by index metadata. Use a full read in that case.
-        if not self._rms_physical_sources_clean(symbol, index, check_coarse=check_coarse):
+        if not self._rms_physical_sources_clean(
+            symbol,
+            index,
+            check_coarse=check_coarse,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            scoped_fps=scoped_fps,
+            day_keys_by_tf=day_keys_by_tf,
+        ):
             return False
         return not any(
             gap["reason"] == GAP_REASON_NO_TRADES
@@ -12427,6 +13224,9 @@ class CandlestickManager:
         requests = [(scope, span) for scope, spans in spans_by_scope.items() for span in sorted(spans)]
         if not requests:
             return result
+        counts = {span: self.rms_history_candle_count(span) for _, span in requests}
+        lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
+        start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
         # Reload index metadata when another writer changes the candle store.
         # A change to authoritative 1m or coarse history invalidates affected memos.
         if symbol in self._ema_cache:
@@ -12442,6 +13242,8 @@ class CandlestickManager:
         cached = self._ema_cache.get(symbol, {})
         unchanged_at_cutoff: dict[Tuple[int, bool], bool] = {}
         physical_clean: dict[bool, bool] = {}
+        scoped_fps: Dict[str, Tuple[Tuple[str, int, int, int], ...]] = {}
+        day_keys_by_tf: Dict[str, Tuple[str, ...]] = {}
         for scope, span in requests:
             memo = cached.get(self._rms_ema_key(scope, span))
             if memo is None or not 0 <= end_ts - memo[1] <= (
@@ -12455,13 +13257,18 @@ class CandlestickManager:
                 continue
             previous_end = memo[2]
             if previous_end == end_ts:
-                if is_degraded or memo[1] < end_ts:
-                    if is_coarse_dependent not in physical_clean:
-                        physical_clean[is_coarse_dependent] = self._rms_physical_sources_clean(
-                            symbol, index, check_coarse=is_coarse_dependent
-                        )
-                    if not physical_clean[is_coarse_dependent]:
-                        continue
+                if is_coarse_dependent not in physical_clean:
+                    physical_clean[is_coarse_dependent] = self._rms_physical_sources_clean(
+                        symbol,
+                        index,
+                        check_coarse=is_coarse_dependent,
+                        start_ts=start_ts,
+                        end_ts=end_ts,
+                        scoped_fps=scoped_fps,
+                        day_keys_by_tf=day_keys_by_tf,
+                    )
+                if not physical_clean[is_coarse_dependent]:
+                    continue
                 result[scope][span] = memo[:2]
             elif scope == "forager" and not allow_remote_fetch and previous_end < end_ts:
                 cache_check_key = (previous_end, is_coarse_dependent)
@@ -12473,27 +13280,98 @@ class CandlestickManager:
                             previous_end,
                             end_ts,
                             check_coarse=is_coarse_dependent,
+                            start_ts=start_ts,
+                            scoped_fps=scoped_fps,
+                            day_keys_by_tf=day_keys_by_tf,
                         )
                     )
                 if unchanged_at_cutoff[cache_check_key]:
                     result[scope][span] = memo[:2]
         if all(span in result[scope] for scope, span in requests):
             return result
-        counts = {span: self.rms_history_candle_count(span) for _, span in requests}
-        lookback = math.ceil(max(ages[scope] for scope, _ in requests) / ONE_MIN_MS)
-        start_ts = end_ts - (max(counts.values()) - 1 + lookback) * ONE_MIN_MS
+        days_1m = day_keys_by_tf.get("1m")
+        if days_1m is None:
+            days_1m = self._rms_window_day_keys(symbol, start_ts, end_ts, "1m", index=index)
+            day_keys_by_tf["1m"] = days_1m
+        fp_1m_initial = scoped_fps.get("1m")
+        if fp_1m_initial is None:
+            fp_1m_initial = self._rms_shard_stat_fingerprint(symbol, "1m", day_keys=days_1m)
+            scoped_fps["1m"] = fp_1m_initial
+        index_map = getattr(self, "_index", None) or {}
+        if self._rms_shard_fingerprint_changed(
+            symbol, "1m", day_keys=days_1m, current_fp=fp_1m_initial
+        ):
+            # Another writer replaced or created a canonical 1m shard in scope without updating
+            # index.json (e.g. under index lock contention); drop stale RAM/RMS memo and
+            # shard listing state so get_candles() discovers and reloads the shard.
+            if hasattr(self, "_cache"):
+                self._cache.pop(symbol, None)
+            if hasattr(self, "_shard_paths_cache"):
+                self._invalidate_shard_paths_cache(symbol, tf="1m")
+            self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+        else:
+            shards_1m_idx = (index or index_map.get(f"{symbol}::1m") or {}).get("shards") or {}
+            recorded_1m = (getattr(self, "_rms_shard_fingerprints", None) or {}).get(
+                (symbol, "1m")
+            ) or {}
+            if any(
+                entry[0] not in shards_1m_idx and recorded_1m.get(entry[0]) != entry
+                for entry in fp_1m_initial
+            ):
+                if hasattr(self, "_cache"):
+                    self._cache.pop(symbol, None)
+                if hasattr(self, "_shard_paths_cache"):
+                    self._invalidate_shard_paths_cache(symbol, tf="1m")
+        for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS:
+            c_days = day_keys_by_tf.get(coarse_tf)
+            if c_days is None:
+                c_days = self._rms_window_day_keys(symbol, start_ts, end_ts, coarse_tf)
+                day_keys_by_tf[coarse_tf] = c_days
+            c_fp = scoped_fps.get(coarse_tf)
+            if self._rms_shard_fingerprint_changed(
+                symbol, coarse_tf, day_keys=c_days, current_fp=c_fp
+            ):
+                if hasattr(self, "_shard_paths_cache"):
+                    self._invalidate_shard_paths_cache(symbol, tf=coarse_tf)
+                self._invalidate_rms_ema_cache(symbol, timeframe=coarse_tf)
         read_args = dict(start_ts=start_ts, end_ts=end_ts, timeframe="1m", standardize=False)
-        for attempt in range(3):
-            attempt_remote = allow_remote_fetch and attempt == 0
+        remote_1m_remaining = bool(allow_remote_fetch)
+        remote_coarse_remaining = bool(allow_remote_fetch)
+        coarse_remote_attempted = False
+        call_coarse_failures: Dict[str, str] = {}
+        for attempt in range(4):
+            attempt_remote_1m = remote_1m_remaining
+            remote_1m_remaining = False
+            days_1m = self._rms_window_day_keys(
+                symbol, start_ts, end_ts, "1m", index=index_map.get(f"{symbol}::1m")
+            )
+            fp_1m_before = (
+                fp_1m_initial
+                if attempt == 0 and days_1m == day_keys_by_tf.get("1m")
+                else self._rms_shard_stat_fingerprint(symbol, "1m", day_keys=days_1m)
+            )
             try:
                 rows = await self.get_candles(
-                    symbol, allow_remote_fetch=attempt_remote, **read_args
+                    symbol, allow_remote_fetch=attempt_remote_1m, **read_args
                 )
             except TimeoutError:
-                if not attempt_remote:
+                if not attempt_remote_1m:
                     raise
                 # The deadline may have left enough completed history on disk.
                 rows = await self.get_candles(symbol, allow_remote_fetch=False, **read_args)
+            days_1m_after = self._rms_window_day_keys(
+                symbol, start_ts, end_ts, "1m", index=index_map.get(f"{symbol}::1m")
+            )
+            if days_1m_after != days_1m:
+                days_1m = days_1m_after
+                if attempt < 3:
+                    continue
+            fp_1m_after_read = self._rms_shard_stat_fingerprint(symbol, "1m", day_keys=days_1m)
+            if fp_1m_after_read != fp_1m_before:
+                self._cache.pop(symbol, None)
+                self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+                if attempt < 3:
+                    continue
             gen_1m = self._ema_generation(symbol, "1m")
             series = self._rms_series(symbol, rows, start_ts, end_ts)
             scores: dict = {}
@@ -12524,6 +13402,22 @@ class CandlestickManager:
             if not any(
                 self._newest_fresh_rms_run(series, ages[scope]) is not None for scope, _ in pending
             ):
+                current_fp_1m = self._rms_shard_stat_fingerprint(symbol, "1m", day_keys=days_1m)
+                stale_1m = (
+                    self._ema_generation(symbol, "1m") != gen_1m
+                    or current_fp_1m != fp_1m_after_read
+                    or fp_1m_after_read != fp_1m_before
+                )
+                if current_fp_1m != fp_1m_after_read:
+                    self._cache.pop(symbol, None)
+                    self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+                if stale_1m and attempt < 3:
+                    continue
+                publish_1m = not stale_1m
+                if publish_1m:
+                    self._record_rms_shard_fingerprint(
+                        symbol, "1m", fp=fp_1m_after_read, day_keys=days_1m
+                    )
                 for scope, span, window in completed_1m:
                     self._store_rms_window(
                         symbol,
@@ -12536,26 +13430,78 @@ class CandlestickManager:
                         result,
                         scores,
                         remote_attempted=allow_remote_fetch,
+                        publish_memo=publish_1m,
                     )
                 return result
+            attempt_remote_coarse = remote_coarse_remaining
+            remote_coarse_remaining = False
+            if attempt_remote_coarse:
+                coarse_remote_attempted = True
+            coarse_days = {
+                coarse_tf: self._rms_window_day_keys(symbol, start_ts, end_ts, coarse_tf)
+                for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS
+            }
+            coarse_fps_before = {
+                coarse_tf: self._rms_shard_stat_fingerprint(
+                    symbol, coarse_tf, day_keys=coarse_days[coarse_tf]
+                )
+                for coarse_tf, _ in _RMS_SUPPLEMENT_COARSE_TIERS
+            }
             supplemented, coarse_gens = await self._rms_supplemented_series(
-                symbol, series, start_ts, end_ts, allow_remote_fetch=attempt_remote
+                symbol,
+                series,
+                start_ts,
+                end_ts,
+                allow_remote_fetch=attempt_remote_coarse,
+                preserve_failures=None if attempt_remote_coarse else call_coarse_failures,
             )
-            # Recheck indexes and source generations after awaiting coarse I/O so
-            # a concurrent 1m repair or coarse correction is never overwritten by
-            # a stale pre-await snapshot.
+            if attempt_remote_coarse:
+                call_coarse_failures = dict(
+                    self.__dict__.get("_rms_supplement_failures", {}).get(symbol, {})
+                )
+            # Recheck indexes, source generations, and canonical shard identities
+            # in scope after awaiting coarse I/O so a concurrent 1m rewrite (even
+            # with an unchanged index) or coarse correction is never paired with
+            # stale rows.
             self._ensure_symbol_index(symbol)
             for coarse_tf in coarse_gens:
                 self._ensure_symbol_index(symbol, tf=coarse_tf)
-            stale_1m = self._ema_generation(symbol, "1m") != gen_1m
+            current_fp_1m = self._rms_shard_stat_fingerprint(symbol, "1m", day_keys=days_1m)
+            coarse_fps_after = {
+                coarse_tf: self._rms_shard_stat_fingerprint(
+                    symbol, coarse_tf, day_keys=coarse_days[coarse_tf]
+                )
+                for coarse_tf in coarse_gens
+            }
+            stale_1m = (
+                self._ema_generation(symbol, "1m") != gen_1m
+                or current_fp_1m != fp_1m_after_read
+                or fp_1m_after_read != fp_1m_before
+            )
             stale_coarse = any(
                 self._ema_generation(symbol, coarse_tf) != gen
+                or coarse_fps_after[coarse_tf] != coarse_fps_before.get(coarse_tf)
                 for coarse_tf, gen in coarse_gens.items()
             )
-            if (stale_1m or stale_coarse) and attempt < 2:
+            if current_fp_1m != fp_1m_after_read:
+                self._cache.pop(symbol, None)
+                self._invalidate_rms_ema_cache(symbol, timeframe="1m")
+            if (stale_1m or stale_coarse) and attempt < 3:
                 continue
             publish_1m = not stale_1m
             publish_coarse = not (stale_1m or stale_coarse)
+            if publish_1m:
+                self._record_rms_shard_fingerprint(
+                    symbol, "1m", fp=fp_1m_after_read, day_keys=days_1m
+                )
+            if publish_coarse:
+                for coarse_tf in coarse_gens:
+                    self._record_rms_shard_fingerprint(
+                        symbol,
+                        coarse_tf,
+                        fp=coarse_fps_after[coarse_tf],
+                        day_keys=coarse_days[coarse_tf],
+                    )
             for scope, span, window in completed_1m:
                 self._store_rms_window(
                     symbol,
@@ -12598,7 +13544,7 @@ class CandlestickManager:
                     end_ts,
                     result,
                     scores,
-                    remote_attempted=allow_remote_fetch,
+                    remote_attempted=coarse_remote_attempted,
                     publish_memo=publish_coarse,
                 )
             return result
@@ -12792,6 +13738,7 @@ class CandlestickManager:
         end_ts: int,
         *,
         allow_remote_fetch: bool,
+        preserve_failures: Optional[Dict[str, str]] = None,
     ) -> Tuple["_RmsSeries", Dict[str, int]]:
         """Fill missing history before the newest exact minute from 15m, then 1h.
 
@@ -12837,10 +13784,15 @@ class CandlestickManager:
             supported_timeframes=supported,
             fill_internal_gaps=True,
         )
-        failures = self.__dict__.setdefault("_rms_supplement_failures", {})
-        failures[symbol] = {
+        new_failures = {
             timeframe: type(exc).__name__[:64] for timeframe, exc in ladder.failures.items()
         }
+        if preserve_failures:
+            for timeframe, err_type in preserve_failures.items():
+                if timeframe not in new_failures:
+                    new_failures[timeframe] = err_type
+        failures = self.__dict__.setdefault("_rms_supplement_failures", {})
+        failures[symbol] = new_failures
         if not (ladder.source_counts.get("15m") or ladder.source_counts.get("1h")):
             return series, coarse_gens
         return self._rms_series(
@@ -13319,6 +14271,8 @@ class CandlestickManager:
         tf: Optional[str] = None,
         defer_index: bool = False,
         unchanged_file_identity: Optional[tuple] = None,
+        is_append_only: bool = False,
+        unchanged_content: bool = False,
     ) -> bool:
         """Save shard as .npy and update index.json atomically.
 
@@ -13363,6 +14317,17 @@ class CandlestickManager:
                     error_type=bounded_exception_type(exc),
                 )
         shard_path = self._shard_path(symbol, date_key, tf=tf_norm)
+        pre_stat: Optional[Tuple[str, int, int, int]] = None
+        try:
+            st_before = os.stat(shard_path)
+            pre_stat = (
+                date_key,
+                int(st_before.st_ino),
+                int(st_before.st_mtime_ns),
+                int(st_before.st_size),
+            )
+        except OSError:
+            pre_stat = None
         reuse_shard = False
         if unchanged_file_identity is not None:
             try:
@@ -13383,6 +14348,9 @@ class CandlestickManager:
         cache_key = (symbol, tf_norm)
         if cache_key in self._shard_paths_cache:
             self._shard_paths_cache[cache_key][date_key] = shard_path
+        self._update_local_rms_shard_fingerprint(
+            symbol, tf_norm, date_key, shard_path, pre_stat=pre_stat
+        )
 
         # Update in-memory index
         idx = self._ensure_symbol_index(symbol, tf=tf_norm)
@@ -13405,6 +14373,13 @@ class CandlestickManager:
             meta["inception_ts"] = int(arr[0]["ts"])
         key = f"{symbol}::{tf_norm}"
         self._index[key] = idx
+        if not reuse_shard and not unchanged_content:
+            pending_dirty = self.__dict__.setdefault("_pending_dirty_kind", {})
+            if is_append_only:
+                if pending_dirty.get(key) != "rewrite":
+                    pending_dirty[key] = "append"
+            else:
+                pending_dirty[key] = "rewrite"
 
         # Write index to disk unless deferred
         if not defer_index:

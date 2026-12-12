@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import logging
 import hashlib
+import json
+import logging
 import math
 import re
 from collections import Counter
@@ -13,6 +14,7 @@ from typing import Any
 from live.event_bus import (
     EventTags,
     EventTypes,
+    FILLS_REFRESH_SLOW_WARNING_MS,
     LiveEvent,
     ReasonCodes,
     authoritative_reason_code,
@@ -445,6 +447,7 @@ def _remote_call_debug_payload(
         "state_epoch",
         "url_hash",
         "error_type",
+        "budget_expired",
     ):
         if key in data:
             debug[key] = data.get(key)
@@ -655,11 +658,13 @@ def emit_candle_remote_fetch_event(bot: Any, payload: dict[str, Any]) -> Any:
             call_map, key
         )
         cycle_id = current_live_event_cycle_id(bot)
-        if stage == "error":
+        if stage == "error" and data.get("budget_expired") is not True:
             event_type = EventTypes.REMOTE_CALL_FAILED
             status = "failed"
             level = "warning"
-        elif stage in {"throttled", "rate_limited"}:
+        elif stage in {"throttled", "rate_limited", "budget_expired"} or (
+            stage == "error" and data.get("budget_expired") is True
+        ):
             event_type = EventTypes.REMOTE_CALL_THROTTLED
             status = "deferred"
             level = "debug"
@@ -1791,6 +1796,255 @@ def emit_market_snapshot_diagnostic_skipped_event(
     except Exception as exc:
         logging.debug(
             "[event] failed to emit market snapshot diagnostic skipped event error_type=%s",
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
+_ALLOWED_HIP3_QUOTE_REASON_CODES = frozenset(
+    {
+        ReasonCodes.HIP3_QUOTE_INVALID_CONTEXT,
+        ReasonCodes.HIP3_QUOTE_MALFORMED_IMPACT_PXS,
+        ReasonCodes.HIP3_QUOTE_INVALID_IMPACT_PXS,
+        ReasonCodes.HIP3_QUOTE_CROSSED_IMPACT_PXS,
+        ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_PRICE,
+        ReasonCodes.HIP3_QUOTE_MISSING_USABLE_PRICE,
+        ReasonCodes.HIP3_QUOTE_INVALID_REFERENCE_SKIPPED,
+    }
+)
+_ALLOWED_HIP3_QUOTE_FIELDS = ("midPx", "markPx", "oraclePx")
+_ALLOWED_MIN_COST_REASON_CODES = frozenset(
+    {
+        ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED,
+        ReasonCodes.MIN_COST_MALFORMED_ASSET_TAG,
+        ReasonCodes.MIN_COST_CONFLICTING_ASSET_TAGS,
+        ReasonCodes.MIN_COST_ASSET_ID_MISMATCH,
+        ReasonCodes.MIN_COST_UNKNOWN_ASSET_ID,
+        ReasonCodes.MIN_COST_AMBIGUOUS_UNTAGGED_MULTI_STATUS,
+        ReasonCodes.MIN_COST_UNATTRIBUTED_UNTAGGED,
+    }
+)
+_ALLOWED_MIN_COST_ATTRIBUTIONS = frozenset(
+    {"explicit_asset_tag", "single_untagged_order"}
+)
+_DIAGNOSTIC_VENUE_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+def _emit_market_quote_diagnostic_event_unchecked(
+    bot: Any,
+    *,
+    symbol: Any,
+    reason_code: str,
+    status: str = "skipped",
+    venue: str = "hyperliquid",
+    display_symbol: Any = None,
+    skipped_fields: Iterable[str] | None = None,
+    selected_field: str | None = None,
+) -> bool:
+    safe_reason = (
+        reason_code
+        if reason_code in _ALLOWED_HIP3_QUOTE_REASON_CODES
+        else ReasonCodes.HIP3_QUOTE_MISSING_USABLE_PRICE
+    )
+    safe_status = "degraded" if status == "degraded" else "skipped"
+    safe_symbol = _cycle_degraded_bounded_text(symbol, _CYCLE_DEGRADED_SYMBOL_RE)
+    safe_display = _cycle_degraded_bounded_text(
+        display_symbol, _CYCLE_DEGRADED_SYMBOL_RE
+    )
+    safe_venue = (
+        _cycle_degraded_bounded_text(venue, _DIAGNOSTIC_VENUE_RE) or "hyperliquid"
+    )
+    data: dict[str, Any] = {
+        "venue": safe_venue,
+        "disposition": "fallback_used" if safe_status == "degraded" else "rejected",
+    }
+    if safe_display is not None:
+        data["display_symbol"] = safe_display
+    if skipped_fields is not None:
+        safe_skipped = [
+            field for field in skipped_fields if field in _ALLOWED_HIP3_QUOTE_FIELDS
+        ]
+        if safe_skipped:
+            data["skipped_fields"] = safe_skipped
+    if selected_field in _ALLOWED_HIP3_QUOTE_FIELDS:
+        data["selected_field"] = selected_field
+    tags = (
+        (EventTags.MARKET, EventTags.FALLBACK, EventTags.DEGRADED)
+        if safe_status == "degraded"
+        else (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.DEGRADED)
+    )
+    emitted = bot._emit_live_event(
+        EventTypes.MARKET_QUOTE_DIAGNOSTIC,
+        level="debug",
+        component="market.quote",
+        tags=tags,
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=safe_symbol,
+        status=safe_status,
+        reason_code=safe_reason,
+        data=data,
+        require_enqueue=True,
+        defer_sync_sinks_until_enqueued=True,
+    )
+    return emitted is not None
+
+
+def emit_market_quote_diagnostic_event(
+    bot: Any, *args: Any, **kwargs: Any
+) -> bool:
+    try:
+        return _emit_market_quote_diagnostic_event_unchecked(bot, *args, **kwargs)
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit market quote diagnostic event error_type=%s",
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
+def _emit_execution_min_cost_attribution_event_unchecked(
+    bot: Any,
+    *,
+    reason_code: str,
+    status: str,
+    symbol: Any = None,
+    display_symbol: Any = None,
+    venue: str = "hyperliquid",
+    attribution: str | None = None,
+    old_min_cost: float | None = None,
+    new_min_cost: float | None = None,
+    expected_asset_id: int | None = None,
+    reported_asset_id: int | None = None,
+    status_count: int | None = None,
+) -> bool:
+    adjusted = (
+        status == "succeeded" and reason_code == ReasonCodes.EXCHANGE_MIN_COST_ADJUSTED
+    )
+    safe_status = "succeeded" if adjusted else "skipped"
+    safe_level = "info" if adjusted else "warning"
+    safe_reason = (
+        reason_code
+        if reason_code in _ALLOWED_MIN_COST_REASON_CODES
+        else ReasonCodes.MIN_COST_UNATTRIBUTED_UNTAGGED
+    )
+    safe_symbol = _cycle_degraded_bounded_text(symbol, _CYCLE_DEGRADED_SYMBOL_RE)
+    safe_display = _cycle_degraded_bounded_text(
+        display_symbol, _CYCLE_DEGRADED_SYMBOL_RE
+    )
+    safe_venue = (
+        _cycle_degraded_bounded_text(venue, _DIAGNOSTIC_VENUE_RE) or "hyperliquid"
+    )
+    data: dict[str, Any] = {
+        "venue": safe_venue,
+        "disposition": "adjusted" if adjusted else "ignored",
+    }
+    if safe_display is not None:
+        data["display_symbol"] = safe_display
+    if attribution in _ALLOWED_MIN_COST_ATTRIBUTIONS:
+        data["attribution"] = attribution
+    for key, raw_num in (
+        ("old_min_cost", old_min_cost),
+        ("new_min_cost", new_min_cost),
+    ):
+        parsed_num = _cycle_degraded_non_negative_number(raw_num)
+        if parsed_num is not None:
+            data[key] = float(parsed_num)
+    for key, raw_int in (
+        ("expected_asset_id", expected_asset_id),
+        ("reported_asset_id", reported_asset_id),
+        ("status_count", status_count),
+    ):
+        parsed_int = _cycle_degraded_non_negative_int(raw_int)
+        if parsed_int is not None:
+            data[key] = parsed_int
+    tags = (
+        (EventTags.EXECUTION, EventTags.ORDER)
+        if adjusted
+        else (EventTags.EXECUTION, EventTags.ORDER, EventTags.DEGRADED)
+    )
+    emitted = bot._emit_live_event(
+        EventTypes.EXECUTION_MIN_COST_ATTRIBUTION,
+        level=safe_level,
+        component="execution.min_cost",
+        tags=tags,
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=safe_symbol,
+        status=safe_status,
+        reason_code=safe_reason,
+        data=data,
+        require_enqueue=True,
+        defer_sync_sinks_until_enqueued=True,
+    )
+    return emitted is not None
+
+
+def emit_execution_min_cost_attribution_event(
+    bot: Any, *args: Any, **kwargs: Any
+) -> bool:
+    try:
+        return _emit_execution_min_cost_attribution_event_unchecked(
+            bot, *args, **kwargs
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit execution min-cost attribution event error_type=%s",
+            _bounded_exception_type(exc),
+        )
+        return False
+
+
+def emit_market_snapshot_fallback_event(bot: Any, payload: Mapping[str, Any]) -> bool:
+    """Emit bounded structured telemetry for live quote per-symbol fallback transitions."""
+    try:
+        data = dict(payload or {})
+        raw_status = str(data.get("status") or "degraded").strip().lower()
+        if raw_status == "blocked":
+            raw_status = "skipped"
+        if raw_status not in {"degraded", "skipped", "recovered"}:
+            raw_status = "degraded"
+        reason_map = {
+            "degraded": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_USED,
+            "skipped": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_BLOCKED,
+            "recovered": ReasonCodes.MARKET_SNAPSHOT_FALLBACK_RECOVERED,
+        }
+        level = "info" if raw_status == "recovered" else "warning"
+        tags = (
+            (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.FALLBACK)
+            if raw_status == "recovered"
+            else (EventTags.MARKET, EventTags.SNAPSHOT, EventTags.FALLBACK, EventTags.DEGRADED)
+        )
+        event_data: dict[str, Any] = {
+            "exchange": str(data.get("exchange") or getattr(bot, "exchange", "") or "").strip()[:32],
+            "primary_source": str(data.get("primary_source") or "fetch_tickers").strip()[:32],
+            "fallback_source": str(
+                data.get("fallback_source") or "fetch_fallback_tickers_symbols"
+            ).strip()[:32],
+            "requested_count": max(0, int(data.get("requested_count") or 0)),
+            "recovered_count": max(0, int(data.get("recovered_count") or 0)),
+            "consecutive_count": max(0, int(data.get("consecutive_count") or 0)),
+            "error_type": str(data.get("error_type") or "none").strip()[:64] or "none",
+        }
+        if data.get("budget_limit") is not None:
+            event_data["budget_limit"] = max(0, int(data["budget_limit"]))
+        if data.get("max_age_ms") is not None:
+            event_data["max_age_ms"] = max(0, int(data["max_age_ms"]))
+        return bool(
+            _safe_emit(
+                bot,
+                EventTypes.MARKET_SNAPSHOT_FALLBACK,
+                level=level,
+                component="market.snapshot",
+                tags=tags,
+                cycle_id=current_live_event_cycle_id(bot),
+                status=raw_status,
+                reason_code=reason_map[raw_status],
+                data=event_data,
+            )
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.MARKET_SNAPSHOT_FALLBACK,
             _bounded_exception_type(exc),
         )
         return False
@@ -3296,6 +3550,10 @@ def _emit_candle_coverage_checked_event_unchecked(
     report: dict[str, Any] | None,
     context: str = "required_disk_audit",
     required: bool = True,
+    level_override: str | None = None,
+    status_override: str | None = None,
+    transition: str | None = None,
+    suppressed_audits: int | None = None,
 ) -> None:
     report_in = dict(report or {})
     tf = str(report_in.get("timeframe") or timeframe or "1m")
@@ -3317,6 +3575,12 @@ def _emit_candle_coverage_checked_event_unchecked(
             timeframe_ms=tf_ms,
         ),
     }
+    if transition is not None:
+        data["transition"] = str(transition)
+    if suppressed_audits is not None:
+        safe_suppressed = _safe_int(suppressed_audits)
+        if safe_suppressed is not None:
+            data["suppressed_audits"] = int(max(0, safe_suppressed))
     for key, value in (
         ("start_ts", start_ts),
         ("end_ts", end_ts),
@@ -3333,15 +3597,25 @@ def _emit_candle_coverage_checked_event_unchecked(
             report=report_in,
             timeframe_ms=tf_ms,
         )
+    level = (
+        level_override
+        if level_override in _LIVE_EVENT_LEVELS
+        else ("debug" if ok or not required else "warning")
+    )
+    status = (
+        status_override
+        if status_override is not None
+        else ("succeeded" if ok else ("degraded" if required else "skipped"))
+    )
     _safe_emit(
         bot,
         EventTypes.CANDLE_COVERAGE_CHECKED,
-        level="debug" if ok or not required else "warning",
+        level=level,
         component="candle.coverage",
         tags=(EventTags.CANDLE, EventTags.COVERAGE, EventTags.CACHE),
         cycle_id=current_live_event_cycle_id(bot),
         symbol=str(symbol),
-        status="succeeded" if ok else ("degraded" if required else "skipped"),
+        status=status,
         reason_code=ReasonCodes.REQUIRED_CANDLE_DISK_COVERAGE,
         data=data,
     )
@@ -3530,6 +3804,85 @@ def emit_candle_ohlc_envelope_repaired_event(
             EventTypes.CANDLE_OHLC_ENVELOPE_REPAIRED,
             _bounded_exception_type(exc),
         )
+
+
+def emit_candle_index_write_contended_event(
+    bot: Any, payload: Mapping[str, Any]
+) -> None:
+    """Emit bounded structured telemetry when candle index publication is skipped on lock contention."""
+    try:
+        data = dict(payload or {})
+        symbol = str(data.get("symbol") or "").strip()[:64] or None
+        timeframe = str(data.get("timeframe") or "1m").strip()[:16] or "1m"
+        operation = str(data.get("operation") or "save_index").strip()[:48] or "save_index"
+        error_type = str(data.get("error_type") or "LockException").strip()[:64] or "LockException"
+        _safe_emit(
+            bot,
+            EventTypes.CACHE_FLUSH_COMPLETED,
+            level="warning",
+            component="candles.cache",
+            tags=(EventTags.CACHE, EventTags.CANDLE, EventTags.DEGRADED),
+            cycle_id=current_live_event_cycle_id(bot),
+            symbol=symbol,
+            status="deferred",
+            reason_code=ReasonCodes.CANDLE_INDEX_WRITE_CONTENDED,
+            data={
+                "timeframe": timeframe,
+                "operation": operation,
+                "error_type": error_type,
+                "index_skipped": True,
+            },
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.CACHE_FLUSH_COMPLETED,
+            _bounded_exception_type(exc),
+        )
+
+
+def emit_transient_exchange_error_escalated_event(
+    bot: Any,
+    *,
+    surface: str,
+    error_type: str,
+    retry_count: int,
+    max_retries: int,
+) -> bool:
+    """Emit bounded structured telemetry when bounded transient read ExchangeError retries exhaust."""
+    try:
+        surf = str(surface or "unknown")[:48]
+        err = str(error_type or "ExchangeError")[:64]
+        return bool(
+            _safe_emit(
+                bot,
+                EventTypes.RISK_INPUT_STATUS,
+                level="error",
+                component="hsl.owner",
+                tags=(EventTags.RISK, EventTags.UNAVAILABLE),
+                cycle_id=current_live_event_cycle_id(bot),
+                status="failed",
+                reason_code=ReasonCodes.TRANSIENT_EXCHANGE_ERROR_RETRY_EXHAUSTED,
+                message=(
+                    f"transient exchange error persisted after {int(retry_count)} failures; "
+                    f"escalating (surface={surf}, error_type={err})"
+                ),
+                data={
+                    "surface": surf,
+                    "category": "exchange_error",
+                    "error_type": err,
+                    "retry_count": int(retry_count),
+                    "max_retries": int(max_retries),
+                },
+            )
+        )
+    except Exception as exc:
+        logging.debug(
+            "[event] failed to emit %s: %s",
+            EventTypes.RISK_INPUT_STATUS,
+            _bounded_exception_type(exc),
+        )
+        return False
 
 
 def _emit_cache_flush_completed_event_unchecked(
@@ -4762,21 +5115,69 @@ def emit_held_entry_availability(
     )
 
 
+def _resting_close_order_qty(order: Mapping[str, Any]) -> float:
+    from live.reconciler import extract_order_remaining_qty
+
+    remaining = extract_order_remaining_qty(order) if isinstance(order, dict) else None
+    if remaining is not None:
+        return abs(float(remaining))
+    return abs(float(order["qty"]))
+
+
+def _resting_close_orders_digest(orders: Iterable[Mapping[str, Any]]) -> str:
+    canonical = sorted(
+        (
+            [
+                str(order["id"]) if order.get("id") is not None else None,
+                _safe_float(_resting_close_order_qty(order)),
+                _safe_float(order.get("price")),
+            ]
+            for order in orders
+        ),
+        key=lambda row: (
+            row[0] is None,
+            "" if row[0] is None else row[0],
+            row[1] is None,
+            0.0 if row[1] is None else row[1],
+            row[2] is None,
+            0.0 if row[2] is None else row[2],
+        ),
+    )
+    payload = json.dumps(canonical, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
 def emit_resting_close_preserved(bot, symbol, pside, orders, position_qty, *, reason_code=None):
+    order_list = list(orders)
+    qtys = [_resting_close_order_qty(order) for order in order_list]
+    order_rows = [
+        {
+            "id": str(order["id"])[:96] if order.get("id") is not None else None,
+            "qty": qty,
+            "price": order["price"],
+        }
+        for order, qty in zip(order_list[:12], qtys[:12])
+    ]
+    is_loss_gate = reason_code == ReasonCodes.REALIZED_LOSS_GATE_BLOCKED
+    data: dict[str, Any] = {
+        "order_count": len(order_list),
+        "position_qty": position_qty,
+        "remaining_qty": math.fsum(sorted(qtys)),
+        "orders": order_rows,
+    }
+    if is_loss_gate:
+        data["orders_digest"] = _resting_close_orders_digest(order_list)
     _safe_emit(
-        bot, EventTypes.RESTING_CLOSE_PRESERVED, level="warning",
-        component="order.reconciliation", tags=(EventTags.ORDER, EventTags.RISK),
-        cycle_id=current_live_event_cycle_id(bot), symbol=symbol, pside=pside,
+        bot,
+        EventTypes.RESTING_CLOSE_PRESERVED,
+        level="info" if is_loss_gate else "warning",
+        component="order.reconciliation",
+        tags=(EventTags.ORDER, EventTags.RISK),
+        cycle_id=current_live_event_cycle_id(bot),
+        symbol=symbol,
+        pside=pside,
         reason_code=reason_code,
-        data={
-            "order_count": len(orders), "position_qty": position_qty,
-            "remaining_qty": sum(order["qty"] for order in orders),
-            "orders": [
-                {"id": str(order["id"])[:96] if order.get("id") is not None else None,
-                 "qty": order["qty"], "price": order["price"]}
-                for order in orders[:12]
-            ],
-        },
+        data=data,
     )
 
 
@@ -5584,6 +5985,9 @@ def emit_risk_mode_changed_event(
         )
 
 
+REALIZED_LOSS_GATE_BLOCKED_REMINDER_INTERVAL_MS = 30 * 60 * 1000
+
+
 def emit_realized_loss_gate_blocked_event(
     bot: Any,
     *,
@@ -6352,7 +6756,12 @@ def _emit_fills_refresh_summary_event_unchecked(
     _safe_emit(
         bot,
         EventTypes.FILLS_REFRESH_SUMMARY,
-        level="warning" if data["elapsed_ms"] >= 10_000 and str(level).lower() not in ("error", "critical") else str(level).lower(),
+        level=(
+            "warning"
+            if data["elapsed_ms"] >= FILLS_REFRESH_SLOW_WARNING_MS
+            and str(level).lower() not in ("error", "critical")
+            else str(level).lower()
+        ),
         component="fills.refresh",
         tags=(EventTags.FILLS, EventTags.REFRESH, EventTags.COVERAGE),
         cycle_id=current_live_event_cycle_id(bot),

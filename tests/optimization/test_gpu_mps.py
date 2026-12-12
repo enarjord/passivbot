@@ -3434,6 +3434,8 @@ def test_mps_multicoin_forced_normal_reserves_active_slots(strategy_kind, topolo
         baseline_runner = fused_runner_cls(
             run,
             data,
+            loss_gate_enabled=False,
+            loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             collect_coin_fill_counts=True,
             hedge_mode=True,
@@ -3444,6 +3446,8 @@ def test_mps_multicoin_forced_normal_reserves_active_slots(strategy_kind, topolo
         forced_runner = fused_runner_cls(
             run,
             data,
+            loss_gate_enabled=False,
+            loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=1440,
             long_coin_overrides=forced,
             short_coin_overrides=forced,
@@ -3738,6 +3742,8 @@ def test_mps_multicoin_staggered_tail_keeps_balance_only_equity_and_hsl(
         runner = fused_runner_cls(
             run,
             data,
+            loss_gate_enabled=False,
+            loss_gate_max_drawdown_fraction=None,
             pnl_lookback_bars=pnl_lookback_bars,
             long_coin_overrides=overrides,
             short_coin_overrides=overrides,
@@ -3858,7 +3864,17 @@ def test_mps_multicoin_all_invalid_time_keeps_equity_and_hsl_clock(
         row[keys.index(key)] = value
 
     if topology == "fused":
-        runner = fused_runner_cls(run, data, pnl_lookback_bars=1440, side_activation={"long": True, "short": True}, filter_by_min_effective_cost={"long": False, "short": False}, forager_score_hysteresis={"long": 0.0, "short": 0.0}, core_metric_mask=_metric_mask(["backtest_completion_fraction"]))
+        runner = fused_runner_cls(
+            run,
+            data,
+            loss_gate_enabled=False,
+            loss_gate_max_drawdown_fraction=None,
+            pnl_lookback_bars=1440,
+            side_activation={"long": True, "short": True},
+            filter_by_min_effective_cost={"long": False, "short": False},
+            forager_score_hysteresis={"long": 0.0, "short": 0.0},
+            core_metric_mask=_metric_mask(["backtest_completion_fraction"]),
+        )
         params = np.asarray([row + row], dtype=np.float64)
     else:
         params = np.asarray([row], dtype=np.float64)
@@ -3938,6 +3954,8 @@ def test_mps_multicoin_fused_hsl_restarts_during_all_coins_ended_tail(
     output = fused_runner_cls(
         run,
         data,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
@@ -4605,6 +4623,8 @@ def test_mps_fused_min_cost_admits_funded_coins_with_both_account_modes(
     runner = runner_cls(
         run,
         data,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         hedge_mode=hedge_mode,
         side_activation={"long": True, "short": True},
@@ -4757,6 +4777,8 @@ def test_mps_fused_one_way_min_cost_rejection_blocks_side_arbitration(strategy_k
     runner = runner_cls(
         run,
         data,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         hedge_mode=False,
         side_activation={"long": True, "short": True},
@@ -5344,6 +5366,8 @@ def test_mps_fused_multicoin_fixed_wel_uses_each_configured_denominator(
     runner = runner_cls(
         run,
         data,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=overrides,
         short_coin_overrides=overrides,
@@ -7694,12 +7718,16 @@ def test_mps_fused_multicoin_one_way_arbitrates_each_flat_symbol(
 
     hedge_output = runner_cls(
         runs[0], data, pnl_lookback_bars=1440, hedge_mode=True,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         side_activation={"long": True, "short": True},
         filter_by_min_effective_cost={"long": False, "short": False},
         forager_score_hysteresis={"long": 0.0, "short": 0.0},
     ).run(params)
     one_way_output = runner_cls(
         runs[0], data, pnl_lookback_bars=1440, hedge_mode=False,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         side_activation={"long": True, "short": True},
         filter_by_min_effective_cost={"long": False, "short": False},
         forager_score_hysteresis={"long": 0.0, "short": 0.0},
@@ -7717,6 +7745,8 @@ def test_mps_fused_multicoin_one_way_arbitrates_each_flat_symbol(
     mixed_output = runner_cls(
         runs[0],
         data,
+        loss_gate_enabled=False,
+        loss_gate_max_drawdown_fraction=None,
         pnl_lookback_bars=1440,
         long_coin_overrides=long_overrides,
         short_coin_overrides=short_overrides,
