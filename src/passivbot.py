@@ -9791,6 +9791,8 @@ class Passivbot:
                 getattr(self, "_hsl_mode_override_reasons", {}).get((side, symbol))
                 if transition.endswith("manual") else None
             )
+            if transition.endswith("tp_only"):
+                cause = getattr(self, "_cooldown_mode_override_reasons", {}).get((side, symbol))
             key = (change_type, side, transition, suffix, cause)
             groups.setdefault(key, []).append((elm, symbol))
         for (change_type, side, transition, suffix, cause), rows in groups.items():
@@ -12739,7 +12741,8 @@ class Passivbot:
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
         readiness = {}
         blocked = []
-        reasons = set()
+        reasons = {}
+        self._cooldown_mode_override_reasons = reasons
         for symbol in symbols:
             for side in ("long", "short"):
                 if modes[side].get(symbol) in {
@@ -12760,13 +12763,14 @@ class Passivbot:
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
                     blocked.append((symbol, side))
-                    reasons.add(reason)
+                    reasons[(side, symbol)] = reason
         if blocked:
-            non_transient = sorted(reasons - self._FILL_RISK_TRANSIENT_REASONS)
-            reason = non_transient[0] if non_transient else sorted(reasons)[0]
+            counts = Counter(reasons.values())
+            non_transient = sorted(counts.keys() - self._FILL_RISK_TRANSIENT_REASONS)
+            reason = non_transient[0] if non_transient else sorted(counts)[0]
             self._report_fill_risk_degradation(
                 "entry_cooldown", reason,
-                affected_count=len(blocked), affected=blocked[:8],
+                affected_count=len(blocked), affected=blocked[:8], reason_counts=dict(counts),
             )
         else:
             self._clear_fill_risk_degradation("entry_cooldown")
@@ -13702,6 +13706,13 @@ class Passivbot:
             entry_health = health[pside]
             persistent = entry_health["persistent_exclusions"]
             deferral_reason = selection["deferral_reason"]
+            unavailable = (
+                selection["ranking_required"]
+                and not deferral_reason
+                and selection["candidate_count"] > 0
+                and selection["eligible_count"] == 0
+                and not selected_symbols
+            )
             reason_code = "rust_orchestrator_selection"
             if entry_health["stall_warning_due"]:
                 reason_code = ReasonCodes.NO_ENTRIES_WITH_FREE_SLOTS
@@ -13709,6 +13720,8 @@ class Passivbot:
                 reason_code = ReasonCodes.PERSISTENT_FEATURE_EXCLUSION
             elif deferral_reason:
                 reason_code = deferral_reason
+            elif unavailable:
+                reason_code = ReasonCodes.SELECTION_UNAVAILABLE
             exclusions = health_inputs[pside]["excluded_candidates"]
             status = "succeeded" if selected_symbols else "skipped"
             if deferral_reason:
@@ -13750,7 +13763,7 @@ class Passivbot:
             )
             # Empty eligibility has no selection to change when only capacity
             # changes. Retain the real slot count in the durable/debug payload.
-            info_key = (selected_set_key, slots_to_fill if selected_symbols else None)
+            info_key = (selected_set_key, slots_to_fill if selected_symbols else None, unavailable)
             debug_key = (info_key, score_key)
             state = self._forager_selection_log_state.setdefault(pside, {})
             last_info_key = state.get("info_key")
@@ -13774,7 +13787,10 @@ class Passivbot:
             ) >= self._forager_selection_debug_interval_ms
             first_info = last_info_key is None
             quiet_selection_change = (
-                info_changed and not incumbent_symbols and not event_key
+                info_changed
+                and not incumbent_symbols
+                and not event_key
+                and (first_info or last_info_key[2] == unavailable)
             )
 
             if (
@@ -13791,6 +13807,8 @@ class Passivbot:
                     if replacement_changed
                     else "selection_changed" if info_changed else "periodic"
                 )
+                if unavailable:
+                    reason = ReasonCodes.SELECTION_UNAVAILABLE
                 logging.info(
                     Passivbot._format_forager_selection_summary(
                         pside=pside,
