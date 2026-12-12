@@ -177,6 +177,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hsl_v9_live::hsl_v9_evaluate, m)?)?;
     m.add_function(wrap_pyfunction!(hsl_v9_live::hsl_v9_evaluate_grids, m)?)?;
     m.add_class::<hsl_v9_live::HslV9Replay>()?;
+    m.add_class::<hsl_v9_live::RealizedMemoryReplay>()?;
     m.add_function(wrap_pyfunction!(hsl_v9_live::realized_memory_v9, m)?)?;
     m.add_function(wrap_pyfunction!(
         hsl_v9_live::calc_auto_unstuck_allowance_v9,

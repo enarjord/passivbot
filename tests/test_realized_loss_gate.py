@@ -656,14 +656,14 @@ class TestGetRealizedMemories:
 
     def test_gate_and_unstuck_use_one_replay_and_span(self, monkeypatch):
         import passivbot as module
-        native = module.pbr.realized_memory_v9
+        native = module.pbr.RealizedMemoryReplay
         calls = []
 
         def replay(payload):
             calls.append(json.loads(payload))
             return native(payload)
 
-        monkeypatch.setattr(module.pbr, "realized_memory_v9", replay)
+        monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", replay)
         bot = _make_bot_with_events([_make_fill_event(-15.0)])
         bot._unstuck_uses_realized_pnl = lambda: True
         bot.get_exchange_time = lambda: 60_000
@@ -825,14 +825,18 @@ class TestGetRealizedMemories:
     def test_malformed_producer_initialization_is_fatal(self, monkeypatch, field, value):
         import passivbot as module
         from passivbot import FatalBotException
-        native = module.pbr.realized_memory_v9
+        native = module.pbr.RealizedMemoryReplay
 
-        def corrupt(payload):
-            result = json.loads(native(payload))
-            result[field] = value
-            return json.dumps(result)
+        class CorruptReplay:
+            def __init__(self, payload):
+                self.replay = native(payload)
 
-        monkeypatch.setattr(module.pbr, "realized_memory_v9", corrupt)
+            def at(self, now):
+                result = json.loads(self.replay.at(now))
+                result[field] = value
+                return json.dumps(result)
+
+        monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", CorruptReplay)
         bot = _make_bot_with_events([_make_fill_event(-20.0)])
         with pytest.raises(FatalBotException, match="invalid v9 realized-loss memory producer"):
             bot._get_realized_loss_memory()

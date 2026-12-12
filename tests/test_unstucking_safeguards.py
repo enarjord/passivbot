@@ -321,7 +321,7 @@ def mock_pbr(monkeypatch):
     stub_module.get_core_metric_catalog = native_pbr.get_core_metric_catalog
     stub_module.get_strategy_spec = native_pbr.get_strategy_spec
     stub_module.get_strategy_kinds = native_pbr.get_strategy_kinds
-    stub_module.realized_memory_v9 = native_pbr.realized_memory_v9
+    stub_module.RealizedMemoryReplay = native_pbr.RealizedMemoryReplay
     stub_module.calc_loss_gate_headroom_v9 = native_pbr.calc_loss_gate_headroom_v9
     monkeypatch.setitem(sys.modules, "passivbot_rust", stub_module)
 
@@ -2087,9 +2087,9 @@ async def test_existing_unstuck_order_does_not_block_rust_emission(monkeypatch):
 
     def replay_realized_memory(input_json):
         memory_calls.append(json.loads(input_json))
-        return native_pbr.realized_memory_v9(input_json)
+        return native_pbr.RealizedMemoryReplay(input_json)
 
-    monkeypatch.setattr(pbr, "realized_memory_v9", replay_realized_memory)
+    monkeypatch.setattr(pbr, "RealizedMemoryReplay", replay_realized_memory)
 
     # Pretend an unstuck order is already live on the exchange.
     bot.open_orders[symbol] = [

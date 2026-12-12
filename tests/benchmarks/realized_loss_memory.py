@@ -5,10 +5,9 @@ PYTHONPATH=src python tests/benchmarks/realized_loss_memory.py [--fills N ...] [
 ``unchanged`` repeats the query over the same published fill objects with an advancing
 clock (a cycle with no new fills). ``changed`` alternates between two equal-valued
 copies of the tape, so canonical input must be rebuilt on every call (a cycle after a
-fill refresh published new objects). Both always run the native replay. The default
-origin lies one minute before the first fill, as for a bot whose bounded origin was fixed
-at startup; ``--known-origin`` uses origin 0, whose native per-minute decay from the
-epoch adds a fill-independent cost.
+fill refresh published new objects). ``append`` publishes one strictly later fill on
+the same frozen prefix per call. The default origin lies one minute before the first
+fill, as for a bot whose bounded origin was fixed at startup. ``--known-origin`` uses origin 0.
 """
 import argparse
 import logging
@@ -75,6 +74,17 @@ def measure(count, repeats, known_origin):
             samples.append(time.perf_counter() - began)
             assert memory["fills"] == expected["fills"] == count
         result[name] = statistics.mean(samples) * 1e3
+    samples = []
+    for index in range(repeats):
+        row = events[-1].to_dict()
+        row.update(id=f"append-{index}", timestamp=clock[0] + 1)
+        manager._events = manager._events + [FillEvent.from_dict(row)]
+        clock[0] += 60_000
+        began = time.perf_counter()
+        memory = bot._get_realized_loss_memory()
+        samples.append(time.perf_counter() - began)
+        assert memory["fills"] == count + index + 1
+    result["append"] = statistics.mean(samples) * 1e3
     return result
 
 
@@ -90,7 +100,7 @@ def main():
     for count in args.fills:
         result = measure(count, args.repeats, args.known_origin)
         print(f"fills={count} unchanged_ms={result['unchanged']:.1f} "
-              f"changed_ms={result['changed']:.1f}")
+              f"changed_ms={result['changed']:.1f} append_ms={result['append']:.1f}")
 
 
 if __name__ == "__main__":

@@ -105,6 +105,20 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
     requirements after fetching so delayed fills cannot be accepted under the
     earlier boundary and older discarded episodes cannot remain PnL blockers.
 
+## Realized-loss replay reuse
+
+Rust may retain an immutable, in-memory checkpoint at the last canonical fill.
+Python checks history coverage, PnL quality and confirmation on every query. Reuse
+requires the same manager, origin, span and identical frozen fill objects in prefix
+order. Rust advances a copy to the query clock. No query advances the checkpoint.
+
+An appended suffix can be canonicalized independently only when all its fills
+are strictly later than the prefix and no identity repeats across the boundary.
+Otherwise replay the complete canonical input, preserving conflict detection,
+same-time ordering evidence and duplicate diagnostics. Corrections, removals,
+reloads and policy changes require a fresh replay. Only a validated result can
+publish a checkpoint. Restart uses ordinary history reconstruction.
+
 ## Migrating legacy adapter callers
 
 Live planning reads fills through `FillEventsManager`. Legacy exchange-adapter

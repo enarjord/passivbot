@@ -93,7 +93,7 @@ def _reference(bot):
 def spies(monkeypatch):
     calls = {"canonical": 0, "payloads": []}
     canonical = realized_facts.canonical_realized_facts
-    native = module.pbr.realized_memory_v9
+    native = module.pbr.RealizedMemoryReplay
 
     def counted(events):
         calls["canonical"] += 1
@@ -104,7 +104,7 @@ def spies(monkeypatch):
         return native(payload)
 
     monkeypatch.setattr(realized_facts, "canonical_realized_facts", counted)
-    monkeypatch.setattr(module.pbr, "realized_memory_v9", captured)
+    monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", captured)
     return calls
 
 
@@ -158,7 +158,7 @@ def test_memoized_memory_equals_full_replay_across_history_changes(seed, known_o
         ("remove", remove_one, True),
         ("equal-value-copy", equal_value_copy, True),
         ("origin", move_origin, True),
-        ("span", change_span, False),
+        ("span", change_span, True),
         ("idle-final", None, False),
     ]
     observed = []
@@ -166,12 +166,16 @@ def test_memoized_memory_equals_full_replay_across_history_changes(seed, known_o
         if mutate is not None:
             mutate()
         clock[0] += rng.choice((1, 59_999, 60_000, 600_000))
+        builds = len(spies["payloads"])
         before = spies["canonical"]
         memory = bot._get_realized_loss_memory()
         assert spies["canonical"] - before == (1 if rebuilds else 0), name
         # The reference shares the canonical spy; count it after the memo path.
         payload, expected = _reference(bot)
-        assert spies["payloads"][-2] == payload, name
+        if rebuilds and name != "append":
+            assert spies["payloads"][builds:] == [payload], name
+        else:
+            assert len(spies["payloads"]) == builds, name
         assert memory == expected, name
         assert bot._realized_loss_memory_diagnostics is memory
         observed.append(memory)
@@ -290,14 +294,17 @@ def test_canonical_failure_is_not_cached(spies):
     for _ in range(2):
         with pytest.raises(realized_facts.RealizedFactsError):
             bot._get_realized_loss_memory()
-    assert spies["canonical"] == 3
+    # One attempted suffix collides, then both attempts canonicalize in full.
+    assert spies["canonical"] == 4
     assert memo is not None and bot._realized_memory_inputs_memo is None
 
 
 def test_invalid_producer_output_stays_fatal_and_is_not_committed(monkeypatch):
     events = _tape(11)
     bot, _, _ = _bot(events, 0)
-    monkeypatch.setattr(module.pbr, "realized_memory_v9", lambda payload: "[]")
+    from types import SimpleNamespace
+    monkeypatch.setattr(module.pbr, "RealizedMemoryReplay",
+                        lambda payload: SimpleNamespace(at=lambda now: "[]"))
     with pytest.raises(FatalBotException):
         bot._get_realized_loss_memory()
     assert getattr(bot, "_realized_memory_inputs_memo", None) is None
@@ -341,3 +348,47 @@ async def test_unchanged_fill_refresh_preserves_identity_and_reuses_input(tmp_pa
     assert spies["canonical"] == 2
     assert second == _reference(bot)[1]
     assert second["fills"] == 3
+
+@pytest.mark.parametrize("kind", ["later", "same_time", "duplicate", "backfill"])
+def test_extension_requires_a_disjoint_later_cohort(kind, spies):
+    events = _tape(14)
+    bot, manager, clock = _bot(events, BASE_MS)
+    bot._get_realized_loss_memory()
+    old = bot._realized_memory_inputs_memo
+    last = events[-1].timestamp
+    if kind == "later":
+        # Discovered after the query, but strictly after the last known fill.
+        extra = [_event("a", last + 1, -8), _event("b", last + 1, 5),
+                 _event("c", last + 2, 1)]
+    elif kind == "duplicate":
+        extra = [events[-1]]
+    else:
+        extra = [_event("new", last if kind == "same_time" else last - 1, -7)]
+    manager._events = events + extra
+    for now in [last + 120_000, last + 10, last + 600_000]:
+        clock[0] = now
+        assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    assert len(spies["payloads"]) == (1 if kind == "later" else 2)
+    assert json.loads(old.replay.at(last))["fills"] == old.fill_count
+
+
+def test_rejected_extension_does_not_publish_candidate(monkeypatch):
+    from types import SimpleNamespace
+    events = _tape(15)
+    bot, manager, clock = _bot(events, BASE_MS)
+    native = module.pbr.RealizedMemoryReplay
+
+    def broken_extension(payload):
+        return SimpleNamespace(
+            at=native(payload).at,
+            extend_later=lambda fills, now: SimpleNamespace(at=lambda cutoff: "{}"),
+        )
+
+    monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", broken_extension)
+    bot._get_realized_loss_memory()
+    manager._events = events + [_event("later", clock[0], -2)]
+    with pytest.raises(FatalBotException):
+        bot._get_realized_loss_memory()
+    assert bot._realized_memory_inputs_memo is None
+    monkeypatch.setattr(module.pbr, "RealizedMemoryReplay", native)
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]

@@ -351,8 +351,12 @@ impl RealizedMemory {
             return Err("unordered v9 realized-memory event".into());
         }
         let minute = timestamp_ms.div_euclid(MINUTE_MS);
-        for _ in self.minute..minute {
-            self.d = self.beta.mul_add(self.d, 0.0);
+        // A zero drawdown stays exactly zero, including before the first
+        // fill when a known origin starts at the Unix epoch.
+        if self.d != 0.0 {
+            for _ in self.minute..minute {
+                self.d = self.beta.mul_add(self.d, 0.0);
+            }
         }
         self.minute = minute;
         self.last_timestamp_ms = timestamp_ms;
