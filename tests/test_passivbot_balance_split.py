@@ -5869,6 +5869,178 @@ async def test_update_pnls_uses_confirmation_overlap_when_fills_pending():
     )
 
 
+def _overlap_unit_bot(*, recent=10.0, confirmation=60.0, refresh_latest=None):
+    """Offline update_pnls bot with a real freshness ledger and spy fill manager."""
+    bot = _unit_bot()
+    bot._live_risk_uses_authoritative_pnl = lambda: True
+    cached_events = [
+        SimpleNamespace(timestamp=1_700_000_000_000, id="fill-1", source_ids=["fill-1"])
+    ]
+
+    class _Manager:
+        def __init__(self):
+            self.refresh = AsyncMock()
+            self.refresh_latest = refresh_latest or AsyncMock()
+            self.history_scope = "all"
+
+        def get_events(self):
+            return list(cached_events)
+
+        def get_history_scope(self):
+            return self.history_scope
+
+        def set_history_scope(self, scope):
+            self.history_scope = scope
+
+    bot.stop_signal_received = False
+    bot.config = _gate_history_config(
+        {
+            "live": {
+                "fills": {
+                    "fills_confirmation_overlap_minutes": confirmation,
+                    "fills_recent_overlap_minutes": recent,
+                }
+            }
+        }
+    )
+    bot._authoritative_pending_confirmations = {}
+    bot.freshness_ledger = FreshnessLedger(now_ms=0)
+    bot._pnls_manager = _with_fill_coverage_api(_Manager())
+    bot.init_pnls = AsyncMock()
+    bot.live_value = lambda key: bot.config["live"][key]
+    bot.get_exchange_time = lambda: 1_700_000_060_000
+    bot._log_new_fill_events = lambda new_events: None
+    bot._monitor_record_event = lambda *args, **kwargs: None
+    bot._monitor_record_error = lambda *args, **kwargs: None
+    bot.logging_level = 0
+    bot._health_rate_limits = 0
+    return bot
+
+
+def _overlap_ms(bot):
+    calls = bot._pnls_manager.refresh_latest.await_args_list
+    assert len(calls) == 1
+    assert calls[0].kwargs["overlap"] == 20
+    return calls[0].kwargs["last_refresh_overlap_ms"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pending_epoch", "fills_epoch", "expected_minutes", "expected_mode"),
+    [
+        # fresh: confirmation requested, fills surface never stamped
+        (2, 0, 60.0, "incremental_confirm"),
+        # unmet: fills surface still behind the requested epoch
+        (2, 1, 60.0, "incremental_confirm"),
+        # satisfied exactly at the requested epoch
+        (2, 2, 10.0, "incremental_recent"),
+        # satisfied by a later epoch
+        (2, 4, 10.0, "incremental_recent"),
+    ],
+)
+async def test_update_pnls_confirmation_overlap_follows_fills_surface_epoch(
+    pending_epoch, fills_epoch, expected_minutes, expected_mode
+):
+    bot = _overlap_unit_bot()
+    for _ in range(max(pending_epoch, fills_epoch)):
+        bot.freshness_ledger.begin_epoch()
+    if fills_epoch:
+        bot.freshness_ledger.stamp("fills", ("sig",), now_ms=1, epoch=fills_epoch)
+    bot._authoritative_pending_confirmations = {"fills": pending_epoch}
+    summaries = []
+    bot._emit_fills_refresh_summary_event = lambda **kw: summaries.append(kw)
+
+    assert await bot.update_pnls() is True
+
+    assert _overlap_ms(bot) == int(expected_minutes * 60_000)
+    assert summaries[-1]["overlap_minutes"] == expected_minutes
+    assert summaries[-1]["refresh_mode"] == expected_mode
+    # the owner of pending confirmations (not the fill refresh) retires them
+    assert bot._authoritative_pending_confirmations == {"fills": pending_epoch}
+
+
+@pytest.mark.asyncio
+async def test_update_pnls_confirmation_overlap_honors_custom_values_by_state():
+    unmet = _overlap_unit_bot(recent=3.5, confirmation=45.0)
+    unmet._authoritative_pending_confirmations = {"fills": 3}
+    await unmet.update_pnls()
+    assert _overlap_ms(unmet) == 45 * 60_000
+
+    met = _overlap_unit_bot(recent=3.5, confirmation=45.0)
+    for _ in range(3):
+        met.freshness_ledger.begin_epoch()
+    met.freshness_ledger.stamp("fills", ("sig",), now_ms=1, epoch=3)
+    met._authoritative_pending_confirmations = {"fills": 3}
+    await met.update_pnls()
+    assert _overlap_ms(met) == int(3.5 * 60_000)
+
+
+@pytest.mark.asyncio
+async def test_update_pnls_confirmation_overlap_ignores_other_pending_surfaces():
+    # Only the fills surface target selects the wide window.
+    bot = _overlap_unit_bot()
+    for _ in range(3):
+        bot.freshness_ledger.begin_epoch()
+    bot._authoritative_pending_confirmations = {"open_orders": 3, "positions": 3}
+    await bot.update_pnls()
+    assert _overlap_ms(bot) == 10 * 60_000
+
+
+@pytest.mark.asyncio
+async def test_update_pnls_rerequested_confirmation_restores_confirmation_overlap():
+    bot = _overlap_unit_bot()
+    for _ in range(2):
+        bot.freshness_ledger.begin_epoch()
+    bot.freshness_ledger.stamp("fills", ("sig",), now_ms=1, epoch=2)
+    bot._authoritative_pending_confirmations = {"fills": 2}
+    await bot.update_pnls()
+    assert _overlap_ms(bot) == 10 * 60_000
+
+    bot._pnls_manager.refresh_latest.reset_mock()
+    bot._request_authoritative_confirmation({"fills"}, min_epoch=5)
+    assert bot._authoritative_pending_confirmations == {"fills": 5}
+    await bot.update_pnls()
+    assert _overlap_ms(bot) == 60 * 60_000
+
+
+@pytest.mark.asyncio
+async def test_update_pnls_failed_confirmation_refresh_keeps_confirmation_overlap():
+    failing = AsyncMock(side_effect=RuntimeError("fixture refresh failure"))
+    bot = _overlap_unit_bot(refresh_latest=failing)
+    bot.freshness_ledger.begin_epoch()
+    bot.freshness_ledger.begin_epoch()
+    bot._authoritative_pending_confirmations = {"fills": 2}
+    with pytest.raises(RuntimeError):
+        await bot.update_pnls()
+    assert failing.await_args.kwargs["last_refresh_overlap_ms"] == 60 * 60_000
+    assert bot.freshness_ledger.surface_epoch("fills") == 0
+    assert bot._authoritative_pending_confirmations == {"fills": 2}
+
+    failing.side_effect = None
+    failing.reset_mock()
+    assert await bot.update_pnls() is True
+    assert failing.await_args.kwargs["last_refresh_overlap_ms"] == 60 * 60_000
+    assert bot.freshness_ledger.surface_epoch("fills") == 2
+
+
+@pytest.mark.asyncio
+async def test_update_pnls_stamped_confirmation_overlap_narrows_after_satisfaction():
+    # pending={"fills": 2} left in place across epochs 2, 3 and 4: only the
+    # refresh that confirms the target uses the wide window.
+    bot = _overlap_unit_bot()
+    bot._authoritative_pending_confirmations = {"fills": 2}
+    minutes = []
+    for _ in range(4):
+        bot.freshness_ledger.begin_epoch()
+        if bot.freshness_ledger.epoch < 2:
+            continue
+        bot._pnls_manager.refresh_latest.reset_mock()
+        assert await bot.update_pnls() is True
+        minutes.append(_overlap_ms(bot) // 60_000)
+        assert bot.freshness_ledger.surface_epoch("fills") == bot.freshness_ledger.epoch
+    assert minutes == [60, 10, 10]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown_requested", [False, True])
 async def test_update_pnls_propagates_unexpected_refresh_errors_without_retaining_text(

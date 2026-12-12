@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Restore the routine `live.fills.fills_recent_overlap_minutes` (default 10 minutes) for incremental live fill refreshes once a requested fills confirmation has been met. A pending fills confirmation previously kept the wider `live.fills.fills_confirmation_overlap_minutes` window (default 60 minutes) on every refresh while the pending entry remained recorded. The wider window now applies only while the fills surface epoch is below the requested confirmation epoch, matching the HSL owner's unmet-confirmation check. It stays in force after a failed or deferred refresh and for a re-requested confirmation. Pending confirmations, readiness, refresh cadence, order admission, HSL and recovery behavior are unchanged. The `fills.refresh_summary` `refresh_mode` reads `incremental_recent` instead of `incremental_confirm` for refreshes after the confirmation is met.
+
 - Speed up live strategy log-range EMA warmup and catch-up by processing longer candle windows in Rust. Keep the same bias correction, gap handling and incremental state.
 
 - Stream EMA Anchor tick inputs and compact one-minute hourly ranges on Apple Silicon Metal when needed to fit long optimizer histories within the existing GPU memory limit.
