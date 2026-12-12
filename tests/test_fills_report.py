@@ -2,6 +2,9 @@
 
 import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 
@@ -20,6 +23,7 @@ from backtest_results import ResultStore, write_equity
 from fills_report import (
     INTERVALS_MS,
     MINUTE_MS,
+    STATIC,
     CandleSource,
     build_payload,
     candles_cover,
@@ -34,6 +38,14 @@ from fills_report import (
 )
 
 T0 = int(pd.Timestamp("2026-01-01").value // 1_000_000)
+
+
+def test_dense_fill_chart():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to exercise the offline fills chart")
+    script = Path(__file__).with_name("fills_report.cjs")
+    subprocess.run([node, str(script), str(STATIC / "app.js")], check=True)
 
 
 def test_every_native_order_type_has_an_intent():
@@ -358,6 +370,15 @@ def test_focused_payload_filters_coins_and_window(tmp_path):
     assert payload["seed"] == {"AAA": {"long": [2.0, 10.0, 0.02], "short": [-3.0, 10.0, -0.03]}}
     with pytest.raises(ValueError, match="Unknown coins"):
         build_payload(store, candles=candles, coins=("ZZZ",))
+
+
+def test_seed_and_partial_close_keep_the_same_average_price(tmp_path):
+    store, candles = _result(tmp_path)
+    ledger = _ledger()
+    ledger.loc[ledger["coin"] == "BBB", "pprice"] = 50.123456789
+    ledger.to_csv(tmp_path / "fills.csv", index=False)
+    payload = build_payload(store, candles=candles, coins=("BBB",), start_ms=T0 + 7 * MINUTE_MS)
+    assert payload["fills"]["pprice"] == [payload["seed"]["BBB"]["long"][1]]
 
 
 def test_focused_payload_keeps_a_coin_held_through_the_window_without_fills(tmp_path):

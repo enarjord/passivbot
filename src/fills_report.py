@@ -444,6 +444,8 @@ def build_payload(
     own_fills = own_fills[keep]
     # Position state just before the window, so the page can draw positions that
     # were already open when the focused window starts.
+    # The chart coalesces equal position prices across the window boundary.
+    position_digits = 10
     seed: dict[str, dict[str, list[float]]] = {}
     if start_ms is not None:
         before = fills.loc[fills["timestamp_ms"].to_numpy() < start_ms]
@@ -451,7 +453,7 @@ def build_payload(
             last = group.iloc[-1]
             if float(last["psize"]) != 0.0:
                 seed.setdefault(coin, {})[pside] = _significant(
-                    [last["psize"], last["pprice"], last["wallet_exposure"]], 10
+                    [last["psize"], last["pprice"], last["wallet_exposure"]], position_digits
                 )
     kept_rows = np.flatnonzero(in_window)
     fills = fills.loc[in_window].reset_index(drop=True)
@@ -579,8 +581,8 @@ def build_payload(
             "qty": _significant(fills["qty"], 10),
             "pnl": _rounded(fills["pnl"], 6),
             "pnl_fraction": _significant(fills["pnl_fraction"], 6),
-            "psize": _significant(fills["psize"], 10),
-            "pprice": _significant(fills["pprice"], 8),
+            "psize": _significant(fills["psize"], position_digits),
+            "pprice": _significant(fills["pprice"], position_digits),
             "we": _significant(fills["wallet_exposure"], 6),
         },
         "episodes": {

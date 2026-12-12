@@ -103,11 +103,11 @@ tr.sel td{background:var(--hover)}
     <select id="coin-select" aria-label="Coin"></select>
     <button class="chip" id="side-long" aria-pressed="true">Long</button>
     <button class="chip" id="side-short" aria-pressed="true">Short</button>
-    <button class="chip" id="detail-all" aria-pressed="false" title="Draw every fill instead of collapsing dense fill types">All marks</button>
+    <button class="chip" id="detail-all" aria-pressed="false" title="Show full-size marks with individual tooltips and hide the flow panel">All marks</button>
     <button class="chip" id="reset" aria-pressed="false">Full range</button>
     <span class="mono" id="interval"></span>
   </div>
-  <p class="sub">Drag across the price chart to zoom; double-click to reset. Fill types with more than 150 marks in view collapse into the flow panel unless "All marks" is on.</p>
+  <p class="sub">Drag across the price chart to zoom; double-click to reset. Dense fills use small marks and a flow panel. Turn on “All marks” for individual tooltips.</p>
   <svg id="price" height="320" role="img" aria-label="Candles with fills"></svg>
   <svg id="flow" height="80" style="margin-top:8px" role="img" aria-label="Aggregated fill flow"></svg>
   <svg id="exposure" height="100" style="margin-top:8px" role="img" aria-label="Wallet exposure"></svg>

@@ -123,8 +123,8 @@
   const G = {
     longEntry: glyphSvg('<polygon points="0,-5 -4.5,3.5 4.5,3.5" fill="var(--long)"/>'),
     shortEntry: glyphSvg('<polygon points="0,5 -4.5,-3.5 4.5,-3.5" fill="var(--short)"/>'),
-    tpWin: glyphSvg('<circle r="4.2" fill="var(--win)"/>'),
-    tpLoss: glyphSvg('<circle r="4.2" fill="var(--loss)"/>'),
+    closeWin: glyphSvg('<circle r="4.2" fill="var(--win)"/>'),
+    closeLoss: glyphSvg('<circle r="4.2" fill="var(--loss)"/>'),
     riskWin: glyphSvg('<polygon points="0,-5.5 5.5,0 0,5.5 -5.5,0" fill="var(--win)"/>'),
     riskLoss: glyphSvg('<polygon points="0,-5.5 5.5,0 0,5.5 -5.5,0" fill="var(--loss)"/>'),
   };
@@ -132,7 +132,7 @@
     const items = [];
     if (sidesTraded.includes("long")) items.push([G.longEntry, "long entry"]);
     if (sidesTraded.includes("short")) items.push([G.shortEntry, "short entry"]);
-    items.push([G.tpWin + G.tpLoss, "take-profit close (gain / loss)"]);
+    items.push([G.closeWin + G.closeLoss, "strategy close (gain / loss)"]);
     if (kinds.some((k) => k.intent === "risk")) items.push([G.riskWin + G.riskLoss, "risk close: unstuck, auto-reduce, panic"]);
     return items.map(([g, l]) => `<span>${g}${l}</span>`).join("");
   }
@@ -357,6 +357,7 @@
     for (let i = 0; i < e.dt.length; i++) { slot += e.dt[i]; out[i] = [slot * tier.interval_ms, e.o[i], e.h[i], e.l[i], e.c[i]]; }
     return (tier.decoded = out);
   }
+  const bucketStart = (t, interval) => Math.floor(t / interval) * interval;
   function barsFor(coin, a, b) {
     const src = DATA.candles[coin];
     if (!src) return { interval: null, bars: [] };
@@ -366,15 +367,23 @@
     let best = null;
     tiers.forEach((d) => { if (d.start_ms <= a && d.end_ms >= b && (!best || d.interval_ms < best.interval_ms)) best = d; });
     if (!best) tiers.forEach((d) => { if (!best || cover(d) > cover(best) || (cover(d) === cover(best) && d.interval_ms < best.interval_ms)) best = d; });
-    let bars = decodeBars(best).filter((x) => x[0] + best.interval_ms > a && x[0] <= b);
+    const source = decodeBars(best);
+    let bars = source.filter((x) => x[0] + best.interval_ms > a && x[0] <= b);
     let interval = best.interval_ms;
     if (bars.length > MAX_VISIBLE_BARS) {
-      const k = Math.ceil(bars.length / MAX_VISIBLE_BARS), merged = [];
-      for (let i = 0; i < bars.length; i += k) {
-        const chunk = bars.slice(i, i + k);
-        merged.push([chunk[0][0], chunk[0][1], maxOf(chunk.map((c) => c[2])), minOf(chunk.map((c) => c[3])), chunk[chunk.length - 1][4]]);
+      // Bucket by UTC time, not row count: gaps must not shift later candles away from fills.
+      const span = bars[bars.length - 1][0] - bars[0][0], merged = [];
+      interval *= Math.ceil(span / (interval * (MAX_VISIBLE_BARS - 1)));
+      // Include full edge buckets so panning doesn't change their OHLC.
+      for (const [t, o, h, l, c] of source) {
+        const start = bucketStart(t, interval);
+        if (start + interval <= a) continue;
+        if (start > b) break;
+        const last = merged[merged.length - 1];
+        if (!last || last[0] !== start) merged.push([start, o, h, l, c]);
+        else { last[2] = Math.max(last[2], h); last[3] = Math.min(last[3], l); last[4] = c; }
       }
-      bars = merged; interval *= k;
+      bars = merged;
     }
     return { interval, bars, native: best.interval_ms };
   }
@@ -425,7 +434,14 @@
       const sd = (SEED[coin] || {})[s];
       let open = sd ? { t: DATA.start_ms, p: sd[1] } : null, d = "";
       const seg = (t0s, t1s, p) => { const s0 = Math.max(t0s, a), s1 = Math.min(t1s, b); if (s1 > s0 && p > lo && p < hi) d += `M${x(s0).toFixed(1)},${y(p).toFixed(1)}H${x(s1).toFixed(1)}`; };
-      (fillsByCoin[coin] || []).filter((f) => f.side === s).forEach((f) => { if (open) seg(open.t, f.t, open.p); open = Math.abs(f.psize) > 0 ? { t: f.t, p: f.pprice } : null; });
+      for (const f of cf) {
+        if (f.side !== s) continue;
+        const held = Math.abs(f.psize) > 0;
+        // Keep the dash pattern continuous across partial fills at the same average price.
+        if (held && open && open.p === f.pprice) continue;
+        if (open) seg(open.t, f.t, open.p);
+        open = held ? { t: f.t, p: f.pprice } : null;
+      }
       if (open) seg(open.t, b, open.p);
       if (d) el("path", { d, stroke: sideColor(s), "stroke-width": 1.8, "stroke-dasharray": "5 3", fill: "none" }, priceSvg);
     });
@@ -434,6 +450,23 @@
     const famCount = {};
     inView.forEach((f) => { const k = f.kind.action + ":" + f.kind.family; famCount[k] = (famCount[k] || 0) + 1; });
     const dense = new Set(state.allMarks ? [] : Object.keys(famCount).filter((k) => famCount[k] > DENSE_FAMILY_LIMIT));
+    // Batch small marks by color below the interactive glyphs. Each subpath starts
+    // at the top of its shape and winds clockwise so overlapping fills stay visible.
+    if (dense.size) {
+      const paths = new Map();
+      for (const f of inView) {
+        if (!dense.has(f.kind.action + ":" + f.kind.family)) continue;
+        const entry = f.kind.action === "entry";
+        const color = entry ? sideColor(f.side) : pnlColor(f.pnl);
+        let shape;
+        if (entry) shape = f.side === "long" ? "l2.5,4h-5z" : "h2.5l-2.5,4 -2.5,-4z";
+        else if (f.kind.intent === "risk") shape = "l2,2 -2,2 -2,-2z";
+        else shape = "a2,2 0 1,1 0,4a2,2 0 1,1 0,-4z";
+        const mark = `M${x(f.t).toFixed(1)},${(y(f.price) - 2).toFixed(1)}${shape}`;
+        paths.set(color, (paths.get(color) || "") + mark);
+      }
+      paths.forEach((d, fill) => el("path", { d, fill, opacity: 0.65, "pointer-events": "none" }, priceSvg));
+    }
     const mg = el("g", {}, priceSvg);
     const r = inView.length > 400 ? 3 : 4.3;
     inView.filter((f) => !dense.has(f.kind.action + ":" + f.kind.family)).forEach((f) => glyph(mg, f, x(f.t), y(f.price), r).setAttribute("data-k", f.i));
@@ -445,13 +478,14 @@
     priceCtx = { a, b, L, R, w, ov, brush, bars, interval, drag: null };
     ov.addEventListener("mousedown", (ev) => { priceCtx.drag = ev.clientX - priceSvg.getBoundingClientRect().left; ev.preventDefault(); });
 
-    // flow panel for collapsed fill types
+    // flow panel for dense fill types
     flowSvg.style.display = dense.size ? "" : "none";
     if (dense.size) {
       const fh = +flowSvg.getAttribute("height"), FT = 14, FB = 3, mid = FT + (fh - FT - FB) / 2;
+      const flowInterval = bars.length ? interval : Math.ceil((b - a) / (MAX_VISIBLE_BARS * 60e3)) * 60e3;
       const bins = {}, cMult = (DATA.c_mult || {})[coin] || 1;
       inView.filter((f) => dense.has(f.kind.action + ":" + f.kind.family)).forEach((f) => {
-        const k = Math.floor((f.t - a) / interval);
+        const k = bucketStart(f.t, flowInterval);
         const o = (bins[k] = bins[k] || { entry: 0, close: 0, n: 0, pnl: 0 });
         o[f.kind.action] += Math.abs(f.qty * f.price) * cMult; o.n++; o.pnl += f.pnl;
       });
@@ -459,17 +493,18 @@
       const hasEntry = Object.values(bins).some((o) => o.entry > 0), hasClose = Object.values(bins).some((o) => o.close > 0);
       const base = hasEntry && hasClose ? mid : hasEntry ? fh - FB : FT;
       const scale = (hasEntry && hasClose ? (fh - FT - FB) / 2 : fh - FT - FB) / mx;
-      const bwid = Math.max(1, ((w - L - R) * interval) / (b - a) - 1);
       el("line", { class: "zero", x1: L, x2: w - R, y1: base, y2: base }, flowSvg);
       const fg = el("g", {}, flowSvg), tips = {};
       Object.entries(bins).forEach(([k, o]) => {
-        const bx = x(a + k * interval) + 0.5;
-        tips[k] = `<b>${timeStr(a + k * interval)} UTC · ${intervalLabel(interval)}</b><br>${o.n} collapsed fills<br>entry notional ${usd(o.entry)}<br>close notional ${usd(o.close)}<br>PnL <span class="${o.pnl >= 0 ? "pos" : "neg"}">${usd(o.pnl)}</span>`;
+        const left = x(Math.max(a, +k)), right = x(Math.min(b, +k + flowInterval));
+        const bwid = Math.max(1, right - left - 1);
+        const bx = Math.max(L, Math.min(w - R - bwid, (left + right - bwid) / 2));
+        tips[k] = `<b>${timeStr(+k)} UTC · ${intervalLabel(flowInterval)}</b><br>${o.n} fill${o.n === 1 ? "" : "s"}<br>entry notional ${usd(o.entry)}<br>close notional ${usd(o.close)}<br>PnL <span class="${o.pnl >= 0 ? "pos" : "neg"}">${usd(o.pnl)}</span>`;
         if (o.entry) el("rect", { "data-k": k, x: bx, y: base - o.entry * scale, width: bwid, height: Math.max(1, o.entry * scale), fill: "var(--ring)" }, fg);
         if (o.close) el("rect", { "data-k": k, x: bx, y: base, width: bwid, height: Math.max(1, o.close * scale), fill: pnlColor(o.pnl) }, fg);
       });
       delegate(fg, (k) => tips[k]);
-      el("text", { class: "title", x: L, y: 10 }, flowSvg).textContent = `Collapsed: ${[...dense].map((k) => `${famLabel(k)} (${famCount[k].toLocaleString()})`).join(", ")} · notional per ${intervalLabel(interval)}${hasEntry && hasClose ? " · entries up, closes down" : ""}`;
+      el("text", { class: "title", x: L, y: 10 }, flowSvg).textContent = `Dense fills: ${[...dense].map((k) => `${famLabel(k)} (${famCount[k].toLocaleString()})`).join(", ")} · notional per ${intervalLabel(flowInterval)}${hasEntry && hasClose ? " · entries up, closes down" : ""}`;
     }
 
     // wallet exposure panel
@@ -557,7 +592,7 @@
         const pnl = g.f.reduce((s, f) => s + f.pnl, 0), pf = g.f.reduce((s, f) => s + f.pf, 0), qty = g.f.reduce((s, f) => s + Math.abs(f.qty), 0);
         const prices = g.f.map((f) => f.price), p0 = minOf(prices), p1 = maxOf(prices);
         const k = f0.kind;
-        return `<tr><td>${timeStr(f0.t)}${n > 1 ? " → " + timeStr(f1.t).slice(11) + (dateStr(f1.t) !== dateStr(f0.t) ? " (" + shortDate(f1.t) + ")" : "") : ""}</td><td>${k.action === "entry" ? (k.side === "long" ? G.longEntry : G.shortEntry) : k.intent === "risk" ? (pnl >= 0 ? G.riskWin : G.riskLoss) : pnl >= 0 ? G.tpWin : G.tpLoss} <span class="mono">${esc(k.type)}</span></td><td class="n">${n}</td><td class="n">${n > 1 && p0 !== p1 ? num(p0) + "–" + num(p1) : num(p0)}</td><td class="n">${num(qty)}</td><td class="n">${num(f1.psize)}</td><td class="n">${num(f1.pprice)}</td><td class="n">${f1.we.toFixed(4)}</td><td class="n ${pnl > 0 ? "pos" : pnl < 0 ? "neg" : ""}">${k.action === "close" ? usd(pnl) : "–"}</td><td class="n">${k.action === "close" ? pct(pf, 3) : "–"}</td></tr>`;
+        return `<tr><td>${timeStr(f0.t)}${n > 1 ? " → " + timeStr(f1.t).slice(11) + (dateStr(f1.t) !== dateStr(f0.t) ? " (" + shortDate(f1.t) + ")" : "") : ""}</td><td>${k.action === "entry" ? (k.side === "long" ? G.longEntry : G.shortEntry) : k.intent === "risk" ? (pnl >= 0 ? G.riskWin : G.riskLoss) : pnl >= 0 ? G.closeWin : G.closeLoss} <span class="mono">${esc(k.type)}</span></td><td class="n">${n}</td><td class="n">${n > 1 && p0 !== p1 ? num(p0) + "–" + num(p1) : num(p0)}</td><td class="n">${num(qty)}</td><td class="n">${num(f1.psize)}</td><td class="n">${num(f1.pprice)}</td><td class="n">${f1.we.toFixed(4)}</td><td class="n ${pnl > 0 ? "pos" : pnl < 0 ? "neg" : ""}">${k.action === "close" ? usd(pnl) : "–"}</td><td class="n">${k.action === "close" ? pct(pf, 3) : "–"}</td></tr>`;
       }).join("") + "</tbody>";
   }
 
@@ -581,7 +616,7 @@
     const present = (pred) => [...new Set(kinds.filter(pred).map((k) => k.mechanism))].sort().join(", ") || "–";
     $("taxonomy").innerHTML = `<thead><tr><th>shape</th><th>intent</th><th>mechanisms in this run</th><th>color</th></tr></thead><tbody>
       <tr><td>${G.longEntry} ${G.shortEntry}</td><td>entry</td><td>${present((k) => k.intent === "entry")}</td><td>position side</td></tr>
-      <tr><td>${G.tpWin} ${G.tpLoss}</td><td>take-profit close</td><td>${present((k) => k.intent === "take_profit" || k.intent === "other")}</td><td>PnL sign</td></tr>
+      <tr><td>${G.closeWin} ${G.closeLoss}</td><td>strategy close</td><td>${present((k) => k.intent === "take_profit" || k.intent === "other")}</td><td>PnL sign</td></tr>
       <tr><td>${G.riskWin} ${G.riskLoss}</td><td>risk close</td><td>${present((k) => k.intent === "risk")}</td><td>PnL sign</td></tr></tbody>`;
   }
 
