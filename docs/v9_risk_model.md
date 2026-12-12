@@ -106,6 +106,12 @@ origin or a disclosed approximate initializer. Each canonical net-realized fill 
 once in economic order, including entry fees, close fees, rebates and panic fills. Unrealized
 PnL and external balance flows are excluded. HSL maintains separate equity memory.
 
+With unchanged history, the live bot advances a copy of the Rust state at the
+last fill to the current time. Strictly later fills with new identities can extend
+that state. Corrections and changes to a same-time group trigger a full replay.
+Every query still checks fill coverage, quality and confirmation. A restart
+reconstructs the state from the configured origin.
+
 ```text
 D_realized = fma(beta_slow, D_realized, 0)        # each elapsed minute
 D_realized = max(0, D_realized - net_realized_PNL) # each ordered fill

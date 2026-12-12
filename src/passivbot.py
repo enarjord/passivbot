@@ -262,13 +262,15 @@ class _RealizedMemoryInputs:
     """Canonical realized-memory fill input derived from one exact fill sequence.
 
     ``events`` holds the source FillEvent objects so identity comparison cannot
-    alias a recycled object. Only immutable values are retained.
+    alias a recycled object. Mutable raw ordering evidence is checked separately.
     """
 
     manager: object
     origin: int
     events: tuple
-    fills_json: str
+    span: float
+    replay: pbr.RealizedMemoryReplay
+    ordering_proof: tuple
     fill_count: int
     ordering_reasons: tuple[str, ...]
     ambiguous_cohort_count: int
@@ -12775,38 +12777,67 @@ class Passivbot:
         self._realized_loss_memory_diagnostics = {"now": now_ms, "drawdown": None}
         return None
 
-    def _reusable_realized_memory_inputs(self, events, origin) -> _RealizedMemoryInputs | None:
-        """Return the memo only if it was built from exactly these fill objects.
-
-        Canonical ordering and serialization are pure functions of the events.
-        Published FillEvents are frozen and their nested evidence is read-only, so
-        the same objects in the same order from the same manager and origin yield
-        the same input. Any appended, backfilled, replaced or removed fill, a
-        reloaded tape, a replaced manager or a different origin misses, and the
-        superseded tape is released even while history is unavailable.
-        """
+    def _reusable_realized_memory_inputs(self, events, origin, span) -> _RealizedMemoryInputs | None:
+        """Prove a complete frozen prefix. Corrections and reloads require a fresh replay."""
         memo = getattr(self, "_realized_memory_inputs_memo", None)
         if memo is None:
             return None
         if (
             memo.manager is self._pnls_manager
             and memo.origin == origin
-            and len(memo.events) == len(events)
+            and memo.span == span
+            and len(memo.events) <= len(events)
             and all(map(operator.is_, memo.events, events))
         ):
+            if len(memo.events) != len(events):
+                # Superseded even if the new history fails a readiness check.
+                self._realized_memory_inputs_memo = None
             return memo
         self._realized_memory_inputs_memo = None
         return None
 
-    def _build_realized_memory_inputs(self, events, origin) -> _RealizedMemoryInputs:
-        from live.realized_facts import canonical_realized_facts
+    def _build_realized_memory_inputs(
+        self, events, origin, span, now_ms, prefix: _RealizedMemoryInputs | None
+    ) -> _RealizedMemoryInputs:
+        from live.realized_facts import (
+            canonical_realized_facts, realized_ordering_proof, realized_ordering_unchanged,
+        )
 
-        ordered = canonical_realized_facts(events)
+        def proof(rows):
+            if all(type(row) is FillEvent for row in rows):
+                return realized_ordering_proof(rows)
+            return ()
+
+        if prefix is not None and not realized_ordering_unchanged(prefix.ordering_proof):
+            self._realized_memory_inputs_memo = None
+            prefix = None
+        if prefix is not None and len(prefix.events) == len(events):
+            return prefix
+        if prefix is not None:
+            # Only independent, strictly later cohorts compose. Rust checks
+            # timestamps and identities against the validated prefix.
+            suffix = events[len(prefix.events):]
+            tail = canonical_realized_facts(suffix, raw_reader=_read_fill_raw)
+            extended = prefix.replay.extend_later(json.dumps(tail.fills, allow_nan=False), now_ms)
+            if extended is not None:
+                return _RealizedMemoryInputs(
+                    manager=self._pnls_manager, origin=origin, span=span, events=tuple(events),
+                    ordering_proof=prefix.ordering_proof + proof(suffix),
+                    replay=extended, fill_count=prefix.fill_count + len(tail.fills),
+                    ordering_reasons=tuple(sorted(set(prefix.ordering_reasons).union(tail.reasons))),
+                    ambiguous_cohort_count=prefix.ambiguous_cohort_count + tail.ambiguous_cohort_count,
+                    proven_pair_chain_count=prefix.proven_pair_chain_count + tail.proven_pair_chain_count,
+                )
+
+        ordered = canonical_realized_facts(events, raw_reader=_read_fill_raw)
+        payload = json.dumps({
+            "start": origin, "now": now_ms, "known_origin": origin == 0,
+            "memory_ema_span_minutes": span, "fills": ordered.fills,
+        }, allow_nan=False)
         return _RealizedMemoryInputs(
-            manager=self._pnls_manager,
-            origin=origin,
-            events=tuple(events),
-            fills_json=json.dumps(ordered.fills, allow_nan=False),
+            manager=self._pnls_manager, origin=origin, span=span, events=tuple(events),
+            replay=pbr.RealizedMemoryReplay(payload),
+            ordering_proof=proof(events),
             fill_count=len(ordered.fills),
             ordering_reasons=ordered.reasons,
             ambiguous_cohort_count=ordered.ambiguous_cohort_count,
@@ -12827,7 +12858,7 @@ class Passivbot:
         span, _, _ = require_loss_realization_policy(self.config)
         origin = self._realized_memory_start_ms(now_ms)
         events = self._pnls_manager.get_events(start_ms=origin, end_ms=now_ms)
-        reusable = self._reusable_realized_memory_inputs(events, origin)
+        reusable = self._reusable_realized_memory_inputs(events, origin, span)
         try:
             self._assert_pnl_history_safe_for_risk(
                 events, context="account realized-loss memory", start_ms=origin, end_ms=now_ms,
@@ -12836,22 +12867,13 @@ class Passivbot:
             return self._unavailable_realized_loss_memory(now_ms, exc.reason_code)
         if not self._fills_confirmed_for_risk():
             return self._unavailable_realized_loss_memory(now_ms, "fills_unconfirmed")
-        inputs = reusable if reusable is not None else self._build_realized_memory_inputs(
-            events, origin
-        )
+        from live.realized_facts import RealizedFactsError
+
         known_origin = origin == 0
         initialization = "known_zero_origin" if known_origin else "unknown_prefix_zero"
-        head = {
-            "start": origin,
-            "now": now_ms,
-            "known_origin": known_origin,
-            "memory_ema_span_minutes": span,
-        }
         try:
-            # Byte-identical to json.dumps(head | {"fills": fills}); Rust replays every
-            # fill from the origin at the current clock on every call.
-            payload = f'{json.dumps(head, allow_nan=False)[:-1]}, "fills": {inputs.fills_json}}}'
-            memory = json.loads(pbr.realized_memory_v9(payload))
+            inputs = self._build_realized_memory_inputs(events, origin, span, now_ms, reusable)
+            memory = json.loads(inputs.replay.at(now_ms))
             if (
                 not isinstance(memory, dict)
                 or type(memory["start"]) is not int or memory["start"] != origin
@@ -12870,6 +12892,8 @@ class Passivbot:
                 or memory["span_minutes"] != span
             ):
                 raise ValueError("invalid realized-loss memory envelope")
+        except RealizedFactsError:
+            raise
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise FatalBotException("invalid v9 realized-loss memory producer output") from exc
 
@@ -12877,8 +12901,8 @@ class Passivbot:
         memory["ambiguous_cohort_count"] = inputs.ambiguous_cohort_count
         memory["proven_pair_chain_count"] = inputs.proven_pair_chain_count
         if inputs is not reusable and all(type(event) is FillEvent for event in inputs.events):
-            # Commit only after a validated replay; only frozen FillEvents make
-            # object identity a proof of unchanged facts.
+            # Frozen scalar fields and the separately checked ordering proof
+            # cover the facts used by the validated replay.
             self._realized_memory_inputs_memo = inputs
         previous = getattr(self, "_realized_loss_memory_diagnostics", None)
         if not known_origin and (
