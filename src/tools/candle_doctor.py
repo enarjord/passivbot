@@ -39,6 +39,7 @@ SRC_ROOT = Path(__file__).resolve().parents[1]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from candle_index import CandleIndexError, load_index  # noqa: E402
 from candlestick_manager import CANDLE_DTYPE, ONE_MIN_MS  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -300,10 +301,14 @@ def scan_symbol(
     index_modified = False
     if os.path.exists(index_path):
         try:
-            with open(index_path, "r") as f:
-                index = json.load(f)
+            with open(index_path, "rb") as f:
+                index = load_index(f)
             if not isinstance(index, dict) or not isinstance(index.get("shards", {}), dict):
                 raise ValueError("expected an object with a shards mapping")
+        except CandleIndexError as exc:
+            # Do not let --fix replace undecodable proof with an empty index.
+            return [Issue(exchange, timeframe, symbol, "index.json", "index_inconsistency",
+                          "error", str(exc), False)], 0
         except (ValueError, OSError) as exc:
             issues.append(
                 Issue(exchange, timeframe, symbol, "index.json", "index_inconsistency",

@@ -254,9 +254,15 @@ def test_isolated_no_trade_holes_remain_exact(tmp_path):
     "interruption",
     [None, "competing_writer", "gap_record_mutation", "gap_write", "unowned_gap_mutation"],
 )
+@pytest.mark.parametrize("compressed", [False, True])
 async def test_empty_refresh_checkpoint_detects_gap_metadata_changes(
-    tmp_path, monkeypatch, interruption,
+    tmp_path, monkeypatch, interruption, compressed,
 ):
+    if compressed:
+        import candle_index
+        monkeypatch.setattr(candle_index, "_MIN_BYTES", 1)
+        (tmp_path / "ohlcv").mkdir(exist_ok=True)
+        (tmp_path / "ohlcv" / candle_index.MARKER).touch()
     owner = make_manager(tmp_path)
     successor = make_manager(tmp_path)
     owner._save_known_gaps_enhanced(SYMBOL, mixed_gaps())
