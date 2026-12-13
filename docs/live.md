@@ -18,6 +18,17 @@ Exchange-specific setup is available for [Lighter](exchanges/lighter.md),
 [Hyperliquid](hyperliquid_guide.md), including [stock perpetuals](stock_perps.md).
 For HSL-enabled deployments, follow the [HSL live checklist](hsl_live_validation.md).
 
+## Checking live memory
+
+The bot automatically stores large, ordered candle gap histories compactly
+in memory. This needs no marker or cache migration. At the configured
+`logging.memory_snapshot_interval_minutes` interval, inspect structured
+`resource.memory_snapshot` events. The optional `footprint` object shows
+how many retained gap rows are packed and how many fills are loaded. On
+Linux, compare proportional resident memory and proportional swap over
+time. A flat RSS can hide increasing swap. Routine samples stay off the
+console unless RSS changes by at least 25 percent.
+
 ## Optional candle index compression
 
 Large one-minute gap histories can dominate disk writes even when a refresh

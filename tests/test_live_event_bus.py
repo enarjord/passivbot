@@ -2335,6 +2335,33 @@ def test_memory_snapshot_event_payload_is_bounded_and_monitor_safe():
     assert "X" * 128 not in serialized
 
 
+def test_routine_memory_snapshot_is_bounded_and_only_reaches_durable_sinks():
+    structured, monitor, console, text = (ListEventSink() for _ in range(4))
+    pipeline = LiveEventPipeline(
+        structured_sinks=[structured], monitor_sinks=[monitor],
+        console_sink=console, text_sink=text,
+    )
+
+    class Bot:
+        def _emit_live_event(self, event_type, **kwargs):
+            pipeline.emit(LiveEvent(event_type, data=kwargs["data"]))
+
+    try:
+        live_event_emitters.emit_memory_snapshot_event(
+            Bot(), rss_bytes=1000, operator_visible=False,
+            footprint={"gap_rows": 123, "packed_gap_rows": 0, "fill_rows": -2,
+                       "major_faults": 2**80, "pss_bytes": True, "extra": "private"},
+        )
+        assert pipeline.flush(timeout=2)
+        assert len(structured.events) == len(monitor.events) == 1
+        assert not console.events and not text.events
+        assert monitor.events[0].data["footprint"] == {
+            "gap_rows": 123, "packed_gap_rows": 0, "major_faults": 2**63 - 1,
+        }
+    finally:
+        pipeline.close(timeout=2)
+
+
 def test_memory_snapshot_console_formatter_is_compact_and_omits_samples():
     data = {
         "rss_bytes": 198 * 1024 * 1024,

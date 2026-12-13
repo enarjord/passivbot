@@ -435,6 +435,34 @@ def _get_process_rss_bytes() -> Optional[int]:
     return None
 
 
+def _memory_footprint(bot) -> dict[str, int]:
+    """Optional sample at the existing RSS cadence. Never load a tape or a shard."""
+    values = {}
+    if sys.platform.startswith("linux"):
+        fields = {"Pss:": "pss_bytes", "Pss_Anon:": "anonymous_pss_bytes",
+                  "SwapPss:": "swap_pss_bytes"}
+        try:
+            with open("/proc/self/smaps_rollup", "rb") as stream:
+                for line in stream.read(8192).decode("ascii").splitlines():
+                    parts = line.split()
+                    if len(parts) == 3 and parts[0] in fields and parts[2] == "kB":
+                        values[fields[parts[0]]] = int(parts[1]) * 1024
+        except (OSError, ValueError):
+            pass
+    if resource is not None:
+        try:
+            values["major_faults"] = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+        except (AttributeError, OSError, ValueError):
+            pass
+    events = getattr(getattr(bot, "_pnls_manager", None), "_events", None)
+    if isinstance(events, list):
+        values["fill_rows"] = len(events)
+    counts = getattr(getattr(bot, "cm", None), "gap_memory_counts", None)
+    if callable(counts):
+        values.update(counts())
+    return values
+
+
 def clip_by_timestamp(xs, start_ts, end_ts):
     # assumes xs is already sorted by timestamp
     timestamps = [x["timestamp"] for x in xs]
@@ -4063,34 +4091,41 @@ class Passivbot:
         interesting = self._memory_snapshot_is_interesting(
             prev=prev, pct_change=pct_change
         )
+        emit_memory_snapshot = getattr(self, "_emit_memory_snapshot_event", None)
+        if callable(emit_memory_snapshot):
+            try:
+                footprint = _memory_footprint(self)
+            except Exception:
+                # Optional accounting must not suppress the RSS observation.
+                footprint = {}
+            try:
+                emit_memory_snapshot(
+                    footprint=footprint,
+                    operator_visible=interesting,
+                    rss_bytes=rss,
+                    rss_delta_percent=pct_change,
+                    cache_bytes=cache_bytes,
+                    cache_candles=cache_candles,
+                    cache_symbols=cache_symbols,
+                    cache_samples=cache_top_samples,
+                    timeframe_cache_bytes=tf_cache_bytes,
+                    timeframe_cache_ranges=tf_cache_ranges,
+                    timeframe_cache_samples=tf_cache_top_samples,
+                    task_total=total_tasks,
+                    task_pending=pending,
+                    task_samples=task_top_samples,
+                )
+            except Exception as exc:
+                logging.debug(
+                    "[event] failed to emit memory snapshot event: %s", bounded_exception_type(exc)
+                )
         if interesting:
-            emit_memory_snapshot = getattr(self, "_emit_memory_snapshot_event", None)
             pipeline = getattr(self, "_live_event_pipeline", None)
             structured_console_available = bool(
                 callable(emit_memory_snapshot)
                 and Passivbot._live_event_console_available(self)
                 and getattr(pipeline, "console_sink", None) is not None
             )
-            if callable(emit_memory_snapshot):
-                try:
-                    emit_memory_snapshot(
-                        rss_bytes=rss,
-                        rss_delta_percent=pct_change,
-                        cache_bytes=cache_bytes,
-                        cache_candles=cache_candles,
-                        cache_symbols=cache_symbols,
-                        cache_samples=cache_top_samples,
-                        timeframe_cache_bytes=tf_cache_bytes,
-                        timeframe_cache_ranges=tf_cache_ranges,
-                        timeframe_cache_samples=tf_cache_top_samples,
-                        task_total=total_tasks,
-                        task_pending=pending,
-                        task_samples=task_top_samples,
-                    )
-                except Exception as exc:
-                    logging.debug(
-                        "[event] failed to emit memory snapshot event: %s", exc
-                    )
             if not structured_console_available:
                 logging.info(
                     "%s",

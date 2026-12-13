@@ -755,6 +755,14 @@ apply the existing defaults read either form identically. An owned gap list reus
 its serialized form until a list or record mutation changes its revision;
 unowned lists are serialized on every write.
 
+The manager packs newly loaded or merged lists of at least 256 complete,
+ordered, disjoint rows into signed 64-bit columns with shared reason strings.
+This private representation is independent of disk compression. Overlap reads
+bisect both monotone endpoint columns and retain inclusive record bounds.
+Direct mutable access permanently restores tracked rows for that container.
+Noncanonical, overlapping, out-of-order and out-of-range data keep the
+existing tracked representation. Injected lists retain full-scan behavior.
+
 A regular `.compress-known-gaps` marker in the OHLCV root at manager startup
 opts writers into [gap compression](../../live.md#optional-candle-index-compression).
 For a compact gap array of 64 KiB through 16 MiB, use zlib level 1 and base64

@@ -1428,6 +1428,8 @@ def emit_memory_snapshot_event(
     task_total: Any = None,
     task_pending: Any = None,
     task_samples: Any = None,
+    footprint: Mapping[str, int] | None = None,
+    operator_visible: bool = True,
 ) -> Any:
     """Emit a bounded, observability-only memory snapshot event."""
     try:
@@ -1441,6 +1443,17 @@ def emit_memory_snapshot_event(
         if bounded_rss is None:
             return None
         data["rss_bytes"] = bounded_rss
+        if operator_visible is False:
+            data["operator_visible"] = False
+        if isinstance(footprint, Mapping):
+            metrics = {}
+            for key in ("pss_bytes", "anonymous_pss_bytes", "swap_pss_bytes",
+                        "major_faults", "fill_rows", "gap_rows", "packed_gap_rows"):
+                value = footprint.get(key)
+                if type(value) is int and value >= 0:
+                    metrics[key] = min(value, _MEMORY_SNAPSHOT_MAX_BYTES)
+            if metrics:
+                data["footprint"] = metrics
         delta = _bounded_memory_snapshot_delta(rss_delta_percent)
         if delta is not None:
             data["rss_delta_percent"] = delta
