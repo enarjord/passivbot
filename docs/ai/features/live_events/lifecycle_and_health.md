@@ -179,10 +179,18 @@ lines run only as a fallback when structured console projection is unavailable.
 
 ## Memory Snapshots
 
-`resource.memory_snapshot` records the existing material memory diagnostic when it first becomes
-available or when absolute process-RSS movement reaches the producer's 25 percent boundary. It does
-not add a collection pass, timer, threshold, cache traversal, task inspection, or trading control.
-Routine samples remain available only in the protected DEBUG text path.
+`resource.memory_snapshot` records every scheduled RSS observation. Initial
+observations and changes of at least 25 percent in either direction remain
+operator-visible. Other observations use `operator_visible=false` and reach
+structured and monitor sinks without adding console or text lines.
+
+Optional `footprint` fields report Linux `pss_bytes`, `anonymous_pss_bytes`
+and `swap_pss_bytes`, cumulative process `major_faults`, published
+`fill_rows`, and retained `gap_rows` including the `packed_gap_rows` subset.
+Omit unavailable counters. Count each gap container once across index aliases.
+Sample only at the existing cadence, without reading shards, expanding rows,
+requesting fills or walking the heap. Accounting failure cannot prevent
+the ordinary RSS event.
 
 The bounded payload contains finite RSS bytes and percent delta; cache bytes, candle count, symbol
 count, and at most three symbol samples; timeframe-cache bytes, range count, and at most three

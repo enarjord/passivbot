@@ -31,7 +31,9 @@ Example
 from __future__ import annotations
 
 import asyncio
-from bisect import bisect_left
+from array import array
+from bisect import bisect_left, bisect_right
+from collections.abc import MutableSequence
 import calendar
 import errno
 import hashlib
@@ -642,6 +644,122 @@ class _GapMetadataList(list):
         return [record for _, record in sorted(matches, key=lambda item: item[0])]
 
 
+class _PackedGaps(MutableSequence):
+    """Owned disjoint rows. Exposing a mutable reference ends packed storage."""
+
+    def __init__(self, columns, reasons, orders):
+        self._orders = orders
+        self._columns = columns
+        self._reasons = reasons
+        self._mutable = None
+        self._serialized = None
+
+    def __len__(self):
+        if self._mutable is not None:
+            return len(self._mutable)
+        return len(self._reasons)
+
+    def _row(self, i):
+        starts, ends, retries, added, last, contextual = self._columns
+        return dict(start_ts=starts[i], end_ts=ends[i], retry_count=retries[i],
+                    reason=self._reasons[i], added_at=added[i], last_retry_at=last[i],
+                    last_contextual_retry_at=contextual[i])
+
+    def records(self):
+        """For internal reads only. Packed rows are fresh detached dictionaries."""
+        if self._mutable is not None:
+            return self._mutable
+        return (self._row(i) for i in range(len(self)))
+
+    def in_range(self, start, end):
+        if self._mutable is not None:
+            return _owned_gap_range(self._mutable, start, end)
+        starts, ends = self._columns[:2]
+        lo = bisect_left(ends, int(start))
+        hi = bisect_right(starts, int(end))
+        return [self._row(i) for i in range(lo, hi)]
+
+    def persisted_json(self, *, compress=False):
+        if self._mutable is not None:
+            return self._mutable.persisted_json(compress=compress)
+        if self._serialized is None or self._serialized[0] != compress:
+            self._serialized = compress, _dump_persisted_gaps(self.records(), compress=compress)
+        return self._serialized[1]
+
+    def _materialize(self):
+        if self._mutable is None:
+            # Preserve insertion order too, including popitem() after a disk load.
+            self._mutable = _GapMetadataList(
+                {key: row[key] for key in order}
+                for row, order in zip(self.records(), self._orders)
+            )
+            self._orders = None
+            self._columns = self._reasons = self._serialized = None
+        return self._mutable
+
+    def __getitem__(self, key):
+        return self._materialize()[key]
+
+    def __setitem__(self, key, value):
+        self._materialize()[key] = value
+
+    def __delitem__(self, key):
+        del self._materialize()[key]
+
+    def insert(self, key, value):
+        self._materialize().insert(key, value)
+
+    def sort(self, *args, **kwargs):
+        self._materialize().sort(*args, **kwargs)
+
+    def __imul__(self, factor):
+        self._materialize().__imul__(factor)
+        return self
+
+    def __eq__(self, other):
+        if isinstance(other, _PackedGaps):
+            other = other._materialize()
+        return self._materialize() == other
+
+
+_GAP_COLUMNS = ("start_ts", "end_ts", "retry_count", "added_at", "last_retry_at",
+                "last_contextual_retry_at")
+
+
+def _own_gaps(rows):
+    """Pack only newly read or newly merged data, never an externally supplied list."""
+    if len(rows) < 256:
+        return _GapMetadataList(rows)
+    columns = tuple(array("q") for _ in _GAP_COLUMNS)
+    pool = {}
+    reasons = []
+    orders = []
+    key_orders = {}
+    for row in rows:
+        if (type(row) is not dict or len(row) != 7
+                or type(row.get("reason")) is not str
+                or any(type(row.get(key)) is not int for key in _GAP_COLUMNS)
+                or row["start_ts"] > row["end_ts"]
+                or (reasons and row["start_ts"] <= columns[1][-1])):
+            return _GapMetadataList(rows)
+        try:
+            for column, key in zip(columns, _GAP_COLUMNS):
+                column.append(row[key])
+        except OverflowError:
+            # JSON and earlier writers allow integers wider than signed 64 bits.
+            return _GapMetadataList(rows)
+        reasons.append(pool.setdefault(row["reason"], row["reason"]))
+        order = tuple(row)
+        orders.append(key_orders.setdefault(order, order))
+    return _PackedGaps(columns, reasons, orders)
+
+
+def _owned_gap_range(gaps, start, end):
+    if isinstance(gaps, _GapMetadataList) and gaps._revision[1]:
+        return gaps.overlapping_records(start, end)
+    return gaps
+
+
 def _adopt_gap_value(value, revision):
     """Preserve inserted aliases; an externally owned container disables reuse."""
     if isinstance(value, (_GapMetadataDict, _GapMetadataList)) and value._revision is revision:
@@ -760,10 +878,12 @@ def _dump_candle_index(index, *, compress=False) -> bytes:
     meta = index.get("meta") if type(index) is dict else None
     if (
         type(meta) is not dict
-        or not isinstance(meta.get("known_gaps"), list)
+        or not isinstance(meta.get("known_gaps"), (list, _PackedGaps))
         or not all(type(key) is str for key in index)
         or not all(type(key) is str for key in meta)
     ):
+        if isinstance(meta, dict) and isinstance(meta.get("known_gaps"), _PackedGaps):
+            index = {**index, "meta": {**meta, "known_gaps": list(meta["known_gaps"].records())}}
         return json.dumps(index, sort_keys=True, separators=_INDEX_JSON_SEPARATORS).encode("utf-8")
 
     def dump(value) -> str:
@@ -772,7 +892,7 @@ def _dump_candle_index(index, *, compress=False) -> bytes:
     gaps = meta["known_gaps"]
     gaps_json = (
         gaps.persisted_json(compress=compress)
-        if isinstance(gaps, _GapMetadataList)
+        if isinstance(gaps, (_GapMetadataList, _PackedGaps))
         else _dump_persisted_gaps(gaps, compress=compress)
     )
     meta_json = "{" + ",".join(
@@ -2826,7 +2946,10 @@ class CandlestickManager:
             for day, info in index.get("shards", {}).items() if isinstance(info, dict)
         ))
         gaps = []
-        for gap in index.get("meta", {}).get("known_gaps", []):
+        rows = index.get("meta", {}).get("known_gaps", [])
+        if isinstance(rows, _PackedGaps):
+            rows = rows.records()
+        for gap in rows:
             if isinstance(gap, dict):
                 gaps.append((gap.get("start_ts"), gap.get("end_ts"), gap.get("reason")))
             elif isinstance(gap, (list, tuple)) and len(gap) >= 2:
@@ -2942,7 +3065,7 @@ class CandlestickManager:
                 )
             if isinstance(meta.get("known_gaps"), list):
                 _expand_persisted_gap_defaults(meta["known_gaps"])
-                meta["known_gaps"] = _GapMetadataList(meta["known_gaps"])
+                meta["known_gaps"] = _own_gaps(meta["known_gaps"])
             if cached_mtime != current_mtime or removed or (existing is None and idx.get("shards")):
                 self._invalidate_shard_paths_cache(symbol, tf=tf_norm)
             idx_meta = idx.get("meta") or {}
@@ -4778,6 +4901,20 @@ class CandlestickManager:
 
     # ----- Known gap helpers -----
 
+    def gap_memory_counts(self) -> dict[str, int]:
+        """Count retained rows once per container, without iterating or unpacking them."""
+        seen = set()
+        total = packed = 0
+        for index in self._index.values():
+            gaps = index.get("meta", {}).get("known_gaps")
+            if not isinstance(gaps, (list, _PackedGaps)) or id(gaps) in seen:
+                continue
+            seen.add(id(gaps))
+            total += len(gaps)
+            if isinstance(gaps, _PackedGaps) and gaps._mutable is None:
+                packed += len(gaps)
+        return {"gap_rows": total, "packed_gap_rows": packed}
+
     def _get_known_gaps_enhanced(self, symbol: str) -> List[GapEntry]:
         """Return known gaps as enhanced GapEntry objects with full metadata."""
         idx = self._ensure_symbol_index(symbol)
@@ -4796,12 +4933,16 @@ class CandlestickManager:
     def _gap_records_in_range(idx: dict, start_ts: int, end_ts: int):
         """Use the owned revision index; unowned/injected lists retain full-scan semantics."""
         gaps = idx.get("meta", {}).get("known_gaps", [])
-        if isinstance(gaps, _GapMetadataList) and gaps._revision[1]:
-            return gaps.overlapping_records(start_ts, end_ts)
-        return gaps
+        if isinstance(gaps, _PackedGaps):
+            return gaps.in_range(start_ts, end_ts)
+        return _owned_gap_range(gaps, start_ts, end_ts)
 
     def _normalize_gap_entries(self, gaps) -> List[GapEntry]:
         """Produce detached enhanced entries, evaluating legacy defaults on every read."""
+        if isinstance(gaps, _PackedGaps):
+            if gaps._mutable is None:
+                return list(gaps.records())
+            gaps = gaps._mutable
         out: List[GapEntry] = []
         now_ms = self._now_ms()
         for it in gaps:
@@ -4909,7 +5050,7 @@ class CandlestickManager:
                     "last_contextual_retry_at": contextual,
                 })
         idx = self._ensure_symbol_index(symbol)
-        idx["meta"]["known_gaps"] = _GapMetadataList(merged)
+        idx["meta"]["known_gaps"] = _own_gaps(merged)
         self._index[symbol] = idx
         if not defer_index:
             self._save_index(symbol)
@@ -11351,7 +11492,7 @@ class CandlestickManager:
 
         gap_state: List[Tuple[int, int, str]] = []
         known_gaps = idx.get("meta", {}).get("known_gaps", [])
-        if isinstance(known_gaps, list):
+        if isinstance(known_gaps, (list, _PackedGaps)):
             for gap in self._gap_records_in_range(idx, start_ts, end_ts):
                 try:
                     if isinstance(gap, dict):

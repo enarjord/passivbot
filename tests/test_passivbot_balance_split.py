@@ -4385,7 +4385,10 @@ def test_memory_snapshot_structured_console_owns_info_and_routine_stays_debug(
     with caplog.at_level(logging.DEBUG):
         bot._log_memory_snapshot(now_ms=2_000)
 
-    assert len(emitted) == 1
+    assert len(emitted) == 2
+    assert emitted[0]["operator_visible"] is True
+    assert emitted[1]["operator_visible"] is False
+    assert emitted[1]["rss_delta_percent"] == pytest.approx(10.0)
     assert not any(
         record.levelno == logging.INFO and record.message.startswith("[memory]")
         for record in caplog.records
@@ -4394,6 +4397,37 @@ def test_memory_snapshot_structured_console_owns_info_and_routine_stays_debug(
         record.levelno == logging.DEBUG and record.message.startswith("[memory]")
         for record in caplog.records
     )
+
+
+def test_memory_snapshot_optional_accounting_is_read_only(monkeypatch):
+    from io import BytesIO
+
+    bot = _memory_snapshot_bot()
+    bot._pnls_manager = SimpleNamespace(_events=[object()] * 3)
+    bot.cm.gap_memory_counts = lambda: {"gap_rows": 500, "packed_gap_rows": 400}
+    sample = b"Pss: 100 kB\nPss_Anon: 91 kB\nSwapPss: 2 kB\nNotPss: 123 kB\n"
+    monkeypatch.setattr(passivbot_module.sys, "platform", "linux")
+    monkeypatch.setattr(passivbot_module, "open", lambda *args: BytesIO(sample), raising=False)
+    monkeypatch.setattr(passivbot_module, "resource", None)
+    assert passivbot_module._memory_footprint(bot) == {
+        "pss_bytes": 102400, "anonymous_pss_bytes": 93184, "swap_pss_bytes": 2048,
+        "fill_rows": 3, "gap_rows": 500, "packed_gap_rows": 400,
+    }
+
+    def denied(*args):
+        raise PermissionError
+
+    monkeypatch.setattr(passivbot_module, "open", denied)
+    assert passivbot_module._memory_footprint(bot) == {
+        "fill_rows": 3, "gap_rows": 500, "packed_gap_rows": 400,
+    }
+    emitted = []
+    bot._emit_memory_snapshot_event = lambda **kwargs: emitted.append(kwargs)
+    monkeypatch.setattr(passivbot_module, "_get_process_rss_bytes", lambda: 1024)
+    bot.cm.gap_memory_counts = denied
+    bot._log_memory_snapshot(now_ms=1_000)
+    assert emitted[0]["footprint"] == {}
+    assert emitted[0]["rss_bytes"] == 1024
 
 
 def test_memory_snapshot_event_failure_isolated_from_snapshot_state(
@@ -4415,6 +4449,7 @@ def test_memory_snapshot_event_failure_isolated_from_snapshot_state(
 
     assert bot._mem_log_prev["timestamp"] == 1_000
     assert bot._mem_log_prev["rss"] == 198 * 1024 * 1024
+    assert "event sink unavailable" not in caplog.text
     assert any(
         "failed to emit memory snapshot event" in record.message
         for record in caplog.records
