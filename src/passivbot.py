@@ -16605,6 +16605,8 @@ class Passivbot:
                 )
             )
 
+        held_hour_rollups: dict[str, tuple[int, int]] = {}
+
         async def fetch_batched_ema_values(
             symbol: str,
             spans: list[float],
@@ -16636,6 +16638,12 @@ class Passivbot:
                 timeframe=timeframe,
                 allow_remote_fetch=symbol not in cache_only_symbols,
             )
+            if (
+                timeframe == "1h" and symbol in symbols_with_pos_set
+                and symbol not in cache_only_symbols and isinstance(self.cm, CandlestickManager)
+                and self.has_position(symbol=symbol)
+            ):
+                call_kwargs["held_hour_rollups"] = held_hour_rollups
             values = await method(
                 symbol,
                 {metric_key: [float(span) for span in spans]},
@@ -17303,6 +17311,11 @@ class Passivbot:
                 close_ema_recoveries=close_ema_recoveries,
                 close_ema_fallbacks=close_ema_fallbacks,
                 forager_cached_ema_fallbacks=forager_cached_ema_fallbacks,
+                # A partial set of finite spans can still fail the required map.
+                held_hour_rollups={
+                    sym: observation for sym, observation in held_hour_rollups.items()
+                    if h1_log_range_emas.get(sym)
+                },
             )
         )
         close_fallback_structured_console = bool(

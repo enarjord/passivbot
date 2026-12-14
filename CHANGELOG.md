@@ -9,6 +9,8 @@ its own version heading. See [release status](docs/releases.md).
 
 - Refresh the long-only EMA Anchor example with updated order sizing, price offsets, Forager weights, entry cooldown and loss gate. The example now uses 37 coins, a 60-day minimum coin age and a 900-day half-life for weighted backtest metrics.
 
+- Keep held hourly log-range EMAs available during a late hour rollover when all 60 completed minutes are observed. The temporary calculation leaves native candle and EMA caches unchanged.
+
 - Reduce RAM for large, ordered candle gap histories without changing cache files or retry behavior. Routine live memory events now include available proportional memory, swap and retained row counts without extra console output.
 
 - Keep dense fills visible on the interactive backtest price chart, align flow bars with candles and keep dashed position prices continuous through partial closes. The legend calls ordinary exits strategy closes because they can realize losses.

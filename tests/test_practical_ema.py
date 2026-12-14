@@ -252,3 +252,67 @@ async def test_forager_log_range_uses_ordinary_recurrence_separate_from_strategy
     assert forager_next == pytest.approx(expected_forager)
     assert strategy_next == pytest.approx(expected_strategy)
     assert forager_next != pytest.approx(strategy_next)
+
+
+@pytest.mark.asyncio
+async def test_held_hour_preview_matches_native_without_committing(cm, monkeypatch):
+    hour = 60 * ONE_MIN_MS
+    now = [5 * hour + 20_000]
+    monkeypatch.setattr(cm, "_now_ms", lambda: now[0])
+    native = rows([1, 1, 1, 1], period=hour, start=0)
+    native["h"] = [2, 3, 4, 5]
+    minutes = rows([1] * 61, start=4 * hour)
+    minutes["h"][5] = 9
+    minutes["h"][-1] = 100  # forming hour must be ignored
+    cm._cache["COIN"] = minutes
+
+    async def read(symbol, **kwargs):
+        return native.copy()
+
+    monkeypatch.setattr(cm, "get_candles", read)
+    observed = {}
+
+    async def get(**kwargs):
+        result = await cm.get_latest_ema_metric_spans(
+            "COIN", {"log_range": [3.0]}, timeframe="1h", **kwargs
+        )
+        return result["log_range"][3.0]
+
+    assert math.isnan(await get())
+    preview = await get(held_hour_rollups=observed)
+    assert math.isfinite(preview)
+    assert observed == {"COIN": (4 * hour, 20_000)}
+    assert not cm._ema_cache["COIN"]
+    assert preview == await get(held_hour_rollups={})
+    native = np.append(native, rows([1], period=hour, start=4 * hour))
+    native["h"][-1] = 9
+    observed.clear()
+    assert await get(held_hour_rollups=observed) == pytest.approx(preview)
+    assert observed == {}
+    assert cm._ema_cache["COIN"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "synthetic", "invalid", "late", "history", "cache_only"])
+async def test_held_hour_preview_needs_complete_proven_inputs(cm, monkeypatch, case):
+    hour = 60 * ONE_MIN_MS
+    age = 120_000 if case == "late" else 10_000
+    monkeypatch.setattr(cm, "_now_ms", lambda: 5 * hour + age)
+    minutes = rows([1] * 60, start=4 * hour)
+    if case == "synthetic":
+        cm._synthetic_timestamps["COIN"] = {4 * hour + ONE_MIN_MS}
+    if case == "invalid":
+        minutes["l"][2] = 0
+    cm._cache["COIN"] = np.delete(minutes, 4) if case == "missing" else minutes
+
+    async def read(symbol, **kwargs):
+        return rows([1] if case == "history" else [1, 1, 1], start=3 * hour if case == "history" else hour, period=hour)
+
+    monkeypatch.setattr(cm, "get_candles", read)
+    observed = {}
+    result = await cm.get_latest_ema_metric_spans(
+        "COIN", {"log_range": [3.0]}, timeframe="1h",
+        held_hour_rollups=observed, allow_remote_fetch=case != "cache_only",
+    )
+    assert math.isnan(result["log_range"][3.0])
+    assert not observed

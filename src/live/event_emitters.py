@@ -4152,6 +4152,7 @@ def _emit_ema_fallback_used_event_unchecked(
         dict[str, list[tuple[float, int, int, str, str]]] | None
     ) = None,
     forager_cached_ema_fallbacks: dict[str, list[tuple[str, float, int]]] | None = None,
+    held_hour_rollups: dict[str, tuple[int, int]] | None = None,
 ) -> bool:
     recovered_count = sum(len(items) for items in (close_ema_recoveries or {}).values())
     close_fallback_count = sum(
@@ -4160,8 +4161,32 @@ def _emit_ema_fallback_used_event_unchecked(
     forager_count = sum(
         len(items) for items in (forager_cached_ema_fallbacks or {}).values()
     )
-    if not (recovered_count or close_fallback_count or forager_count):
+    previous = getattr(bot, "_held_hour_rollup_counts", {})
+    counts = {}
+    samples = []
+    for symbol, (hour, age) in sorted((held_hour_rollups or {}).items()):
+        last_hour, last_count = previous.get(symbol, (None, 0))
+        consecutive = last_count + 1 if last_hour == hour else 1
+        counts[symbol] = (hour, consecutive)
+        if len(samples) < 12:
+            samples.append({
+                "symbol": _safe_ema_symbol(symbol),
+                "hour_open_ms": hour,
+                "age_ms": age,
+                "consecutive": consecutive,
+            })
+    if counts or previous:
+        bot._held_hour_rollup_counts = counts
+    if not (recovered_count or close_fallback_count or forager_count or counts):
         return False
+    extra = {}
+    if counts:
+        extra["held_hour_rollups"] = {
+            "count": len(counts),
+            "source": "observed_minutes",
+            "reason": "native_hour_tail_missing",
+            "sample": samples,
+        }
     level = "warning" if close_fallback_count else "debug"
     return _emit_ema_warning_event(
         bot,
@@ -4173,6 +4198,7 @@ def _emit_ema_fallback_used_event_unchecked(
         status="recovered",
         reason_code=ReasonCodes.EMA_FALLBACK_USED,
         data={
+            **extra,
             "close_recovered_count": int(recovered_count),
             "close_recovered_symbols": _ema_symbol_sample(
                 (close_ema_recoveries or {}).keys()
