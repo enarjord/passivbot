@@ -1024,3 +1024,36 @@ def test_monitor_relay_skips_non_object_json_rows_without_losing_batch(tmp_path,
     assert len([r for r in caplog.records if "non-object JSON" in r.getMessage()]) == 4
     assert relay._read_updates(path) == []
     assert relay._path_states[path].offset == path.stat().st_size
+
+
+def test_relay_health_distinguishes_poll_and_replay_parse_failures(tmp_path, caplog):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    path = root / "bybit" / "user01" / "events" / "current.ndjson"
+    prefix = b'{"seq":41,"data":"' + b"x" * 70_000 + b'"}\n{"seq":42}\n'
+    path.write_bytes(prefix + b'private-invalid-row\n{"seq":43}\n{"seq":44')
+    assert [row["seq"] for row in relay._read_updates(path)] == [41, 42, 43]
+    assert [row["seq"] for row in relay._read_recent_entries(path, 3)] == [42, 43]
+    assert relay._read_updates(path) == []
+    stats = relay.build_health_payload()["stream_reads"]
+    for mode in ("poll", "replay"):
+        assert stats[mode]["invalid_json"] == 1
+        assert stats[mode]["non_object"] == 0
+        error = stats[mode]["last_error"]
+        assert error["last_valid_seq"] == 42
+        assert error["offset"] == len(prefix)
+        assert error["source"] == "bybit/user01/events/current.ndjson"
+        assert error["reason"] == "invalid_json"
+    assert stats["poll"]["rows"] == 3
+    assert stats["replay"]["rows"] == 2
+    assert "private-invalid-row" not in caplog.text + repr(stats)
+    with path.open("ab") as stream:
+        stream.write(b'}\n[]\n')
+    assert [row["seq"] for row in relay._read_updates(path)] == [44]
+    assert relay._read_recent_entries(path, 1) == []
+    updated = relay.build_health_payload()["stream_reads"]
+    assert updated["poll"]["non_object"] == updated["replay"]["non_object"] == 1
+    assert updated["poll"]["last_error"]["last_valid_seq"] == 44
+    assert updated["replay"]["last_error"]["last_valid_seq"] is None
+    assert stats["poll"]["non_object"] == 0

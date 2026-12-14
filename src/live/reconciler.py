@@ -4792,8 +4792,8 @@ def preserve_degraded_loss_gate_resting_closes(
     with matching sign, the resting order matches a blocked Rust close one-to-one
     in cohort and within ``order_match_tolerance_fraction``, and cumulative
     preserved plus planned/already-kept close quantity stays within the shared
-    held-size budget. Any resting close whose price or quantity drifted outside
-    tolerance is cancelled normally.
+    held-size budget. A smaller strategy close can also match at exactly
+    the proposed price after all ordinary tolerance matches are reserved.
     """
     blocked_by_pside: dict[str, list[dict]] = {}
     for candidate in blocked_closes:
@@ -4886,6 +4886,31 @@ def preserve_degraded_loss_gate_resting_closes(
             continue
         previous = normalize_ideal_orders(matchable_resting)
         matches = deterministic_one_to_one_matches(current, previous, tolerance)
+        # Rust reports the pre-trim proposal when the budget drops to zero.
+        # Keep a smaller live strategy slice only at the identical executable
+        # price. Reserve normal matches first and never reuse a proposal or
+        # apply this exception to a protective reducer. Normalized observations
+        # sort by cohort, price and ascending quantity.
+        used = set(matches.values())
+        for idx, proposal in enumerate(current):
+            if idx in matches or proposal.cohort.pb_order_type not in {
+                f"close_grid_{pside}", f"close_trailing_{pside}", f"close_ema_anchor_{pside}",
+            }:
+                continue
+            for prev_idx in reversed(range(len(previous))):
+                resting = previous[prev_idx]
+                if (
+                    prev_idx not in used
+                    and resting.cohort == proposal.cohort
+                    and resting.price == proposal.price
+                    and resting.qty < proposal.qty
+                    and extract_order_remaining_qty(
+                        matchable_resting[resting.source_index]
+                    ) == resting.qty
+                ):
+                    matches[idx] = prev_idx
+                    used.add(prev_idx)
+                    break
         matched_orders = [
             matchable_resting[previous[prev_idx].source_index]
             for prev_idx in matches.values()
