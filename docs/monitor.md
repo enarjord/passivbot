@@ -5,6 +5,14 @@ Passivbot's monitor stack is split into two layers:
 1. The live bot can publish local monitor artifacts under `monitor/<exchange>/<user>/`.
 2. The relay can auto-discover those artifacts and expose them over a read-only HTTP/websocket interface for local tools.
 
+## Reading fill amounts
+
+Add the signed quote `fee` to gross `pnl` to obtain net realized PnL. Paid fees
+are negative and rebates positive. The initial fill can precede a final income or
+fee update. For a revision to a fill credited during this run, match the structured
+`fill.corrected` event by `fill_id_hash`. Use the latest amounts for that fill.
+The initial history row remains unchanged. Health totals apply the difference once.
+
 ## Start The Relay
 
 ```bash

@@ -428,3 +428,13 @@ async def test_coalesced_offsetting_fee_rate_signs_need_no_conversion(tmp_path, 
     assert fills.get_events()[0].fee_source == fem.FEE_SOURCE_REPORTED_CONVERTED
     assert fills.get_pnl_sum() == 4.0
     assert api.calls == 0
+
+
+@pytest.mark.parametrize("signed", [-0.5, 0.0, 0.25])
+def test_fill_telemetry_prefers_signed_quote_impact_and_filters_unknown_labels(signed):
+    from types import SimpleNamespace
+    event = SimpleNamespace(
+        fee_paid=signed, fee=123, fee_quality="unknown value", fee_source="untrusted value"
+    )
+    assert fem.fill_event_fee_fields(event) == {"fee": signed}
+    assert fem.fill_event_fee_fields(SimpleNamespace()) == {}

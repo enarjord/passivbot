@@ -12459,3 +12459,90 @@ def test_cooldown_mode_reason_only_applies_to_current_restricted_pairs(monkeypat
     assert len(lines) == 3
     assert "reason=fills_unconfirmed count=2" in lines[0]
     assert all("reason=" not in line for line in lines[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credited", [True, False])
+async def test_health_reconciles_complete_fill_corrections_only_once_per_run(credited, request):
+    from live.event_bus import ListEventSink, LiveEventPipeline
+    from dataclasses import replace
+    initial = fem.FillEvent.from_dict({
+        "timestamp": 1_700_000_000_000, "id": "test-fill-private", "source_ids": ["trade-1"],
+        "symbol": "BTC/USDT:USDT", "side": "sell", "qty": -1.0, "price": 100.0,
+        "fee_paid": -0.01, "pb_order_type": "close_grid_long", "position_side": "long",
+        "client_order_id": "pb-close", "pnl": 0.0, "pnl_status": "complete",
+        "pnl_source": fem.PNL_SOURCE_AUTHORITATIVE,
+    })
+    final = replace(initial, pnl=-1.25, fee_paid=-0.02)
+
+    class Manager:
+        event = initial
+
+        async def refresh_latest(self, **kwargs):
+            self.event = final
+
+        def get_events(self):
+            return [self.event]
+
+        def get_history_scope(self):
+            return "all"
+
+        def set_history_scope(self, _scope):
+            pass
+
+    bot = _unit_bot()
+    bot.stop_signal_received = False
+    bot.config = _gate_history_config({"live": {"fills": {"fills_recent_overlap_minutes": 10.0}}})
+    bot._authoritative_pending_confirmations = {}
+    bot._pnls_manager = _with_fill_coverage_api(Manager())
+    bot.init_pnls = AsyncMock()
+    bot.live_value = lambda key: bot.config["live"][key]
+    bot.get_exchange_time = lambda: initial.timestamp + 60_000
+    bot._request_authoritative_confirmation = MagicMock()
+    bot._monitor_record_event = MagicMock()
+    bot._monitor_record_error = MagicMock()
+    bot._monitor_record_fill_history = MagicMock()
+    bot._emit_fills_refresh_summary_event = MagicMock()
+    bot._live_event_console_available = lambda: True
+    bot.logging_level = 0
+    bot._health_rate_limits = bot._health_fills = 0
+    bot._health_pnl = 0.0
+    structured, monitor = ListEventSink(), ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(structured_sinks=[structured], monitor_sinks=[monitor])
+    request.addfinalizer(bot._live_event_pipeline.close)
+    if credited:
+        bot._log_new_fill_events([initial])
+    ledger = bot._ensure_freshness_ledger()
+    for _ in range(2):
+        ledger.begin_epoch()
+        ledger.stamp("positions", now_ms=bot.get_exchange_time())
+        assert await bot.update_pnls(source="staged_blocking")
+    assert bot._health_fills == int(credited)
+    assert bot._health_pnl == pytest.approx(-1.27 if credited else 0)
+    assert bot._monitor_record_fill_history.call_count == int(credited)
+    bot._request_authoritative_confirmation.assert_not_called()
+    assert bot._live_event_pipeline.flush()
+    for sink in (structured, monitor):
+        corrections = [ev.data for ev in sink.events if ev.event_type == "fill.corrected"]
+        assert len(corrections) == int(credited)
+        if credited:
+            original, = [ev.data for ev in sink.events if ev.event_type == "fill.ingested"]
+            assert corrections[0]["fill_id_hash"] == original["fill_id_hash"]
+            assert corrections[0]["health_pnl_delta"] == pytest.approx(-1.27 - initial.fee_paid)
+            assert corrections[0]["fee"] == -0.02
+            assert initial.id not in repr(corrections)
+    if credited:
+        final = replace(final, fee_paid=0.01)
+        ledger.begin_epoch()
+        ledger.stamp("positions", now_ms=bot.get_exchange_time())
+        assert await bot.update_pnls(source="staged_blocking")
+        assert bot._health_pnl == pytest.approx(-1.24)
+        bot._request_authoritative_confirmation.assert_not_called()
+        assert bot._health_fills == 1
+        final = replace(final, source_ids=["trade-1", "trade-2"], pnl=2.0)
+        for _ in range(2):
+            ledger.begin_epoch()
+            ledger.stamp("positions", now_ms=bot.get_exchange_time())
+            assert await bot.update_pnls(source="staged_blocking")
+        assert bot._health_pnl == pytest.approx(-1.24)
+        assert bot._request_authoritative_confirmation.called

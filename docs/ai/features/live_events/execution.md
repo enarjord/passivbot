@@ -8,6 +8,15 @@ reason code. Console summaries abbreviate realized-close admission, batch capaci
 state changes and write confirmation. Gate.io execution events use the venue-prefixed client
 order ID. A fill carries an exchange order ID when its sources identify one order unambiguously.
 
+## Fill amounts and corrections
+
+`fill.ingested`, monitor history and `order.filled` expose gross `pnl` and signed quote
+`fee` from `fee_paid`, with recognized `fee_source` and `fee_quality` when available.
+`fill.corrected` is a structured and monitor amendment for a revised amount already
+credited to uptime health. Join by `fill_id_hash`. Its timestamp field is the original
+fill time. It carries previous net PnL, updated amounts and the signed health delta.
+It never appends a duplicate history fill or increments the fill count.
+
 ## Fill Console Projection
 
 `fill.ingested` is the canonical normal-fill event. Every new fill remains present in structured

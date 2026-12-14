@@ -240,6 +240,7 @@ class EventTypes:
     EXECUTION_CONFIRMATION_SATISFIED = "execution.confirmation_satisfied"
     EXECUTION_CONFIRMATION_TIMEOUT = "execution.confirmation_timeout"
     FILLS_REFRESH_SUMMARY = "fills.refresh_summary"
+    FILL_CORRECTED = "fill.corrected"
     FILL_INGESTED = "fill.ingested"
     FILLS_INGESTED_SUMMARY = "fills.ingested_summary"
     FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED = (
@@ -642,6 +643,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED,
     EventTypes.EXECUTION_CONFIRMATION_TIMEOUT,
     EventTypes.FILLS_REFRESH_SUMMARY,
+    EventTypes.FILL_CORRECTED,
     EventTypes.FILL_INGESTED,
     EventTypes.FILLS_INGESTED_SUMMARY,
     EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED,
@@ -1527,6 +1529,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.FILLS_REFRESH_SUMMARY: EventRoute(
         console=True, text=False, throttle_interval_ms=900_000
     ),
+    EventTypes.FILL_CORRECTED: EventRoute(console=False, text=False),
     EventTypes.FILL_INGESTED: EventRoute(console=True, text=True),
     EventTypes.FILLS_INGESTED_SUMMARY: EventRoute(console=True, text=True),
     EventTypes.FILL_POSITION_OPEN_BOUNDARY_RECOVERY_USED: EventRoute(
@@ -1685,6 +1688,7 @@ _CONSOLE_EVENT_TAGS = {
     EventTypes.EXECUTION_AMBIGUOUS: "order",
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: "execute",
     EventTypes.EXECUTION_CONFIRMATION_TIMEOUT: "execute",
+    EventTypes.FILL_CORRECTED: "fill",
     EventTypes.FILL_INGESTED: "fill",
     EventTypes.FILLS_INGESTED_SUMMARY: "fill",
     EventTypes.POSITION_CHANGED: "pos",
