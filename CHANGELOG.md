@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep held hourly log-range EMAs available during a late hour rollover when all 60 completed minutes are observed. The temporary calculation leaves native candle and EMA caches unchanged.
+
 - Reduce RAM for large, ordered candle gap histories without changing cache files or retry behavior. Routine live memory events now include available proportional memory, swap and retained row counts without extra console output.
 
 - Keep dense fills visible on the interactive backtest price chart, align flow bars with candles and keep dashed position prices continuous through partial closes. The legend calls ordinary exits strategy closes because they can realize losses.

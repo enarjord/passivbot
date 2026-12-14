@@ -7596,3 +7596,46 @@ async def test_held_position_swap_beyond_sample_limit_surfaces_console_and_text_
         assert len(ema_events(text)) == 5
     finally:
         assert bot._live_event_pipeline.close(timeout=2.0) is True
+
+
+@pytest.mark.asyncio
+async def test_only_held_hourly_strategy_can_consume_minute_rollup(tmp_path, monkeypatch):
+    import numpy as np
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+
+    symbol = "COIN/USDT:USDT"
+    bot = _BundleReproBot(symbol, close_mode="value", entry_h1_span_hours=4.0)
+    bot.cm = cm = CandlestickManager(exchange=None, exchange_name="test", cache_dir=str(tmp_path))
+    hour = 3_600_000
+    monkeypatch.setattr(cm, "_now_ms", lambda: 10 * hour + 12_000)
+    minutes = np.array([
+        (9 * hour + i * 60_000, 1, 2, 1, 1, 1) for i in range(60)
+    ], dtype=CANDLE_DTYPE)
+    cm._cache[symbol] = minutes
+    n_hours = [9]
+
+    async def read(_symbol, *, timeframe, **kwargs):
+        if timeframe == "1h":
+            return np.array([(i * hour, 1, 2, 1, 1, 1) for i in range(n_hours[0])],
+                            dtype=CANDLE_DTYPE)
+        return minutes.copy()
+
+    monkeypatch.setattr(cm, "get_candles", read)
+    events = []
+    bot._emit_live_event = lambda kind, **kw: events.append(kw["data"])
+    bot.has_position = lambda **kwargs: bool(bot.positions[symbol]["long"]["size"])
+
+    async def bundle():
+        result = await pb.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+        return result[3][symbol]
+
+    assert await bundle() == {}
+    bot.positions[symbol]["long"]["size"] = 1.0
+    assert (await bundle())[4.0] == pytest.approx(np.log(2))
+    assert (await bundle())[4.0] == pytest.approx(np.log(2))
+    uses = [row["held_hour_rollups"] for row in events if "held_hour_rollups" in row]
+    assert [row["sample"][0]["consecutive"] for row in uses] == [1, 2]
+    n_hours[0] = 10
+    assert (await bundle())[4.0] == pytest.approx(np.log(2))
+    assert bot._held_hour_rollup_counts == {}

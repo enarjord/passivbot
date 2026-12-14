@@ -348,6 +348,10 @@ per-symbol/metric transition diagnostic additionally marks when ranking-input ca
 bounded continuity and later resumes from authoritative candles; it does not retain per-span
 contexts or consecutive-use counters.
 
+For a held symbol only, the hourly log-range EMA may preview the newest missing native
+hour from all 60 observed minutes during the first two minutes after rollover. The preview
+does not advance native state. See [candle coverage](features/candlestick_manager.md).
+
 Live RMS directionality uses the same per-gap and missing-minute limits over each full RMS
 replay window. A bounded internal gap repeats the previous close on the minute grid. Unverified
 trailing gaps and synthetic-only windows supply no RMS basis: every selected window must end on an
