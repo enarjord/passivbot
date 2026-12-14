@@ -37,7 +37,13 @@ Queue overflow retains the existing resync-required signal during connection set
 The request handler consumes WebSocket control frames while a separate sender publishes messages.
 A disconnected client releases its subscription even if no new rows are available.
 
-Warn and skip invalid JSON lines. Log relay poll failures and continue because the monitor root on
+Warn and skip invalid JSON and non-object rows. Relay health separates live poll and replay
+read counts. Each mode retains only its last parse failure with read time, stream path relative
+to the monitor root, opened file identity, byte offset and the last valid sequence in the same
+read if observed. Never retain row content or exception text in these diagnostics.
+Replay counts include repeated reads and cannot establish subscriber delivery.
+
+Log relay poll failures and continue because the monitor root on
 disk remains authoritative.
 
 An unterminated final row in a current stream is an unfinished append. Retain its live byte offset
