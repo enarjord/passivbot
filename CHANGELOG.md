@@ -13,7 +13,11 @@ its own version heading. See [release status](docs/releases.md).
 
 - Keep dense fills visible on the interactive backtest price chart, align flow bars with candles and keep dashed position prices continuous through partial closes. The legend calls ordinary exits strategy closes because they can realize losses.
 
+- Show monitor relay parse failures separately for live polling and replay in `/health`, including the last skipped row location without exposing row contents.
+
 - Fix a live HSL crash when a first entry or final exit arrives after the position read. The affected scope reports unavailable until account facts reconcile. A qualifying exit keeps its original cooldown deadline.
+
+- Reduce live planning work on long fill histories by reusing validated PnL status for unchanged frozen fills. History coverage, confirmation and ordering checks still run on every query.
 
 - Restore the routine fill refresh window (10 minutes by default) once fills confirmation succeeds. Failed, deferred or renewed confirmation requests keep the wider window (60 minutes by default).
 
