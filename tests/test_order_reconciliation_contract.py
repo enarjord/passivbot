@@ -3340,3 +3340,54 @@ async def test_degraded_unstuck_slot_claimed_by_manual_mode_resting_unstuck_orde
     )
     assert to_create_pside == []
     assert [o["id"] for o in to_cancel_pside] == ["ub-normal-long"]
+
+
+@pytest.mark.parametrize("pside", ["long", "short"])
+@pytest.mark.parametrize("family", ["close_ema_anchor", "close_grid", "close_trailing"])
+def test_degraded_gate_retains_one_smaller_strategy_close_at_same_price(pside, family):
+    symbol = "BTC/USDT:USDT"
+    kind = f"{family}_{pside}"
+    sign = 1 if pside == "long" else -1
+    bot = _SnapshotBot([])
+    bot.positions = {symbol: {pside: {"size": 6 * sign}}}
+    bot.PB_modes = {pside: {symbol: "normal"}}
+    bot.live_value = lambda key: 0.002
+    bot._loss_gate_enabled = lambda: True
+
+    def resting(qty, price=95.0):
+        return _degraded_resting_close(
+            symbol, pside=pside, qty=qty, price=price, order_id=str(qty), pb_order_type=kind
+        )
+
+    def cancellations(actual, *, degraded=True, ideal=()):
+        blocked = reconciler.observe_degraded_loss_gate_blocked_closes(
+            bot, _degraded_loss_gate_out(pside=pside, order_type=kind, qty=-2 * sign),
+            {0: symbol}, realized_loss_budget_degraded=degraded,
+        )
+        cancels, creates = reconciler.reconcile_symbol_orders(
+            bot, symbol, actual, list(ideal),
+            ("symbol", "side", "position_side", "reduce_only", "type", "pb_order_type", "qty", "price"),
+            apply_mode_filters=False, degraded_loss_gate_blocked_closes=blocked.get(symbol, ()),
+        )
+        assert len(creates) == len(ideal)
+        return [order["id"] for order in cancels]
+
+    assert cancellations([resting(1)]) == []
+    assert cancellations([resting(1)], degraded=False) == ["1"]
+    assert cancellations([resting(1, 95.01)]) == ["1"]
+    assert cancellations([resting(1), resting(2)]) == ["1"]
+    assert cancellations([resting(1), resting(0.5)]) == ["0.5"]
+    assert cancellations([resting(1)], ideal=[resting(5.5, 110)]) == ["1"]
+    bot.PB_modes[pside][symbol] = "panic"
+    assert cancellations([resting(1)]) == ["1"]
+
+
+def test_degraded_gate_does_not_relax_protective_reducer_quantity():
+    symbol = "BTC/USDT:USDT"
+    bot = _SnapshotBot([])
+    bot.positions = {symbol: {"long": {"size": 3.0}}}
+    kind = "close_auto_reduce_wel_long"
+    resting = _degraded_resting_close(symbol, qty=1, pb_order_type=kind)
+    assert reconciler.preserve_degraded_loss_gate_resting_closes(
+        bot, symbol, [], [resting], [dict(resting, qty=2)]
+    ) == [resting]
