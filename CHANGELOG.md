@@ -7,6 +7,8 @@ its own version heading. See [release status](docs/releases.md).
 
 - Avoid cancelling a smaller resting strategy close when a temporarily unavailable realized-loss budget blocks the larger proposal at exactly the same price.
 
+- Refresh the long-only EMA Anchor example with updated order sizing, price offsets, Forager weights, entry cooldown and loss gate. The example now uses 37 coins, a 60-day minimum coin age and a 900-day half-life for weighted backtest metrics.
+
 - Reduce RAM for large, ordered candle gap histories without changing cache files or retry behavior. Routine live memory events now include available proportional memory, swap and retained row counts without extra console output.
 
 - Keep dense fills visible on the interactive backtest price chart, align flow bars with candles and keep dashed position prices continuous through partial closes. The legend calls ordinary exits strategy closes because they can realize losses.
