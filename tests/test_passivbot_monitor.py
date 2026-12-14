@@ -4889,7 +4889,8 @@ def test_log_new_fill_events_emits_fill_ingested_event():
         qty=0.5,
         price=2500.0,
         pnl=12.0,
-        fee=-0.5,
+        fee_source="reported_quote",
+        fee_quality="exact",
         fee_paid=-0.5,
         pb_order_type="close_grid_normal_long",
         client_order_id="client-abcdef123456",
@@ -4913,6 +4914,10 @@ def test_log_new_fill_events_emits_fill_ingested_event():
     assert live_event.side == "sell"
     assert live_event.data["qty"] == pytest.approx(0.5)
     assert live_event.data["pnl"] == pytest.approx(12.0)
+    assert live_event.data["fee"] == -0.5
+    assert live_event.data["fee_source"] == "reported_quote"
+    assert live_event.data["fee_quality"] == "exact"
+    assert bot.monitor_publisher.fills[-1]["payload"]["fee"] == -0.5
     assert live_event.data["pnl_status"] == "complete"
     assert live_event.data["operator_visible"] is True
     assert (

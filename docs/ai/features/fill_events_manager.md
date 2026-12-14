@@ -66,7 +66,11 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
     replacement before attempting later fallible fetches. Uptime health PnL counts
     authoritative net realized PnL only: pending and synthetic values remain visible in
     fill diagnostics but do not enter the health counter, and later enrichment adds the
-    full authoritative amount without retaining fill-identity accounting state.
+    full authoritative amount. A process-local map holds only the ID, gross PnL and signed
+    fee of credited rows while they remain in retained history. For the same ID and source
+    set, later authoritative revisions add the net difference once. A changed source set
+    retires attribution. Pre-existing completed rows receive no retroactive credit.
+    This map has no trading, persistence or restart role.
     PnL- or fee-only enrichment changes local accounting evidence and does not request
     another account-wide confirmation. New source identities and structural fill changes
     still confirm account surfaces because they may represent a new exchange-state transition.

@@ -6746,6 +6746,32 @@ def emit_fills_refresh_summary_event(bot: Any, *args: Any, **kwargs: Any) -> Non
         )
 
 
+def emit_fill_corrected_event(bot: Any, event: Any, *, previous_net: float, delta: float) -> None:
+    """An amendment belongs to the original fill, never to the new-fill stream."""
+    try:
+        from fill_events_manager import fill_event_fee_fields
+
+        bot._emit_live_event(
+            EventTypes.FILL_CORRECTED,
+            level="info",
+            component="fills.ingest",
+            tags=(EventTags.FILL, EventTags.ORDER),
+            cycle_id=current_live_event_cycle_id(bot),
+            symbol=getattr(event, "symbol", None),
+            status="corrected",
+            data={
+                "fill_id_hash": _event_fingerprint(event.id),
+                "timestamp": int(event.timestamp),
+                "previous_net_pnl": previous_net,
+                "pnl": float(event.pnl),
+                "health_pnl_delta": delta,
+                **fill_event_fee_fields(event),
+            },
+        )
+    except Exception as exc:
+        logging.debug("[event] fill correction unavailable error_type=%s", _bounded_exception_type(exc))
+
+
 def emit_fill_ingested_event(
     bot: Any,
     event: Any,
@@ -6757,6 +6783,7 @@ def emit_fill_ingested_event(
         fill_payload = dict(payload or {})
         fill_id = getattr(event, "id", None)
         from live.realized_close_admission import fill_exchange_order_ids
+        from fill_events_manager import fill_event_fee_fields
 
         order_ids = set(fill_exchange_order_ids(event))
         direct_order_id = getattr(event, "order_id", None)
@@ -6771,7 +6798,7 @@ def emit_fill_ingested_event(
             "qty": _safe_float(getattr(event, "qty", None)),
             "price": _safe_float(getattr(event, "price", None)),
             "pnl": _safe_float(getattr(event, "pnl", None)),
-            "fee": _safe_float(getattr(event, "fee", None)),
+            **fill_event_fee_fields(event),
             "pb_order_type": str(getattr(event, "pb_order_type", "") or "").lower(),
             "pnl_status": str(
                 getattr(event, "pnl_status", "complete") or "complete"

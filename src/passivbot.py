@@ -1021,6 +1021,29 @@ def compute_live_warmup_windows(
     return per_symbol_win, per_symbol_h1_hours, per_symbol_skip_historical
 
 
+def _credit_health_fill(bot, event) -> None:
+    """Track only amounts credited during this run, without retaining raw fills."""
+    net = fill_event_net_pnl(event)
+    fill_id = getattr(event, "id", None)
+    if not fill_id:
+        bot._health_pnl += net
+        return
+    credited = bot.__dict__.setdefault("_health_fill_amounts", {})
+    key = str(fill_id)
+    previous = credited.get(key)
+    amounts = (float(getattr(event, "pnl", 0.0) or 0.0), float(getattr(event, "fee_paid", 0.0) or 0.0))
+    if previous == amounts:
+        return
+    credited[key] = amounts
+    if previous is None:
+        bot._health_pnl += net
+        return
+    previous_net = sum(previous)
+    delta = net - previous_net
+    bot._health_pnl += delta
+    live_event_emitters.emit_fill_corrected_event(bot, event, previous_net=previous_net, delta=delta)
+
+
 _HSL_COOLDOWN_HISTORY_TIMEOUT_SECONDS = 5.0
 
 
@@ -11897,8 +11920,8 @@ class Passivbot:
                 transitions: list[tuple[object, object]] = []
                 structural_transition = False
                 for current in self._pnls_manager.get_events():
-                    current_keys = event_identity_keys(current)
-                    summary = existing_by_id.get(str(getattr(current, "id", "") or ""))
+                    current_id = str(getattr(current, "id", "") or "")
+                    summary = existing_by_id.get(current_id)
                     if summary is None:
                         for source_id in getattr(current, "source_ids", None) or ():
                             summary = existing_by_source_id.get(str(source_id))
@@ -11910,11 +11933,26 @@ class Passivbot:
                     # Completed rows can also be corrected under the same
                     # identity. Their changed structure requires a new account
                     # observation before optional HSL evidence can consume it.
-                    if previous_structure != event_structure(current):
+                    structure = event_structure(current)
+                    if previous_structure != structure:
                         structural_transition = True
+                    # A complete row can receive delayed income or a revised fee.
+                    # Retire the attribution if the same ID now groups different trades.
+                    if current_id in credited:
+                        if previous_structure[0] != structure[0]:
+                            del credited[current_id]
+                        elif (
+                            credited[current_id] != (getattr(current, "pnl", None), getattr(current, "fee_paid", None))
+                            and not fill_event_pnl_pending(current)
+                            and not FillEventsManager.synthetic_pnl_events([current])
+                        ):
+                            _credit_health_fill(self, current)
+                        continue
+                    if previous is None:
+                        continue
+                    current_keys = event_identity_keys(current)
                     if (
-                        previous is not None
-                        and not current_keys & handled_enrichment_keys
+                        not current_keys & handled_enrichment_keys
                         and not fill_event_pnl_pending(current)
                         and not FillEventsManager.synthetic_pnl_events([current])
                     ):
@@ -11972,6 +12010,11 @@ class Passivbot:
             existing_by_id, existing_by_source_id, existing_source_ids = index_existing_fills(
                 events
             )
+            # Keep the process total when history ages out, but release identities
+            # that can no longer be corrected in place.
+            credited = self.__dict__.setdefault("_health_fill_amounts", {})
+            for expired in [key for key in credited if key not in existing_by_id]:
+                del credited[expired]
             flush_enriched_events = collect_enriched_events
             flush_new_fill_events = collect_new_fill_events
             has_degraded_pnl = bool(
@@ -12633,7 +12676,7 @@ class Passivbot:
                 [event]
             ):
                 continue
-            self._health_pnl += fill_event_net_pnl(event)
+            _credit_health_fill(self, event)
 
         batch_summary = len(new_events) > 20
         pending_count = 0
@@ -12706,7 +12749,7 @@ class Passivbot:
             return
         for previous, event in sorted(transitions, key=lambda item: item[1].timestamp):
             authoritative_net_pnl = fill_event_net_pnl(event)
-            self._health_pnl += authoritative_net_pnl
+            _credit_health_fill(self, event)
             previous_source = str(
                 getattr(previous, "pnl_source", "") or "pending"
             ).lower()

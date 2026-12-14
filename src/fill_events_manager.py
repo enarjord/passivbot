@@ -592,6 +592,24 @@ def signed_fee_paid_from_payload(payload: Dict[str, object]) -> float:
     return raw_fee_paid
 
 
+def fill_event_fee_fields(event: object) -> dict:
+    """Expose the signed quote impact and only recognized fee provenance."""
+    fields = {}
+    fee = getattr(event, "fee_paid", getattr(event, "fee", None))
+    if isinstance(fee, (float, int)) and not isinstance(fee, bool) and math.isfinite(fee):
+        fields["fee"] = float(fee)
+    source = getattr(event, "fee_source", None)
+    if source in (FEE_SOURCE_REPORTED_QUOTE, FEE_SOURCE_REPORTED_CONVERTED,
+                  FEE_SOURCE_ESTIMATED_RATE, FEE_SOURCE_FALLBACK_PCT,
+                  FEE_SOURCE_EXISTING, FEE_SOURCE_NONE):
+        fields["fee_source"] = source
+    quality = getattr(event, "fee_quality", None)
+    if quality in (FEE_QUALITY_EXACT, FEE_QUALITY_CONVERTED, FEE_QUALITY_ESTIMATED,
+                   FEE_QUALITY_FALLBACK, FEE_QUALITY_SANITY_REPLACED):
+        fields["fee_quality"] = quality
+    return fields
+
+
 def fill_event_net_pnl(event: object) -> float:
     """Return canonical net realized PnL for a FillEvent-like object."""
     pnl = float(getattr(event, "pnl", 0.0) or 0.0)

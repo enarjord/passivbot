@@ -58,6 +58,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `execution.create_skipped`
 - `execution.create_succeeded`
 - `execution.min_cost_attribution`
+- `fill.corrected`
 - `fill.ingested`
 - `fill.position_open_boundary_recovery_used`
 - `fill.position_price_tolerance_used`

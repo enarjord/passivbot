@@ -13,7 +13,7 @@ import numpy as np
 import passivbot_rust as pbr
 
 from candlestick_manager import ONE_MIN_MS
-from fill_events_manager import _read_fill_raw
+from fill_events_manager import _read_fill_raw, fill_event_fee_fields
 from live.diagnostic_safety import bounded_exception_type
 from live.diagnostic_valuation import observe_signed_entry_distance_fraction
 from live.event_bus import EventTypes, ReasonCodes
@@ -373,7 +373,7 @@ def _monitor_fill_payload(self, event) -> dict:
         "qty": float(getattr(event, "qty", 0.0) or 0.0),
         "price": float(getattr(event, "price", 0.0) or 0.0),
         "pnl": float(getattr(event, "pnl", 0.0) or 0.0),
-        "fee": float(getattr(event, "fee", 0.0) or 0.0),
+        **fill_event_fee_fields(event),
         "pb_order_type": str(getattr(event, "pb_order_type", "") or "").lower(),
         "client_order_id": getattr(event, "client_order_id", None),
         "source_ids": list(getattr(event, "source_ids", []) or []),
