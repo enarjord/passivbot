@@ -17302,7 +17302,11 @@ class Passivbot:
                 close_ema_recoveries=close_ema_recoveries,
                 close_ema_fallbacks=close_ema_fallbacks,
                 forager_cached_ema_fallbacks=forager_cached_ema_fallbacks,
-                held_hour_rollups=held_hour_rollups,
+                # A partial set of finite spans can still fail the required map.
+                held_hour_rollups={
+                    sym: observation for sym, observation in held_hour_rollups.items()
+                    if h1_log_range_emas.get(sym)
+                },
             )
         )
         close_fallback_structured_console = bool(

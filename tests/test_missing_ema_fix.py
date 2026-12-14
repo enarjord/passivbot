@@ -7632,6 +7632,21 @@ async def test_only_held_hourly_strategy_can_consume_minute_rollup(tmp_path, mon
 
     assert await bundle() == {}
     bot.positions[symbol]["long"]["size"] = 1.0
+    # A finite long span alone cannot satisfy the two-sided hourly bundle.
+    bot.PB_modes["short"][symbol] = "normal"
+    bot.positions[symbol]["short"]["size"] = -1.0
+    original_params = bot._strategy_params_to_rust_dict
+
+    def params(pside, symbol=None):
+        values = original_params(pside, symbol)
+        if pside == "short":
+            values["log_range_ema_span_1h_candles"] = 12.0
+        return values
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bot, "_strategy_params_to_rust_dict", params)
+        assert await bundle() == {}
+        assert not any("held_hour_rollups" in row for row in events)
     assert (await bundle())[4.0] == pytest.approx(np.log(2))
     assert (await bundle())[4.0] == pytest.approx(np.log(2))
     uses = [row["held_hour_rollups"] for row in events if "held_hour_rollups" in row]
