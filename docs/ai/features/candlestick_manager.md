@@ -185,6 +185,14 @@ retry. These clocks are in memory. Newly finalized candles and unrelated gaps re
 `force_refetch_gaps=True` bypasses the cooldown for missing spans, and `max_age_ms=0` refetches the
 full requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
 
+For held positions, the batched live hourly log-range reader first requests native rows.
+If only the last required hour is absent, a contiguous observed in-memory minute window
+can supply its high and low for less than 120 seconds after that hour closes. The preview
+requires the preceding native bucket, the normal per-span history checks and 60 observed
+minutes with finite positive, ordered ranges. It excludes synthetic minutes, needs no extra
+fetch, and writes neither native candles nor EMA continuation. Each new read tries native
+data again. This does not apply to flat symbols or cache-only selection.
+
 1. Runtime synthetic candles are not always persisted to disk shards.
 2. Real candles replacing synthetic candles must trigger EMA cache invalidation.
 3. Gap semantics differ within-page vs between-page boundaries.

@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Optional
+from typing import Any, BinaryIO, Iterator, Optional
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -86,6 +86,10 @@ class MonitorRelay:
         self.ws_replay_limit = max(0, int(ws_replay_limit))
         self.started_at_monotonic = time.monotonic()
         self._path_states: dict[Path, _PathState] = {}
+        self._stream_reads = {
+            mode: {"rows": 0, "invalid_json": 0, "non_object": 0, "last_error": None}
+            for mode in ("poll", "replay")
+        }
         self._subscribers: dict[asyncio.Queue, Optional[MonitorKey]] = {}
         self._json_cache: dict[Path, tuple[tuple[int, int, int, int], Any, Optional[str]]] = {}
         self._bot_presence: dict[MonitorKey, _BotPresence] = {}
@@ -446,6 +450,13 @@ class MonitorRelay:
             "uptime_ms": int((time.monotonic() - self.started_at_monotonic) * 1000.0),
             "bots": bots,
             "subscribers": subscribers,
+            "stream_reads": {
+                mode: {
+                    **stats,
+                    "last_error": dict(stats["last_error"]) if stats["last_error"] else None,
+                }
+                for mode, stats in self._stream_reads.items()
+            },
         }
 
     def subscribe(self, key: Optional[MonitorKey] = None) -> asyncio.Queue:
@@ -600,25 +611,59 @@ class MonitorRelay:
                 self._path_states[path] = _PathState.capture(file, stat, new_offset)
         except FileNotFoundError:
             return []
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except Exception as exc:
-                logging.warning("[monitor-relay] invalid JSON in %s: %s", path, exc)
-                continue
-            if not isinstance(entry, dict):
-                logging.warning(
-                    "[monitor-relay] non-object JSON in %s: %s", path, type(entry).__name__
-                )
-                continue
+        for entry in self._decode_rows(path, stat, "poll", read_from, lines):
             if path.parent.name == "events":
                 messages.append(self._build_event_message(entry))
             else:
                 messages.append(self._build_history_message(entry))
         return messages
+
+    def _decode_rows(
+        self, path: Path, stat: os.stat_result, mode: str, offset: int, lines: list[bytes]
+    ) -> Iterator[dict]:
+        """Account for complete rows in this read, independent of subscriber delivery."""
+        stats = self._stream_reads[mode]
+        last_seq = None
+        for raw_line in lines:
+            row_offset = offset
+            # Binary polling retains LF, replay splits on it.
+            offset += len(raw_line) + (mode == "replay")
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                reason = "invalid_json"
+            else:
+                if isinstance(entry, dict):
+                    stats["rows"] += 1
+                    seq = entry.get("seq")
+                    if type(seq) is int and 0 <= seq < 2**63:
+                        last_seq = seq
+                    yield entry
+                    continue
+                reason = "non_object"
+            stats[reason] += 1
+            source = (
+                path.relative_to(self.monitor_root)
+                if path.is_relative_to(self.monitor_root)
+                else Path(path.name)
+            )
+            stats["last_error"] = {
+                "ts_ms": self._now_ms(),
+                "reason": reason,
+                "source": source.as_posix(),
+                "device": stat.st_dev,
+                "inode": stat.st_ino,
+                "offset": row_offset,
+                "last_valid_seq": last_seq,
+            }
+            logging.warning(
+                "[monitor-relay] %s in %r mode=%s offset=%d last_valid_seq=%s",
+                "invalid JSON" if reason == "invalid_json" else "non-object JSON",
+                source.as_posix(), mode, row_offset, last_seq,
+            )
 
     def load_recent_messages(
         self,
@@ -650,7 +695,8 @@ class MonitorRelay:
             return []
         try:
             with open(path, "rb") as f:
-                position = f.seek(0, 2)
+                stat = os.fstat(f.fileno())
+                position = stat.st_size
                 blocks = []
                 newline_count = 0
                 while position and newline_count <= limit:
@@ -660,24 +706,13 @@ class MonitorRelay:
                     block = f.read(size)
                     blocks.append(block)
                     newline_count += block.count(b"\n")
-                lines = b"".join(reversed(blocks)).split(b"\n")
-                # The last element is empty or an unfinished append.
-                lines = lines[-limit - 1:-1]
+                # Exclude an unfinished append, even if it already parses.
+                parts = b"".join(reversed(blocks)).split(b"\n")
+                lines = parts[-limit - 1:-1]
+                start = stat.st_size - len(parts[-1]) - sum(map(len, lines)) - len(lines)
         except FileNotFoundError:
             return []
-        entries: list[dict] = []
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except Exception as exc:
-                logging.warning("[monitor-relay] invalid JSON in %s: %s", path, exc)
-                continue
-            if isinstance(entry, dict):
-                entries.append(entry)
-        return entries
+        return list(self._decode_rows(path, stat, "replay", start, lines))
 
     def _message_ts_ms(self, message: dict) -> int:
         value = message.get("ts")

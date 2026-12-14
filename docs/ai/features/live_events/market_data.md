@@ -3,6 +3,12 @@
 Topic file for [structured live events](../live_events.md). The envelope, payload budget,
 redaction, and validation rules there apply to every event below.
 
+## Hourly EMA preview
+
+`ema.fallback_used` includes `held_hour_rollups` when held hourly log-range inputs
+use completed minutes. It reports source, reason, symbol count and up to 12 samples
+of symbol, hour open, milliseconds since completion and consecutive uses in that hour.
+
 ## Candle Persistence Observer Diagnostics
 
 Candle disk-load and persisted-batch observer diagnostics retain only their code-owned stage, a

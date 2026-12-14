@@ -114,7 +114,10 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
 Rust may retain an immutable, in-memory checkpoint at the last canonical fill.
 Python checks history coverage, PnL quality and confirmation on every query. Reuse
 requires the same manager, origin, span and identical frozen fill objects in prefix
-order. Recheck raw position chains for same-time, same-pair fills, including
+order. Only exact built-in strings qualify for the frozen PnL status and source proof.
+An identity match proves the prefix still has the validated quality. Scan every remaining
+row and continue to check full interval coverage even for an empty suffix.
+Recheck raw position chains for same-time, same-pair fills, including
 duplicate copies and absent chains. Raw evidence can change in place even when
 the event object is frozen. Compare immutable compact raw storage by identity
 without decompressing it on reuse. Materializing that storage or changing a

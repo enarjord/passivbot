@@ -449,3 +449,45 @@ def test_repeated_fill_queries_preserve_compaction_and_detect_materialization(mo
     info["startPosition"] = "9"
     assert bot._get_realized_loss_memory() == _reference(bot)[1]
     assert bot._realized_loss_memory_diagnostics["proven_pair_chain_count"] == 0
+
+
+def test_quality_proof_covers_only_the_unchanged_frozen_prefix(monkeypatch):
+    from dataclasses import replace
+
+    events = _tape(12)
+    bot, manager, clock = _bot(events, 0)
+    checked = []
+    check = bot._assert_no_pending_pnl_events
+
+    def trace(rows, **kwargs):
+        checked.append(len(rows))
+        return check(rows, **kwargs)
+
+    monkeypatch.setattr(bot, "_assert_no_pending_pnl_events", trace)
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    manager._events.append(_event("more", clock[0] - 1, -2))
+    assert bot._get_realized_loss_memory() == _reference(bot)[1]
+    assert checked == [len(events), 0, 1]
+    manager._events[0] = replace(events[0], pnl_status="pending")
+    _assert_unavailable_memory(bot, "pending_realized_pnl")
+    assert checked[-1] == len(events) + 1
+
+
+def test_non_string_quality_evidence_cannot_enter_frozen_checkpoint():
+    from dataclasses import replace
+
+    class MutableStatus:
+        value = "complete"
+
+        def __str__(self):
+            return self.value
+
+    status = MutableStatus()
+    events = _tape(13)
+    events[0] = replace(events[0], pnl_status=status)
+    bot, _, _ = _bot(events, 0)
+    assert bot._get_realized_loss_memory() is not None
+    assert getattr(bot, "_realized_memory_inputs_memo", None) is None
+    status.value = "pending"
+    _assert_unavailable_memory(bot, "pending_realized_pnl")

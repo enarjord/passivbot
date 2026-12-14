@@ -13952,6 +13952,20 @@ class CandlestickManager:
             symbol, ladder.candles, start_ts, end_ts, source_minutes=ladder.source_minutes
         ), coarse_gens
 
+    def _observed_hour_tail(self, symbol: str, end_ts: int) -> Optional[np.ndarray]:
+        """Build one detached hourly input from exactly 60 observed closed minutes."""
+        minutes = self.peek_complete_minute_window(symbol, end_ts, end_ts + 59 * ONE_MIN_MS)
+        if minutes is None:
+            return None
+        high, low = minutes["h"], minutes["l"]
+        if not (np.isfinite(high).all() and np.isfinite(low).all()
+                and np.all(low > 0) and np.all(high >= low)):
+            return None
+        return np.array([(
+            end_ts, minutes["o"][0], high.max(), low.min(), minutes["c"][-1],
+            minutes["bv"].sum(dtype=np.float64),
+        )], dtype=CANDLE_DTYPE)
+
     async def get_latest_ema_metric_spans(
         self,
         symbol: str,
@@ -13962,13 +13976,16 @@ class CandlestickManager:
         tf: Optional[str] = None,
         allow_remote_fetch: bool = True,
         allow_provisional_internal_gaps: Optional[bool] = None,
+        held_hour_rollups: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> Dict[str, Dict[float, float]]:
         """Compute multiple metrics and spans from one completed-candle load.
 
         Results and cache keys intentionally match the individual latest-EMA
         helpers.  This is the orchestration hot path: a symbol may need three
         close spans plus volatility and volume metrics, and loading the same
-        candle window once per span is pure duplicate work.
+        candle window once per span is pure duplicate work. Supplying
+        held_hour_rollups opts a held hourly log-range read into a bounded
+        minute preview and records consumed (hour open, age) in milliseconds.
         """
         normalized = self._normalize_spans_by_metric(spans_by_metric)
         if not normalized:
@@ -14013,6 +14030,20 @@ class CandlestickManager:
             fill_trailing_gaps=False,
             allow_provisional_internal_gaps=allow_provisional_internal_gaps,
         )
+        # Only the held-position hourly log-range reader opts into a preview.
+        # Always try native data first, even on repeated reads of the same hour.
+        preview_age = None
+        if (
+            held_hour_rollups is not None and allow_remote_fetch
+            and period_ms == 60 * ONE_MIN_MS and set(normalized) == {"log_range"}
+            and raw.size and int(raw["ts"][-1]) == end_ts - period_ms
+        ):
+            age = int(self._now_ms()) - (end_ts + period_ms)
+            if 0 <= age < 2 * ONE_MIN_MS:
+                hour = self._observed_hour_tail(symbol, end_ts)
+                if hour is not None:
+                    raw = np.concatenate((raw, hour))
+                    preview_age = age
         if raw.size == 0:
             for metric_key, spans in missing.items():
                 out[metric_key].update({span: float("nan") for span in spans})
@@ -14067,8 +14098,11 @@ class CandlestickManager:
                     span,
                     end_ts,
                     now,
+                    commit=preview_age is None,
                     synthesized_ts=synthesized_ts,
                 )
+                if preview_age is not None and math.isfinite(out[metric_key][span]):
+                    held_hour_rollups[symbol] = (end_ts, preview_age)
         return out
 
     async def get_latest_ema_log_range(

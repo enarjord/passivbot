@@ -12956,9 +12956,13 @@ class Passivbot:
         origin = self._realized_memory_start_ms(now_ms)
         events = self._pnls_manager.get_events(start_ms=origin, end_ms=now_ms)
         reusable = self._reusable_realized_memory_inputs(events, origin, span)
+        # A published checkpoint already passed both row-quality checks. The
+        # identity proof covers frozen string fields, never interval coverage,
+        # mutable ordering evidence or outstanding fill confirmations.
+        unchecked = events if reusable is None else events[len(reusable.events):]
         try:
             self._assert_pnl_history_safe_for_risk(
-                events, context="account realized-loss memory", start_ms=origin, end_ms=now_ms,
+                unchecked, context="account realized-loss memory", start_ms=origin, end_ms=now_ms,
             )
         except (PendingRealizedPnl, DegradedRealizedPnl, FillHistoryCoverageUnavailable) as exc:
             return self._unavailable_realized_loss_memory(now_ms, exc.reason_code)
@@ -12997,7 +13001,12 @@ class Passivbot:
         memory["ordering_reasons"] = list(inputs.ordering_reasons)
         memory["ambiguous_cohort_count"] = inputs.ambiguous_cohort_count
         memory["proven_pair_chain_count"] = inputs.proven_pair_chain_count
-        if inputs is not reusable and all(type(event) is FillEvent for event in inputs.events):
+        if inputs is not reusable and all(
+            type(event) is FillEvent
+            and type(event.pnl_status) is str
+            and type(event.pnl_source) is str
+            for event in inputs.events
+        ):
             # Frozen scalar fields and the separately checked ordering proof
             # cover the facts used by the validated replay.
             self._realized_memory_inputs_memo = inputs
@@ -16639,6 +16648,8 @@ class Passivbot:
                 )
             )
 
+        held_hour_rollups: dict[str, tuple[int, int]] = {}
+
         async def fetch_batched_ema_values(
             symbol: str,
             spans: list[float],
@@ -16670,6 +16681,12 @@ class Passivbot:
                 timeframe=timeframe,
                 allow_remote_fetch=symbol not in cache_only_symbols,
             )
+            if (
+                timeframe == "1h" and symbol in symbols_with_pos_set
+                and symbol not in cache_only_symbols and isinstance(self.cm, CandlestickManager)
+                and self.has_position(symbol=symbol)
+            ):
+                call_kwargs["held_hour_rollups"] = held_hour_rollups
             values = await method(
                 symbol,
                 {metric_key: [float(span) for span in spans]},
@@ -17337,6 +17354,11 @@ class Passivbot:
                 close_ema_recoveries=close_ema_recoveries,
                 close_ema_fallbacks=close_ema_fallbacks,
                 forager_cached_ema_fallbacks=forager_cached_ema_fallbacks,
+                # A partial set of finite spans can still fail the required map.
+                held_hour_rollups={
+                    sym: observation for sym, observation in held_hour_rollups.items()
+                    if h1_log_range_emas.get(sym)
+                },
             )
         )
         close_fallback_structured_console = bool(

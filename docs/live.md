@@ -18,6 +18,13 @@ Exchange-specific setup is available for [Lighter](exchanges/lighter.md),
 [Hyperliquid](hyperliquid_guide.md), including [stock perpetuals](stock_perps.md).
 For HSL-enabled deployments, follow the [HSL live checklist](hsl_live_validation.md).
 
+## Hourly strategy inputs
+
+If the newest hourly candle is late, a held symbol can use the full set of 60 observed
+minutes for its hourly log-range EMA during the first two minutes after the hour.
+The next read checks for the native candle again. Look for `held_hour_rollups` in
+`ema.fallback_used` events. Missing or synthetic minutes cannot supply this preview.
+
 ## Checking live memory
 
 The bot automatically stores large, ordered candle gap histories compactly

@@ -348,6 +348,10 @@ per-symbol/metric transition diagnostic additionally marks when ranking-input ca
 bounded continuity and later resumes from authoritative candles; it does not retain per-span
 contexts or consecutive-use counters.
 
+For a held symbol only, the hourly log-range EMA may preview the newest missing native
+hour from all 60 observed minutes during the first two minutes after rollover. The preview
+does not advance native state. See [candle coverage](features/candlestick_manager.md).
+
 Live RMS directionality uses the same per-gap and missing-minute limits over each full RMS
 replay window. A bounded internal gap repeats the previous close on the minute grid. Unverified
 trailing gaps and synthetic-only windows supply no RMS basis: every selected window must end on an
@@ -447,7 +451,10 @@ PnL, Rust marks at most one preferred protective reducer per position side as
 `loss_gate_exhausted` (superseding competing reducers with the same precedence used when headroom
 is available), and reconciliation preserves already-resting reduce-only limit closes that match
 Rust's `loss_gate_exhausted` candidates one-to-one in cohort within
-`order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes). While
+`order_match_tolerance_fraction` (excluding panic, manual, flat, and unstuck scopes).
+After these matches, an unmatched grid, trailing or EMA Anchor proposal can retain one smaller
+resting close of the same cohort at its exact executable price. This covers a prior loss-budget
+trim without increasing quantity, admitting new orders or relaxing protective reducer matching. While
 realized PnL is transiently unavailable and auto-unstuck is configured, Rust marks eligible held
 non-panic, non-manual unstuck sides as `planning_disabled`, and reconciliation preserves at most one
 already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order across the account on
@@ -458,7 +465,7 @@ creates, and post-reconciliation `order_match_tolerance_fraction` substitutions 
 and created closes never exceed `abs(pos_size)`. `close_unavailable` preserves resting strategy
 closes only; protective reducers (WEL, TWEL, unstuck, and panic) remain under current Rust
 single-reducer authority across all preservation passes. Resting closes whose price or quantity
-drifted outside tolerance (for degraded-cap candidates) or that exceed the remaining held-size
+drifted outside tolerance (except the smaller slice above) or that exceed the remaining held-size
 budget or single-slot unstuck constraint are cancelled normally. A contradictory cache or invalid
 native result remains a contract failure.
 
@@ -478,7 +485,7 @@ violate an explicit ownership or safety policy.
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Live market quote snapshots | Fail closed (`MarketSnapshotUnavailable`) | Bounded sequential per-symbol ticker fallback on transient primary bulk or symbol-batch failure only when the venue supplies valid native quotes (generic CCXT requires native market ID match and positive finite `bid`, `ask`, and `last` with `bid <= ask`; Binance `bookTicker` uses the venue's native `bid`/`ask` midpoint as `last`, matching its primary bulk policy; venues whose single-ticker responses lack real book quotes, such as WEEX and Lighter, opt out); capped at 20 symbols per failed primary wave and serialized (`asyncio.Lock`) with immediate propagation of exchange-directed backoffs (`RateLimitExceeded`, `DDoSProtection`, `OnMaintenance`, `InvalidNonce`, or positive `Retry-After`) to the bot owner, requiring valid age-eligible local receipts, and recovering per affected symbol when primary fetches return usable quotes | `market.snapshot_fallback` events (`used` / `blocked` / `recovered` with consecutive count, console-throttled on unchanged repeats), `docs/ai/generated/live_event_registry.md`, and regression tests |
 | Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, matching resting reduce-only limit closes within tolerance are preserved while a positive loss-gate cap is transiently degraded to zero, and at most one already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order is preserved account-wide on an eligible side while configured auto-unstuck is transiently deferred by unavailable realized PnL. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
+| Risk-gating input | Fail closed for orders that require the input | Unproven cooldown history restricts affected entries. Unavailable realized PnL disables auto-unstuck and sets an enabled realized-loss gate's loss budget to zero. Non-loss-making closes remain eligible, matching resting reduce-only limit closes within tolerance or smaller exact-price strategy slices are preserved while a positive loss-gate cap is transiently degraded to zero, and at most one already-admitted bot-owned resting reduce-only limit `close_unstuck_*` order is preserved account-wide on an eligible side while configured auto-unstuck is transiently deferred by unavailable realized PnL. | `risk.input.status`, `order.resting_close_preserved` events and regression tests |
 | Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fills.fallback_fee_fraction` | Per-fill metadata, warning summary, policy tests |
 | Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
 | Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |

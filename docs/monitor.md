@@ -49,6 +49,7 @@ The relay is intended to be a single long-running process per repo checkout:
 
 - `GET /health`
   - Returns discovered monitor roots, relay presence status (`active`, `stale`, `offline`), and relay health metadata.
+  - `stream_reads` separates `poll` and `replay` since relay startup. Each reports decoded object rows, invalid JSON and non-object counts, plus the latest skipped row location. The zero-based byte offset refers to the reported file identity. The previous valid sequence is local to that read and can be null. Replay can count the same row repeatedly. These counters do not confirm downstream delivery.
   - `last_cycle_age_ms` and `trading_stalled` describe the last completed trading cycle independently of monitor file activity. Trading is stalled after five minutes. Both fields are null when there is no usable cycle timestamp.
 - `GET /snapshot`
   - Returns the latest snapshot envelope for one selected bot when `exchange` and `user` are provided.
