@@ -5,11 +5,13 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Show monitor relay parse failures separately for live polling and replay in `/health`, including the last skipped row location without exposing row contents.
+- Refresh the long-only EMA Anchor example with updated order sizing, price offsets, Forager weights, entry cooldown and loss gate. The example now uses 37 coins, a 60-day minimum coin age and a 900-day half-life for weighted backtest metrics.
 
 - Reduce RAM for large, ordered candle gap histories without changing cache files or retry behavior. Routine live memory events now include available proportional memory, swap and retained row counts without extra console output.
 
 - Keep dense fills visible on the interactive backtest price chart, align flow bars with candles and keep dashed position prices continuous through partial closes. The legend calls ordinary exits strategy closes because they can realize losses.
+
+- Show monitor relay parse failures separately for live polling and replay in `/health`, including the last skipped row location without exposing row contents.
 
 - Fix a live HSL crash when a first entry or final exit arrives after the position read. The affected scope reports unavailable until account facts reconcile. A qualifying exit keeps its original cooldown deadline.
 

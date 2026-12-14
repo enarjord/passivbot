@@ -41,8 +41,9 @@ passivbot live configs/private/my_config.json
 
 For EMA Anchor, copy
 [`ema_anchor_long.json`](https://github.com/enarjord/passivbot/blob/master/configs/examples/ema_anchor_long.json) instead.
-It enables longs with three position slots and its own 39-coin universe. Backtests use a
-rolling end date. Add `--suite y` to run the base case, three coin subsets, and a higher-cost
+It enables longs with three position slots, a 37-coin universe and a minimum coin age of 60 days.
+Backtests use a rolling end date and a 900-day half-life for exponentially weighted metrics.
+Add `--suite y` to run the base case, three coin subsets, and a higher-cost
 scenario. The example includes EMA Anchor search bounds for the CPU `pymoo` optimizer.
 Set a local account alias in your private copy before using it live.
 
