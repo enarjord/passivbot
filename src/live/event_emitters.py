@@ -6758,7 +6758,7 @@ def emit_fill_corrected_event(bot: Any, event: Any, *, previous_net: float, delt
             tags=(EventTags.FILL, EventTags.ORDER),
             cycle_id=current_live_event_cycle_id(bot),
             symbol=getattr(event, "symbol", None),
-            status="corrected",
+            status="succeeded",
             data={
                 "fill_id_hash": _event_fingerprint(event.id),
                 "timestamp": int(event.timestamp),

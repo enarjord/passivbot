@@ -12463,7 +12463,8 @@ def test_cooldown_mode_reason_only_applies_to_current_restricted_pairs(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("credited", [True, False])
-async def test_health_reconciles_complete_fill_corrections_only_once_per_run(credited):
+async def test_health_reconciles_complete_fill_corrections_only_once_per_run(credited, request):
+    from live.event_bus import ListEventSink, LiveEventPipeline
     from dataclasses import replace
     initial = fem.FillEvent.from_dict({
         "timestamp": 1_700_000_000_000, "id": "test-fill-private", "source_ids": ["trade-1"],
@@ -12506,8 +12507,9 @@ async def test_health_reconciles_complete_fill_corrections_only_once_per_run(cre
     bot.logging_level = 0
     bot._health_rate_limits = bot._health_fills = 0
     bot._health_pnl = 0.0
-    emitted = []
-    bot._emit_live_event = lambda kind, **kw: emitted.append((kind, kw))
+    structured, monitor = ListEventSink(), ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(structured_sinks=[structured], monitor_sinks=[monitor])
+    request.addfinalizer(bot._live_event_pipeline.close)
     if credited:
         bot._log_new_fill_events([initial])
     ledger = bot._ensure_freshness_ledger()
@@ -12519,12 +12521,17 @@ async def test_health_reconciles_complete_fill_corrections_only_once_per_run(cre
     assert bot._health_pnl == pytest.approx(-1.27 if credited else 0)
     assert bot._monitor_record_fill_history.call_count == int(credited)
     bot._request_authoritative_confirmation.assert_not_called()
-    corrections = [kw["data"] for kind, kw in emitted if kind == "fill.corrected"]
-    assert len(corrections) == int(credited)
+    assert bot._live_event_pipeline.flush()
+    for sink in (structured, monitor):
+        corrections = [ev.data for ev in sink.events if ev.event_type == "fill.corrected"]
+        assert len(corrections) == int(credited)
+        if credited:
+            original, = [ev.data for ev in sink.events if ev.event_type == "fill.ingested"]
+            assert corrections[0]["fill_id_hash"] == original["fill_id_hash"]
+            assert corrections[0]["health_pnl_delta"] == pytest.approx(-1.27 - initial.fee_paid)
+            assert corrections[0]["fee"] == -0.02
+            assert initial.id not in repr(corrections)
     if credited:
-        assert corrections[0]["health_pnl_delta"] == pytest.approx(-1.27 - initial.fee_paid)
-        assert corrections[0]["fee"] == -0.02
-        assert initial.id not in repr(corrections)
         final = replace(final, fee_paid=0.01)
         ledger.begin_epoch()
         ledger.stamp("positions", now_ms=bot.get_exchange_time())
