@@ -10,7 +10,7 @@
         "dynamic_wel_by_tradability": true,
         "end_date": "now",
         "equity_floor_fraction": 0.05,
-        "ew_half_life_days": 360.0,
+        "ew_half_life_days": 900.0,
         "exchanges": ["binance", "bybit"],
         "filter_by_min_effective_cost": true,
         "gap_tolerance_ohlcvs_minutes": 120.0,
@@ -34,15 +34,13 @@
                 "coins": [
                     "AAVE",
                     "APT",
-                    "ATOM",
                     "BNB",
-                    "CC",
                     "ENA",
+                    "ETC",
                     "GRAM",
                     "INJ",
                     "LTC",
                     "ONDO",
-                    "RENDER",
                     "TAO",
                     "XLM",
                     "ZEC"
@@ -58,7 +56,6 @@
                     "DOGE",
                     "ETH",
                     "HBAR",
-                    "KAS",
                     "MORPHO",
                     "POL",
                     "SOL",
@@ -79,6 +76,7 @@
                     "NEAR",
                     "QNT",
                     "SUI",
+                    "TRX",
                     "WLD",
                     "XRP"
                 ],
@@ -101,23 +99,23 @@
     "bot": {
         "global": {
             "entry_cooldown": {
-                "base_duration_minutes": 1.7,
-                "max_duration_minutes": 600.0,
+                "base_duration_minutes": 1.5,
+                "max_duration_minutes": 360.0,
                 "min_duration_minutes": 1.0,
-                "weights_minutes": {"adverse_directionality": 14.0, "exposure_ratio": 3.5}
+                "weights_minutes": {"adverse_directionality": 15.0, "exposure_ratio": 3.5}
             },
             "forager": {
                 "always_include": [],
-                "log_range_ema_span_minutes": 2460.0,
-                "rms_directionality_ema_span_minutes": 285.0,
+                "log_range_ema_span_minutes": 2505.0,
+                "rms_directionality_ema_span_minutes": 170.0,
                 "score_hysteresis_margin": 0.02,
                 "score_weights": {
-                    "ema_readiness": 0.262,
-                    "log_range": 0.229,
-                    "rms_directionality": 0.195,
-                    "volume": 0.282
+                    "ema_readiness": 0.27133,
+                    "log_range": 0.54637,
+                    "rms_directionality": 0.22308,
+                    "volume": 0.293
                 },
-                "volume_ema_span_minutes": 525.0
+                "volume_ema_span_minutes": 1785.0
             },
             "risk": {
                 "hsl": {
@@ -150,14 +148,14 @@
             },
             "strategy": {
                 "ema_anchor": {
-                    "base_qty_fraction": 0.214,
+                    "base_qty_fraction": 0.13,
                     "ema_span_0_minutes": 604.0,
-                    "ema_span_1_minutes": 191.0,
-                    "entry_qty_exposure_coefficient": 3.42,
-                    "inventory_offset_exposure_coefficient": 0.258,
-                    "offset_base": 0.0195,
-                    "offset_log_range_1h_slope": 1.014,
-                    "offset_log_range_1m_slope": 0.14625,
+                    "ema_span_1_minutes": 320.0,
+                    "entry_qty_exposure_coefficient": 3.4,
+                    "inventory_offset_exposure_coefficient": 0.486,
+                    "offset_base": 0.028,
+                    "offset_log_range_1h_slope": 1.0826,
+                    "offset_log_range_1m_slope": 0.15994,
                     "offset_log_range_ema_span_1h_candles": 3452.0,
                     "offset_log_range_ema_span_minutes": 1288.0
                 }
@@ -170,22 +168,20 @@
                     "APT",
                     "ARB",
                     "ASTER",
-                    "ATOM",
                     "AVAX",
                     "BCH",
                     "BNB",
                     "BTC",
-                    "CC",
                     "DOGE",
                     "DOT",
                     "ENA",
+                    "ETC",
                     "ETH",
                     "FIL",
                     "GRAM",
                     "HBAR",
                     "HYPE",
                     "INJ",
-                    "KAS",
                     "LINK",
                     "LTC",
                     "MORPHO",
@@ -193,10 +189,10 @@
                     "ONDO",
                     "POL",
                     "QNT",
-                    "RENDER",
                     "SOL",
                     "SUI",
                     "TAO",
+                    "TRX",
                     "UNI",
                     "WLD",
                     "XLM",
@@ -206,7 +202,7 @@
                 ],
                 "filter_by_min_effective_cost": true,
                 "ignored_coins": [],
-                "minimum_coin_age_days": 180.0
+                "minimum_coin_age_days": 60.0
             }
         },
         "long": {"enabled": true},
@@ -219,7 +215,7 @@
             "risk": {
                 "hsl": {"scope": "coin"},
                 "loss_realization": {
-                    "loss_gate": {"enabled": true, "max_realized_drawdown_fraction": 0.002},
+                    "loss_gate": {"enabled": true, "max_realized_drawdown_fraction": 0.003},
                     "memory_ema_span_minutes": 43200.0
                 }
             },
@@ -336,7 +332,7 @@
                     "rms_directionality_ema_span_minutes": [120.0, 720.0, 5.0],
                     "score_weights": {
                         "ema_readiness": [0.1, 0.65],
-                        "log_range": [0.05, 0.5],
+                        "log_range": [0.05, 0.55],
                         "rms_directionality": [0.05, 0.5],
                         "volume": [0.15, 0.65]
                     },
@@ -353,7 +349,7 @@
                         "ema_span_0_minutes": [60.0, 2400.0, 1.0],
                         "ema_span_1_minutes": [60.0, 2400.0, 1.0],
                         "entry_qty_exposure_coefficient": [0.0, 4.0, 0.02],
-                        "inventory_offset_exposure_coefficient": [0.0, 0.4, 0.001],
+                        "inventory_offset_exposure_coefficient": [0.0, 0.5, 0.001],
                         "offset_base": [0.001, 0.04, 0.00025],
                         "offset_log_range_1h_slope": [0.0, 4.8],
                         "offset_log_range_1m_slope": [0.0, 4.8],
