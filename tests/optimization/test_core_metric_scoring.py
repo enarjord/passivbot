@@ -203,3 +203,40 @@ def test_evaluation_contract_resolves_explicit_null_half_life():
         build_evaluation_contract(config)["exponential_weighting"]["half_life_days"]
         == DEFAULT_EW_HALF_LIFE_DAYS
     )
+
+
+def test_rolling_median_and_endpoint_median_remain_distinct_in_suite_scores_and_limits():
+    name = "cagr_fraction_strategy_equity_median"
+    base = evaluator((CAGR, name), [{"metric": name, "penalize_if": "less_than", "value": 0.4}])
+    rows = [scenario("one", {CAGR: 0.9, name: 0.2}), scenario("two", {CAGR: 0.7, name: 0.4})]
+    result = suite(base, reducer="median").score_scenario_results(rows)
+    assert result["raw_objectives"] == pytest.approx({CAGR: 0.8, name: 0.3})
+    assert result["constraint_violation"] > 0
+    assert result["unpenalized_objectives"][1] == pytest.approx(-2 / math.pi * math.atan(0.3))
+
+
+@pytest.mark.parametrize("score", [True, False])
+def test_rolling_median_without_history_is_infeasible_for_score_or_limit(score):
+    name = "cagr_fraction_strategy_equity_median"
+    base = evaluator((name,)) if score else evaluator(
+        (CAGR,), [{"metric": name, "penalize_if": "less_than", "value": -1.0}]
+    )
+    row = {**source({CAGR: 0.5}), name: None, "metric_status": {name: {"status": "undefined"}}}
+    result = CanonicalResultScorer(base).score([1.0], {"base": {"venue": row}})
+    assert result["constraint_violation"] > 0
+    assert result["metrics"]["objectives"] == {}
+    assert result["metrics"]["fitness_status"] == "invalid"
+
+
+def test_window_participates_in_fitness_identity_and_resume():
+    from copy import deepcopy
+    from config.schema import get_expanded_config_prototype
+    from optimize import _resume_config_mismatches
+    from optimization.evaluation_contract import CONTRACT_KEY, build_evaluation_contract
+
+    config = get_expanded_config_prototype()
+    previous = deepcopy(config)
+    previous[CONTRACT_KEY] = build_evaluation_contract(previous)
+    config["backtest"]["median_window_days"] = 60
+    assert build_evaluation_contract(config) != previous[CONTRACT_KEY]
+    assert any("median_window_days" in issue for issue in _resume_config_mismatches(previous, config))

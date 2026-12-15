@@ -41,7 +41,9 @@ def _resume_config_mismatches(entry: dict, config: dict) -> list[str]:
     # Released configurations without this setting used strict crossing at zero.
     old_bt.setdefault("limit_order_fill_buffer_fraction", 0.0)
     new_bt.setdefault("limit_order_fill_buffer_fraction", 0.0)
-    from config.ew import validate_ew_half_life_days
+    from config.ew import median_window_days, validate_ew_half_life_days
+    old_bt["median_window_days"] = median_window_days(old_bt)
+    new_bt["median_window_days"] = median_window_days(new_bt)
     old_bt["ew_half_life_days"] = validate_ew_half_life_days(old_bt.get("ew_half_life_days"))
     new_bt["ew_half_life_days"] = validate_ew_half_life_days(new_bt.get("ew_half_life_days"))
     old_opt = _canonicalize_resume_optimize(old_source.get("optimize") or {})
@@ -60,6 +62,7 @@ def _resume_config_mismatches(entry: dict, config: dict) -> list[str]:
         "coin_sources",
         "dynamic_wel_by_tradability",
         "ew_half_life_days",
+        "median_window_days",
         "end_date",
         "exchanges",
         "filter_by_min_effective_cost",

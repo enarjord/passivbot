@@ -119,6 +119,7 @@ def test_request_masks_preserve_economics_and_selected_values(replay, requests):
     metadata = analysis["metric_metadata"]
     assert "daily_return_count" not in metadata
     assert "ew_half_life_days" not in metadata
+    assert "median_window_days" not in metadata and "median_sample_count" not in metadata
     assert "peak_recovery_tail_censored" not in metadata
     compact = build_backtest_payload(candles, markets, config, "binance", btc, timestamps,
                                      metrics_only=True, metric_requests=requests)
@@ -204,3 +205,50 @@ def test_native_replay_rejects_invalid_btc_conversion(replay, bad):
     payload = build_backtest_payload(candles, markets, config, "binance", prices, timestamps)
     with pytest.raises(ValueError, match="BTC/USD prices"):
         execute_backtest(payload, config)
+
+
+@pytest.mark.parametrize("days", [1, 2, 4, 30])
+def test_native_median_matches_exported_midnights_and_requested_only_replay(replay, days):
+    config, candles, markets, btc, timestamps, full = replay
+    name = "cagr_fraction_strategy_equity_median"
+    config = deepcopy(config)
+    config["backtest"]["median_window_days"] = days
+    closes = full[1][full[1][:, 0] % DAY == 0, 3]
+    returns = closes[days:] / closes[:-days] - 1
+    for requests in (None, [name]):
+        payload = build_backtest_payload(
+            candles, markets, config, "binance", btc, timestamps,
+            metric_requests=requests, metrics_only=requests is not None,
+        )
+        fills, equity, row = execute_backtest(payload, config)
+        if requests is None:
+            np.testing.assert_array_equal(equity, full[1])
+            np.testing.assert_array_equal(np.asarray(fills, dtype=object), np.asarray(full[0], dtype=object))
+        else:
+            assert equity is None and fills is None and CAGR not in row
+        metadata = row["metric_metadata"]
+        assert metadata["median_window_days"] == days
+        assert metadata["median_sample_count"] == len(returns)
+        if len(returns):
+            expected = np.expm1(np.log1p(np.median(returns)) * 365.25 / days)
+            assert row[name] == pytest.approx(expected, rel=1e-10, abs=1e-12)
+        else:
+            assert row[name] is None
+            assert row["metric_status"][name]["status"] == "undefined"
+
+
+@pytest.mark.parametrize("days", [True, None, 1.5, 0, -1, "30"])
+def test_native_median_window_requires_positive_integer(replay, days):
+    import passivbot_rust
+
+    config, candles, markets, btc, timestamps, _ = replay
+    payload = build_backtest_payload(candles, markets, config, "binance", btc, timestamps)
+    with pytest.raises(ValueError, match="median_window_days"):
+        passivbot_rust.core_metrics_from_gpu_observations(
+            np.zeros((0, 0), dtype=np.float32), [], 0, 60000, 60000, median_window_days=days,
+        )
+    with pytest.raises(ValueError, match="median_window_days"):
+        passivbot_rust.run_backtest_bundle(
+            payload.bundle, payload.bot_params_list, payload.strategy_params_list,
+            payload.exchange_params, {**payload.backtest_params, "median_window_days": days},
+        )

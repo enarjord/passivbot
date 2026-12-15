@@ -50,6 +50,7 @@ Scope, consumers, domains, override permissions, display order, units/denominato
 | `backtest.market_settings_sources` | object | `{}` | — | —; backtest, optimize | — | — | — | python |
 | `backtest.market_settings_sources.*` | string \| null | Not declared | — | —; backtest, optimize | — | — | — | python |
 | `backtest.max_usd_debt_to_wallet_value_ratio` | float \| null | `null` | ratio / current BTC market value plus USD cash, excluding unrealized trading PnL | —; backtest, optimize | — | — | — | python |
+| `backtest.median_window_days` | integer | `30` | days | —; backtest, optimize | — | — | >= 1; <= 18446744073709551615 | python |
 | `backtest.offline` | boolean | `false` | — | —; backtest, optimize | — | — | — | python |
 | `backtest.ohlcv_source_dir` | string \| null | `null` | — | —; backtest, optimize | — | — | — | python |
 | `backtest.organillo_csv` | string \| null | `null` | — | —; backtest, optimize | — | — | — | python |

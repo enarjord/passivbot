@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from config.metrics import split_metric_stat_suffix
+from config.metrics import displayed_stat_key, split_metric_stat_suffix
 from config.result_records import result_config_view
 from config.scoring import objective_keys
 from metrics_schema import (copy_metric_value, decode_metric_value, encode_metric_values, raw_reduce, MetricAggregationError)
@@ -197,8 +197,9 @@ def extract_metric_values(candidate: ParetoCandidate) -> Dict[str, Any]:
     for key in candidate.stats_flat:
         if key == "metric_status":
             continue
-        _merge_metric_fact(values, candidate.stats_flat, key)
-        base, reducer = split_metric_stat_suffix(key)
+        base, reducer = split_metric_stat_suffix(key, flat_stat=True)
+        column = displayed_stat_key(base, reducer) if reducer else key
+        _merge_metric_fact(values, candidate.stats_flat, key, column)
         if reducer == "mean":
             _merge_metric_fact(values, candidate.stats_flat, key, base)
     for key in candidate.aggregated_values:

@@ -14,17 +14,18 @@ CORE_METRIC_DEFINITION_VERSION = 2
 if _catalog.get("definition_version") != CORE_METRIC_DEFINITION_VERSION:
     raise RuntimeError("Core metric definition mismatch; rebuild the Rust extension")
 _entries = _catalog.get("metrics")
-if not isinstance(_entries, list) or len(_entries) != 27:
+if not isinstance(_entries, list) or len(_entries) != 28:
     raise RuntimeError("Malformed native core metric catalog")
 CORE_METRIC_CATALOG = MappingProxyType(
     {item["name"]: MappingProxyType(dict(item)) for item in _entries}
 )
-if len(CORE_METRIC_CATALOG) != 27 or any(
+if len(CORE_METRIC_CATALOG) != 28 or any(
     item["role"] not in {"maximize", "minimize", "limit"}
     or not isinstance(item.get("requires_minute_observations"), bool)
     for item in _entries
 ):
     raise RuntimeError("Malformed native core metric catalog")
+DEFAULT_MEDIAN_WINDOW_DAYS = _catalog["default_median_window_days"]
 DEFAULT_EW_HALF_LIFE_DAYS = float(_catalog["default_ew_half_life_days"])
 if not math.isfinite(DEFAULT_EW_HALF_LIFE_DAYS) or DEFAULT_EW_HALF_LIFE_DAYS <= 0:
     raise RuntimeError("Malformed native EW half-life default")
@@ -37,15 +38,23 @@ def canonical_metric_name(metric: str) -> str:
     return str(metric).strip()
 
 
-def split_metric_stat_suffix(name: str) -> tuple[str, str | None]:
+def split_metric_stat_suffix(name: str, *, flat_stat=False) -> tuple[str, str | None]:
     metric = canonical_metric_name(name)
-    if metric in KNOWN_METRICS:
+    # In a stats-only map, endpoint CAGR reduced by median has the same
+    # spelling as the independent rolling median selector in a raw map.
+    if not flat_stat and metric in KNOWN_METRICS:
         return metric, None
     for suffix in STAT_SUFFIXES:
         marker = "_" + suffix
         if metric.endswith(marker) and metric[: -len(marker)] in KNOWN_METRICS:
             return metric[: -len(marker)], suffix
     return metric, None
+
+
+def displayed_stat_key(metric: str, reducer: str) -> str:
+    """Keep outer statistics distinct when displayed beside raw selectors."""
+    key = f"{metric}_{reducer}"
+    return f"{metric}.{reducer}" if key in KNOWN_METRICS else key
 
 
 def metric_base_name(name: str) -> str:
@@ -97,6 +106,7 @@ def validate_core_metric_requests(config, metrics):
         ):
             raise ValueError(f"metric {base!r} requires one-minute replay observations")
         if base in {
+            "cagr_fraction_strategy_equity_median",
             "volatility_annual_fraction_strategy_equity",
             "sharpe_ratio_strategy_equity",
             "sortino_ratio_strategy_equity",

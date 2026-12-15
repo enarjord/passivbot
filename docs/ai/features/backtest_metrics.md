@@ -54,7 +54,7 @@ Let `E` be strategy equity, `D` elapsed evaluated days, `Y = D / 365.25`,
 S denotes a suitable score as well as a limit; L denotes a primarily useful limit.
 Directions are recommendations. Every numeric selector accepts lower and upper
 penalties independently or together. Risk-minimizing scores need appropriate growth
-or activity conditions. There are 26 quantities and 27 selectors because position
+or activity conditions. There are 27 quantities and 28 selectors because position
 utilization retains explicit long and short scopes.
 
 | Quantity | Canonical selector | Formula | Role |
@@ -67,6 +67,7 @@ utilization retains explicit long and short scopes.
 | Maximum drawdown | `drawdown_max_fraction_strategy_equity` | `max(d)` | L |
 | Ulcer Index | `ulcer_index_fraction_strategy_equity` | `sqrt(mean(d^2))` | S minimize |
 | Pain Index | `pain_index_fraction_strategy_equity` | `mean(d)` | S minimize |
+| Median CAGR | `cagr_fraction_strategy_equity_median` | Annualized median rolling simple return defined below | S maximize |
 | CAGR EW | `cagr_fraction_strategy_equity_ew` | Calendar-weighted log growth defined below | S maximize |
 | Completion | `backtest_completion_fraction` | `clip(covered_seconds / intended_seconds, 0, 1)` | L |
 | Time-weighted portfolio fill gap | `fills_gap_time_weighted_mean_hours` | `sum(g_i^2) / sum(g_i)`, for gap hours `g_i` in `[start, sorted unique fills, end]` | S minimize |
@@ -91,6 +92,20 @@ utilization retains explicit long and short scopes.
 CAGR uses factual endpoints and the full actual window. Use log/expm1 evaluation for
 numerical stability. Every admitted strategy-equity observation must be positive for
 log growth; recovery after an intermediate nonpositive observation does not repair it.
+
+For median CAGR, fix one positive integer `w = backtest.median_window_days` across
+the campaign (default 30). Take all contiguous UTC-midnight closes inside evaluation.
+For each start with a close exactly `w` days later, include `E[i+w] / E[i] - 1`.
+Step one day at a time, retaining overlapping windows and flat returns. Annualize
+the ordinary median `m` as `expm1(log1p(m) * 365.25 / w)`. With even support,
+average the two middle simple returns before annualization. The equivalent arithmetic
+midpoint of gross ratios can be evaluated in log space. With no complete window the result is
+undefined. Missing required closes, nonpositive or nonfinite equity anywhere in
+evaluation and nonfinite annualization are invalid. When selected, record
+`metric_metadata.median_window_days` and `median_sample_count`. The latter is
+`max(0, close_count - w)` with valid support and null for invalid input support.
+Only this request retains a daily equity series. Device packets reserve one float
+per 1440-bar block and the Rust finalizer ignores warmup and unevaluated tail slots.
 
 For CAGR EW, use minute log returns `z_k = log(E_k / E_(k-1))`, interval days `delta_k`,
 and `w_k = 2^(-age_of_interval_endpoint_days / half_life_days)`:

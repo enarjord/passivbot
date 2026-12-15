@@ -3066,7 +3066,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
 #endif
             core_observe_equity(account.core, core_equity, core_step, start_day_minute,
                 core_gross_notional, core_util_long, core_util_short,
-                core_liquidated && post_fill_balance_depleted);
+                core_liquidated && post_fill_balance_depleted, core_output, core_row_offset(int(b), T));
             account.core.liquidated = core_liquidated ? 1.0f : 0.0f;
         }
 #endif
@@ -3202,7 +3202,7 @@ inline void passivbot_ema_anchor_multicoin_impl(
         advance_hsl_time_observation(core_time, core_result.pending_step - 1.0f);
         core_result.hsl_observed_steps = core_result.hsl_enabled > 0.0f ? core_time.observed_steps : 0.0f;
         core_result.hsl_red_steps = core_result.hsl_enabled > 0.0f ? core_time.red_steps : 0.0f;
-        write_core_gpu(core_result, core_output, int(b) * CORE_GPU_PACKET_COLS, start_day_minute);
+        write_core_gpu(core_result, core_output, core_row_offset(int(b), T), start_day_minute);
     }
 #endif
 }
@@ -3977,7 +3977,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
 #endif
             core_observe_equity(account.core, core_equity, core_step, start_day_minute,
                 core_gross_notional, core_util_long, core_util_short,
-                core_liquidated && post_fill_balance_depleted);
+                core_liquidated && post_fill_balance_depleted, core_output, core_row_offset(int(b), T));
             account.core.liquidated = core_liquidated ? 1.0f : 0.0f;
         }
 #endif
@@ -4117,7 +4117,7 @@ inline void passivbot_ema_anchor_multicoin_fused_impl(
         advance_hsl_time_observation(core_time, core_result.pending_step - 1.0f);
         core_result.hsl_observed_steps = core_result.hsl_enabled > 0.0f ? core_time.observed_steps : 0.0f;
         core_result.hsl_red_steps = core_result.hsl_enabled > 0.0f ? core_time.red_steps : 0.0f;
-        write_core_gpu(core_result, core_output, int(b) * CORE_GPU_PACKET_COLS, start_day_minute);
+        write_core_gpu(core_result, core_output, core_row_offset(int(b), T), start_day_minute);
     }
 #endif
 }

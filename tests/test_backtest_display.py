@@ -29,6 +29,7 @@ def _analysis(**updates):
             "equity_observation_count": 8641, "fill_count": 100,
             "holding_episode_count": 10, "ew_half_life_days": 180.0,
             "peak_recovery_tail_censored": True,
+            "median_window_days": 2, "median_sample_count": 4,
         },
         **updates,
     }
@@ -58,6 +59,7 @@ def test_five_significant_digits_percentage_units_and_aligned_columns():
     recovery = _row(table, "peak_recovery_max_days_strategy_equity")
     assert "12.346" in recovery and "unfinished tail" in recovery
     assert "half-life 180 days" in table
+    assert "2-day window; 4 samples" in table
     header = next(line for line in table.splitlines() if line.startswith("Metric "))
     value_end = header.index("Value") + len("Value")
     assert _row(table, CAGR).index("12.346%") + len("12.346%") == value_end

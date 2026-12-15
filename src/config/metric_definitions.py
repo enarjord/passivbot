@@ -77,6 +77,12 @@ def _definitions():
             "minute marks plus initial baseline",
             "mean",
         ),
+        "cagr_fraction_strategy_equity_median": (
+            "strategy equity at each rolling window start",
+            "Annualized median simple return over one fixed campaign window",
+            "complete UTC midnight windows stepped daily, including flat returns",
+            "arithmetic midpoint for even samples before annualization",
+        ),
         "cagr_fraction_strategy_equity_ew": (
             "calendar-age-weighted elapsed days",
             "Annualized weighted log growth; one fixed positive campaign half-life",
@@ -191,6 +197,7 @@ def _definitions():
     signed = {
         "cagr_fraction_strategy_equity",
         "cagr_fraction_strategy_equity_ew",
+        "cagr_fraction_strategy_equity_median",
         "sharpe_ratio_strategy_equity",
         "sortino_ratio_strategy_equity",
         "short_net_profit_contribution_fraction",

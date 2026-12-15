@@ -1,7 +1,7 @@
 # Analysis Quantity Reference
 
 Generated from `src/config/metric_definitions.py`; do not edit by hand.
-The Rust-owned core catalog supplies the 27 exact selectors for 26 quantities.
+The Rust-owned core catalog supplies the 28 exact selectors for 27 quantities.
 This describes quantities, not objective direction, selector aliases, reductions or backend support.
 Core definition version 2 owns values, clocks and status semantics; historical definitions require re-evaluation.
 
@@ -10,6 +10,7 @@ Core definition version 2 owns values, clocks and status semantics; historical d
 | `backtest_completion_fraction` | fraction / intended evaluation duration | Contiguous covered evaluation duration fraction | actual evaluation boundaries; duration quotient | uniform | nonnegative; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |
 | `cagr_fraction_strategy_equity` | fraction / starting strategy equity | Annualized raw endpoint growth over actual elapsed years | evaluation boundaries; geometric annualization | strategy_equity, uniform | signed; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |
 | `cagr_fraction_strategy_equity_ew` | fraction / calendar-age-weighted elapsed days | Annualized weighted log growth; one fixed positive campaign half-life | minute intervals; exponential calendar-age weighting | strategy_equity, calendar exponential | signed; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |
+| `cagr_fraction_strategy_equity_median` | fraction / strategy equity at each rolling window start | Annualized median simple return over one fixed campaign window | complete UTC midnight windows stepped daily, including flat returns; arithmetic midpoint for even samples before annualization | strategy_equity, uniform | signed; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |
 | `drawdown_max_fraction_strategy_equity` | fraction / running strategy-equity peak | Largest decline from the running peak | minute marks plus initial baseline; maximum | strategy_equity, uniform | nonnegative; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |
 | `fills_gap_max_days` | days | Maximum no-fill interval including leading and trailing boundaries | actual fills and evaluation boundaries; maximum | uniform | nonnegative; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |
 | `fills_gap_time_weighted_mean_hours` | hours / sum of gap hours (full evaluated duration) | Sum of squared portfolio no-fill gap hours divided by total gap hours, including leading and trailing boundaries | unique actual fill timestamps and evaluation boundaries; duration-weighted mean | gap duration | nonnegative; extended real with explicit status; Core definition version 2; unavailable and genuine infinite endpoints retain explicit status |

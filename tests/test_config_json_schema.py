@@ -479,3 +479,14 @@ def test_editor_schema_rejects_removed_visible_metrics_field(validator, value):
     payload = source(backtest={"visible_metrics": value})
     with pytest.raises(ValidationError, match="visible_metrics"):
         validator.validate(payload)
+
+
+@pytest.mark.parametrize("patch", [
+    {"backtest.median_window_days": 14}, {"backtest": {"median_window_days": 14}},
+])
+def test_median_window_is_global_in_editor_and_loader(validator, patch):
+    payload = source(backtest={"scenarios": [{"label": "other", "overrides": patch}]})
+    with pytest.raises(ValidationError):
+        validator.validate(payload)
+    with pytest.raises(ValueError, match="median_window_days"):
+        prepare_config(payload, verbose=False)

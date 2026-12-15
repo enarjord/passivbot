@@ -1,12 +1,12 @@
 //! Compact GPU observations, finalized by the ordinary Rust core metric owner.
 //!
-//! The packet contains sufficient statistics only. Its order and shader writes
+//! The packet adds midnight closes only for an exact median. Order and shader writes
 //! are generated here; Python must not duplicate its layout or metric formulas.
 
 use crate::core_metrics::{
     CoreMetrics, CoreMetricsResult, CoreMetricsSummary, DailySummary, EquitySummary,
     EvaluationWindow, ExposureSummary, FillSummary, Finalization, HoldingSummary, HslSummary,
-    Metric, MetricRequest, CORE_METRIC_DEFINITION_VERSION, METRIC_CATALOG, MINUTE_MS,
+    Metric, MetricRequest, CORE_METRIC_DEFINITION_VERSION, DAY_MS, METRIC_CATALOG, MINUTE_MS,
 };
 
 // One table supplies the shader ABI, host indices, and names used in errors.
@@ -95,6 +95,16 @@ pub fn observation_catalog() -> serde_json::Value {
         "fields": OBSERVATION_FIELDS, "metric_bits": bits})
 }
 
+/// One tail slot per block of 1440 observations covers any UTC origin.
+pub fn packet_columns(median: bool, bars: usize) -> usize {
+    OBSERVATION_FIELDS.len()
+        + if median {
+            bars.div_ceil((DAY_MS / MINUTE_MS) as usize)
+        } else {
+            0
+        }
+}
+
 pub fn shader_source() -> String {
     let fields = OBSERVATION_FIELDS
         .iter()
@@ -119,6 +129,7 @@ pub fn shader_source() -> String {
         ("ULCER", Metric::Ulcer),
         ("PAIN", Metric::Pain),
         ("EW", Metric::CagrEw),
+        ("MEDIAN", Metric::CagrMedian),
         ("RECOVERY", Metric::PeakRecoveryMax),
         ("TURNOVER", Metric::Turnover),
         ("FILL_GAP_MEAN", Metric::FillGapTimeWeightedMean),
@@ -198,35 +209,66 @@ impl Packet<'_> {
 pub fn finalize_observations(
     values: &[f32],
     batch_size: usize,
+    packet_width: usize,
     metric_names: &[String],
     origin_timestamp_ms: u64,
     observation_interval_ms: u64,
     intended_end_timestamp_ms: u64,
     ew_half_life_days: Option<f64>,
+    median_window_days: usize,
     hsl_effective_policy_enabled: Option<&[bool]>,
 ) -> Result<(MetricRequest, Vec<(CoreMetricsResult, bool)>), String> {
     if observation_interval_ms != MINUTE_MS {
         return Err("core GPU metric observations currently require 1m replay".into());
     }
+    let request = MetricRequest::from_names(metric_names.iter().map(String::as_str))?;
+    let median = request.contains(Metric::CagrMedian);
+    let expected_width = if median {
+        let span = intended_end_timestamp_ms
+            .checked_sub(origin_timestamp_ms)
+            .ok_or("GPU end precedes origin")?;
+        if origin_timestamp_ms % MINUTE_MS != 0 || span % MINUTE_MS != 0 {
+            return Err("GPU median observations require UTC minute boundaries".into());
+        }
+        packet_columns(true, (span / MINUTE_MS + 1) as usize)
+    } else {
+        OBSERVATION_FIELDS.len()
+    };
+    if packet_width != expected_width {
+        return Err("GPU core observation packet width mismatch".into());
+    }
     if values.len()
         != batch_size
-            .checked_mul(OBSERVATION_FIELDS.len())
+            .checked_mul(packet_width)
             .ok_or("GPU observation shape overflow")?
     {
         return Err("invalid GPU core observation packet shape".into());
     }
-    let request = MetricRequest::from_names(metric_names.iter().map(String::as_str))?;
     if hsl_effective_policy_enabled.is_some_and(|flags| flags.len() != batch_size) {
         return Err("GPU effective HSL policy flag count differs from candidate count".into());
     }
     let results = values
-        .chunks_exact(OBSERVATION_FIELDS.len())
+        .chunks_exact(packet_width)
         .enumerate()
         .map(|(index, row)| {
             let p = Packet(row);
             let start = p.timestamp(START_STEP, origin_timestamp_ms, observation_interval_ms)?;
             let end = p.timestamp(END_STEP, origin_timestamp_ms, observation_interval_ms)?;
+            // Slot zero is the first UTC midnight at or after the data origin.
+            // Ignore warmup and the unevaluated tail of early-terminated replays.
+            let mut median_closes = Vec::new();
+            if median && start <= end && end <= intended_end_timestamp_ms {
+                let origin_day = origin_timestamp_ms.div_ceil(DAY_MS);
+                let first = (start.div_ceil(DAY_MS) - origin_day) as usize;
+                let limit = (end / DAY_MS + 1 - origin_day) as usize;
+                median_closes.extend(
+                    row[OBSERVATION_FIELDS.len()..][first..limit]
+                        .iter()
+                        .map(|&v| v as f64),
+                );
+            }
             let summary = CoreMetricsSummary {
+                median_closes,
                 equity: EquitySummary {
                     end_timestamp_ms: end,
                     final_strategy_equity: p.get(LAST_EQUITY),
@@ -308,6 +350,7 @@ pub fn finalize_observations(
                 },
                 p.get(INITIAL_EQUITY),
                 ew_half_life_days,
+                median_window_days,
                 observation_interval_ms,
                 summary,
             )?;

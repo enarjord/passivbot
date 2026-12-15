@@ -37,7 +37,7 @@ use numpy::{
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyList};
-use pyo3::PyObject;
+use pyo3::{PyNativeType, PyObject};
 use serde::Serialize;
 use serde_json::{self, Value};
 use std::str::FromStr;
@@ -194,6 +194,10 @@ pub fn get_core_metric_catalog(py: Python<'_>) -> PyResult<PyObject> {
     catalog.set_item("definition_version", crate::core_metrics::CORE_METRIC_DEFINITION_VERSION)?;
     catalog.set_item("year_days", crate::core_metrics::YEAR_DAYS)?;
     catalog.set_item("default_ew_half_life_days", crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS)?;
+    catalog.set_item(
+        "default_median_window_days",
+        crate::core_metrics::DEFAULT_MEDIAN_WINDOW_DAYS,
+    )?;
     let definitions = PyList::empty_bound(py);
     for definition in &crate::core_metrics::METRIC_CATALOG {
         definitions.append(struct_to_py_dict(py, definition)?)?;
@@ -208,7 +212,25 @@ pub fn get_core_gpu_observation_catalog(py: Python<'_>) -> PyResult<PyObject> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (values, metric_names, origin_timestamp_ms, observation_interval_ms, intended_end_timestamp_ms, ew_half_life_days=None, hsl_effective_policy_enabled=None))]
+pub fn core_gpu_packet_columns(mask: u32, bars: usize) -> usize {
+    crate::core_metrics_gpu::packet_columns(mask & (1u32 << Metric::CagrMedian as u8) != 0, bars)
+}
+
+fn median_window_days_from_py(item: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if !item.is_instance_of::<PyBool>() && item.is_instance_of::<pyo3::types::PyLong>() {
+        if let Ok(days) = item.extract::<usize>() {
+            if days > 0 {
+                return Ok(days);
+            }
+        }
+    }
+    Err(PyValueError::new_err(
+        "median_window_days must be a positive integer",
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (values, metric_names, origin_timestamp_ms, observation_interval_ms, intended_end_timestamp_ms, ew_half_life_days=None, hsl_effective_policy_enabled=None, median_window_days=crate::core_metrics::DEFAULT_MEDIAN_WINDOW_DAYS))]
 pub fn core_metrics_from_gpu_observations(
     py: Python<'_>,
     values: PyReadonlyArray2<'_, f32>,
@@ -218,6 +240,7 @@ pub fn core_metrics_from_gpu_observations(
     intended_end_timestamp_ms: u64,
     ew_half_life_days: Option<&Bound<'_, PyAny>>,
     hsl_effective_policy_enabled: Option<Vec<bool>>,
+    #[pyo3(from_py_with = "median_window_days_from_py")] median_window_days: usize,
 ) -> PyResult<PyObject> {
     let half_life = match ew_half_life_days {
         Some(item) if !item.is_none() => {
@@ -233,9 +256,7 @@ pub fn core_metrics_from_gpu_observations(
         _ => crate::core_metrics::DEFAULT_EW_HALF_LIFE_DAYS,
     };
     let array = values.as_array();
-    if array.ncols() != crate::core_metrics_gpu::OBSERVATION_FIELDS.len() {
-        return Err(PyValueError::new_err("GPU core observation packet width mismatch"));
-    }
+    let packet_width = array.ncols();
     let rows = array.as_slice().ok_or_else(|| {
         PyValueError::new_err("GPU core observations must be a contiguous float32 matrix")
     })?;
@@ -246,11 +267,13 @@ pub fn core_metrics_from_gpu_observations(
             crate::core_metrics_gpu::finalize_observations(
                 rows,
                 batch_size,
+                packet_width,
                 &metric_names,
                 origin_timestamp_ms,
                 observation_interval_ms,
                 intended_end_timestamp_ms,
                 Some(half_life),
+                median_window_days,
                 hsl_effective_policy_enabled.as_deref(),
             )
         })
@@ -325,6 +348,10 @@ fn core_metrics_to_py(
     field!(hsl_execution_episode_count);
     field!(hsl_trigger_count);
     field!(intended_end_timestamp_ms);
+    if request.contains(Metric::CagrMedian) {
+        field!(median_window_days);
+        field!(median_sample_count);
+    }
     field!(observation_interval_ms);
     if request.contains(Metric::PeakRecoveryMax) {
         field!(peak_recovery_tail_censored);
@@ -2195,6 +2222,11 @@ fn backtest_params_from_dict(dict: &PyDict) -> PyResult<BacktestParams> {
             .map(|item| item.extract::<bool>())
             .transpose()?
             .unwrap_or(false),
+        median_window_days: dict
+            .get_item("median_window_days")?
+            .map(|item| median_window_days_from_py(&item.as_borrowed()))
+            .transpose()?
+            .unwrap_or(crate::core_metrics::DEFAULT_MEDIAN_WINDOW_DAYS),
         ew_half_life_days: match dict.get_item("ew_half_life_days")? {
             Some(item) if !item.is_none() => {
                 if item.is_instance_of::<PyBool>() {

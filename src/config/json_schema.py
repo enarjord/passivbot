@@ -137,7 +137,17 @@ def _object_schema(tree, path, definitions):
     if path == ("optimize", "fixed_runtime_overrides"):
         return {"$ref": "#/$defs/fixedPatch"}
     if path == ("backtest", "scenarios", "*", "overrides"):
-        return {"$ref": "#/$defs/scenarioPatch"}
+        # Fixed campaign pins share the generic patch schema. Only scenarios
+        # are forbidden from changing the rolling return population.
+        return {
+            "$ref": "#/$defs/scenarioPatch",
+            "not": {"anyOf": [
+                {"required": ["backtest.median_window_days"]},
+                {"required": ["backtest"], "properties": {
+                    "backtest": {"required": ["median_window_days"]},
+                }},
+            ]},
+        }
     if field and FieldType.ARRAY in field.types:
         if "*" in children:
             result["items"] = _object_schema(children.pop("*"), (*path, "*"), definitions)

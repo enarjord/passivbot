@@ -128,7 +128,7 @@ def build_dataset(
         for flat_key in candidate.stats_flat:
             if flat_key == "metric_status":
                 continue
-            metric, stat = split_metric_stat_suffix(flat_key)
+            metric, stat = split_metric_stat_suffix(flat_key, flat_stat=True)
             reject_retired_metric(metric, path="plot statistic")
             if stat is None:
                 raise ValueError(

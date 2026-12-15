@@ -1372,8 +1372,8 @@ class _MulticoinReplayRunner:
         self.core_metric_mask = core_metric_mask
         self.core_ew_half_life_days = core_ew_half_life_days
         self._core_buffers = {}
-        from optimization.gpu.core_metrics import observation_catalog
-        self.core_packet_cols = len(observation_catalog()["fields"]) if core_metric_mask else 0
+        from optimization.gpu.core_metrics import packet_columns
+        self.core_packet_cols = packet_columns(core_metric_mask, int(data["n"])) if core_metric_mask else 0
         if self.native_factual_hsl and int(data["n"]) > 2**24:
             raise ValueError("Native GPU replay exceeds exact candle-index capacity")
         self.exposure_rms_enabled = bool(exposure_rms_enabled)
@@ -2420,6 +2420,8 @@ class _MulticoinReplayRunner:
         end_steps_mps, end_step_summary = self._end_steps(end_steps, batch_size)
         daily, scalars, coin_fill_counts = self._output_buffers(batch_size)
         if self.core_metric_mask:
+            if batch_size * self.core_packet_cols > 2**31 - 1:
+                raise ValueError("GPU core observations exceed signed shader index capacity")
             if batch_size not in self._core_buffers:
                 self._core_buffers = {batch_size: torch.empty(
                     (batch_size, self.core_packet_cols), dtype=torch.float32, device=gpu_device())}

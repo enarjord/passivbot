@@ -19,7 +19,7 @@ def render_reference():
         "# Analysis Quantity Reference",
         "",
         "Generated from `src/config/metric_definitions.py`; do not edit by hand.",
-        "The Rust-owned core catalog supplies the 27 exact selectors for 26 quantities.",
+        "The Rust-owned core catalog supplies the 28 exact selectors for 27 quantities.",
         "This describes quantities, not objective direction, selector aliases, reductions or backend support.",
         f"Core definition version {CORE_METRIC_DEFINITION_VERSION} owns values, clocks and status semantics; historical definitions require re-evaluation.",
         "",
