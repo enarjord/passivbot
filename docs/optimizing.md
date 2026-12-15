@@ -55,6 +55,15 @@ pip install -e ".[full]"
 
 ## Session identity and output names
 
+For [rolling median CAGR](metrics.md#rolling-median-cagr), use
+`{"metric": "cagr_fraction_strategy_equity_median", "goal": "max"}` in
+`optimize.scoring` or the same selector in `optimize.limits`. Set
+`backtest.median_window_days` globally (default 30). Changing the window requires
+fresh evaluation. Each required exchange and scenario needs a complete window.
+The suite reducer operates on the resulting annualized values. To take the median
+of ordinary endpoint CAGRs across scenarios, select `cagr_fraction_strategy_equity`
+with `"reducer": "median"`. The two can be used together.
+
 For exponential recency weighting, select `cagr_fraction_strategy_equity_ew`.
 `backtest.ew_half_life_days` defaults to 900 days when omitted. Explicit `null` selects the
 native fallback of 180 days. An explicit numeric value must be positive and finite. CPU and

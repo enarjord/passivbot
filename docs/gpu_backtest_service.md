@@ -76,6 +76,9 @@ Metric requests use the native core catalog, with definitions, clocks and status
 [the backtest metric contract](ai/features/backtest_metrics.md). Each replay streams a
 compact selected observation packet; the ordinary Rust core finalizer owns all
 finishing formulas. Python transports the packet and configuration metadata.
+Requesting rolling median CAGR adds one float32 slot per 1440 bars (rounded up)
+per candidate for UTC-midnight strategy equity. Rust selects the middle window
+returns and annualizes them in float64 using the same calculation as CPU replay.
 `BacktestResult.metrics` contains requested canonical base names with finite numbers
 or `None`. `metadata.metric_status` distinguishes genuine positive/negative infinity,
 undefined quantities and invalid observations; `metadata.metric_metadata` records the

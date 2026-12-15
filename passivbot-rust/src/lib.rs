@@ -173,6 +173,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(runtime_build_info, m)?)?;
     m.add_function(wrap_pyfunction!(get_core_metric_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(get_core_gpu_observation_catalog, m)?)?;
+    m.add_function(wrap_pyfunction!(core_gpu_packet_columns, m)?)?;
     m.add_function(wrap_pyfunction!(core_metrics_from_gpu_observations, m)?)?;
     m.add_function(wrap_pyfunction!(hsl_v9_live::hsl_v9_evaluate, m)?)?;
     m.add_function(wrap_pyfunction!(hsl_v9_live::hsl_v9_evaluate_grids, m)?)?;

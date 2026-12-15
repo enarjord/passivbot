@@ -178,10 +178,23 @@ inline void core_commit_equity(thread CoreGpuState& s, int origin_minute) {
     }
 }
 
+// Only the rolling median needs a variable-width packet tail. One slot per
+// 1440 steps holds the completed midnight close falling in that block.
+inline int core_row_offset(int candidate, int bars) {
+    return candidate * (CORE_GPU_PACKET_COLS + (CORE_WANTS(MEDIAN) ? (bars - 1) / 1440 + 1 : 0));
+}
+
 inline void core_observe_equity(thread CoreGpuState& s, float equity, int step, int origin_minute,
     float gross_marked_notional, float utilization_long_squared, float utilization_short_squared,
-    bool fill_terminal) {
+    bool fill_terminal, device float* output, int offset) {
     if (float(step) < s.pending_step || float(step) > s.pending_step + 1.0f) { s.clock_invalid = 1.0f; return; }
+    if (CORE_WANTS(MEDIAN)) {
+        const int start = int(s.start_step);
+        if (s.pending_step == s.start_step && (origin_minute + start) % 1440 == 0)
+            output[offset + CORE_GPU_PACKET_COLS + start / 1440] = s.initial_equity;
+        if (!fill_terminal && (origin_minute + step) % 1440 == 0)
+            output[offset + CORE_GPU_PACKET_COLS + step / 1440] = equity;
+    }
     // A completed midnight close remains the daily fact when the next candle's
     // fill replaces its same-clock minute endpoint.
     if (fill_terminal && float(step) == s.pending_step)

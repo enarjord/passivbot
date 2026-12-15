@@ -181,6 +181,7 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
             window,
             strategy,
             Some(self.core_half_life_days),
+            self.backtest_params.median_window_days,
             self.interval_ms,
         )?;
         for (side, positions) in [&self.positions.long, &self.positions.short]

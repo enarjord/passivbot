@@ -980,3 +980,27 @@ def test_selection_distinguishes_symlinked_candidates_with_the_same_target_basen
     assert {row["file"]: row["path"] for row in record["top_candidates"]} == {
         f"{name}.json": str(tmp_path / name / "candidate.json") for name in ("first", "second")
     }
+
+
+def test_endpoint_cagr_outer_median_and_rolling_median_have_separate_columns(front):
+    from dataclasses import replace
+    from pareto_analyzer import extract_metric_values
+    from tools.pareto_dash import _extract_single_metrics, _limits_to_exprs
+
+    _, candidates, specs = load_candidates(front)
+    endpoint = METRICS[0]
+    rolling = endpoint + "_median"
+    candidate = replace(candidates[0], stats_flat={endpoint + "_median": 0.2, rolling + "_mean": 0.5})
+    data = pareto_plot.build_dataset([candidate], specs)
+    columns = {metric["key"]: metric["values"] for metric in data["metrics"]}
+    assert columns[f"stats.{endpoint}.median"] == [0.2]
+    assert columns[rolling] == [0.5]
+    stats = {endpoint: {"median": 0.2}, rolling: {"mean": 0.5}}
+    dashboard = _extract_single_metrics({"metrics": {"definition_version": 2, "stats": stats}}, {})
+    exprs = _limits_to_exprs([{
+        "metric": endpoint, "reducer": "median", "penalize_if": "less_than", "value": 0.1,
+    }])
+    assert endpoint + ".median" in exprs[0]
+    for values in [dashboard, extract_metric_values(candidate)]:
+        assert values[endpoint + ".median"] == 0.2
+        assert values[rolling] == 0.5

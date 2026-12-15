@@ -329,6 +329,9 @@ def get_field_registry() -> FieldRegistry:
                     "backtest.filter_by_min_effective_cost",
                     "backtest.maker_fee_override_fraction", "backtest.taker_fee_override_fraction",
                 })
+    add("backtest.median_window_days", FieldType.INTEGER, unit="days",
+        domain=FieldDomain(minimum=1, maximum=2**64 - 1),
+        description="Campaign-wide rolling return window for median CAGR.")
     add("backtest.acquisition_mode", FieldType.STRING,
         domain=FieldDomain(choices=("auto", "rest")),
         description="Public simulation candle transport; does not replace offline policy.")

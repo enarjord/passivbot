@@ -38,6 +38,9 @@ def _validate_fixed_runtime_overrides(config: dict) -> None:
         if dotted_path == "optimize.prefilter" or dotted_path.startswith("optimize.prefilter."):
             raise ValueError("prefilter policy belongs in optimize.prefilter, not runtime overrides")
         resolved = require_existing_config_path(config, dotted_path)
+        if resolved == ("backtest", "median_window_days"):
+            from .ew import median_window_days
+            median_window_days({"median_window_days": overrides[dotted_path]})
         if resolved in (("backtest", "organillo_csv"), ("backtest", "organillo_sha256")):
             raise ValueError(
                 "Organillo is a prepared dataset input; configure backtest.organillo_csv "
@@ -148,9 +151,9 @@ def validate_config(
     validate_limit_order_fill_buffer_fraction(
         config["backtest"]["limit_order_fill_buffer_fraction"]
     )
-    from .ew import validate_ew_config
+    from .ew import validate_growth_config
 
-    validate_ew_config(config)
+    validate_growth_config(config)
     require_config_dict(config, "monitor")
     _validate_fixed_runtime_overrides(config)
     fixed_runtime = {

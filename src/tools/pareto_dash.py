@@ -34,7 +34,7 @@ from config.scoring import (
     parse_objective_key,
 )
 from limit_utils import resolve_auto_limit_entries
-from config.metrics import STAT_SUFFIXES, reject_retired_metric
+from config.metrics import KNOWN_METRICS, STAT_SUFFIXES, displayed_stat_key, reject_retired_metric
 from metrics_schema import copy_metric_value, require_metric_definition
 from json_utils import json_dumps_streamlined
 from pareto_explorer import default_pareto_goal
@@ -85,7 +85,7 @@ def _flatten_stats_block(stats, prefix="", *, statuses=None):
         reject_retired_metric(metric, path="dashboard statistic")
         for field in STAT_SUFFIXES:
             if field in fields:
-                column = f"{prefix}{metric}_{field}"
+                column = prefix + displayed_stat_key(metric, field)
                 flattened[column] = _project_value(fields, field, column, statuses)
     return flattened
 
@@ -491,11 +491,13 @@ def _projection_notice(df):
 def _looks_like_stat_column(
     name: str, aggregated_metric_names: Iterable[str] = ()
 ) -> bool:
-    if name in aggregated_metric_names or name.startswith(OBJECTIVE_PREFIX):
+    # A raw metric can itself end in a reducer suffix, even under a scenario prefix.
+    metric = name.rsplit("__", 1)[-1]
+    if metric in KNOWN_METRICS or name in aggregated_metric_names or name.startswith(OBJECTIVE_PREFIX):
         # Objective keys such as ``metric@bull_max`` may end in a reducer-like suffix.
         return False
     lowered = name.lower()
-    return lowered.endswith(("_mean", "_min", "_max", "_std", "_median"))
+    return lowered.endswith(("_mean", "_min", "_max", "_std", "_median", ".median"))
 
 
 def _limits_to_exprs(limits_cfg: Any) -> List[str]:
@@ -518,7 +520,7 @@ def _limits_to_exprs(limits_cfg: Any) -> List[str]:
         if scenario is not None:
             metric = f"{scenario}__{metric}"
         elif entry.get("reducer") is not None:
-            metric = f"{metric}_{entry['reducer']}"
+            metric = displayed_stat_key(metric, entry["reducer"])
         metric = _encode_limit_key(str(metric))
         if mode == "greater_than":
             num = _ensure_float(entry.get("value"))

@@ -11,6 +11,7 @@
         "end_date": "now",
         "equity_floor_fraction": 0.05,
         "ew_half_life_days": 900.0,
+        "median_window_days": 30,
         "exchanges": ["binance", "bybit"],
         "filter_by_min_effective_cost": null,
         "gap_tolerance_ohlcvs_minutes": 120,

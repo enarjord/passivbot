@@ -1,6 +1,6 @@
 # Metrics reference
 
-Passivbot uses **26 core quantities**, exposed through 27 exact selectors because position
+Passivbot uses **27 core quantities**, exposed through 28 exact selectors because position
 utilization has separate long and short scopes. The generated [quantity reference](ai/generated/metric_fields.md)
 lists the selectors and units; the [numerical contract](ai/features/backtest_metrics.md) owns
 their clocks, formulas and validity rules. There are no automatic USD/BTC, unit, rate or
@@ -54,6 +54,7 @@ Every S metric is also a limit.
 | `drawdown_max_fraction_strategy_equity` | `max(d)` | L |
 | `ulcer_index_fraction_strategy_equity` | `sqrt(mean(d^2))` | S minimize |
 | `pain_index_fraction_strategy_equity` | `mean(d)` | S minimize |
+| `cagr_fraction_strategy_equity_median` | Annualized median rolling simple return, below | S maximize |
 | `cagr_fraction_strategy_equity_ew` | Annualized calendar-weighted log growth, below | S maximize |
 | `backtest_completion_fraction` | Covered duration / intended duration, clipped to `[0,1]` | L |
 | `fills_gap_time_weighted_mean_hours` | `sum(g_i^2) / sum(g_i)`, for portfolio no-fill gap hours `g_i` including evaluation boundaries | S minimize |
@@ -84,6 +85,23 @@ nonpositive equity observation. Drawdown, Pain and Ulcer are not annualized.
 
 Requested peak recovery includes `metric_metadata.peak_recovery_tail_censored`: true for an
 unfinished underwater tail, false when recovered or flat, and null when support is invalid.
+
+## Rolling median CAGR
+
+Choose `backtest.median_window_days` once per campaign (default 30). For a window
+of `w` days, calculate `E[i+w] / E[i] - 1` from complete UTC-midnight strategy-equity
+closes. Move the start forward one day each time. Include flat windows. With 40
+consecutive midnight closes and a 30-day window there are 10 overlapping returns.
+
+Take their median, averaging the middle two **simple returns** for an even count.
+Annualize that result with `expm1(log1p(median) * 365.25 / w)`. This describes
+the typical window and can differ substantially from realized endpoint CAGR.
+Overlapping returns share observations. The sample count measures coverage.
+
+The report records `median_window_days` and `median_sample_count` in `metric_metadata`.
+Fewer than `w + 1` closes give zero samples and an undefined value. Gaps in required
+closes or nonpositive or nonfinite equity invalidate the metric. A required unavailable
+value makes the optimizer candidate infeasible.
 
 ## Exponential recency weighting
 

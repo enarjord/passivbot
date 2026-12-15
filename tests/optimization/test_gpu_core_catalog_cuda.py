@@ -54,6 +54,7 @@ def test_full_cuda_catalog_matches_flat_cpu_window_and_chunk_boundaries(cuda_run
 
     inputs = _flat_inputs(strategy, sides)
     config, candles, markets, btc, timestamps = inputs
+    config["backtest"]["median_window_days"] = 2
     names = tuple(CORE_METRIC_CATALOG)
     payload = build_backtest_payload(candles, markets, config, "binance", btc, timestamps,
                                      metrics_only=False, metric_requests=names)
@@ -87,7 +88,7 @@ kernel void core_profit_contribution_probe(constant float* profits, device float
     if (b != 0) return;
     CoreGpuState state = init_core_gpu(1000.0f, 0);
     core_observe_equity(state, 1000.0f + profits[0] + profits[1], 1, 0,
-                        0.0f, 0.0f, 0.0f, false);
+                        0.0f, 0.0f, 0.0f, false, output, 0);
     state.net_profit_long = profits[0];
     state.net_profit_short = profits[1];
     write_core_gpu(state, output, 0, 0);

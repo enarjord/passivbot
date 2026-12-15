@@ -622,6 +622,7 @@ mod tests {
             max_usd_debt_to_wallet_value_ratio: None,
             metrics_only: false,
             ew_half_life_days: None,
+            median_window_days: crate::core_metrics::DEFAULT_MEDIAN_WINDOW_DAYS,
             hsl_detailed_report: true,
             filter_by_min_effective_cost: crate::types::MinimumCostFilter::uniform(false),
             dynamic_wel_by_tradability: false,

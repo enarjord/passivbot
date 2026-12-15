@@ -393,6 +393,7 @@ pub struct BacktestParams {
     pub max_usd_debt_to_wallet_value_ratio: Option<f64>,
     pub metrics_only: bool,
     pub ew_half_life_days: Option<f64>,
+    pub median_window_days: usize,
     pub hsl_detailed_report: bool,
     pub filter_by_min_effective_cost: MinimumCostFilter,
     pub dynamic_wel_by_tradability: bool,

@@ -580,6 +580,8 @@ def _gpu_proxy_execution_checkpoint_contract(
         contract["backtest"]["equity_hard_stop_loss"] = copy.deepcopy(
             backtest_params["equity_hard_stop_loss"]
         )
+    from config.ew import median_window_days
+    contract["backtest"]["median_window_days"] = median_window_days(backtest_params)
     if backtest_params.get("ew_half_life_days") is not None:
         from config.ew import EW_DEFINITION_VERSION
         contract["exponential_weighting"] = {
@@ -1578,7 +1580,7 @@ class SharedAccountReplay:
         self.needed_metrics = set(validate_gpu_metric_names(
             needed_metrics, native_replay=factual_hsl, device=device,
         ))
-        from config.ew import validate_ew_half_life_days
+        from config.ew import median_window_days, validate_ew_half_life_days
         half_life = validate_ew_half_life_days(config["backtest"].get("ew_half_life_days"))
 
         from backtest import build_backtest_payload
@@ -2003,6 +2005,7 @@ class SharedAccountReplay:
             "n": self.data["n"],
             "strategy_kind": self.strategy_kind,
             "ew_half_life_days": config["backtest"].get("ew_half_life_days"),
+            "median_window_days": median_window_days(config["backtest"]),
         }
         self.runners = {}
         self.fused_runner = None
@@ -2434,6 +2437,7 @@ class SharedAccountReplay:
                 observation_interval_ms=int(self.run.interval_ms),
                 intended_end_timestamp_ms=int(self.metrics_data["ts0"]) + (int(self.metrics_data["n"]) - 1) * int(self.run.interval_ms),
                 ew_half_life_days=self.core_ew_half_life_days,
+                median_window_days=self.metrics_data["median_window_days"],
                 hsl_effective_policy_enabled=self._core_hsl_configured_enablement(chunk),
             )
             if profile is not None:

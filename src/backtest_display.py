@@ -85,6 +85,11 @@ def format_backtest_metrics(
         if name == "cagr_fraction_strategy_equity_ew" and "ew_half_life_days" in metadata:
             half_life = metadata["ew_half_life_days"]
             note = "; ".join(filter(None, (note, f"half-life {half_life:.5g} days")))
+        if name == "cagr_fraction_strategy_equity_median" and "median_window_days" in metadata:
+            window = f"{metadata['median_window_days']}-day window"
+            count = metadata.get("median_sample_count")
+            samples = f"{count} samples" if count is not None else ""
+            note = "; ".join(filter(None, (note, window, samples)))
         rows.append((name, value, note))
 
     lines = []

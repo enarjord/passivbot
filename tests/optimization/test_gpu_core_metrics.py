@@ -106,10 +106,10 @@ kernel void core_observer_probe(constant float* equity, device float* output,
             core_record_fill(s, i, 10.0f, true);
             core_record_notional(s, 0.0f);
         }
-        core_observe_equity(s, equity[i], i, 0, 0.0f, 0.0f, 0.0f, false);
+        core_observe_equity(s, equity[i], i, 0, 0.0f, 0.0f, 0.0f, false, output, 0);
     }
     if (terminal_replace != 0)
-        core_observe_equity(s, equity[0], count - 1, 0, 0.0f, 0.0f, 0.0f, true);
+        core_observe_equity(s, equity[0], count - 1, 0, 0.0f, 0.0f, 0.0f, true, output, 0);
     s.net_profit_long = s.pending_equity - equity[0];
     write_core_gpu(s, output, 0, 0);
 }
@@ -129,22 +129,56 @@ def _library(names):
                           mps_coin_capacity=2, cuda_coin_capacity=2)
 
 
-def _probe(equity, names, *, terminal_replace=False, turnover_notional=0.0):
+def _probe(equity, names, *, terminal_replace=False, turnover_notional=0.0, window=30):
     torch = pytest.importorskip("torch")
     if not (torch.cuda.is_available() or torch.backends.mps.is_available()):
         pytest.skip("actual supported GPU required")
-    from optimization.gpu.core_metrics import observation_catalog, finalize_observations
+    from optimization.gpu.core_metrics import metric_mask, packet_columns, finalize_observations
     from optimization.gpu.runtime import gpu_device
 
     device = gpu_device()
     values = torch.tensor(equity, dtype=torch.float32, device=device)
-    packet = torch.empty((1, len(observation_catalog()["fields"])), device=device)
+    packet = torch.full((1, packet_columns(metric_mask(names), len(equity))), math.nan, device=device)
     _library(tuple(sorted(names))).core_observer_probe(
         values, packet, len(equity), int(terminal_replace), float(turnover_notional), threads=1)
     return finalize_observations(packet, names, origin_timestamp_ms=0,
                                  observation_interval_ms=60_000,
                                  intended_end_timestamp_ms=(len(equity) - 1) * 60_000,
-                                 ew_half_life_days=180.0)[0]
+                                 ew_half_life_days=180.0, median_window_days=window)[0]
+
+
+def test_median_preserves_midnight_before_terminal_fill_and_includes_flat_windows():
+    name = "cagr_fraction_strategy_equity_median"
+    curve = np.repeat([1000., 1000., 900., 1100.], 1440)[:4321]
+    row = _probe(curve, [name], terminal_replace=True, window=2)
+    assert row[name] == pytest.approx(0.0, abs=1e-12)
+    assert row["metric_metadata"]["median_sample_count"] == 2
+    assert row["metric_metadata"]["median_window_days"] == 2
+    assert "daily_return_count" not in row["metric_metadata"]
+    flat = _probe(np.full(4321, 1000.), [name], window=1)
+    assert flat[name] == 0.0 and flat["metric_metadata"]["median_sample_count"] == 3
+
+
+def test_median_packet_uses_partial_day_origin_and_scopes_missing_closes():
+    packet, fields = _flat_packet()
+    name = "cagr_fraction_strategy_equity_median"
+    cagr = "cagr_fraction_strategy_equity"
+    # Start at 12:00 UTC. Three midnight closes and an unused padding slot.
+    packet[0, fields.index("end_step")] = 4320
+    packet[0, fields.index("minute_count")] = 4321
+    packet = np.concatenate((packet, np.array([[1000, 1000, 1010, np.nan]], dtype=np.float32)), axis=1)
+    def finish(values):
+        return _native().core_metrics_from_gpu_observations(
+            values, [name, cagr], 720 * 60000, 60000, 5040 * 60000, median_window_days=2)[0]
+    row = finish(packet)
+    assert row[name] == pytest.approx(1.01 ** (365.25 / 2) - 1)
+    assert row["metric_metadata"]["median_sample_count"] == 1
+    with pytest.raises(ValueError, match="width mismatch"):
+        finish(packet[:, :-1])
+    packet[0, -3] = np.nan
+    row = finish(packet)
+    assert row[name] is None and row["metric_status"][name]["status"] == "invalid"
+    assert row[cagr] == 0.0
 
 
 def test_minute_path_includes_baseline_and_pending_terminal_once():

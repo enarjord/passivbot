@@ -270,6 +270,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
     assert "btc_analysis" not in original
     assert changed_btc != with_btc
     assert original["timestamps"]["count"] == 3
+    assert original["backtest"]["median_window_days"] == 30
 
 
 
@@ -2458,7 +2459,7 @@ def test_max_scratch_rejection_bounds_retries_and_preserves_atomic_results(monke
     replay.sides = ["long"]
     replay.fused_runner = None
     replay.runners = {"long": SimpleNamespace(run=run, _refresh_max_mode_scratch_budget=lambda _width: None)}
-    replay.metrics_data = {"ts0": 0, "n": 2}
+    replay.metrics_data = {"ts0": 0, "n": 2, "median_window_days": 30}
     replay.run = SimpleNamespace(interval_ms=60_000)
     replay.core_ew_half_life_days = 180.0
     replay.needed_metrics = {"value"}
@@ -2544,7 +2545,7 @@ def test_cuda_max_streaming_pressure_resumes_at_first_unlaunched_slice(monkeypat
     replay.sides = ["long", "short"]
     replay.fused_runner = SimpleNamespace(run=run, _refresh_max_mode_scratch_budget=refresh,
                                          _history_batch_limit=lambda: 2)
-    replay.metrics_data = {"ts0": 0, "n": 2}
+    replay.metrics_data = {"ts0": 0, "n": 2, "median_window_days": 30}
     replay.run = SimpleNamespace(interval_ms=60_000)
     replay.core_ew_half_life_days = 180.0
     replay.needed_metrics = {"value"}

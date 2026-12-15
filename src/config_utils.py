@@ -1759,6 +1759,10 @@ CLI_HELP_OVERRIDES = {
         "Retained for existing configs; new reports use bounded extrema selection instead. "
         "balance_and_equity.npz retains every full-precision native observation."
     ),
+    "backtest.median_window_days": (
+        "Rolling median CAGR window in whole days (default 30). "
+        "One positive integer applies across all exchanges and scenarios."
+    ),
     "backtest.ew_half_life_days": (
         "CAGR EW half-life in positive finite days. Default 180; null resolves to "
         "the native default. One value applies across the campaign; scenario overrides are rejected."
@@ -2390,6 +2394,8 @@ def add_arguments_recursively(
                     type_ = optional_float
                 else:
                     type_ = str
+            elif full_name == "backtest.median_window_days":
+                type_ = int
             elif type_ == bool:
                 type_ = str2bool
             elif full_name.endswith((".memory_ema_span_minutes", ".drawdown_fraction_ema_span_minutes")):

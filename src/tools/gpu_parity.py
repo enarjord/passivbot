@@ -40,6 +40,7 @@ STRESS_OPTIONS = ("hsl_drawdown_threshold_fraction", "hsl_drawdown_fraction_ema_
 DEFAULT_TOLERANCES = {
     **{name: MetricTolerance(1e-5, 1e-4) for name in EXPOSURE_RMS_METRICS},
     "cagr_fraction_strategy_equity": MetricTolerance(1e-5, 1e-3),
+    "cagr_fraction_strategy_equity_median": MetricTolerance(1e-5, 1e-3),
     "drawdown_max_fraction_strategy_equity": MetricTolerance(1e-5, 1e-4),
     "gross_turnover_ratio_per_day": MetricTolerance(1e-5, 1e-4),
     "backtest_completion_fraction": MetricTolerance(1e-6, 1e-6),

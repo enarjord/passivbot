@@ -42,6 +42,8 @@ def get_expanded_config_prototype():
 
 
 def _build_template_config():
+    from .metrics import DEFAULT_MEDIAN_WINDOW_DAYS
+
     return deepcopy(
         {
             "config_version": CONFIG_SCHEMA_VERSION,
@@ -60,6 +62,7 @@ def _build_template_config():
                 "organillo_sha256": None,
                 "end_date": "now",
                 "ew_half_life_days": 900.0,
+                "median_window_days": DEFAULT_MEDIAN_WINDOW_DAYS,
                 "exchanges": ["binance", "bybit"],
                 "filter_by_min_effective_cost": None,
                 "gap_tolerance_ohlcvs_minutes": 120,

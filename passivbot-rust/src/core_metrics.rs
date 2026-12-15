@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 pub const CORE_METRIC_DEFINITION_VERSION: u32 = 2;
+pub const DEFAULT_MEDIAN_WINDOW_DAYS: usize = 30;
 pub const YEAR_DAYS: f64 = 365.25;
 pub const DEFAULT_EW_HALF_LIFE_DAYS: f64 = 180.0;
 pub const DAY_MS: u64 = 86_400_000;
@@ -48,6 +49,7 @@ pub enum Metric {
     ShortContribution,
     HslExecutionEpisodeCount,
     FillGapTimeWeightedMean,
+    CagrMedian,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -80,9 +82,9 @@ macro_rules! definition {
     };
 }
 
-/// Twenty-six quantities, with two explicit position-utilization side scopes.
+/// Twenty-seven quantities, with two explicit position-utilization side scopes.
 /// Roles are recommendations; every selector supports either limit direction.
-pub const METRIC_CATALOG: [MetricDefinition; 27] = [
+pub const METRIC_CATALOG: [MetricDefinition; 28] = [
     definition!(Cagr, "cagr_fraction_strategy_equity", "fraction", Maximize),
     definition!(
         Volatility,
@@ -204,6 +206,12 @@ pub const METRIC_CATALOG: [MetricDefinition; 27] = [
         "fills_gap_time_weighted_mean_hours",
         "hours",
         Minimize
+    ),
+    definition!(
+        CagrMedian,
+        "cagr_fraction_strategy_equity_median",
+        "fraction",
+        Maximize
     ),
 ];
 
@@ -477,6 +485,8 @@ pub struct MetricsMetadata {
     pub hsl_trigger_count: u64,
     pub hsl_execution_episode_count: u64,
     pub ew_half_life_days: Option<f64>,
+    pub median_window_days: Option<usize>,
+    pub median_sample_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -486,11 +496,12 @@ pub struct CoreMetricsResult {
 }
 
 /// Backend-neutral completed statistics. A producer must include baseline and
-/// unfinished tails once. No observation or fill histories cross this boundary.
+/// unfinished tails once. Only exact rolling medians need daily close history.
 #[derive(Clone, Debug, Default)]
 pub struct CoreMetricsSummary {
     pub equity: EquitySummary,
     pub daily: DailySummary,
+    pub median_closes: Vec<f64>,
     pub fills: FillSummary,
     pub holding: HoldingSummary,
     pub exposure: ExposureSummary,
@@ -802,7 +813,28 @@ impl ExposureStats {
     }
 }
 
-/// Constant-size state except for one entry per currently open coin/side position.
+/// Median order is preserved in log gross returns. For even populations take
+/// the arithmetic midpoint in gross space, using log-sum-exp to avoid overflow
+/// and loss of very small positive ratios when subtracting one.
+fn rolling_median_cagr(closes: &mut [f64], days: usize) -> MetricValue {
+    if closes.len() <= days {
+        return MetricValue::undefined("insufficient_median_windows");
+    }
+    let count = closes.len() - days;
+    // The finalizer owns this copy. Reuse each starting close after its last read.
+    for i in 0..count {
+        closes[i] = log_ratio(closes[i + days], closes[i]);
+    }
+    let (left, upper, _) = closes[..count].select_nth_unstable_by(count / 2, f64::total_cmp);
+    let mut growth = *upper;
+    if count % 2 == 0 {
+        let lower = *left.iter().max_by(|a, b| a.total_cmp(b)).unwrap();
+        growth += ((lower - growth).exp_m1() * 0.5).ln_1p();
+    }
+    MetricValue::finite((growth * YEAR_DAYS / days as f64).exp_m1())
+}
+
+/// Constant-size state except for open positions and requested median closes.
 /// The pending equity/exposure mark permits replacing a same-clock terminal mark
 /// without counting it twice. Never feed per-fill snapshots into minute averages.
 #[derive(Clone, Debug)]
@@ -833,6 +865,9 @@ pub struct CoreMetrics {
     ew_days_sum: f64,
     ew_invalid: bool,
     daily: DailyStats,
+    median_window_days: Option<usize>,
+    median_closes: Vec<f64>,
+    median_clock_invalid: bool,
     fill_count: u64,
     last_fill_timestamp_ms: u64,
     fill_gap_max_ms: u64,
@@ -859,6 +894,7 @@ impl CoreMetrics {
             window,
             initial_strategy_equity,
             ew_half_life_days,
+            DEFAULT_MEDIAN_WINDOW_DAYS,
             MINUTE_MS,
         )
     }
@@ -867,8 +903,12 @@ impl CoreMetrics {
         window: EvaluationWindow,
         initial_strategy_equity: f64,
         ew_half_life_days: Option<f64>,
+        median_window_days: usize,
         observation_interval_ms: u64,
     ) -> Result<Self, String> {
+        if median_window_days == 0 {
+            return Err("median_window_days must be a positive integer".into());
+        }
         if observation_interval_ms == 0 || observation_interval_ms % MINUTE_MS != 0 {
             return Err("observation interval must be a positive whole number of minutes".into());
         }
@@ -907,6 +947,11 @@ impl CoreMetrics {
             ew_days_sum: 0.0,
             ew_invalid: false,
             daily: DailyStats::default(),
+            median_window_days: request
+                .contains(Metric::CagrMedian)
+                .then_some(median_window_days),
+            median_closes: Vec::new(),
+            median_clock_invalid: false,
             fill_count: 0,
             last_fill_timestamp_ms: window.start_timestamp_ms,
             fill_gap_max_ms: 0,
@@ -928,6 +973,7 @@ impl CoreMetrics {
         window: EvaluationWindow,
         initial_strategy_equity: f64,
         ew_half_life_days: Option<f64>,
+        median_window_days: usize,
         observation_interval_ms: u64,
         summary: CoreMetricsSummary,
     ) -> Result<Self, String> {
@@ -936,6 +982,7 @@ impl CoreMetrics {
             window,
             initial_strategy_equity,
             ew_half_life_days,
+            median_window_days,
             observation_interval_ms,
         )?;
         let e = summary.equity;
@@ -962,6 +1009,7 @@ impl CoreMetrics {
         state.ew_log_sum = e.ew_log_sum;
         state.ew_days_sum = e.ew_days_sum;
         state.ew_invalid = !e.ew_valid || !e.ew_log_sum.is_finite() || !e.ew_days_sum.is_finite();
+        state.median_closes = summary.median_closes;
         let d = summary.daily;
         state.daily = DailyStats {
             first: d.first_close_timestamp_ms,
@@ -1126,6 +1174,15 @@ impl CoreMetrics {
     /// Feed only actual UTC daily boundaries inside the evaluation window. The
     /// first close seeds a reference and creates no fabricated zero return.
     pub fn observe_daily_close(&mut self, timestamp_ms: u64, strategy_equity: f64) {
+        if self.median_window_days.is_some() {
+            let expected_day =
+                self.window.start_timestamp_ms.div_ceil(DAY_MS) + self.median_closes.len() as u64;
+            if timestamp_ms % DAY_MS != 0 || timestamp_ms / DAY_MS != expected_day {
+                self.median_clock_invalid = true;
+            } else {
+                self.median_closes.push(strategy_equity);
+            }
+        }
         if self.request.needs_daily_returns() {
             self.daily
                 .observe(timestamp_ms, strategy_equity, self.window);
@@ -1225,6 +1282,7 @@ impl CoreMetrics {
         let holding = state.holding.with_tails(end);
         let exposure_end = state.exposure.last_timestamp_ms;
         state.exposure.commit(state.request);
+        let mut median_sample_count = None;
         let mut metrics = BTreeMap::new();
         for definition in METRIC_CATALOG
             .iter()
@@ -1239,9 +1297,28 @@ impl CoreMetrics {
                 MetricValue::invalid("unsupported_observation_interval")
             } else {
                 match metric {
-                    Metric::Cagr | Metric::CagrEw => {
+                    Metric::Cagr | Metric::CagrEw | Metric::CagrMedian => {
                         if state.equity_invalid || state.equity_nonpositive {
                             MetricValue::invalid("nonpositive_or_nonfinite_strategy_equity")
+                        } else if metric == Metric::CagrMedian {
+                            let days = state.median_window_days.unwrap();
+                            let expected =
+                                end / DAY_MS + 1 - state.window.start_timestamp_ms.div_ceil(DAY_MS);
+                            if state.median_clock_invalid
+                                || state.median_closes.len() as u64 != expected
+                            {
+                                MetricValue::invalid("missing_daily_boundary")
+                            } else if state
+                                .median_closes
+                                .iter()
+                                .any(|e| !e.is_finite() || *e <= 0.0)
+                            {
+                                MetricValue::invalid("invalid_daily_close_population")
+                            } else {
+                                median_sample_count =
+                                    Some(state.median_closes.len().saturating_sub(days));
+                                rolling_median_cagr(&mut state.median_closes, days)
+                            }
                         } else if metric == Metric::Cagr {
                             MetricValue::finite(
                                 (log_ratio(final_equity, state.initial_equity) / years).exp_m1(),
@@ -1499,6 +1576,8 @@ impl CoreMetrics {
                 hsl_trigger_count: finalization.hsl.trigger_count,
                 hsl_execution_episode_count: finalization.hsl.execution_episode_count,
                 ew_half_life_days: state.half_life_days,
+                median_window_days: state.median_window_days,
+                median_sample_count,
             },
         }
     }
@@ -1611,7 +1690,7 @@ mod tests {
             assert_eq!(definition.metric as usize, i);
             assert!(names.insert(definition.name));
         }
-        assert_eq!(MetricRequest::all().len(), 27);
+        assert_eq!(MetricRequest::all().len(), 28);
         assert!(MetricRequest::default().is_empty());
         let r = MetricRequest::from_names(["loss_profit_ratio", "loss_profit_ratio"]).unwrap();
         assert_eq!(r.len(), 1);
@@ -1736,6 +1815,80 @@ mod tests {
             number(&result, Metric::CagrEw),
             number(&result, Metric::Cagr),
         );
+    }
+
+    #[test]
+    fn rolling_median_uses_overlapping_windows_and_simple_return_midpoints() {
+        let run = |levels: &[f64], days| {
+            let mut state = daily(levels, &[Metric::CagrMedian]);
+            state.median_window_days = Some(days);
+            state.finish(finalization((levels.len() as u64 - 1) * DAY_MS))
+        };
+        // Two-day gross returns of 0.9 and 1.1 have arithmetic midpoint 1.
+        let even = run(&[100.0, 100.0, 90.0, 110.0], 2);
+        close(number(&even, Metric::CagrMedian), 0.0);
+        assert_eq!(even.metadata.median_sample_count, Some(2));
+        let odd = run(&[100.0, 100.0, 101.0, 101.0, 202.0], 2);
+        close(
+            number(&odd, Metric::CagrMedian),
+            1.01_f64.powf(YEAR_DAYS / 2.0) - 1.0,
+        );
+        close(
+            number(&run(&[100.0, 100.0, 100.0, 200.0], 1), Metric::CagrMedian),
+            0.0,
+        );
+        let short = run(&[100.0, 100.0], 2);
+        assert_eq!(
+            value(&short, Metric::CagrMedian).status,
+            MetricStatus::Undefined
+        );
+        assert_eq!(short.metadata.median_sample_count, Some(0));
+        for levels in [[100.0, 1000.0], [100.0, f64::NAN], [100.0, 0.0]] {
+            assert_eq!(
+                value(&run(&levels, 1), Metric::CagrMedian).status,
+                MetricStatus::Invalid
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_median_preserves_tiny_positive_gross_returns_before_annualizing() {
+        // Subtracting one first would round the return to a total loss.
+        let mut levels = vec![1.0; 3654];
+        levels[3653] = 1e-40;
+        let result = rolling_median_cagr(&mut levels, 3653);
+        close(
+            result.value.unwrap(),
+            1e-40_f64.powf(YEAR_DAYS / 3653.0) - 1.0,
+        );
+    }
+
+    #[test]
+    fn rolling_median_requires_every_midnight_and_positive_interior_marks() {
+        for skip in [None, Some(0), Some(1), Some(2)] {
+            let mut state = new(&[Metric::CagrMedian], 2 * DAY_MS);
+            for t in (MINUTE_MS..=2 * DAY_MS).step_by(MINUTE_MS as usize) {
+                state.observe_minute(
+                    t,
+                    if skip.is_none() && t == MINUTE_MS {
+                        -1.0
+                    } else {
+                        100.0
+                    },
+                );
+            }
+            for day in 0..=2 {
+                if Some(day) != skip {
+                    state.observe_daily_close(day * DAY_MS, 100.0);
+                }
+            }
+            let result = state.finish(finalization(2 * DAY_MS));
+            assert_eq!(
+                value(&result, Metric::CagrMedian).status,
+                MetricStatus::Invalid
+            );
+            assert_eq!(result.metadata.median_sample_count, None);
+        }
     }
 
     #[test]
@@ -2315,6 +2468,7 @@ mod tests {
                 ew_days_sum: e.ew_days_sum,
                 ew_valid: !e.ew_invalid,
             },
+            median_closes: state.median_closes.clone(),
             daily: DailySummary {
                 first_close_timestamp_ms: e.daily.first,
                 last_close_timestamp_ms: e.daily.previous.map(|(t, _)| t),
@@ -2376,6 +2530,7 @@ mod tests {
             state.window,
             state.initial_equity,
             state.half_life_days,
+            DEFAULT_MEDIAN_WINDOW_DAYS,
             MINUTE_MS,
             summary.clone(),
         )
@@ -2401,6 +2556,7 @@ mod tests {
             state.window,
             100.0,
             None,
+            DEFAULT_MEDIAN_WINDOW_DAYS,
             MINUTE_MS,
             bad,
         )
@@ -2422,6 +2578,7 @@ mod tests {
             },
             100.0,
             None,
+            DEFAULT_MEDIAN_WINDOW_DAYS,
             5 * MINUTE_MS,
         )
         .unwrap();
@@ -2500,6 +2657,7 @@ mod tests {
                 original.window,
                 original.initial_equity,
                 None,
+                DEFAULT_MEDIAN_WINDOW_DAYS,
                 MINUTE_MS,
                 summary,
             )

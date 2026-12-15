@@ -362,6 +362,18 @@
                 "optimize"
               ]
             },
+            "median_window_days": {
+              "type": "integer",
+              "default": 30,
+              "description": "Campaign-wide rolling return window for median CAGR.",
+              "minimum": 1,
+              "maximum": 18446744073709551615,
+              "x-passivbot-unit": "days",
+              "x-passivbot-consumers": [
+                "backtest",
+                "optimize"
+              ]
+            },
             "offline": {
               "type": "boolean",
               "default": false,
@@ -683,7 +695,28 @@
                     ]
                   },
                   "overrides": {
-                    "$ref": "#/$defs/scenarioPatch"
+                    "$ref": "#/$defs/scenarioPatch",
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "backtest.median_window_days"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "backtest"
+                          ],
+                          "properties": {
+                            "backtest": {
+                              "required": [
+                                "median_window_days"
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    }
                   },
                   "start_date": {
                     "type": [
@@ -18050,6 +18083,9 @@
         "backtest.max_usd_debt_to_wallet_value_ratio": {
           "$ref": "#/$defs/config/properties/backtest/properties/max_usd_debt_to_wallet_value_ratio"
         },
+        "backtest.median_window_days": {
+          "$ref": "#/$defs/config/properties/backtest/properties/median_window_days"
+        },
         "backtest.offline": {
           "$ref": "#/$defs/config/properties/backtest/properties/offline"
         },
@@ -20649,6 +20685,9 @@
         },
         "max_usd_debt_to_wallet_value_ratio": {
           "$ref": "#/$defs/config/properties/backtest/properties/max_usd_debt_to_wallet_value_ratio"
+        },
+        "median_window_days": {
+          "$ref": "#/$defs/config/properties/backtest/properties/median_window_days"
         },
         "offline": {
           "$ref": "#/$defs/config/properties/backtest/properties/offline"

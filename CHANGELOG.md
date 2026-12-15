@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Add `cagr_fraction_strategy_equity_median` to backtests, optimizer scores and limits. It annualizes the median return over rolling UTC windows. Set `backtest.median_window_days` once per campaign (default 30). Existing default objectives are unchanged.
+
 - Avoid cancelling a smaller resting strategy close when a temporarily unavailable realized-loss budget blocks the larger proposal at exactly the same price.
 
 - Refresh the long-only EMA Anchor example with updated order sizing, price offsets, Forager weights, entry cooldown and loss gate. The example now uses 37 coins, a 60-day minimum coin age and a 900-day half-life for weighted backtest metrics.

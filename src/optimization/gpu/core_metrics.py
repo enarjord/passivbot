@@ -9,6 +9,8 @@ import math
 
 import numpy as np
 
+from config.metrics import DEFAULT_MEDIAN_WINDOW_DAYS
+
 
 @lru_cache(maxsize=1)
 def observation_catalog():
@@ -43,6 +45,12 @@ def metric_mask(metric_names):
     return mask
 
 
+def packet_columns(mask, bars):
+    import passivbot_rust
+
+    return passivbot_rust.core_gpu_packet_columns(mask, bars)
+
+
 def with_core_metrics(source, mask, half_life_days):
     if (isinstance(mask, bool) or not isinstance(mask, int) or mask < 0
             or mask & ~sum(observation_catalog()["metric_bits"].values())):
@@ -64,21 +72,21 @@ def with_core_metrics(source, mask, half_life_days):
 
 def finalize_observations(packet, metric_names, *, origin_timestamp_ms,
                           observation_interval_ms, intended_end_timestamp_ms,
-                          ew_half_life_days, hsl_effective_policy_enabled=None):
+                          ew_half_life_days, hsl_effective_policy_enabled=None,
+                          median_window_days=DEFAULT_MEDIAN_WINDOW_DAYS):
     import passivbot_rust
 
     if hasattr(packet, "detach"):
         packet = packet.detach().cpu().numpy()
     values = np.asarray(packet)
-    if (values.ndim != 2 or values.dtype != np.dtype(np.float32)
-            or values.shape[1] != len(observation_catalog()["fields"])):
+    if values.ndim != 2 or values.dtype != np.dtype(np.float32):
         raise RuntimeError("Malformed GPU core observation packet")
     # The normal host packet is contiguous and Rust borrows it during the call.
     values = np.ascontiguousarray(values)
     rows = passivbot_rust.core_metrics_from_gpu_observations(
         values, list(metric_names), int(origin_timestamp_ms),
         int(observation_interval_ms), int(intended_end_timestamp_ms), ew_half_life_days,
-        hsl_effective_policy_enabled,
+        hsl_effective_policy_enabled, median_window_days,
     )
     if not isinstance(rows, list) or len(rows) != values.shape[0]:
         raise RuntimeError("Native GPU metric finalization changed candidate count")

@@ -16,6 +16,7 @@ def requested_metric_features(metric_names):
                           "sortino_ratio_strategy_equity", "omega_ratio_strategy_equity"},
         "minute_path": {"drawdown_max_fraction_strategy_equity", "ulcer_index_fraction_strategy_equity",
                         "pain_index_fraction_strategy_equity", "peak_recovery_max_days_strategy_equity"},
+        "rolling_median_growth": {"cagr_fraction_strategy_equity_median"},
         "calendar_weighted_growth": {"cagr_fraction_strategy_equity_ew"},
         "fill_turnover": {"gross_turnover_ratio_per_day"},
         "net_cashflow": {"loss_profit_ratio"},

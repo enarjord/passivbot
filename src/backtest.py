@@ -3091,10 +3091,11 @@ def prep_backtest_args(
     metrics_only: bool = False,
 ):
     from config.hsl import engine
-    from config.ew import validate_ew_half_life_days
+    from config.ew import median_window_days, validate_ew_half_life_days
     from config.policy import effective_minimum_cost_filters
     from config.universe import always_include_matches, approval_allows_coin, require_side_universe_sources
 
+    median_days = median_window_days(config.get("backtest", {}))
     ew_half_life_days = validate_ew_half_life_days(
         config.get("backtest", {}).get("ew_half_life_days")
     )
@@ -3238,6 +3239,8 @@ def prep_backtest_args(
             raise ValueError("cached Forager hysteresis differs from the effective config")
         if backtest_params.get("minimum_coin_age_days") != age_days or backtest_params.get("inception_timestamps_ms") != inception_facts:
             raise ValueError("cached age admission inputs differ from the effective config or market facts")
+        if median_window_days(backtest_params) != median_days:
+            raise ValueError("cached median window differs from the effective config")
         if backtest_params.get("ew_half_life_days") != ew_half_life_days:
             raise ValueError("cached EW half-life differs from the effective config")
         supplied_hsl = backtest_params["equity_hard_stop_loss"]
@@ -3279,6 +3282,7 @@ def prep_backtest_args(
             "global_warmup_bars": 0,
             "metrics_only": bool(metrics_only),
             "ew_half_life_days": ew_half_life_days,
+            "median_window_days": median_days,
             "hsl_detailed_report": require_config_value(
                 config, "backtest.hsl_detailed_report"
             ),

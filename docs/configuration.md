@@ -27,6 +27,7 @@ for the distinction between schema, package version and tags.
 
 - **base_dir**: Location to save backtest results.
 - **compress_cache**: Set to `true` to save disk space. Set to `false` for faster loading.
+- **median_window_days** sets the rolling return window for [median CAGR](metrics.md#rolling-median-cagr). Supply a positive integer in days, default `30`. One value applies across exchanges and scenarios. Scenario overrides and explicit null are rejected. The CLI accepts `--backtest.median_window_days 60`.
 - **ew_half_life_days**: Positive finite half-life in days for `cagr_fraction_strategy_equity_ew`. Omission defaults to `900`. Explicit `null` selects the native fallback of `180`. Fractional values below one day are allowed. One resolved value applies across exchanges and scenarios; scenario overrides are rejected. CLI: `--backtest.ew_half_life_days 180.5`. See the [metric definitions](metrics.md).
 - **end_date**: End date of backtest, e.g., `2024-06-23`. The default `"now"` uses a
   rolling cutoff two UTC calendar days before the run date.

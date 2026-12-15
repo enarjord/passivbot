@@ -4,7 +4,7 @@ from copy import deepcopy
 import platform
 import sys
 
-from config.ew import EW_DEFINITION_VERSION, validate_ew_half_life_days
+from config.ew import EW_DEFINITION_VERSION, median_window_days, validate_ew_half_life_days
 from config.overrides import parse_overrides
 from config.policy import effective_minimum_cost_filters
 from config.param_paths import resolve_optimizer_key_path
@@ -17,7 +17,7 @@ from optimizer_overrides import optimizer_overrides, unstuck_ema_spans_coupled
 from config.prefilter import PREFILTER_VERSION, prefilter_enabled, resolve_prefilter
 from config.metrics import CORE_METRIC_DEFINITION_VERSION
 
-CONTRACT_VERSION = 13
+CONTRACT_VERSION = 14
 CONTRACT_KEY = "optimizer_evaluation_contract"
 CONTRACT_CACHE_KEY = "_optimizer_evaluation_contract"
 
@@ -150,6 +150,7 @@ def build_evaluation_contract(config: dict) -> dict:
     policy = resolve_prefilter(config.get("optimize", {}).get("prefilter"))
     if prefilter_enabled(policy):
         contract["prefilter"] = {"version": PREFILTER_VERSION, "policy": policy}
+    contract["backtest_policy"]["median_window_days"] = median_window_days(effective["backtest"])
     contract["exponential_weighting"] = {
         "half_life_days": validate_ew_half_life_days(
             effective["backtest"].get("ew_half_life_days")

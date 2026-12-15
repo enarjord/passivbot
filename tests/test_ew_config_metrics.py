@@ -5,7 +5,7 @@ from config.ew import (
     EW_METRICS,
     is_ew_metric,
     validate_ew_half_life_days,
-    validate_ew_config,
+    validate_growth_config,
 )
 from config.metrics import DEFAULT_EW_HALF_LIFE_DAYS, validate_core_metric_requests
 from config.load import prepare_config
@@ -65,4 +65,46 @@ def test_campaign_half_life_cannot_be_overridden_by_a_scenario():
         {"label": "other", "overrides": {"backtest.ew_half_life_days": 12}}
     ]
     with pytest.raises(ValueError, match="Scenario"):
-        validate_ew_config(config)
+        validate_growth_config(config)
+
+
+@pytest.mark.parametrize("days", [True, False, None, "30", 0, -2, 2.0, 2.5, float("nan"), 2**64])
+def test_median_window_requires_a_positive_integer(days):
+    source = {"config_version": CONFIG_SCHEMA_VERSION, "backtest": {"median_window_days": days}}
+    with pytest.raises(ValueError, match="median_window_days"):
+        prepare_config(source, verbose=False)
+
+
+def test_campaign_median_window_default_roundtrip_and_cadence():
+    from config_utils import clean_config
+    from config.scoring import default_objective_goal
+
+    name = "cagr_fraction_strategy_equity_median"
+    assert default_objective_goal(name) == "max"
+    config = prepare_config({"config_version": CONFIG_SCHEMA_VERSION}, verbose=False)
+    assert config["backtest"]["median_window_days"] == 30
+    assert all(spec["metric"] != name for spec in config["optimize"]["scoring"])
+    config["backtest"]["median_window_days"] = 7
+    assert prepare_config(clean_config(config), verbose=False)["backtest"]["median_window_days"] == 7
+    config["backtest"]["candle_interval_minutes"] = 5
+    validate_core_metric_requests(config, [name])
+    config["backtest"]["candle_interval_minutes"] = 7
+    with pytest.raises(ValueError, match="UTC"):
+        validate_core_metric_requests(config, [name])
+
+
+@pytest.mark.parametrize("command", ["backtest", "optimize"])
+def test_median_window_cli_uses_integer_parser(command):
+    import argparse
+    from config_utils import add_config_arguments, project_template_config_for_cli, update_config_with_args
+
+    config = get_template_config()
+    parser = argparse.ArgumentParser()
+    keys = add_config_arguments(parser, project_template_config_for_cli(config, command), command=command)
+    flag = "--backtest.median_window_days"
+    args = parser.parse_args([flag, "14"])
+    assert type(vars(args)[flag[2:]]) is int
+    update_config_with_args(config, args, allowed_keys=keys)
+    assert prepare_config(config, verbose=False)["backtest"]["median_window_days"] == 14
+    with pytest.raises(SystemExit):
+        parser.parse_args([flag, "14.5"])
