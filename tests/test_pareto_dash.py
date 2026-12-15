@@ -137,6 +137,24 @@ def test_load_pareto_dataframe_keeps_median_named_aggregated_metric(tmp_path):
     )
 
 
+def test_metric_choices_keep_scenario_rolling_median_but_hide_outer_reducers(tmp_path):
+    endpoint = "cagr_fraction_strategy_equity"
+    rolling = endpoint + "_median"
+    suite = _make_suite_metrics()
+    suite["metrics"][endpoint]["stats"]["median"] = 0.09
+    suite["metrics"][rolling] = {
+        "aggregated": 0.05,
+        "stats": {"median": 0.05},
+        "scenarios": {"base": 0.08, "stress": 0.02},
+    }
+    _write_pareto_entry(tmp_path / "pareto" / "entry.json", {"suite_metrics": suite})
+    df = pareto_dash.load_pareto_dataframe(str(tmp_path)).dataframe
+    choices = {col for col in df if not pareto_dash._looks_like_stat_column(col)}
+    assert {rolling, f"base__{rolling}", f"stress__{rolling}"} <= choices
+    for stat in (f"{endpoint}.median", f"{rolling}_median"):
+        assert stat in df and stat not in choices
+
+
 def test_load_history_dataframe_emits_iterations(tmp_path):
     run_dir = tmp_path / "run"
     pareto_dir = run_dir / "pareto"

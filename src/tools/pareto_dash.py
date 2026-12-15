@@ -491,7 +491,9 @@ def _projection_notice(df):
 def _looks_like_stat_column(
     name: str, aggregated_metric_names: Iterable[str] = ()
 ) -> bool:
-    if name in KNOWN_METRICS or name in aggregated_metric_names or name.startswith(OBJECTIVE_PREFIX):
+    # A raw metric can itself end in a reducer suffix, even under a scenario prefix.
+    metric = name.rsplit("__", 1)[-1]
+    if metric in KNOWN_METRICS or name in aggregated_metric_names or name.startswith(OBJECTIVE_PREFIX):
         # Objective keys such as ``metric@bull_max`` may end in a reducer-like suffix.
         return False
     lowered = name.lower()
