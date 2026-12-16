@@ -5279,8 +5279,17 @@ inline void generate_tm_multicoin_side_orders(
                         if (used + double(mid) * unit_cost < cap) lo = mid;
                         else hi = mid;
                     }
+                    // The configured minimum can be one ULP above its step
+                    // product. Compare the selected counts for this one trim.
+                    int offset = best * COIN_COLS;
+                    float minimum_steps;
+                    min_entry_qty(
+                        float(entry_tick[best]) * coin_settings[offset + 1], step,
+                        coin_settings[offset + 2], coin_settings[offset + 3],
+                        coin_settings[offset + 4], &minimum_steps
+                    );
                     float partial = float(lo) * step;
-                    entry_qty[best] = partial >= minimum_entry[best]
+                    entry_qty[best] = float(lo) >= minimum_steps
                         && tm_units(partial, step) == lo ? partial : 0.0f;
                 } else
 #endif

@@ -829,3 +829,25 @@ def test_passive_cap_includes_held_cost_and_paid_fee(side, limit, expected):
     assert sum(abs(float(fill[9])) for fill in fills) == pytest.approx(expected, abs=1e-8)
     key = "short_psize" if side == "short" else "psize"
     assert out[key].item() == pytest.approx(expected, abs=1e-5)
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("threshold,expected", [(0.5105, [0.1, 5.0]), (0.5095, [5.0])])
+def test_passive_cap_trims_at_venue_minimum_in_whole_steps(side, threshold, expected):
+    inputs = _fixture(side, 2, "initial")
+    config, candles, markets, _, _ = inputs
+    bot = config["bot"][side]
+    bot["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    bot["risk"]["total_exposure_enforcer"]["threshold_ratio"] = threshold
+    bot["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 1.0
+    for coin in ("BTC", "ETH"):
+        markets[coin].update(qty_step=0.01, min_qty=0.1)
+    # After one full order the cap leaves ten or nine steps. In float32
+    # ten times the step is one ULP below the configured minimum.
+    candles[:, :, :3] = 100.0
+    candles[3, :, :2] = [101.0, 99.0]
+    out, fills = _evaluate(side, inputs)
+    assert sorted(abs(float(fill[9])) for fill in fills) == pytest.approx(expected)
+    assert out["fill_count"].item() == len(expected)
+    key = "short_psize" if side == "short" else "psize"
+    assert out[key].item() == pytest.approx(sum(expected), abs=1e-5)

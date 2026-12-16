@@ -1226,12 +1226,12 @@ def build_mps_multicoin_data(
                               if compact_hourly_ranges else candle_count),
         "market_execution_ticks_abi": MARKET_EXECUTION_TICKS_ABI,
         "market_order_slippage_fraction": market_order_slippage_fraction,
-        # Compact factual admission metadata, retained on the host even when
-        # invariant tensors are spilled or moved between GPU datasets.
         # Exact passive fill cost per (quantity unit, price tick) and fee.
         "passive_cost_terms": tuple(
             (m.qty_step * m.price_step * m.c_mult, m.maker_fee_fraction) for m in markets
         ),
+        # Compact factual admission metadata, retained on the host even when
+        # invariant tensors are spilled or moved between GPU datasets.
         "hourly_first_observed": tuple(map(int, first_hour_observed)),
         "hourly_coin_ranges": tuple(
             (int(run.first_valid_idx), int(run.last_valid_idx), int(run.trade_start_idx))
