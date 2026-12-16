@@ -5252,9 +5252,12 @@ def test_mps_one_sided_multicoin_hsl_market_panic_applies_taker_costs(
 
     assert market_runner.settings[7].item() == pytest.approx(0.02)
     assert market_runner.settings[8].item() == 1.0
+    # Directional CUDA can append passive cost terms after the market rows.
+    market_cols = 15
+    market_rows = market_runner.coin_settings.flatten()[:len(markets) * market_cols]
     assert torch.allclose(
-        market_runner.coin_settings[:, 11],
-        torch.full((2,), 0.01, device=gpu_device()),
+        market_rows.view(len(markets), market_cols)[:, 11],
+        torch.full((len(markets),), 0.01, device=gpu_device()),
     )
     limit_output = limit_runner.run(params)
     market_output = market_runner.run(params)
