@@ -494,6 +494,22 @@ If effective `close` retracement `<= 0.0` and `close.threshold_exposure_ratio_sl
 have the same price. Rust intentionally emits one full-position close in that case; `close.qty_fraction`
 is effectively moot because multiple same-price slices would be redundant.
 
+## GPU Trailing Martingale Entry Precision
+
+Bootstrap each entry price EMA from its Rust-supplied sample count with normalized
+weight mass and a compensated running mean. Discard the mass after bootstrap and
+carry the price residual into the scalar recurrence. Constant prices must remain constant.
+
+Directional NVIDIA CUDA replay with ordinary market orders disabled carries passive
+position costs and joint cash in f64. The non-recursive entry gate compares whole
+quantity steps against the original total exposure limit and threshold, including
+the Rust strict exposure margin. Passive reductions remove proportional cost.
+Actual net fills enter the existing binary32 realized-memory recurrence once.
+An exit without a passive tick or loss of unambiguous quantity units ends the
+passive cost history. Subsequent gates use the usual f32 calculation. A candidate
+whose quantity cannot be decoded uses the f32 gate for that decision. The recursive
+gate, fused sides and other vendors retain their existing gate arithmetic.
+
 ## GPU Market Execution Price Preparation
 
 Native GPU preparation asks Rust to choose market SELL and BUY tick counts from the original

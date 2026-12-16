@@ -67,3 +67,46 @@ def test_cashflow_accumulation_matches_precise_encoded_sum_across_dispatches(str
     for begin, end in zip(cuts, cuts[1:]):
         library.accumulate_cashflows(payload, state, output, begin, end, threads=1)
     assert output.item() == whole
+
+
+def test_cuda_passive_cost_survives_partial_reduction_and_rejects_missing_tick():
+    import passivbot_rust
+    from optimization.gpu.runtime import gpu_vendor
+    from rust_utils import verify_loaded_runtime_extension
+    from test_gpu_mps import compile_shader
+
+    if gpu_vendor() != "nvidia":
+        pytest.skip("CUDA directional exposure accounting")
+    verify_loaded_runtime_extension()
+    probe = r"""
+kernel void passive_cost_probe(
+    constant float* settings, device float* output, uint b [[thread_position_in_grid]]
+) {
+    if (b > 0) return;
+    for (int i = 0; i < 2; ++i) {
+        TmExposure state = {};
+        state.valid = true;
+        bool sell = i == 1;
+        tm_exposure_fill(state, settings, 1, 0, 100, 1.0f, 1.0f, true, sell, 0.0f);
+        tm_exposure_fill(state, settings, 1, 0, 120, 1.0f, 2.0f, true, sell, 0.0f);
+        output[i * 4] = float(tm_exposure_fill(
+            state, settings, 1, 0, 130, 0.5f, 1.5f, false, sell, 0.0f));
+        output[i * 4 + 1] = float(state.cost[0]);
+        output[i * 4 + 2] = float(tm_exposure_fill(
+            state, settings, 1, 0, -1, 1.5f, 0.0f, false, sell, -7.0f));
+        output[i * 4 + 3] = float(state.valid);
+    }
+}
+"""
+    source = ("#define PASSIVBOT_TM_PRECISE_TWEL 1\n"
+              + passivbot_rust.mps_trailing_martingale_multicoin_source_py() + probe)
+    library = compile_shader(source, cuda_coin_capacity=1)
+    settings = np.zeros(15, dtype=np.float32)
+    settings[0] = 0.5
+    # Each tick costs 0.5 per unit. Closing one unit realizes +/-10 and pays 0.065.
+    terms = np.array([0.5, 0.001], dtype=np.float64).view(np.float32)
+    inputs = torch.tensor(np.concatenate([settings, terms]), device=gpu_device())
+    output = torch.empty((2, 4), device=gpu_device())
+    library.passive_cost_probe(inputs, output, threads=1)
+    np.testing.assert_allclose(output.cpu().numpy(),
+                               [[9.935, 165, -7, 0], [-10.065, 165, -7, 0]], atol=1e-6)

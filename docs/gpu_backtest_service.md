@@ -592,12 +592,20 @@ configs can supply seeds.
 
 Saved native fitness has an explicit device execution/precision identity alongside the
 canonical data, policy, source/dependency and verified Rust identities. It cannot reuse CPU
-or old GPU proxy/validation fitness. The current replay uses f32 state, integer tick boundary
+or old GPU proxy/validation fitness. The current replay primarily uses f32 state, integer tick boundary
 encodings and f64 host preparation/metric work. Metal additionally uses f32 EW moments
 and resident weighted-history reduction into compact daily summaries for f64 host analysis.
 Full weighted histories never transfer to the CPU. Saved fitness and checkpoints
 distinguish NVIDIA CUDA, AMD ROCm and Apple Metal. Changes to that contract require fresh
 evaluation; the existing strict config resume checks also remain in force.
+
+[Trailing Martingale entry precision](ai/features/strategy_runtime.md#gpu-trailing-martingale-entry-precision)
+includes a compensated price EMA bootstrap and a directional CUDA specialization for
+passive fills. That specialization appends the original limit and threshold to each
+candidate and passive cost terms, maker fees and starting balance to the market input
+as binary64 words. Temporal replay retains position costs, unit counts and account
+balance. The execution identity records this capability. Fresh evaluation is required
+for older fitness.
 
 Host f64 ADG evaluates its power separately for each candidate, preserving the current
 terminal smoothing and clamping formula. CPU tensor batch sizes and vector tails must

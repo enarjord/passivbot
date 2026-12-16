@@ -885,6 +885,7 @@ def _trailing_martingale_multicoin_shader_library(
     hip_replay_lanes: int = 1,
     hsl_disabled: bool = False,
     hsl_coin_scopes: bool = True,
+    precise_twel: bool = False,
 ):
     device = gpu_device(torch)
     if metal_tick_windows and (device not in {"mps", "cuda"} or not temporal_chunking):
@@ -902,6 +903,7 @@ def _trailing_martingale_multicoin_shader_library(
         passivbot_rust.mps_trailing_martingale_multicoin_source_py(), loss_gate_disabled
     )
     source = (
+        f"#define PASSIVBOT_TM_PRECISE_TWEL {int(precise_twel)}\n"
         f"#define PASSIVBOT_COIN_OVERRIDES_ABSENT {int(coin_overrides_absent)}\n"
         f"#define PASSIVBOT_HSL_NATIVE_COIN_CACHE_ENABLED {int(hsl_native_coin_cache)}\n"
         f"#define PASSIVBOT_HSL_NATIVE_CACHE_ENABLED {int(bool(hsl_native_cache_capacity))}\n"
@@ -2925,6 +2927,21 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             interrupt_check=interrupt_check,
         )
 
+        self.precise_twel = (
+            self.replay_sides == 1 and not market_orders_allowed and gpu_vendor(torch) == "nvidia"
+        )
+        if self.precise_twel:
+            terms = np.asarray(data["passive_cost_terms"], dtype=np.float64)
+            if (terms.shape != (self.n_coins, 2) or not np.isfinite(terms).all()
+                    or np.any(terms[:, 0] <= 0.0)):
+                raise ValueError("Invalid passive exposure cost metadata")
+            # Preserve the shared 15-column view. Only this specialization reads
+            # the appended binary64 words, including the original account seed.
+            tail = np.append(terms, run.starting_balance).view(np.float32)
+            self.coin_settings = torch.cat((
+                self.coin_settings.flatten(), torch.as_tensor(tail, device=self.bars.device),
+            ))
+
     def _pack_params(self, params: np.ndarray) -> np.ndarray:
         expected = len(TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS)
         if params.ndim != 2 or params.shape[1] != expected:
@@ -2944,9 +2961,15 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
                 side_activation=tuple(self.side_activation[side] for side in
                                       (("long", "short") if self.replay_sides == 2 else (self.side,))),
         )
-        return _pack_tm_parameter_matrix(
+        matrix = _pack_tm_parameter_matrix(
             scaled, TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS, sides=1
         )
+        if getattr(self, "precise_twel", False):
+            columns = [self.parameter_keys.index(key) for key in
+                       ("total_wallet_exposure_limit_ratio", "twel_enforcer_threshold_ratio")]
+            limits = np.ascontiguousarray(scaled[:, columns], dtype=np.float64)
+            matrix = np.concatenate((matrix, limits.view(np.float32)), axis=1)
+        return matrix
 
     def _library_cache_call(self):
         args = (
@@ -2974,6 +2997,7 @@ class MpsTrailingMartingaleMulticoinRunner(_MulticoinReplayRunner):
             self.hip_replay_lanes if self._temporal_replay_enabled() else 1,
             getattr(self, "dispatch_hsl_disabled", False),
             getattr(self, "dispatch_hsl_coin_scopes", True),
+            getattr(self, "precise_twel", False),
         )
         return _trailing_martingale_multicoin_shader_library, args
 
