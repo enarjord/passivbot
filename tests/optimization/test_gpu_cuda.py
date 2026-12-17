@@ -18,6 +18,30 @@ from optimization.gpu.cuda_kernel import cuda_source
 from optimization.gpu.runtime import gpu_device
 
 
+def test_directional_tm_preserves_distinct_limits_in_batched_cuda_rows():
+    pytest.importorskip("torch")
+    from optimization.gpu.mps_kernel import MpsTrailingMartingaleMulticoinRunner
+
+    runner = object.__new__(MpsTrailingMartingaleMulticoinRunner)
+    runner.interval_minutes = 1.0
+    runner.dynamic_wel_by_tradability = True
+    runner.side = "long"
+    runner.side_activation = {"long": True}
+    keys = runner.parameter_keys
+    rows = np.ones((2, len(keys)), dtype=np.float64)
+    limits = np.array([[1.0, 0.9], [1.00000001, 0.900000001]])
+    rows[:, [keys.index("total_wallet_exposure_limit_ratio"),
+             keys.index("twel_enforcer_threshold_ratio")]] = limits
+    runner.precise_twel = False
+    shared = runner._pack_params(rows)
+    np.testing.assert_array_equal(shared[0], shared[1])
+    runner.precise_twel = True
+    packed = runner._pack_params(rows)
+    assert packed.dtype == np.float32 and packed.flags.c_contiguous
+    np.testing.assert_array_equal(packed[:, :-4], shared)
+    np.testing.assert_array_equal(packed[:, -4:].view(np.float64), limits)
+
+
 def test_runtime_selects_cuda_without_mps():
     torch = SimpleNamespace(
         backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),

@@ -520,11 +520,71 @@ struct TmFinalizedClose {
 };
 #endif
 
+#if PASSIVBOT_TM_PRECISE_TWEL
+// Carry passive costs through directional CUDA fills. Widening an already
+// rounded average price or balance at the cap cannot recover a missing step.
+struct TmExposure {
+    double limit;
+    double cost[MAX_COINS];
+    int units[MAX_COINS];
+    bool valid;
+};
+
+inline double tm_double(constant float* words) {
+    return as_type<double>(ulong(as_type<uint>(words[0]))
+        | (ulong(as_type<uint>(words[1])) << 32));
+}
+
+inline int tm_units(float qty, float step) {
+    float count = rint(qty / step);
+    if (!(count >= 0.0f && count < 0x1p24f && count * step == qty
+          && (count + 1.0f) * step > qty && (count - 1.0f) * step < qty)) return -1;
+    return int(count);
+}
+
+inline double tm_exposure_fill(
+    thread TmExposure& exposure, constant float* settings, int C, int c,
+    int ticks, float qty, float size_after, bool entry, bool short_side, float fallback
+) {
+    if (!exposure.valid || ticks <= 0 || settings == nullptr) {
+        exposure.valid = false;
+        return fallback;
+    }
+    float step = settings[c * COIN_COLS];
+    int units = tm_units(qty, step);
+    int prior = exposure.units[c];
+    int after = prior + (entry ? units : -units);
+    // A market-only exit or ambiguous units break the passive cost history.
+    // The ordinary float gate remains available for the rest of the replay.
+    if (units <= 0 || after < 0 || tm_units(size_after, step) != after) {
+        exposure.valid = false;
+        return fallback;
+    }
+    constant float* terms = settings + C * COIN_COLS + c * 4;
+    double value = double(units) * double(ticks) * tm_double(terms);
+    double fee = value * tm_double(terms + 2);
+    double net = -fee;
+    if (entry) {
+        exposure.cost[c] += value;
+    } else {
+        double removed = exposure.cost[c] * (double(units) / double(prior));
+        exposure.cost[c] = after == 0 ? 0.0 : exposure.cost[c] - removed;
+        net += short_side ? removed - value : value - removed;
+    }
+    exposure.units[c] = after;
+    exposure.valid = isfinite(net) && isfinite(exposure.cost[c]);
+    return exposure.valid ? net : fallback;
+}
+#endif
+
 // One complete directional Trailing Martingale portfolio. Keeping the mutable
 // per-coin state behind one thread-local value lets a future fused kernel own
 // long and short portfolios concurrently without changing the proven one-side
 // candle loop.
 struct TrailingMartingaleMulticoinSideState {
+#if PASSIVBOT_TM_PRECISE_TWEL
+    TmExposure exposure;
+#endif
 #if PASSIVBOT_UNSTUCK_EMA_ENABLED
     UnstuckEmaBand unstuck_ema[MAX_COINS];
 #endif
@@ -1817,7 +1877,7 @@ inline void record_tm_multicoin_close_fill(
     int coin,
     int k,
     float gross_pnl,
-    float net_pnl,
+    ReplayCashflow net_pnl,
     float qty,
     float fill_price,
     float fill_fee,
@@ -1828,8 +1888,14 @@ inline void record_tm_multicoin_close_fill(
     bool collect_coin_fill_counts,
     thread HslState* opposite_hsl = nullptr,
     bool opposite_has_position = false,
-    bool at_bar_close = false
+    bool at_bar_close = false,
+    constant float* settings = nullptr,
+    int passive_tick = -1
 ) {
+#if PASSIVBOT_TM_PRECISE_TWEL
+    net_pnl = tm_exposure_fill(side.exposure, settings, coin_count, coin,
+        passive_tick, qty, actual_size_after, false, short_side, float(net_pnl));
+#endif
     const int event_minute = k + (at_bar_close ? 1 : 0);
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
     if (actual_size_after == 0.0f && side.position_open_k[coin] >= 0.0f)
@@ -1920,11 +1986,20 @@ inline void record_tm_multicoin_entry_fill(
     int coin_count,
     int coin,
     int k,
-    float fee,
+    ReplayCashflow fee,
     float fill_price,
     bool short_side,
-    bool collect_coin_fill_counts
+    bool collect_coin_fill_counts,
+    constant float* settings = nullptr,
+    int passive_tick = -1,
+    float qty = 0.0f
 ) {
+#if PASSIVBOT_TM_PRECISE_TWEL
+    float size_after = settings == nullptr ? 0.0f
+        : round_step(side.psize[coin] + qty, settings[coin * COIN_COLS]);
+    fee = -tm_exposure_fill(side.exposure, settings, coin_count, coin,
+        passive_tick, qty, size_after, true, short_side, -float(fee));
+#endif
 #if !PASSIVBOT_HSL_DISABLED
     hsl_before_fill(side.hsl, account.balance, fill_price, k, coin);
 #endif
@@ -2620,7 +2695,8 @@ inline bool process_tm_multicoin_side_fills(
                         fmax(round_step(psize[c] - qty, qty_step), 0.0f),
                         pprice[c], short_side,
                         false, collect_coin_fill_counts,
-                        opposite_hsl, opposite_has_position
+                        opposite_hsl, opposite_has_position, false, coin_settings,
+                        primary_market ? -1 : close_tick[c]
                     );
                     psize[c] = fmax(
                         round_step(psize[c] - qty, qty_step), 0.0f
@@ -2657,7 +2733,8 @@ inline bool process_tm_multicoin_side_fills(
                     fmax(round_step(psize[c] - grid_qty, qty_step), 0.0f),
                     pprice[c], short_side,
                     false, collect_coin_fill_counts,
-                    opposite_hsl, opposite_has_position
+                    opposite_hsl, opposite_has_position, false, coin_settings,
+                    group.market ? -1 : group.ticks
                 );
                 psize[c] = fmax(
                     round_step(psize[c] - grid_qty, qty_step), 0.0f
@@ -2709,7 +2786,8 @@ inline bool process_tm_multicoin_side_fills(
                     fmax(round_step(psize[c] - qty, qty_step), 0.0f),
                     pprice[c], short_side,
                     is_hsl_panic, collect_coin_fill_counts,
-                    opposite_hsl, opposite_has_position
+                    opposite_hsl, opposite_has_position, false, coin_settings,
+                    market_execution ? -1 : (use_secondary ? secondary_close_tick[c] : close_tick[c])
                 );
                 psize[c] = fmax(
                     round_step(psize[c] - qty, qty_step), 0.0f
@@ -2812,7 +2890,8 @@ inline bool process_tm_multicoin_side_fills(
                     record_tm_multicoin_entry_fill(
                         side, account, fills, coin_fill_counts,
                         int(b), C, c, k, fee, fill_price, short_side,
-                        collect_coin_fill_counts
+                        collect_coin_fill_counts,
+                        coin_settings, candidate.market ? -1 : candidate.ticks, adjusted
                     );
                     apply_tm_multicoin_entry_position(
                         side, fills, account, c, k, adjusted, fill_price,
@@ -2894,7 +2973,8 @@ inline bool process_tm_multicoin_side_fills(
                     * (candidate.market ? taker_fee_fraction : maker_fee_fraction);
                 record_tm_multicoin_entry_fill(
                     side, account, fills, coin_fill_counts,
-                    int(b), C, c, k, fee, fill_price, short_side, collect_coin_fill_counts
+                    int(b), C, c, k, fee, fill_price, short_side, collect_coin_fill_counts,
+                    coin_settings, candidate.market ? -1 : candidate.ticks, adjusted
                 );
                 apply_tm_multicoin_entry_position(
                     side, fills, account, c, k, adjusted, fill_price,
@@ -2934,7 +3014,8 @@ inline bool process_tm_multicoin_side_fills(
                 * (entry_market[c] ? taker_fee_fraction : maker_fee_fraction);
             record_tm_multicoin_entry_fill(
                 side, account, fills, coin_fill_counts,
-                int(b), C, c, k, fee, fill_price, short_side, collect_coin_fill_counts
+                int(b), C, c, k, fee, fill_price, short_side, collect_coin_fill_counts,
+                coin_settings, entry_market[c] ? -1 : entry_tick[c], adjusted
             );
             apply_tm_multicoin_entry_position(
                 side, fills, account, c, k, adjusted, fill_price,
@@ -3248,6 +3329,23 @@ inline void advance_tm_entry_ema(
     ema = next;
 }
 
+// The normalized mean gains (sample - mean) / mass at each warmup
+// observation, where mass = (1 - alpha) * mass + 1. Updating the mean
+// directly keeps constant prices constant even for very long spans.
+inline float bootstrap_tm_entry_ema(
+    constant float* bars, int k, int first_valid, int coin, int coin_count,
+    float alpha, int requested_count, thread float& residual
+) {
+    float ema = 0.0f;
+    float mass = 0.0f;
+    residual = 0.0f;
+    for (int j = max(first_valid, k + 1 - requested_count); j <= k; ++j) {
+        mass += fma(-alpha, mass, 1.0f);
+        advance_tm_entry_ema(ema, residual, bars[(j * coin_count + coin) * 4 + 2], 1.0f / mass);
+    }
+    return ema;
+}
+
 inline void update_tm_multicoin_side_indicators(
     thread TrailingMartingaleMulticoinSideState& side,
     thread const TrailingMartingaleMulticoinSideConfig& config,
@@ -3325,18 +3423,15 @@ inline void update_tm_multicoin_side_indicators(
         }
         if (can_bootstrap && !side.market_ema_bootstrapped[c]) {
             bool observed;
-            const float a = coin_override_or(coin_overrides, c, 0, config.entry_ema_span_0_candles);
-            const float b = coin_override_or(coin_overrides, c, 1, config.entry_ema_span_1_candles);
-            const float derived = sqrt(fmax(a * b, 1.0f));
-            const float lo = fmin(a, fmin(b, derived));
-            const float hi = fmax(a, fmax(b, derived));
-            const float mid = a + b + derived - lo - hi;
-            side.ema0[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, lo, bootstrap_counts[c * 10 + 0], 0, observed);
-            side.ema1[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, mid, bootstrap_counts[c * 10 + 1], 0, observed);
-            side.ema2[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, hi, bootstrap_counts[c * 10 + 2], 0, observed);
-            side.ema_residual[0][c] = 0.0f;
-            side.ema_residual[1][c] = 0.0f;
-            side.ema_residual[2][c] = 0.0f;
+            side.ema0[c] = bootstrap_tm_entry_ema(
+                bars, k, first_valid, c, coin_count, side.alpha0_coin[c],
+                bootstrap_counts[c * 10 + 0], side.ema_residual[0][c]);
+            side.ema1[c] = bootstrap_tm_entry_ema(
+                bars, k, first_valid, c, coin_count, side.alpha1_coin[c],
+                bootstrap_counts[c * 10 + 1], side.ema_residual[1][c]);
+            side.ema2[c] = bootstrap_tm_entry_ema(
+                bars, k, first_valid, c, coin_count, side.alpha2_coin[c],
+                bootstrap_counts[c * 10 + 2], side.ema_residual[2][c]);
             if (side.alpha_1m_coin[c] > 0.0f)
                 side.volatility_1m[c] = bootstrap_bias_corrected_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
                     coin_override_or(coin_overrides, c, 3, config.log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1,
@@ -5104,12 +5199,42 @@ inline void generate_tm_multicoin_side_orders(
         float total_cap = twel_entry_gate_enabled
             ? gated_twel - 1.0e-7f : INFINITY;
         float proposed_twe = current_twe;
+        bool has_entry = false;
         for (int c = 0; c < C; ++c) {
-            if (entry_candidate[c]) proposed_twe += contribution[c];
+            if (entry_candidate[c]) {
+                has_entry = true;
+                proposed_twe += contribution[c];
+            }
         }
-        if (current_twe >= total_cap) {
+        bool already_full = current_twe >= total_cap;
+        bool needs_trim = proposed_twe >= total_cap;
+#if PASSIVBOT_TM_PRECISE_TWEL
+        // Match gate_entries_by_twel_deterministic's strict exposure check.
+        // Never mix a widened cap with float position costs or vice versa.
+        bool precise = has_entry && twel_entry_gate_enabled && side.exposure.valid
+            && account.precise_balance > 0.0;
+        double used = 0.0;
+        double proposed = 0.0;
+        double cap = (side.exposure.limit - 1.0e-12) * account.precise_balance;
+        for (int c = 0; precise && c < C; ++c) {
+            used += side.exposure.cost[c];
+            if (!entry_candidate[c]) continue;
+            int units = tm_units(entry_qty[c], coin_settings[c * COIN_COLS]);
+            if (entry_market[c] || units <= 0) {
+                precise = false;
+                break;
+            }
+            proposed += double(units) * double(entry_tick[c])
+                * tm_double(coin_settings + C * COIN_COLS + c * 4);
+        }
+        if (precise) {
+            already_full = used >= cap;
+            needs_trim = used + proposed >= cap;
+        }
+#endif
+        if (already_full) {
             for (int c = 0; c < C; ++c) entry_qty[c] = 0.0f;
-        } else if (proposed_twe >= total_cap) {
+        } else if (needs_trim) {
             bool processed[MAX_COINS];
             for (int c = 0; c < MAX_COINS; ++c) processed[c] = false;
             float running_twe = current_twe;
@@ -5137,27 +5262,60 @@ inline void generate_tm_multicoin_side_orders(
                 }
                 if (best < 0) break;
                 processed[best] = true;
-                if (running_twe + contribution[best] < total_cap) {
-                    running_twe += contribution[best];
-                    continue;
+#if PASSIVBOT_TM_PRECISE_TWEL
+                if (precise) {
+                    float step = coin_settings[best * COIN_COLS];
+                    double unit_cost = double(entry_tick[best])
+                        * tm_double(coin_settings + C * COIN_COLS + best * 4);
+                    int units = tm_units(entry_qty[best], step);
+                    if (used + double(units) * unit_cost < cap) {
+                        used += double(units) * unit_cost;
+                        continue;
+                    }
+                    // Search whole venue units. Equality is never admissible.
+                    int lo = 0, hi = units;
+                    while (hi - lo > 1) {
+                        int mid = lo + (hi - lo) / 2;
+                        if (used + double(mid) * unit_cost < cap) lo = mid;
+                        else hi = mid;
+                    }
+                    // The configured minimum can be one ULP above its step
+                    // product. Compare the selected counts for this one trim.
+                    int offset = best * COIN_COLS;
+                    float minimum_steps;
+                    min_entry_qty(
+                        float(entry_tick[best]) * coin_settings[offset + 1], step,
+                        coin_settings[offset + 2], coin_settings[offset + 3],
+                        coin_settings[offset + 4], &minimum_steps
+                    );
+                    float partial = float(lo) * step;
+                    entry_qty[best] = float(lo) >= minimum_steps
+                        && tm_units(partial, step) == lo ? partial : 0.0f;
+                } else
+#endif
+                {
+                    if (running_twe + contribution[best] < total_cap) {
+                        running_twe += contribution[best];
+                        continue;
+                    }
+                    int coin_offset = best * COIN_COLS;
+                    float qty_step = coin_settings[coin_offset + 0];
+                    float price_step = coin_settings[coin_offset + 1];
+                    float c_mult = coin_settings[coin_offset + 4];
+                    float price = entry_market[best]
+                        ? clamped_market_price(
+                            bars, coin_settings ORGANILLO_PASS, k, best, C
+                        )
+                        : float(entry_tick[best]) * price_step;
+                    float room_cost = fmax(
+                        (total_cap - running_twe) * balance, 0.0f
+                    );
+                    float partial = floor_step(
+                        room_cost / fmax(price * c_mult, 1.0e-12f), qty_step
+                    );
+                    entry_qty[best] = partial + 1.0e-6f >= minimum_entry[best]
+                        ? partial : 0.0f;
                 }
-                int coin_offset = best * COIN_COLS;
-                float qty_step = coin_settings[coin_offset + 0];
-                float price_step = coin_settings[coin_offset + 1];
-                float c_mult = coin_settings[coin_offset + 4];
-                float price = entry_market[best]
-                    ? clamped_market_price(
-                        bars, coin_settings ORGANILLO_PASS, k, best, C
-                    )
-                    : float(entry_tick[best]) * price_step;
-                float room_cost = fmax(
-                    (total_cap - running_twe) * balance, 0.0f
-                );
-                float partial = floor_step(
-                    room_cost / fmax(price * c_mult, 1.0e-12f), qty_step
-                );
-                entry_qty[best] = partial + 1.0e-6f >= minimum_entry[best]
-                    ? partial : 0.0f;
                 for (int c = 0; c < C; ++c) {
                     if (entry_candidate[c] && !processed[c]) {
                         entry_qty[c] = 0.0f;
@@ -6184,7 +6342,11 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         }
     }
 
+#if PASSIVBOT_TM_PRECISE_TWEL
+    const int po = int(b) * (PARAM_COLS + 4);
+#else
     const int po = int(b) * PARAM_COLS;
+#endif
     const TrailingMartingaleMulticoinSideConfig config =
         load_trailing_martingale_multicoin_side_config(params, po);
     const float initial_qty_fraction = config.initial_qty_fraction;
@@ -6202,6 +6364,17 @@ inline void passivbot_trailing_martingale_multicoin_impl(
         init_trailing_martingale_multicoin_side_state(
             side, config, coin_settings ORGANILLO_PASS, coin_overrides, C
         );
+#if PASSIVBOT_TM_PRECISE_TWEL
+        double limit = tm_double(params + po + PARAM_COLS);
+        double threshold = tm_double(params + po + PARAM_COLS + 2);
+        side.exposure.limit = isfinite(threshold) && threshold > 0.0
+            ? fmin(limit, limit * threshold) : limit;
+        side.exposure.valid = isfinite(limit);
+        for (int c = 0; c < C; ++c) {
+            side.exposure.cost[c] = 0.0;
+            side.exposure.units[c] = 0;
+        }
+#endif
     }
     thread HslState& hsl = side.hsl;
     const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
@@ -6233,6 +6406,9 @@ inline void passivbot_trailing_martingale_multicoin_impl(
     thread float* coin_realized_pnl = side.coin_realized_pnl;
 
     JointPortfolioAccount account = init_joint_portfolio_account(starting_balance);
+#if PASSIVBOT_TM_PRECISE_TWEL
+    account.precise_balance = tm_double(coin_settings + C * COIN_COLS + C * 4);
+#endif
 #if PASSIVBOT_CORE_REQUEST_MASK != 0
     account.core = init_core_gpu(starting_balance, max(max(global_warmup, 1) + 1, requested_start_k));
 #endif

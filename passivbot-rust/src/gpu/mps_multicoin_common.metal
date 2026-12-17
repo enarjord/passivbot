@@ -638,7 +638,16 @@ struct RealizedDecayMemory {
     bool enabled;
 };
 
+#if PASSIVBOT_TM_PRECISE_TWEL
+typedef double ReplayCashflow;
+#else
+typedef float ReplayCashflow;
+#endif
+
 struct JointPortfolioAccount {
+#if PASSIVBOT_TM_PRECISE_TWEL
+    double precise_balance;
+#endif
     float balance;
     float balance_correction;
     float realized_pnl_total;
@@ -657,6 +666,9 @@ inline JointPortfolioAccount init_joint_portfolio_account(
 ) {
     JointPortfolioAccount account;
     account.balance = starting_balance;
+#if PASSIVBOT_TM_PRECISE_TWEL
+    account.precise_balance = starting_balance;
+#endif
     account.balance_correction = 0.0f;
     account.realized_pnl_total = 0.0f;
     account.realized_pnl_long = 0.0f;
@@ -718,26 +730,33 @@ inline void advance_joint_realized_memory(thread JointPortfolioAccount& account,
 
 inline void record_joint_portfolio_fill(
     thread JointPortfolioAccount& account,
-    float net_pnl,
+    ReplayCashflow cashflow,
     bool is_long
 ) {
+    // Match Rust: the realized-memory event is rounded once to binary32.
+    float net_pnl = float(cashflow);
     if (account.realized_memory.enabled) {
         account.realized_decay_valid = account.realized_decay_valid
             && hsl_decay_realized_fill(net_pnl, account.realized_memory.drawdown);
     }
+#if PASSIVBOT_TM_PRECISE_TWEL
+    account.precise_balance += cashflow;
+    account.balance = float(account.precise_balance);
+#else
     // Keep small fees/profits from disappearing into the larger cash balance.
     // The residual travels with account state through temporal dispatches.
     float adjusted = net_pnl - account.balance_correction;
     float next = account.balance + adjusted;
     account.balance_correction = (next - account.balance) - adjusted;
     account.balance = next;
+#endif
     account.realized_pnl_total += net_pnl;
     if (is_long) account.realized_pnl_long += net_pnl;
     else account.realized_pnl_short += net_pnl;
 }
 
 inline void record_realized_net(
-    float net_pnl,
+    ReplayCashflow net_pnl,
     thread JointPortfolioAccount& account,
     thread float& fill_count,
     thread float& fill_count_entry,

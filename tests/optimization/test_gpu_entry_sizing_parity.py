@@ -759,3 +759,95 @@ def test_recursive_close_grid_keeps_proven_decimal_tick(high, expected_fills):
     if expected_fills == 2:
         assert fills[-1][10] == 97.60
         assert out["balance"].item() == pytest.approx(fills[-1][5], abs=.0001, rel=0)
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("limit,expected", [(1.0, 9.999), (1.00000001, 10.0)])
+def test_passive_entries_distinguish_strict_cap_from_one_extra_step(side, limit, expected):
+    """The two limits pack to the same float32, but only one permits both fills."""
+    from optimization.gpu.runtime import gpu_vendor
+
+    if gpu_vendor() != "nvidia":
+        pytest.skip("CUDA directional exposure accounting")
+    inputs = _fixture(side, 2, "initial")
+    config, candles, _, _, _ = inputs
+    bot = config["bot"][side]
+    bot["risk"]["total_wallet_exposure_limit_ratio"] = limit
+    bot["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 1.0
+    candles[:, :, :3] = 100.0
+    candles[3, :, :2] = [101.0, 99.0]
+    out, fills = _evaluate(side, inputs)
+    assert len(fills) == 2
+    assert sum(abs(float(fill[9])) for fill in fills) == pytest.approx(expected, abs=1e-8)
+    key = "short_psize" if side == "short" else "psize"
+    assert out[key].item() == pytest.approx(expected, abs=1e-5)
+
+
+def test_long_span_flat_bootstrap_keeps_the_first_passive_entry_tick():
+    inputs = _fixture("long", 1, "initial")
+    config, _, markets, _, _ = inputs
+    count = 6004
+    candles = np.full((count, 1, 4), 100.0)
+    # The first order is at 98.99996. An EMA only five ticks too low misses it.
+    candles[6001, 0, 1] = 98.99994
+    timestamps = 1_700_000_000_000 + np.arange(count, dtype=np.int64) * 60_000
+    btc = np.full(count, 50_000.0)
+    markets["BTC"].update(price_step=0.00001, last_valid_index=count - 1)
+    markets["__meta__"]["requested_start_ts"] = int(timestamps[6000])
+    entry = config["bot"]["long"]["strategy"]["trailing_martingale"]["entry"]
+    entry.update(ema_gate_mode="all", ema_span_0_minutes=3000.0, ema_span_1_minutes=3000.0,
+                 initial_ema_distance_fraction=0.01000035)
+    out, fills = _evaluate("long", (config, candles, markets, btc, timestamps))
+    assert len(fills) == 1
+    assert (fills[0][0], fills[0][10]) == (6001, 98.99996)
+    assert out["fill_count"].item() == 1
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("limit,expected", [(1.00020003, 9.99), (1.00020005, 10.0)])
+def test_passive_cap_includes_held_cost_and_paid_fee(side, limit, expected):
+    from optimization.gpu.runtime import gpu_vendor
+
+    if gpu_vendor() != "nvidia":
+        pytest.skip("CUDA directional exposure accounting")
+    inputs = _fixture(side, 2, "initial")
+    config, candles, markets, _, _ = inputs
+    config["backtest"]["maker_fee_override_fraction"] = 0.0004
+    bot = config["bot"][side]
+    bot["risk"]["total_wallet_exposure_limit_ratio"] = limit
+    bot["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 1.0
+    for coin in ("BTC", "ETH"):
+        markets[coin].update(qty_step=0.01, min_qty=0.01)
+    # First fill costs 500 and pays 0.2. The second order must use the
+    # remaining headroom at a balance of 999.8.
+    candles[:, :, :3] = 100.0
+    candles[3, 0, :2] = [101.0, 99.0]
+    candles[4, 1, :2] = [101.0, 99.0]
+    out, fills = _evaluate(side, inputs)
+    assert [(row[0], row[2]) for row in fills] == [(3, "BTC"), (4, "ETH")]
+    assert fills[0][5] == pytest.approx(999.8)
+    assert sum(abs(float(fill[9])) for fill in fills) == pytest.approx(expected, abs=1e-8)
+    key = "short_psize" if side == "short" else "psize"
+    assert out[key].item() == pytest.approx(expected, abs=1e-5)
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("threshold,expected", [(0.5105, [0.1, 5.0]), (0.5095, [5.0])])
+def test_passive_cap_trims_at_venue_minimum_in_whole_steps(side, threshold, expected):
+    inputs = _fixture(side, 2, "initial")
+    config, candles, markets, _, _ = inputs
+    bot = config["bot"][side]
+    bot["risk"]["total_wallet_exposure_limit_ratio"] = 1.0
+    bot["risk"]["total_exposure_enforcer"]["threshold_ratio"] = threshold
+    bot["strategy"]["trailing_martingale"]["entry"]["initial_qty_fraction"] = 1.0
+    for coin in ("BTC", "ETH"):
+        markets[coin].update(qty_step=0.01, min_qty=0.1)
+    # After one full order the cap leaves ten or nine steps. In float32
+    # ten times the step is one ULP below the configured minimum.
+    candles[:, :, :3] = 100.0
+    candles[3, :, :2] = [101.0, 99.0]
+    out, fills = _evaluate(side, inputs)
+    assert sorted(abs(float(fill[9])) for fill in fills) == pytest.approx(expected)
+    assert out["fill_count"].item() == len(expected)
+    key = "short_psize" if side == "short" else "psize"
+    assert out[key].item() == pytest.approx(sum(expected), abs=1e-5)

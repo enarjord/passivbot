@@ -80,6 +80,8 @@ def test_metal_saved_fitness_is_distinct_without_device_imports(monkeypatch):
     assert metal["execution"]["engine"] == "metal_native"
     assert cuda["execution"]["engine"] == "cuda_native"
     assert metal["execution"]["precision"] != cuda["execution"]["precision"]
+    assert cuda["execution"]["tm_passive_accounting"] == "directional_f64_costs_v1"
+    assert "tm_passive_accounting" not in metal["execution"]
     with pytest.raises(ValueError, match="evaluation contract changed"):
         validate_checkpoint({"version": CHECKPOINT_VERSION, "backend": "gpu",
                              contract.CONTRACT_KEY: cuda}, config)

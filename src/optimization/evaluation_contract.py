@@ -179,6 +179,8 @@ def build_evaluation_contract(config: dict) -> dict:
             "precision": ("f32_replay_integer_tick_boundaries_f32_ew_f64_compact_host"
                           if metal else "f32_replay_integer_tick_boundaries_f64_host"),
         }
+        if engine == "cuda_native":
+            contract["execution"]["tm_passive_accounting"] = "directional_f64_costs_v1"
     return contract
 
 
