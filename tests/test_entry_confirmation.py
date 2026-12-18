@@ -871,7 +871,9 @@ async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap)
             elif gap == "conflict":
                 tape = [fill(0.4, 2.4, raw=[{"data": {"order": "other"}}])]
         bot.clock = n * 5
-        bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
+        # Each pair includes a new fetch started since the preceding sighting.
+        now = bot.get_exchange_time()
+        bot._hsl_fill_capture_interval = (now - 1000, now - 1)
         bot.fetched_open_orders = (
             [dict(row, custom_id="other")] if gap == "book_conflict" and n == 3 else []
         )
@@ -1009,3 +1011,84 @@ async def test_lighter_terminal_create_tracks_execution_without_accepting_reject
         bot.positions[SYMBOL]["long"]["size"] = 2.4
         refresh(bot)
         assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["closed_create", "open_create", "cancel", "history"])
+@pytest.mark.parametrize("gap", [False, True])
+async def test_lighter_removal_cannot_erase_larger_execution(bot, source, gap):
+    higher = dict(ROW, filled=0.6, amount=1.0, remaining=0.4, status="canceled")
+    if source in {"closed_create", "open_create"}:
+        bot.reply = dict(higher, status="open" if source == "open_create" else "canceled")
+    await create(bot, ENTRY)
+    if source == "cancel":
+        refresh(bot, ROW)
+        bot.reply = higher
+        await cancel(bot, ROW)
+    if source == "history":
+        confirmation.observe_fills(bot, [fill(0.6, 2.6)])
+    tape = [fill(0.4, 2.4)]
+    confirmation.observe_fills(bot, tape)
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    if gap:
+        refresh(bot)
+    stale = dict(ROW, filled=0.4 if gap else 0.0, amount=1.0, remaining=0.6 if gap else 1.0)
+    refresh(bot, stale)
+    bot.reply = dict(
+        id="venue", status="success", _passivbot_cancel_confirmed_absent=True,
+        _passivbot_cancel_requires_full_authoritative_confirmation=True,
+    )
+    await cancel(bot, stale)
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **kw: {"ready": True}, get_events=lambda **kw: tape
+    )
+    for n in range(1, 7):
+        if n == 4:
+            tape.append(fill(0.2, 2.6))
+            confirmation.observe_fills(bot, tape)
+            bot.positions[SYMBOL]["long"]["size"] = 2.6
+        bot.clock = n * 5
+        bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
+        refresh(bot)
+        assert confirmation.blocked(bot, RETRY) is (n < 6)
+        if n == 3:
+            assert (await create(bot, RETRY)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
+    assert "second" not in bot.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sparse", [True, False])
+async def test_stale_zero_row_does_not_invalidate_known_partial_before_absence(bot, sparse):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    if not sparse:
+        bot.reply = dict(id="venue", status="canceled", filled=0.4)
+    await cancel(bot, ROW)
+    confirmation.observe_fills(bot, [fill(0.4, 2.4)])
+    bot.clock = 1
+    refresh(bot, ROW)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_sighting_requires_new_fill_fetch_after_sparse_cancel(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    await cancel(bot, ROW)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
+    refresh(bot, dict(ROW, custom_id="other"))
+    bot.clock = 6
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.clock = 10
+    bot._hsl_fill_capture_interval = (NOW + 8000, NOW + 9000)
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)

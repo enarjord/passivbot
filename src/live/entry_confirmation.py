@@ -33,17 +33,17 @@ class Entry:
     net_contracts: Fraction = Fraction(0)
     observed_fills: bool = False
     resting_filled: float | None = None
-    max_resting_fill: float = 0.0
+    max_reported_fill: float = 0.0
     missing_since: float | None = None
     sparse_cancel_ms: int | None = None
     absence: realized_close_admission.AbsenceEvidence | None = None
-    removal_min_qty: float | None = None
+    removal_only: bool = False
 
     def clear_cancellation(self):
         self.terminal_qty = None
         self.sparse_cancel_ms = None
         self.absence = None
-        self.removal_min_qty = None
+        self.removal_only = False
 
 
 def _entries(bot):
@@ -111,7 +111,8 @@ def _terminal_cancel(statuses):
     )
 
 
-def _executed_qty(entry, row, *, status):
+def _record_executed_qty(entry, row, *, status):
+    """Keep consistent cumulative executions even if cancellation proof is lost."""
     qty = row.get("filled")
     if type(qty) not in (float, int) or not 0 < qty <= entry.qty:
         return None
@@ -122,6 +123,7 @@ def _executed_qty(entry, row, *, status):
         row, filled, status=status
     ):
         return None
+    entry.max_reported_fill = max(entry.max_reported_fill, qty)
     return qty
 
 
@@ -160,8 +162,9 @@ def acknowledge(bot, order, result, entry):
     if executor.create_reply_reports_failure(result) or not bot.did_create_order(result):
         if not terminal or not executor._write_reply_reports_positive_fill(result):
             return
+    qty = _record_executed_qty(entry, result, status="canceled" if terminal else "open")
     if terminal:
-        entry.terminal_qty = _executed_qty(entry, result, status="canceled")
+        entry.terminal_qty = qty
     entry.identity = reconciler._write_identity(order, result, "create")
     # Ignore any read already in progress when the reply arrived.
     entry.epoch = entry.ledger.epoch
@@ -230,10 +233,7 @@ def cancellation(bot, order, result):
                 # Lighter proves removal only. A partial can still have filled
                 # its remainder while the connector was polling active orders.
                 entry.absence = realized_close_admission.AbsenceEvidence()
-                entry.removal_min_qty = max(
-                    entry.terminal_qty or 0, entry.max_resting_fill,
-                    float(entry.filled), entry.removal_min_qty or 0,
-                )
+                entry.removal_only = True
                 entry.terminal_qty = None
             elif (
                 entry.resting_filled is not None
@@ -245,13 +245,14 @@ def cancellation(bot, order, result):
                 entry.absence = realized_close_admission.AbsenceEvidence()
         else:
             entry.fill_evidence = True
-            qty = _executed_qty(entry, result, status="canceled") if terminal else None
+            qty = _record_executed_qty(entry, result, status="canceled") if terminal else None
             if qty is None:
                 entry.terminal_qty = None
             else:
                 # A delayed reply cannot undo an already reported execution.
                 entry.terminal_qty = max(entry.terminal_qty or 0, qty)
-            entry.sparse_cancel_ms = entry.absence = entry.removal_min_qty = None
+            entry.sparse_cancel_ms = entry.absence = None
+            entry.removal_only = False
 
 
 def waiting(bot):
@@ -314,8 +315,7 @@ def observe_fills(bot, events, *, unchanged=False):
                 entry.net_contracts += qty if adds else -qty
     for entry in pending:
         entry.observed_fills = True
-        if entry.removal_min_qty is not None:
-            entry.removal_min_qty = max(entry.removal_min_qty, float(entry.filled))
+        entry.max_reported_fill = max(entry.max_reported_fill, float(entry.filled))
 
 
 def _report(bot, entry, status, now):
@@ -387,18 +387,13 @@ def _settled(bot, entry):
         and target < float(entry.filled) <= entry.qty
     ):
         target = entry.filled
-    partial_removal = (
-        entry.absence is not None
-        and entry.removal_min_qty is not None
-        and entry.removal_min_qty <= float(entry.filled) < entry.qty
-    )
+    partial_removal = entry.removal_only and 0 < float(entry.filled) < entry.qty
     if partial_removal:
         target = entry.filled
     size = position_size(bot, entry.symbol, entry.pside)
     return (
         target > 0
-        # A stale book row or cancel reply cannot undo an observed execution.
-        and float(target) >= entry.max_resting_fill
+        and math.isclose(entry.filled, entry.max_reported_fill, rel_tol=1e-12)
         and math.isclose(entry.filled, target, rel_tol=1e-12)
         and size is not None
         and entry.before is not None
@@ -437,35 +432,42 @@ def reconcile(bot):
             and matches[0].get("reduce_only") is not True
         )
         entry.resting_filled = None
-        if matches and not working and entry.absence is not None:
-            # An ambiguous identity interrupts the sequence of clean pairs.
-            entry.absence = realized_close_admission.AbsenceEvidence()
+        if matches and entry.sparse_cancel_ms is not None:
+            # Even a conflicting sighting invalidates an earlier fill read.
+            entry.sparse_cancel_ms = int(utc_ms())
+            if not working and entry.absence is not None:
+                entry.absence = realized_close_admission.AbsenceEvidence()
         if working:
             row = matches[0]
-            entry.fill_evidence |= _fill_evidence(bot, row)
-            if not entry.fill_evidence and reconciler._open_row_zero_fill(bot, row) is True:
+            row_evidence = _fill_evidence(bot, row)
+            entry.fill_evidence |= row_evidence
+            # A lagging zero is conclusive only about this snapshot. It cannot
+            # erase an earlier execution or invalidate its cancellation.
+            zero = (
+                not row_evidence
+                and reconciler._open_row_zero_fill(bot, row) is True
+                and not realized_close_admission._row_remaining_contradicts_filled(
+                    row, Fraction(0), status="open"
+                )
+            )
+            if zero and not entry.fill_evidence:
                 entry.resting_filled = 0.0
-            elif (qty := _executed_qty(entry, row, status="open")) is not None:
-                entry.max_resting_fill = max(entry.max_resting_fill, qty)
+            elif (qty := _record_executed_qty(entry, row, status="open")) is not None:
                 if qty < entry.qty:
                     entry.resting_filled = qty
             if (
                 entry.missing_since is not None
-                or entry.resting_filled is None
+                or (entry.resting_filled is None and not zero)
                 or (
                     entry.sparse_cancel_ms is None
                     and entry.terminal_qty is not None
-                    and entry.max_resting_fill > entry.terminal_qty
+                    and entry.max_reported_fill > entry.terminal_qty
                 )
             ):
                 # A return after absence, an inconclusive/full row or a
                 # contradicted terminal reply invalidates old cancel proof.
                 # Preserve observed fills for a new cancel or full execution.
                 entry.clear_cancellation()
-            elif entry.sparse_cancel_ms is not None:
-                # The order may still execute. Do not reuse a fill read from
-                # before its last sighting if it disappears again.
-                entry.sparse_cancel_ms = int(utc_ms())
             if entry.missing_since is None:
                 continue
             if entry.resting_filled is not None or (entry.post_only and not entry.fill_evidence):

@@ -124,7 +124,8 @@ Look for `execution.entry_confirmation` events. A matching resting order, confir
 or matching fills reflected in the position can end the wait early. An unresolved absence keeps
 fill polling on its active schedule. When an exchange omits canceled quantities, a successful
 targeted cancel can use the reported resting quantity after a fill check started after the
-latest cancel reply and any later sighting. If the order disappears and then returns, a
+latest cancel reply and any later sighting. The bot retains the largest confirmed fill even
+if later order or fill data shows less. If the order disappears and then returns, a
 subsequent disappearance needs a new cancellation or confirmation of a full fill.
 On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
 A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three separate

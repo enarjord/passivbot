@@ -165,9 +165,10 @@ disappears again. A terminal zero-fill cancel resolves on subsequent absence. Ac
 raw and normalized cancellation states, including Bybit partial cancellation reported as
 closed. Pending cancellation and contradictory quantities cannot establish a terminal fill.
 A connector-confirmed targeted cancel with sparse fields can use the last explicit resting
-quantity when no disappearance intervened. Never settle below the largest consistent partial
-seen on the book, including after the cancel reply. Wait for a fill fetch started after the
-latest cancel reply and any later resting observation, even for zero fill. Discard earlier
+quantity when no disappearance intervened. Never settle below the largest consistent cumulative
+execution seen in a create reply, cancel reply, resting order or matched fill history. A stale
+zero before disappearance cannot erase a known partial. Wait for a fill fetch started after
+the latest cancel reply and any later sighting, including conflicting rows, even for zero fill. Discard earlier
 cancellation evidence when the exact order returns after an absence, reports a full or
 inconclusive execution, or contradicts an explicit terminal quantity. Retain the execution
 evidence and require a new cancellation or a confirmed full fill to settle before expiry.
