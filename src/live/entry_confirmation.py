@@ -299,6 +299,16 @@ def _settled(bot, entry):
     ledger = bot._ensure_freshness_ledger()
     if any(ledger.surface_epoch(name) < pending.get(name, 0) for name in ("positions", "fills")):
         return False
+    if entry.sparse_cancel_ms is not None and entry.terminal_qty is not None:
+        # A pre-cancel resting row is not a terminal execution report. Wait
+        # for a real fill fetch started after the reply, even for zero fill.
+        interval = getattr(bot, "_hsl_fill_capture_interval", None)
+        if (
+            not interval
+            or interval[0] <= entry.sparse_cancel_ms
+            or interval[1] > ledger.surface_updated_ms("fills")
+        ):
+            return False
     if not entry.fill_evidence:
         if entry.terminal_qty == 0:
             return True
@@ -373,14 +383,17 @@ def reconcile(bot):
                 entry.resting_filled = 0.0
             elif (qty := _executed_qty(entry, row, status="open")) is not None and qty < entry.qty:
                 entry.resting_filled = qty
+            if entry.sparse_cancel_ms is not None:
+                # The order may still execute. Do not reuse a fill read from
+                # before its last sighting if it disappears again.
+                entry.sparse_cancel_ms = int(utc_ms())
             if entry.missing_since is None:
                 continue
-            if entry.terminal_qty is None and (
-                entry.resting_filled is not None or (entry.post_only and not entry.fill_evidence)
-            ):
+            if entry.resting_filled is not None or (entry.post_only and not entry.fill_evidence):
                 _report(bot, entry, "resting", now)
                 entry.missing_since = None
-                entry.absence = None
+                if entry.absence is not None:
+                    entry.absence = realized_close_admission.AbsenceEvidence()
                 continue
         if not matches and _settled(bot, entry):
             if entry.missing_since is not None:

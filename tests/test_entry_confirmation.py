@@ -27,6 +27,7 @@ def bot(monkeypatch):
     b._create_failure_guard = CreateFailureGuard()
     b.get_exchange_time = lambda: NOW + int(b.clock * 1000)
     monkeypatch.setattr(confirmation, "monotonic", lambda: b.clock)
+    monkeypatch.setattr(confirmation, "utc_ms", lambda: b.get_exchange_time())
     monkeypatch.setattr(executor, "record_cancel_connector_admission", lambda *_: None)
     b.events = []
     b._emit_live_event = lambda *a, **kw: b.events.append(LiveEvent(*a, **kw))
@@ -391,13 +392,15 @@ async def test_targeted_sparse_cancel_of_resting_order(bot, filled):
     bot.reply = {"id": "venue", "status": None, "amount": None, "filled": None, "remaining": None}
     await cancel(bot, row)
     refresh(bot, fills=False)
+    assert confirmation.blocked(bot, RETRY)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 1, NOW + 2)
     if filled:
-        assert confirmation.blocked(bot, RETRY)
         confirmation.observe_fills(bot, [fill(filled, 2.0 + filled)])
         refresh(bot)
         assert confirmation.blocked(bot, RETRY)
         bot.positions[SYMBOL]["long"]["size"] += filled
-        refresh(bot)
+    refresh(bot)
     assert not confirmation.blocked(bot, RETRY)
     await create(bot, RETRY)
     assert bot.sent == ["first", "cancel", "second"]
@@ -466,6 +469,10 @@ async def test_fill_racing_sparse_cancel_requires_position(bot, qty):
     await create(bot, ENTRY)
     refresh(bot, ROW)
     await cancel(bot, ROW)
+    refresh(bot, fills=False)
+    assert (await create(bot, RETRY)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 1, NOW + 2)
     confirmation.observe_fills(bot, [fill(qty, 2.0 + qty)])
     refresh(bot)
     assert confirmation.blocked(bot, RETRY)
@@ -602,7 +609,7 @@ async def test_sparse_cancel_target_bound_by_connector(bot, venue, filled, monke
             bot.reply["_passivbot_cancel_requires_full_authoritative_confirmation"] = True
     await cancel(bot, row)
     refresh(bot, fills=False)
-    assert confirmation.blocked(bot, RETRY) is (bool(filled) or venue in {"lighter", "already_gone"})
+    assert confirmation.blocked(bot, RETRY)
     if filled:
         confirmation.observe_fills(bot, [fill(filled, 2.4)])
         bot.positions[SYMBOL]["long"]["size"] = 2.4
@@ -668,5 +675,37 @@ async def test_split_decimal_fills_can_settle_back_to_flat(bot):
         fill(0.2, 0.3),
         fill(-0.3, 0.0, side="sell", client_order_id="exit"),
     ])
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filled", [0.0, 0.4])
+async def test_reappearance_after_sparse_cancel_rearms_on_next_absence(bot, filled):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=filled, amount=1.0, remaining=1.0 - filled)
+    refresh(bot, row)
+    await cancel(bot, row)
+    refresh(bot, fills=False)
+    assert confirmation.blocked(bot, RETRY)
+    for bot.clock in (10, 301):
+        refresh(bot, row)
+        assert not confirmation.blocked(bot, RETRY)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    assert [event.data["outcome"] for event in bot.events] == ["waiting", "resting", "waiting"]
+
+
+@pytest.mark.asyncio
+async def test_sparse_cancel_cannot_use_fill_fetch_started_before_reply(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.clock = 2
+    await cancel(bot, ROW)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 1000, NOW + 4000)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot._hsl_fill_capture_interval = (NOW + 4001, NOW + 5000)
     refresh(bot)
     assert not confirmation.blocked(bot, RETRY)

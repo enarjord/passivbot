@@ -162,7 +162,8 @@ partial row ends that absence. Keep tracking the order and retain fill evidence 
 disappears again. A terminal zero-fill cancel resolves on subsequent absence. Pending cancellation
 and contradictory quantities cannot establish a terminal fill. A connector-confirmed targeted
 cancel with sparse fields can use the last explicit resting quantity when no disappearance
-intervened. An omitted reply ID is acceptable if the connector confirms the target and no ID
+intervened. Wait for a fill fetch started after the reply and any later resting observation
+before using that quantity, even for zero fill. An omitted reply ID is acceptable if the connector confirms the target and no ID
 conflicts. Preserve full confirmation for venues that require it. Without resting evidence,
 a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
 refresh pairs without matching or ambiguous activity. An unresolved absence keeps periodic
