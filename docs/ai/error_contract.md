@@ -148,6 +148,24 @@ order or account update requires full confirmation. An exact echo of a create st
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
+Successful reads can still show the pre-fill position and no fills. Track acknowledged entries
+by symbol and exact order identity beyond the first open-order proof, including orders that were
+visible before disappearing. Starting with the first unexplained absence, defer only new entries
+on that symbol and position side before capacity selection and at transport. Leave cancellation,
+close and independent entry admission intact. Cooldown settings and pending or repeated successful
+fill refreshes cannot independently clear the deferral.
+
+An exact resting zero-fill row (including the post-only exception above) restores ordinary
+reconciliation. When absent, a matching clean zero-fill cancellation resolves the order. A clean
+targeted cancellation omitting fill quantities needs three distinct covered open-order and fill
+refresh pairs without matching or ambiguous activity. Fill evidence requires exact fills totaling
+the order quantity or the confirmed terminal partial quantity, and a changed position size
+consistent with the latest reconstructed fill size. At the first open-order refresh at or after
+300 seconds of unresolved absence, report degraded expiry and release this check. A longer lag
+can still permit a duplicate. The in-memory evidence survives internal bot replacement and resets
+on process restart. It grants no trading permission and never substitutes an order or position
+for current exchange facts and Rust intent.
+
 One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
 limit creates. Admit one write per independent exchange position scope, using
 symbol and position side in hedge mode and symbol in one-way mode. The configured

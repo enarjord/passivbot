@@ -57,6 +57,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `execution.create_sent`
 - `execution.create_skipped`
 - `execution.create_succeeded`
+- `execution.entry_confirmation`
 - `execution.min_cost_attribution`
 - `fill.corrected`
 - `fill.ingested`
@@ -194,6 +195,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `current_balance_unavailable`
 - `ema_fallback_used`
 - `entry_cooldown_position_delta`
+- `entry_order_missing`
 - `exchange_acknowledged`
 - `exchange_config_refresh`
 - `exchange_config_refresh_failed`

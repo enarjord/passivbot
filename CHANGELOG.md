@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. Closes, cancellations and other symbols or position sides remain eligible.
+
 - Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
 
 - Fix Trailing Martingale GPU entry drift during long price EMA warmups. Directional NVIDIA CUDA replays with ordinary market orders disabled also retain higher precision for passive fills and portfolio exposure limits, preventing eligible quantity steps from being lost near the cap.

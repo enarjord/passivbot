@@ -112,6 +112,18 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Missing entry orders
+
+An exchange can acknowledge an entry and then omit it from open orders before its fill and
+position update arrive. Passivbot pauses new entries on that symbol and position side for
+up to five minutes from the first unexplained absence. This applies even with entry cooldown
+disabled. Closes, cancellations and other entry scopes keep their usual checks.
+
+Look for `execution.entry_confirmation` events. A matching resting order, confirmed cancellation
+or matching fills reflected in the position can end the wait early. An `expired` warning means
+the next eligible plan can proceed using current exchange data. Check the exchange's order and
+fill history if this recurs. A process restart loses this in-memory check.
+
 ## Stops after order creation failures
 
 The bot exits with status 1 after sustained create failures or an explicit Hyperliquid

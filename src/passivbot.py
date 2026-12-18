@@ -68,6 +68,7 @@ from fill_events_manager import (
 from live import (
     candle_ws,
     close_replacement_diagnostics,
+    entry_confirmation,
     executor,
     held_entry_availability,
     market_data,
@@ -10631,6 +10632,8 @@ class Passivbot:
         """Escalate follow-up confirmations only when the current refresh cohort was insufficient."""
         refreshed_surfaces = set(refreshed_surfaces or set())
         changed_all = set(self._ensure_freshness_ledger().changed_surfaces_at_epoch())
+        if "open_orders" in refreshed_surfaces:
+            entry_confirmation.reconcile(self)
         # Every open-order refresh, including the owner's three-surface read,
         # must prove that recent local writes did not fill.
         if "open_orders" in refreshed_surfaces and self._local_writes_lack_fill_proof():
@@ -12315,6 +12318,8 @@ class Passivbot:
             )
             guard = getattr(self, "_create_failure_guard", None)
             if guard is not None and fill_fetch_completed:
+                if not tape_unchanged_by_proof:
+                    entry_confirmation.observe_fills(self, all_events)
                 guard.confirm(
                     self,
                     (
