@@ -682,18 +682,19 @@ class OrdinaryScopeWave:
         Exchanges may omit fill fields from a create reply. That reply still
         names an accepted order; fill and continuation checks are separate.
         """
+        from live.executor import create_reply_reports_failure
+
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
         return (
             isinstance(result, dict)
+            and not create_reply_reports_failure(result)
             and bot.did_create_order(result)
             and self.identifies_create(bot, order, result)
         )
 
     def identifies_create(self, bot, order, result):
-        """Check wave identity even when a partial fill ended in cancellation."""
-        from live.executor import create_reply_reports_failure
-
+        """Check identity separately from acceptance for terminal executions."""
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
         if not isinstance(result, dict):
@@ -727,7 +728,6 @@ class OrdinaryScopeWave:
             and identity not in self.existing_orders
             and identity not in self.acknowledged_creates
             and not reconciler.write_reply_conflicts_with_target(order, result)
-            and not create_reply_reports_failure(result)
             and not any(
                 _row_conflicts_with_create(row)
                 for row in _open_order_rows(bot, order["symbol"])

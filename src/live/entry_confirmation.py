@@ -125,6 +125,23 @@ def _executed_qty(entry, row, *, status):
     return qty
 
 
+def _lighter_terminal_execution(result, statuses):
+    # Lighter returns the inactive order on create. CCXT translates the raw
+    # cancellation reason, sometimes to "rejected" even with an executed leg.
+    info = result.get("info")
+    if not isinstance(info, dict) or info.get("filled_base_amount") in (None, ""):
+        return False
+    reason, status = info.get("status"), result.get("status")
+    if not isinstance(reason, str) or not reason.startswith("canceled-"):
+        return False
+    if status == "rejected":
+        if reason not in {"canceled-position-not-allowed", "canceled-margin-not-allowed"}:
+            return False
+    elif status not in ("canceled", "expired"):
+        return False
+    return statuses == {status, reason}
+
+
 def acknowledge(bot, order, result, entry):
     from live import executor
 
@@ -135,15 +152,14 @@ def acknowledge(bot, order, result, entry):
     if (
         not isinstance(result, dict)
         or not reconciler.extract_order_exchange_id(result)
-        or executor.create_reply_reports_failure(result)
         or reconciler.write_reply_conflicts_with_target(order, result, check_exchange_id=False)
     ):
         return
-    terminal = _terminal_cancel(executor._write_result_statuses(result))
-    if not bot.did_create_order(result) and not (
-        terminal and executor._write_reply_reports_positive_fill(result)
-    ):
-        return
+    statuses = executor._write_result_statuses(result)
+    terminal = _terminal_cancel(statuses) or _lighter_terminal_execution(result, statuses)
+    if executor.create_reply_reports_failure(result) or not bot.did_create_order(result):
+        if not terminal or not executor._write_reply_reports_positive_fill(result):
+            return
     if terminal:
         entry.terminal_qty = _executed_qty(entry, result, status="canceled")
     entry.identity = reconciler._write_identity(order, result, "create")
@@ -421,6 +437,9 @@ def reconcile(bot):
             and matches[0].get("reduce_only") is not True
         )
         entry.resting_filled = None
+        if matches and not working and entry.absence is not None:
+            # An ambiguous identity interrupts the sequence of clean pairs.
+            entry.absence = realized_close_admission.AbsenceEvidence()
         if working:
             row = matches[0]
             entry.fill_evidence |= _fill_evidence(bot, row)

@@ -843,7 +843,7 @@ async def test_lighter_removal_cannot_hide_fill_racing_partial_cancel(bot, remai
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gap", ["ambiguous", "conflict", "missing", "coverage"])
+@pytest.mark.parametrize("gap", ["ambiguous", "conflict", "missing", "coverage", "book_conflict"])
 async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap):
     await create(bot, ENTRY)
     row = dict(ROW, filled=0.4, remaining=0.6, amount=1.0)
@@ -872,7 +872,10 @@ async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap)
                 tape = [fill(0.4, 2.4, raw=[{"data": {"order": "other"}}])]
         bot.clock = n * 5
         bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
-        refresh(bot)
+        bot.fetched_open_orders = (
+            [dict(row, custom_id="other")] if gap == "book_conflict" and n == 3 else []
+        )
+        refresh(bot, *bot.fetched_open_orders)
         assert confirmation.blocked(bot, RETRY) is (n < 6)
 
 
@@ -952,3 +955,57 @@ async def test_reappearing_order_needs_new_cancel_after_book_gap(bot):
     bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
     refresh(bot)
     assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_status, status",
+    [
+        ("canceled-too-much-slippage", "canceled"),
+        ("canceled-self-trade", "canceled"),
+        ("canceled-expired", "expired"),
+        ("canceled-not-enough-liquidity", "canceled"),
+        ("canceled-margin-not-allowed", "rejected"),
+        ("canceled-position-not-allowed", "rejected"),
+    ],
+)
+@pytest.mark.parametrize("filled", [0.0, 0.4])
+async def test_lighter_terminal_create_tracks_execution_without_accepting_rejection(
+    bot, raw_status, status, filled
+):
+    from exchanges.lighter import AsyncLighter, encode_client_id
+
+    order = dict(ENTRY, custom_id="0x000100000001")
+    parser = AsyncLighter()
+    market = dict(
+        id="1", symbol=SYMBOL, swap=True, spot=False, contract=True, type="swap",
+        base="BTC", quote="USDC", settle="USDC", linear=True, inverse=False,
+        precision={"amount": 0.1, "price": 0.1},
+    )
+    parser.markets_by_id = {"1": [market]}
+    try:
+        bot.reply = parser.parse_order(
+            dict(
+                market_index=1, order_id="123", status=raw_status,
+                client_order_id=str(encode_client_id(order["custom_id"])),
+                initial_base_amount="1.0", filled_base_amount=str(filled),
+                remaining_base_amount=str(1.0 - filled), is_ask=False, price="100",
+                type="limit", time_in_force="good-till-time",
+            ),
+            market,
+        )
+    finally:
+        await parser.close()
+    assert bot.reply["status"] == status
+    assert not bot.did_create_order(bot.reply)
+    assert executor.create_reply_reports_failure(bot.reply) is (not filled or status == "rejected")
+    await create(bot, order)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY) is bool(filled)
+    if filled:
+        confirmation.observe_fills(bot, [fill(filled, 2.4, client_order_id=order["custom_id"])])
+        refresh(bot)
+        assert confirmation.blocked(bot, RETRY)
+        bot.positions[SYMBOL]["long"]["size"] = 2.4
+        refresh(bot)
+        assert not confirmation.blocked(bot, RETRY)

@@ -20,7 +20,10 @@ side, price, or quantity. Quantities are base units, not `quote_multiplier` cont
 
 Serialize signed writes and propagate failures. A `sendTx` receipt is pending transaction evidence,
 not an active-order acknowledgement. Confirm the exact client ID through active/inactive orders;
-confirm removal through authoritative active orders. The adapter marks confirmed absence
+confirm removal through authoritative active orders. If an inactive order returned on create
+reports a positive fill and a reason-specific cancellation, track the execution even when
+CCXT maps a margin or position restriction to a rejection. Keep the failed write classification.
+The adapter marks confirmed absence
 separately from an ambiguous cancellation. Still require full account and fill confirmation
 because removal can reflect a fill. For an unfilled or partially filled entry, require three
 covered open-order and fill refresh pairs with the same executed quantity. Confirm any partial

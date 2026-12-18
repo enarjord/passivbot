@@ -126,7 +126,8 @@ fill polling on its active schedule. When an exchange omits canceled quantities,
 targeted cancel can use the reported resting quantity after a fill check started after the
 latest cancel reply and any later sighting. If the order disappears and then returns, a
 subsequent disappearance needs a new cancellation or confirmation of a full fill.
-Lighter confirms only removal. For an unfilled or partially filled entry, three separate
+On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
+A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three separate
 order and fill refreshes must agree on the executed quantity. A fill racing a cancel may
 still arrive late. An order removed by the venue without a matching cancel or fill, including a
 late post-only rejection, can pause entries for the full five minutes.

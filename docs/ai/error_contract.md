@@ -151,7 +151,9 @@ unmet, the live owner waits at most one second before its next protective read.
 Successful reads can still show the pre-fill position and no fills. Track acknowledged entries
 by symbol and exact order identity beyond the first open-order proof, including orders that were
 visible before disappearing. Include identified creates that partially filled before cancellation
-or expiry. Starting with the first unexplained absence, defer new entries in the exchange position
+or expiry. On Lighter, retain positive execution evidence from the identified inactive order
+even if CCXT classifies the remaining quantity as rejected. This cannot turn a failed create
+into an accepted write. Starting with the first unexplained absence, defer new entries in the exchange position
 scope before capacity selection and at transport. In hedge mode this is one side of the symbol.
 In one-way mode it covers both directions. Leave cancellation, close and independent entry
 admission intact. Cooldown settings and pending or repeated successful fill refreshes cannot
