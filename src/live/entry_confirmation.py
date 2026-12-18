@@ -33,6 +33,7 @@ class Entry:
     net_contracts: Fraction = Fraction(0)
     observed_fills: bool = False
     resting_filled: float | None = None
+    max_resting_fill: float = 0.0
     missing_since: float | None = None
     sparse_cancel_ms: int | None = None
     absence: realized_close_admission.AbsenceEvidence | None = None
@@ -371,6 +372,8 @@ def _settled(bot, entry):
     size = position_size(bot, entry.symbol, entry.pside)
     return (
         target > 0
+        # A stale book row or cancel reply cannot undo an observed execution.
+        and float(target) >= entry.max_resting_fill
         and math.isclose(entry.filled, target, rel_tol=1e-12)
         and size is not None
         and entry.before is not None
@@ -416,8 +419,7 @@ def reconcile(bot):
                 entry.resting_filled = 0.0
             elif (qty := _executed_qty(entry, row, status="open")) is not None and qty < entry.qty:
                 entry.resting_filled = qty
-            if entry.removal_min_qty is not None and entry.resting_filled is not None:
-                entry.removal_min_qty = max(entry.removal_min_qty, entry.resting_filled)
+                entry.max_resting_fill = max(entry.max_resting_fill, qty)
             if entry.sparse_cancel_ms is not None:
                 # The order may still execute. Do not reuse a fill read from
                 # before its last sighting if it disappears again.

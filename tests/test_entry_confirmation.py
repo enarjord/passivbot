@@ -698,6 +698,40 @@ async def test_reappearance_after_sparse_cancel_rearms_on_next_absence(bot, fill
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [0.0, 0.1])
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_sparse_cancel_respects_larger_partial_seen_on_book(bot, initial, cancel_first):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=initial, amount=1.0, remaining=1.0 - initial)
+    refresh(bot, row)
+    if cancel_first:
+        await cancel(bot, row)
+    bot.clock = 1
+    refresh(bot, dict(row, filled=0.4, remaining=0.6))
+    # A subsequent stale book row cannot lower the observed execution.
+    bot.clock = 2
+    refresh(bot, dict(row, filled=0.2, remaining=0.8))
+    if not cancel_first:
+        await cancel(bot, row)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
+    confirmation.observe_fills(bot, [fill(0.2, 2.2)])
+    bot.positions[SYMBOL]["long"]["size"] = 2.2
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    assert (await create(bot, RETRY)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
+    bot.clock = 10
+    bot._hsl_fill_capture_interval = (NOW + 8000, NOW + 9000)
+    confirmation.observe_fills(bot, [fill(0.2, 2.2), fill(0.2, 2.4)])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+    assert bot.sent == ["first", "cancel"]
+
+
+@pytest.mark.asyncio
 async def test_sparse_cancel_cannot_use_fill_fetch_started_before_reply(bot):
     await create(bot, ENTRY)
     refresh(bot, ROW)
