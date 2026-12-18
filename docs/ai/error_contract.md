@@ -181,8 +181,9 @@ Preserve full confirmation for venues that require it. Without resting evidence,
 a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
 refresh pairs without matching or ambiguous activity. When a venue confirms only removal,
 require three covered pairs for both zero and partial execution. Each must agree on the exact
-matched quantity with no ambiguous fills. A changed partial restarts the count. A confirmed
-full fill settles normally. Unresolved absences keep periodic fill polling on its active cadence.
+matched quantity with no ambiguous fills. A changed or missing partial, a conflicting fill,
+or a position that disagrees with the partial restarts the count. A confirmed full fill settles
+normally. Unresolved absences keep periodic fill polling on its active cadence.
 
 For a fill, require exact order fills totaling the order quantity or the canceled partial
 quantity. After a sparse cancel of a known resting order, include additional matched fills that

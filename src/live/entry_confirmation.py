@@ -393,7 +393,7 @@ def _settled(bot, entry):
     if partial_removal:
         target = entry.filled
     size = position_size(bot, entry.symbol, entry.pside)
-    return (
+    execution_confirmed = (
         target > 0
         and math.isclose(entry.filled, entry.max_reported_fill, rel_tol=1e-12)
         and math.isclose(entry.filled, target, rel_tol=1e-12)
@@ -405,8 +405,14 @@ def _settled(bot, entry):
             rel_tol=1e-12,
             abs_tol=max(math.ulp(size), math.ulp(entry.before)),
         )
-        and (not partial_removal or _covered_absence(bot, entry))
     )
+    if not execution_confirmed:
+        # A missing partial or a lagging position can fail before the coverage
+        # check sees the gap. Keep the read revisions, but restart the count.
+        if entry.removal_only and entry.absence is not None:
+            entry.absence.clean_refreshes = 0
+        return False
+    return not partial_removal or _covered_absence(bot, entry)
 
 
 def reconcile(bot):

@@ -128,8 +128,9 @@ latest cancel reply and any later sighting. The bot retains the largest confirme
 if later order or fill data shows less. If the order disappears and then returns, a
 subsequent disappearance needs a new cancellation or confirmation of a full fill.
 On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
-A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three separate
-order and fill refreshes must agree on the executed quantity. A fill racing a cancel may
+A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three consecutive
+order and fill refreshes must agree on the executed quantity. If the position disagrees with a
+partial fill, the count starts over. A fill racing a cancel may
 still arrive late. An order removed by the venue without a matching cancel or fill, including a
 late post-only rejection, can pause entries for the full five minutes.
 

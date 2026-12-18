@@ -843,7 +843,13 @@ async def test_lighter_removal_cannot_hide_fill_racing_partial_cancel(bot, remai
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gap", ["ambiguous", "conflict", "missing", "coverage", "book_conflict"])
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "ambiguous", "ambiguous_with_position", "conflict", "missing", "coverage",
+        "book_conflict", "stale_position",
+    ],
+)
 async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap):
     await create(bot, ENTRY)
     row = dict(ROW, filled=0.4, remaining=0.6, amount=1.0)
@@ -854,8 +860,6 @@ async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap)
     )
     await cancel(bot, row)
     partial = fill(0.4, 2.4)
-    confirmation.observe_fills(bot, [partial])
-    bot.positions[SYMBOL]["long"]["size"] = 2.4
     bot.fetched_open_orders = []
     bot._pnls_manager = SimpleNamespace(
         get_coverage_status=lambda **kw: {"ready": ready}, get_events=lambda **kw: tape
@@ -863,14 +867,22 @@ async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap)
     for n in range(1, 7):
         ready = n != 3 or gap != "coverage"
         tape = [partial]
+        size = 2.4
         if n == 3:
             if gap == "missing":
                 tape = []
-            elif gap == "ambiguous":
+            elif gap in ("ambiguous", "ambiguous_with_position"):
                 tape.append(fill(0.1, 2.5, client_order_id=""))
+                if gap == "ambiguous_with_position":
+                    size = 2.5
             elif gap == "conflict":
                 tape = [fill(0.4, 2.4, raw=[{"data": {"order": "other"}}])]
+            elif gap == "stale_position":
+                size = 2.0
         bot.clock = n * 5
+        # update_pnls observes the current tape before the account is reconciled.
+        confirmation.observe_fills(bot, tape)
+        bot.positions[SYMBOL]["long"]["size"] = size
         # Each pair includes a new fetch started since the preceding sighting.
         now = bot.get_exchange_time()
         bot._hsl_fill_capture_interval = (now - 1000, now - 1)
