@@ -141,8 +141,20 @@ If `ordinary_accepted_age` keeps growing, check `planning.unavailable` for repea
 `cycle.completed` timing `timings_ms.authoritative` with the ten-second quote lifetime.
 This measures the account refresh as a whole, including overlapping reads.
 
-With HSL enabled, the bot retries after protection when the first retry path keeps
-missing the freshness window. A `planning.ordinary_planning_starved` warning with
+With HSL enabled, the bot gives recovery up to one second after protection.
+If preparation finishes during the execution delay, the next pass can use it
+after protection while the same account snapshot is still fresh. If the account,
+quotes or close EMAs expire during calculation, or the candle minute changes,
+the bot discards that plan and continues refreshing.
+
+Full preparation can still miss both opportunities. For example, with the default
+two-second execution delay, a 3.5-second Forager preparation can finish during
+the next account read. If each read takes 12 seconds or longer, quotes can expire
+again before use. This pattern can prevent all ordinary plans from being accepted
+even while protective passes continue. These timings illustrate one possible
+schedule. The exact outcome also depends on quote timing and the candle minute.
+
+A `planning.ordinary_planning_starved` warning with
 reason `prepared_inputs_expired` identifies repeated failures. If they persist for
 five minutes, the bot reports an error and continues protection and recovery. The
 error can repeat every five minutes. Account outages and confirmation waits end

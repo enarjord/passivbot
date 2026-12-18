@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Recover ordinary planning when slow account reads repeatedly outlast quotes with HSL enabled. Quote renewal respects the original close EMA deadlines. After five minutes of repeated expiry the bot reports an error and keeps running protection.
+- Give ordinary planning another chance after HSL protection when slow account reads outlast quotes. Discard late recovery plans if their account snapshot expires. [Planning can still stall](docs/troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads) when full preparation takes 3.5 seconds and account reads take 12 seconds or more at the default execution delay. After five minutes of repeated expiry the bot reports an error and keeps running protection.
 
 - Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
 

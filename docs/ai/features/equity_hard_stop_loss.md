@@ -165,9 +165,15 @@ that outlasts the wait remains owned across passes. A recovery ready at the next
 pass can run immediately after pre-read protection, before another slow account
 read ages its quotes. This requires the original, still-current account cohort,
 no pending confirmations, no detected changes or protective writes, the same
-completed minute and current prepared quotes. Recheck the account stamps,
-universe, trailing anchors, receipts and quotes through normal admission.
+completed minute, valid close EMAs and current prepared quotes. Recheck the
+completed minute, close EMA deadlines and the quotes used in the calculation
+before service. A newer cached quote cannot extend the plan's lifetime.
+Keep normal account, universe, trailing anchor and receipt checks. If the account
+expires during calculation, discard this recovery plan. Do not retry it against
+a later account read, even if the account facts appear unchanged.
 Keep the scheduled account read, its protection pass and the normal inter-cycle wait.
+When preparation consistently finishes during the next slow account read,
+[ordinary planning can still stall](../../troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads).
 See [expiry escalation](../error_contract.md#live-action-readiness).
 The planner, venue order caps and reconciliation ranking use the same accepted
 quote cohort.

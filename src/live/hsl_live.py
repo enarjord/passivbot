@@ -2729,9 +2729,18 @@ class Owner:
             and not self._current_account_unavailable(int(utc_ms()))
             and self._ordinary_account_cohort() == cohort
             and not self._ordinary_account_fact_changes(preparation.account)
-            and preparation.strategy_minute == self.bot._completed_candle_health_now_ms() // 60_000
-            and self._prepared_ordinary_quotes_current(preparation)
+            and self._late_recovery_expiry(preparation) is None
         )
+
+    def _late_recovery_expiry(self, preparation):
+        if (
+            preparation.strategy_minute != self.bot._completed_candle_health_now_ms() // 60_000
+            or not self._current_close_emas(preparation)
+        ):
+            return "prepared_strategy_inputs_expired"
+        if not self._prepared_ordinary_quotes_current(preparation):
+            return "prepared_market_inputs_unavailable"
+        return None
 
     def _reset_ordinary_expiry(self):
         self._ordinary_expiries = 0
@@ -2786,7 +2795,13 @@ class Owner:
                 )
             return await self._plan_after_protection(preparation, account_cohort)
         except OrdinaryPlanDeferred as exc:
-            if isinstance(exc, _OrdinaryAccountExpired):
+            if before_read and (self._unmet_confirmations() or bot.state_change_detected_by_symbol):
+                self._reset_ordinary_expiry()
+            elif isinstance(exc, _OrdinaryAccountExpired) or (
+                before_read and exc.reason in {
+                    "prepared_strategy_inputs_expired", "prepared_market_inputs_unavailable"
+                }
+            ):
                 if self._ordinary_expiries == expiries_before:
                     self._record_ordinary_expiry()
             elif exc.reason == "current_account_inputs_unavailable":
@@ -2934,6 +2949,15 @@ class Owner:
             reconciling = True
             cancels, creates = await bot._reconcile_prepared_ordinary(strategy, quotes, receipts)
             ready = self._freeze_ordinary_plan(account, cancels, creates)
+            if before_read and ready is not None:
+                if self._unmet_confirmations() or bot.state_change_detected_by_symbol:
+                    raise OrdinaryPlanDeferred("current_account_inputs_unavailable")
+                if self._ordinary_account_cohort() != account_cohort:
+                    raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
+                # Recheck the quotes that Rust consumed. A new cache hit cannot
+                # extend the lifetime of an already calculated recovery plan.
+                if reason := self._late_recovery_expiry(replace(preparation, quotes=quotes)):
+                    raise OrdinaryPlanDeferred(reason)
             if ready is None or rebase_reason is None:
                 plan = ready
             else:
@@ -3456,6 +3480,7 @@ class Owner:
         recoverable_io_failure = False
         ordinary_executed = False
         retry_after_refresh = False
+        pre_read_recovery = False
         timings = dict(authoritative=0, protection=0, ordinary_execute=0)
         cycle_id = None
         ordinary_admission = None
@@ -3516,6 +3541,7 @@ class Owner:
                     and self._can_use_late_recovery(preparation, recovery_cohort)
                 ):
                     self.poll_inputs()
+                    pre_read_recovery = True
                     plan = await self._calculate_ordinary(
                         preparation, recovery_cohort, timings, before_read=True
                     )
@@ -3527,10 +3553,20 @@ class Owner:
                 reason = await self._service_ordinary(plan, timings, now=gate_ms)
                 ordinary_executed = reason is None
                 if reason is not None:
-                    retry_after_refresh = (
+                    account_expired = (
                         reason == "current_account_inputs_unavailable"
                         and self._can_retry_expired_account(plan[3], gate_ms)
                     )
+                    # A late recovery is valid only on its original protected
+                    # cohort. The next read can outlive its quotes and EMAs.
+                    retry_after_refresh = account_expired and not pre_read_recovery
+                    if (
+                        pre_read_recovery
+                        and account_expired
+                        and not self._unmet_confirmations()
+                        and not bot.state_change_detected_by_symbol
+                    ):
+                        self._record_ordinary_expiry()
                     ordinary_admission = self._describe_ordinary_rejection(
                         plan, now_ms=gate_ms, handoff="ready_at_entry", reason=reason
                     )

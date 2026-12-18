@@ -375,7 +375,8 @@ async def test_unrelated_wait_breaks_expiry_streak(owner_handoff, monkeypatch, g
     "block",
     [
         "none", "protection", "epoch", "confirmation", "prior_change", "rollover", "stale",
-        "trailing_rollover", "trailing_confirmation",
+        "deadline", "trailing_rollover", "trailing_deadline", "trailing_quotes",
+        "trailing_account", "trailing_confirmation", "trailing_change",
     ],
 )
 async def test_late_recovery_requires_unchanged_protected_cohort(owner_handoff, monkeypatch, block):
@@ -383,12 +384,16 @@ async def test_late_recovery_requires_unchanged_protected_cohort(owner_handoff, 
     owner, bot = f.owner, f.bot
     bot._orchestrator_ema_bundle_allows_quote_retry = False
     monkeypatch.setattr(hsl_live, "_ORDINARY_RECOVERY_WAIT_SECONDS", 0)
+    alarms = []
+    bot._emit_live_event = lambda name, **event: alarms.append(LiveEvent(name, **event))
     if block.startswith("trailing_"):
         f.anchors = {(SYMBOL, "long"): NOW}
+    if block in {"deadline", "trailing_deadline"}:
+        bot._orchestrator_close_ema_valid_until_ms = NOW + (25_000 if block == "deadline" else 27_000)
     task = await start_preparation(f)
     try:
         f.release.set()
-        if block.startswith("trailing_"):
+        if block == "trailing_rollover":
             f.clock[0] += 33_000
         if block == "rollover":
             f.clock[0] += 35_000
@@ -398,9 +403,12 @@ async def test_late_recovery_requires_unchanged_protected_cohort(owner_handoff, 
             f.release.clear()
             assert not (await owner.cycle())["ordinary_executed"]
             f.release.set()
+        if block == "trailing_account":
+            f.clock[0] += 3000
         await owner._ordinary
         assert owner._ordinary_recovery_cohort is not None
-        f.clock[0] += 2000
+        f.clock[0] += 6000 if block == "trailing_account" else 2000
+        defers = len(f.defers)
         f.events.clear()
         if block == "prior_change":
             bot.state_change_detected_by_symbol.add(SYMBOL)
@@ -420,17 +428,31 @@ async def test_late_recovery_requires_unchanged_protected_cohort(owner_handoff, 
             return False
 
         async def late_candles(**kwargs):
-            if block == "trailing_rollover":
-                f.clock[0] += 2000
-            else:
+            if block == "trailing_confirmation":
                 bot._authoritative_pending_confirmations = {"fills": f.ledger.epoch + 1}
+            elif block == "trailing_change":
+                bot.state_change_detected_by_symbol.add(SYMBOL)
+            elif block == "trailing_quotes":
+                bot.market_snapshot_provider._cache.clear()
+            else:
+                f.clock[0] += 2000
             return {}
 
+        owner.protect = protect
         if block.startswith("trailing_"):
             bot._preload_trailing_candles = late_candles
-        owner.protect = protect
-        bot.refresh_protective_authoritative_state = stop_at_read
+        else:
+            bot.refresh_protective_authoritative_state = stop_at_read
         result = await owner.cycle()
+        if block.startswith("trailing_"):
+            assert result["updated"] and not result["ordinary_executed"] and not f.captures
+            expiry = [e for e in alarms if e.reason_code == "prepared_inputs_expired"]
+            if block in {"trailing_confirmation", "trailing_change"}:
+                assert not expiry and owner._ordinary_expiries == 0
+            else:
+                assert owner._ordinary_expiries == 3
+                assert [e.level for e in expiry] == ["warning"]
+            return
         assert not result["updated"]
         if block == "none":
             assert f.events == ["protection", "calculate", "execute", "account"]
@@ -438,10 +460,10 @@ async def test_late_recovery_requires_unchanged_protected_cohort(owner_handoff, 
         else:
             assert f.events[-1] == "account"
             assert not result["ordinary_executed"] and not f.captures
-            if block == "trailing_rollover":
-                assert f.defers[-1]["defer_reason"] == "prepared_strategy_inputs_expired"
-            if block == "trailing_confirmation":
-                assert f.defers[-1]["defer_reason"] == "current_account_inputs_unavailable"
+            if block == "deadline":
+                # Ineligible before calculation. The failed account read
+                # does not get to consume or retry this preparation.
+                assert len(f.defers) == defers
     finally:
         await stop_preparation(owner, task)
 
@@ -738,5 +760,133 @@ async def test_immediate_handoff_excludes_pending_fill_confirmation(owner_handof
         assert result["updated"] and not result["ordinary_executed"]
         assert f.defers[-1]["context"] == "ordinary consumption: current_account_inputs_unavailable"
         assert owner._ordinary_expiries == (0 if confirming_fills else 2)
+    finally:
+        await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_ms", [500, 12_000, 60_000])
+@pytest.mark.parametrize("calculate_ms", [0, 1500])
+async def test_pre_read_recovery_never_replays_a_plan_after_refresh(
+    owner_handoff, monkeypatch, read_ms, calculate_ms
+):
+    f = owner_handoff
+    bot, owner = f.bot, f.owner
+    bot._orchestrator_ema_bundle_allows_quote_retry = False
+    bot._orchestrator_close_ema_valid_until_ms = NOW + 37_000
+    monkeypatch.setattr(hsl_live, "_ORDINARY_RECOVERY_WAIT_SECONDS", 0)
+    alarms = []
+    bot._emit_live_event = lambda name, **event: alarms.append(LiveEvent(name, **event))
+    task = await start_preparation(f)
+    try:
+        f.release.set()
+        for _ in range(2):
+            await owner._ordinary
+            f.clock[0] += 12_000
+            f.release.clear()
+            await owner.cycle()
+            f.release.set()
+        f.clock[0] += 3000
+        prepared = await owner._ordinary
+        assert owner._ordinary_recovery_cohort is not None
+        assert prepared.strategy.close_ema_valid_until_ms == NOW + 37_000
+        # The account is nine seconds old and the prepared quotes are six
+        # seconds old. Only the account expires in the slow calculation.
+        f.clock[0] += 6000
+        calculate = bot._reconcile_prepared_ordinary
+        refresh = bot.refresh_protective_authoritative_state
+
+        async def reconcile(*args):
+            plan = await calculate(*args)
+            f.clock[0] += calculate_ms
+            return plan
+
+        async def slow_read(**kwargs):
+            f.clock[0] += read_ms
+            return await refresh(**kwargs)
+
+        bot._reconcile_prepared_ordinary = reconcile
+        bot.refresh_protective_authoritative_state = slow_read
+        f.events.clear()
+        result = await owner.cycle()
+        assert result["updated"] and result["ordinary_completed"]
+        assert len(f.captures) == 1
+        assert result["ordinary_executed"] == (calculate_ms == 0)
+        if calculate_ms:
+            assert f.events == ["protection", "calculate", "account", "protection"]
+            assert owner._ordinary_expiries == 3
+            assert [e.level for e in alarms if e.reason_code == "prepared_inputs_expired"] == [
+                "warning"
+            ]
+            assert f.defers[-1]["defer_reason"] == "current_account_inputs_unavailable"
+        else:
+            assert f.events == ["protection", "calculate", "execute", "account", "protection"]
+    finally:
+        await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["minute", "ema", "quotes", "confirmation", "state"])
+async def test_late_recovery_rechecks_consumed_inputs_after_calculation(
+    owner_handoff, monkeypatch, change
+):
+    from dataclasses import replace
+
+    f = owner_handoff
+    bot, owner = f.bot, f.owner
+    bot._orchestrator_ema_bundle_allows_quote_retry = False
+    if change == "ema":
+        bot._orchestrator_close_ema_valid_until_ms = NOW + 27_000
+    alarms = []
+    bot._emit_live_event = lambda name, **event: alarms.append(LiveEvent(name, **event))
+    monkeypatch.setattr(hsl_live, "_ORDINARY_RECOVERY_WAIT_SECONDS", 0)
+    task = await start_preparation(f)
+    try:
+        f.release.set()
+        if change == "minute":
+            f.clock[0] += 33_000
+        for _ in range(2):
+            await owner._ordinary
+            f.clock[0] += 12_000
+            f.release.clear()
+            await owner.cycle()
+            f.release.set()
+        provider = bot.market_snapshot_provider
+        if change == "quotes":
+            # A quote cache hit two seconds older than the account snapshot.
+            for symbol in SYMBOLS:
+                provider._cache[symbol] = replace(provider._cache[symbol], fetched_ms=NOW + 22_000)
+        await owner._ordinary
+        f.clock[0] += 2000
+        reconcile = bot._reconcile_prepared_ordinary
+
+        async def calculate(*args):
+            result = await reconcile(*args)
+            f.clock[0] += 7500 if change == "quotes" else 2000
+            if change == "confirmation":
+                bot._authoritative_pending_confirmations = {"fills": f.ledger.epoch + 1}
+            elif change == "state":
+                bot.state_change_detected_by_symbol.add(SYMBOL)
+            elif change == "quotes":
+                await provider.get_snapshots(SYMBOLS, max_age_ms=5000, refresh=True)
+            assert not owner._current_account_unavailable(f.clock[0])
+            return result
+
+        bot._reconcile_prepared_ordinary = calculate
+        f.events.clear()
+        result = await owner.cycle()
+        assert result["updated"] and not result["ordinary_executed"]
+        assert f.events == ["protection", "calculate", "account", "protection"]
+        expiry = [e for e in alarms if e.reason_code == "prepared_inputs_expired"]
+        if change in {"confirmation", "state"}:
+            assert not expiry and owner._ordinary_expiries == 0
+        else:
+            assert owner._ordinary_expiries == 3
+            assert [e.level for e in expiry] == ["warning"]
+            expected = (
+                "prepared_market_inputs_unavailable" if change == "quotes"
+                else "prepared_strategy_inputs_expired"
+            )
+            assert f.defers[-1]["defer_reason"] == expected
     finally:
         await stop_preparation(owner, task)
