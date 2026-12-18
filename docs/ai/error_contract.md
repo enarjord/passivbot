@@ -159,15 +159,19 @@ independently clear the deferral.
 
 An exact resting zero-fill row (including the post-only exception above) or a consistent
 partial row ends that absence. Keep tracking the order and retain fill evidence in case it
-disappears again. A terminal zero-fill cancel resolves on subsequent absence. Pending cancellation
-and contradictory quantities cannot establish a terminal fill. A connector-confirmed targeted
-cancel with sparse fields can use the last explicit resting quantity when no disappearance
-intervened. Wait for a fill fetch started after the reply and any later resting observation
-before using that quantity, even for zero fill. An omitted reply ID is acceptable if the connector confirms the target and no ID
-conflicts. Preserve full confirmation for venues that require it. Without resting evidence,
+disappears again. A terminal zero-fill cancel resolves on subsequent absence. Accept consistent
+raw and normalized cancellation states, including Bybit partial cancellation reported as
+closed. Pending cancellation and contradictory quantities cannot establish a terminal fill.
+A connector-confirmed targeted cancel with sparse fields can use the last explicit resting
+quantity when no disappearance intervened. Wait for a fill fetch started after the reply and
+any later resting observation before using that quantity, even for zero fill. An omitted reply
+ID is acceptable if the connector confirms the target and no ID conflicts.
+Preserve full confirmation for venues that require it. Without resting evidence,
 a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
-refresh pairs without matching or ambiguous activity. An unresolved absence keeps periodic
-fill polling on its active cadence.
+refresh pairs without matching or ambiguous activity. When a venue confirms only removal,
+require three covered pairs for both zero and partial execution. Each must agree on the exact
+matched quantity with no ambiguous fills. A changed partial restarts the count. A confirmed
+full fill settles normally. Unresolved absences keep periodic fill polling on its active cadence.
 
 For a fill, require exact order fills totaling the order quantity or the canceled partial
 quantity. After a sparse cancel of a known resting order, include additional matched fills that

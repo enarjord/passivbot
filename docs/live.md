@@ -124,9 +124,9 @@ Look for `execution.entry_confirmation` events. A matching resting order, confir
 or matching fills reflected in the position can end the wait early. An unresolved absence keeps
 fill polling on its active schedule. When an exchange omits canceled quantities, a successful
 targeted cancel can use the last reported resting quantity after a new fill check.
-Lighter confirms removal without
-a final quantity, so an apparently unfilled entry needs three covered order and fill refreshes.
-A fill racing a cancel may still arrive late. An order removed by the venue without a matching cancel or fill, including a
+Lighter confirms only removal. For an unfilled or partially filled entry, three separate
+order and fill refreshes must agree on the executed quantity. A fill racing a cancel may
+still arrive late. An order removed by the venue without a matching cancel or fill, including a
 late post-only rejection, can pause entries for the full five minutes.
 
 An `expired` warning means the next eligible plan can proceed using current exchange data.

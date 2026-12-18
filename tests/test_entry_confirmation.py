@@ -610,18 +610,19 @@ async def test_sparse_cancel_target_bound_by_connector(bot, venue, filled, monke
     await cancel(bot, row)
     refresh(bot, fills=False)
     assert confirmation.blocked(bot, RETRY)
+    tape = [fill(filled, 2.4)] if filled else []
     if filled:
-        confirmation.observe_fills(bot, [fill(filled, 2.4)])
+        confirmation.observe_fills(bot, tape)
         bot.positions[SYMBOL]["long"]["size"] = 2.4
     bot.fetched_open_orders = []
     bot._pnls_manager = SimpleNamespace(
-        get_coverage_status=lambda **kw: {"ready": True}, get_events=lambda **kw: []
+        get_coverage_status=lambda **kw: {"ready": True}, get_events=lambda **kw: tape
     )
     for n in range(1, 4):
         bot.clock = n * 5
         bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
         refresh(bot)
-        expected = venue == "already_gone" or (venue == "lighter" and not filled and n < 3)
+        expected = venue == "already_gone" or (venue == "lighter" and n < 3)
         assert confirmation.blocked(bot, RETRY) is expected
 
 
@@ -709,3 +710,133 @@ async def test_sparse_cancel_cannot_use_fill_fetch_started_before_reply(bot):
     bot._hsl_fill_capture_interval = (NOW + 4001, NOW + 5000)
     refresh(bot)
     assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "venue, raw, expected_status",
+    [
+        ("gate", dict(contract="BTC_USDT", size=1, left=1, status="finished",
+                      finish_as="cancelled"), "canceled"),
+        ("bitget", dict(state="cancel", size="1", baseVolume="0"), "canceled"),
+        ("binance", dict(status="EXPIRED_IN_MATCH", origQty="1", executedQty="0"), "expired"),
+        ("bybit", dict(orderStatus="PartiallyFilledCanceled", qty="1",
+                       cumExecQty="0.4", leavesQty="0"), "closed"),
+    ],
+)
+async def test_terminal_cancel_with_ccxt_raw_status(bot, venue, raw, expected_status):
+    import ccxt
+    from exchanges.gateio import GateIOBot
+
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    parser = getattr(ccxt, venue)()
+    market = dict(
+        id=raw.get("contract", "BTCUSDT"), symbol=SYMBOL, spot=False, swap=True,
+        contract=True, type="swap", base="BTC", quote="USDT", settle="USDT",
+        linear=True, inverse=False, precision={"amount": 0.1, "price": 0.1},
+    )
+    parser.markets_by_id = {market["id"]: [market]}
+    if venue == "gate":
+        bot.did_cancel_order = GateIOBot.did_cancel_order.__get__(bot)
+        raw = dict(raw, id="venue")
+    else:
+        raw = dict(raw, orderId="venue", symbol=market["id"], side="Buy", orderType="Limit")
+    bot.reply = parser.parse_order(dict(raw, price="100"), market)
+    assert (bot.reply["status"], bot.reply["symbol"]) == (expected_status, SYMBOL)
+    await cancel(bot, ROW)
+    if venue == "bybit":
+        refresh(bot)
+        assert confirmation.blocked(bot, RETRY)
+        confirmation.observe_fills(bot, [fill(0.4, 2.4)])
+        bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["PendingCancel", "open", "failed", "filled", "PartiallyFilledCanceled"])
+async def test_contradictory_terminal_zero_cannot_resolve_entry(bot, raw):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.reply = dict(id="venue", status="canceled", filled=0.0, info={"orderStatus": raw})
+    await cancel(bot, ROW)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remainder", [0.2, 0.6])
+async def test_lighter_removal_cannot_hide_fill_racing_partial_cancel(bot, remainder):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=0.4, remaining=0.6, amount=1.0)
+    tape = [fill(0.4, 2.4)]
+    confirmation.observe_fills(bot, tape)
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot, row)
+    bot.reply = dict(
+        id="venue", status="success", _passivbot_cancel_confirmed_absent=True,
+        _passivbot_cancel_requires_full_authoritative_confirmation=True,
+    )
+    await cancel(bot, row)
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **kw: {"ready": True}, get_events=lambda **kw: tape
+    )
+
+    def read(n):
+        bot.clock = n * 5
+        bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
+        refresh(bot)
+
+    for n in (1, 2):
+        read(n)
+        assert (await create(bot, RETRY)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
+    tape.append(fill(remainder, 2.4 + remainder))
+    confirmation.observe_fills(bot, tape)
+    read(3)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 2.4 + remainder
+    read(4)
+    if remainder < 0.6:
+        # A larger partial needs its own three covered pairs.
+        assert confirmation.blocked(bot, RETRY)
+        read(5)
+        assert confirmation.blocked(bot, RETRY)
+        read(6)
+    assert not confirmation.blocked(bot, RETRY)
+    assert bot.sent == ["first", "cancel"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", ["ambiguous", "conflict", "missing", "coverage"])
+async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=0.4, remaining=0.6, amount=1.0)
+    refresh(bot, row)
+    bot.reply = dict(
+        id="venue", status="success", _passivbot_cancel_confirmed_absent=True,
+        _passivbot_cancel_requires_full_authoritative_confirmation=True,
+    )
+    await cancel(bot, row)
+    partial = fill(0.4, 2.4)
+    confirmation.observe_fills(bot, [partial])
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **kw: {"ready": ready}, get_events=lambda **kw: tape
+    )
+    for n in range(1, 7):
+        ready = n != 3 or gap != "coverage"
+        tape = [partial]
+        if n == 3:
+            if gap == "missing":
+                tape = []
+            elif gap == "ambiguous":
+                tape.append(fill(0.1, 2.5, client_order_id=""))
+            elif gap == "conflict":
+                tape = [fill(0.4, 2.4, raw=[{"data": {"order": "other"}}])]
+        bot.clock = n * 5
+        bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
+        refresh(bot)
+        assert confirmation.blocked(bot, RETRY) is (n < 6)

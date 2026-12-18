@@ -22,8 +22,10 @@ Serialize signed writes and propagate failures. A `sendTx` receipt is pending tr
 not an active-order acknowledgement. Confirm the exact client ID through active/inactive orders;
 confirm removal through authoritative active orders. The adapter marks confirmed absence
 separately from an ambiguous cancellation. Still require full account and fill confirmation
-because removal can reflect a fill. For an entry with no known fill, require three covered
-open-order and fill refresh pairs before inferring zero execution from removal.
+because removal can reflect a fill. For an unfilled or partially filled entry, require three
+covered open-order and fill refresh pairs with the same executed quantity. Confirm any partial
+against exact fills and the position change. A larger partial restarts the count. A full
+execution confirmed by fills and position resolves the wait directly.
 Never blindly resubmit an uncertain write. Fetch all active
 perpetual orders in one request, including markets outside the configured universe.
 Validate ownership in active, closed, and streamed order responses, and reject duplicate position markets

@@ -36,6 +36,7 @@ class Entry:
     missing_since: float | None = None
     sparse_cancel_ms: int | None = None
     absence: realized_close_admission.AbsenceEvidence | None = None
+    removal_min_qty: float | None = None
 
 
 def _entries(bot):
@@ -84,9 +85,22 @@ def prepare(bot, order):
 def _terminal_cancel(statuses):
     from live import executor
 
-    return bool(statuses & executor._NOT_RESTING_CREATE_STATUSES) and not (
-        statuses - executor._NOT_RESTING_CREATE_STATUSES
-        - {"partiallyfilledcanceled", "partiallyfilledcancelled", "success", "ok"}
+    # CCXT retains raw venue statuses alongside its unified status. Neither
+    # "finished" nor "closed" alone establishes a cancellation.
+    statuses = statuses - {"success", "ok"}
+    partial = {
+        "partiallyfilledcanceled", "partiallyfilledcancelled",
+        "partially_filled_canceled", "partially_filled_cancelled",
+    }
+    if statuses & partial:
+        return bool(statuses & {"closed", "canceled", "cancelled"}) and not (
+            statuses - partial - {"closed", "canceled", "cancelled"}
+        )
+    return (
+        (bool(statuses) and statuses <= executor._NOT_RESTING_CREATE_STATUSES)
+        or statuses == {"canceled", "finished"}
+        or statuses == {"canceled", "cancel"}
+        or statuses == {"expired", "expired_in_match"}
     )
 
 
@@ -170,7 +184,9 @@ def cancellation(bot, order, result):
         entry.ledger = bot._ensure_freshness_ledger()
         entry.epoch = entry.ledger.epoch
         clean_zero = realized_close_admission._cancel_reply_has_clean_zero_fill(bot, result)
-        if terminal and clean_zero and not entry.fill_evidence:
+        if terminal and clean_zero and not entry.fill_evidence and not any(
+            "fill" in status for status in statuses
+        ):
             entry.terminal_qty = 0.0
         elif (
             (
@@ -186,15 +202,17 @@ def cancellation(bot, order, result):
             if entry.terminal_qty is not None:
                 continue
             entry.sparse_cancel_ms = int(utc_ms())
-            if (
+            if result.get("_passivbot_cancel_confirmed_absent"):
+                # Lighter proves removal only. A partial can still have filled
+                # its remainder while the connector was polling active orders.
+                entry.absence = realized_close_admission.AbsenceEvidence()
+                entry.removal_min_qty = max(
+                    entry.resting_filled or 0, float(entry.filled), entry.removal_min_qty or 0
+                )
+            elif (
                 entry.resting_filled is not None
                 and entry.missing_since is None
-                # Removal alone does not distinguish a cancellation from a
-                # fill. Require covered reads before assuming zero execution.
-                and (
-                    entry.resting_filled > 0
-                    or (not entry.fill_evidence and not result.get("_passivbot_cancel_confirmed_absent"))
-                )
+                and (entry.resting_filled > 0 or not entry.fill_evidence)
             ):
                 entry.terminal_qty = entry.resting_filled
             elif not entry.fill_evidence:
@@ -207,7 +225,7 @@ def cancellation(bot, order, result):
             else:
                 # A delayed reply cannot undo an already reported execution.
                 entry.terminal_qty = max(entry.terminal_qty or 0, qty)
-            entry.sparse_cancel_ms = entry.absence = None
+            entry.sparse_cancel_ms = entry.absence = entry.removal_min_qty = None
 
 
 def waiting(bot):
@@ -270,6 +288,8 @@ def observe_fills(bot, events, *, unchanged=False):
                 entry.net_contracts += qty if adds else -qty
     for entry in pending:
         entry.observed_fills = True
+        if entry.removal_min_qty is not None:
+            entry.removal_min_qty = max(entry.removal_min_qty, float(entry.filled))
 
 
 def _report(bot, entry, status, now):
@@ -294,6 +314,20 @@ def _report(bot, entry, status, now):
     )
 
 
+def _covered_absence(bot, entry):
+    return entry.absence.observe(
+        bot,
+        fill_interval=getattr(bot, "_hsl_fill_capture_interval", None),
+        refresh_after_ms=entry.sparse_cancel_ms,
+        since_ms=entry.submitted_ms - FILL_OVERLAP_MS,
+        symbol=entry.symbol,
+        pside=entry.pside,
+        client_id=entry.identity[1],
+        exchange_id=entry.identity[0],
+        confirmed_entry_qty=entry.filled,
+    )
+
+
 def _settled(bot, entry):
     pending = getattr(bot, "_authoritative_pending_confirmations", {})
     ledger = bot._ensure_freshness_ledger()
@@ -314,16 +348,7 @@ def _settled(bot, entry):
             return True
         if entry.absence is None:
             return False
-        return entry.absence.observe(
-            bot,
-            fill_interval=getattr(bot, "_hsl_fill_capture_interval", None),
-            refresh_after_ms=entry.sparse_cancel_ms,
-            since_ms=entry.submitted_ms - FILL_OVERLAP_MS,
-            symbol=entry.symbol,
-            pside=entry.pside,
-            client_id=entry.identity[1],
-            exchange_id=entry.identity[0],
-        )
+        return _covered_absence(bot, entry)
     minimum_epoch = entry.epoch + 1 if ledger is entry.ledger else 1
     if any(ledger.surface_epoch(name) < minimum_epoch for name in ("positions", "fills")):
         return False
@@ -335,6 +360,13 @@ def _settled(bot, entry):
         and entry.terminal_qty is not None
         and target < float(entry.filled) <= entry.qty
     ):
+        target = entry.filled
+    partial_removal = (
+        entry.absence is not None
+        and entry.removal_min_qty is not None
+        and entry.removal_min_qty <= float(entry.filled) < entry.qty
+    )
+    if partial_removal:
         target = entry.filled
     size = position_size(bot, entry.symbol, entry.pside)
     return (
@@ -348,6 +380,7 @@ def _settled(bot, entry):
             rel_tol=1e-12,
             abs_tol=max(math.ulp(size), math.ulp(entry.before)),
         )
+        and (not partial_removal or _covered_absence(bot, entry))
     )
 
 
@@ -383,6 +416,8 @@ def reconcile(bot):
                 entry.resting_filled = 0.0
             elif (qty := _executed_qty(entry, row, status="open")) is not None and qty < entry.qty:
                 entry.resting_filled = qty
+            if entry.removal_min_qty is not None and entry.resting_filled is not None:
+                entry.removal_min_qty = max(entry.removal_min_qty, entry.resting_filled)
             if entry.sparse_cancel_ms is not None:
                 # The order may still execute. Do not reuse a fill read from
                 # before its last sighting if it disappears again.
@@ -408,6 +443,7 @@ def reconcile(bot):
                 # An inconclusive row cannot retire tracking of a visible order.
                 entry.missing_since = None
                 entry.terminal_qty = entry.sparse_cancel_ms = entry.absence = None
+                entry.removal_min_qty = None
             else:
                 del entries[key]
 
