@@ -572,12 +572,15 @@ async def test_terminal_create_with_partial_fill_needs_position_and_tape(bot, st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("venue", ["hyperliquid", "kucoin", "lighter", "already_gone"])
-async def test_sparse_cancel_target_bound_by_connector(bot, venue, monkeypatch):
+@pytest.mark.parametrize("filled", [0.0, 0.4])
+async def test_sparse_cancel_target_bound_by_connector(bot, venue, filled, monkeypatch):
     from exchanges.hyperliquid import HyperliquidBot
     from exchanges.kucoin import KucoinBot
 
+    monkeypatch.setattr(confirmation, "utc_ms", lambda: NOW)
     await create(bot, ENTRY)
-    refresh(bot, ROW)
+    row = dict(ROW, filled=filled, remaining=1.0 - filled, amount=1.0)
+    refresh(bot, row)
     if venue == "kucoin":
         bot.did_cancel_order = KucoinBot.did_cancel_order.__get__(bot)
         bot.reply = dict(id=None, info={"data": {"cancelledOrderIds": ["venue"]}})
@@ -597,11 +600,22 @@ async def test_sparse_cancel_target_bound_by_connector(bot, venue, monkeypatch):
         bot.reply = dict(id=None, status="success")
         if venue == "already_gone":
             bot.reply["_passivbot_cancel_requires_full_authoritative_confirmation"] = True
-    await cancel(bot, ROW)
+    await cancel(bot, row)
     refresh(bot, fills=False)
-    assert confirmation.blocked(bot, RETRY) is (venue in {"lighter", "already_gone"})
-    refresh(bot)
-    assert confirmation.blocked(bot, RETRY) is (venue == "already_gone")
+    assert confirmation.blocked(bot, RETRY) is (bool(filled) or venue in {"lighter", "already_gone"})
+    if filled:
+        confirmation.observe_fills(bot, [fill(filled, 2.4)])
+        bot.positions[SYMBOL]["long"]["size"] = 2.4
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **kw: {"ready": True}, get_events=lambda **kw: []
+    )
+    for n in range(1, 4):
+        bot.clock = n * 5
+        bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
+        refresh(bot)
+        expected = venue == "already_gone" or (venue == "lighter" and not filled and n < 3)
+        assert confirmation.blocked(bot, RETRY) is expected
 
 
 @pytest.mark.asyncio
@@ -640,5 +654,19 @@ async def test_pending_confirmation_cannot_settle_fill(bot, surface):
     bot._request_authoritative_confirmation(surface, min_epoch=bot.ledger.epoch + 2)
     refresh(bot)
     assert confirmation.blocked(bot, RETRY)
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_split_decimal_fills_can_settle_back_to_flat(bot):
+    bot.positions = {}
+    await create(bot, dict(ENTRY, qty=0.3))
+    refresh(bot)
+    confirmation.observe_fills(bot, [
+        fill(0.1, 0.1),
+        fill(0.2, 0.3),
+        fill(-0.3, 0.0, side="sell", client_order_id="exit"),
+    ])
     refresh(bot)
     assert not confirmation.blocked(bot, RETRY)

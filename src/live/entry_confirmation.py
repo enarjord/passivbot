@@ -29,8 +29,8 @@ class Entry:
     known_fills: frozenset[str] = frozenset()
     fill_evidence: bool = False
     terminal_qty: float | None = None
-    filled: float = 0.0
-    net_contracts: float = 0.0
+    filled: Fraction = Fraction(0)
+    net_contracts: Fraction = Fraction(0)
     observed_fills: bool = False
     resting_filled: float | None = None
     missing_since: float | None = None
@@ -189,7 +189,12 @@ def cancellation(bot, order, result):
             if (
                 entry.resting_filled is not None
                 and entry.missing_since is None
-                and (entry.resting_filled > 0 or not entry.fill_evidence)
+                # Removal alone does not distinguish a cancellation from a
+                # fill. Require covered reads before assuming zero execution.
+                and (
+                    entry.resting_filled > 0
+                    or (not entry.fill_evidence and not result.get("_passivbot_cancel_confirmed_absent"))
+                )
             ):
                 entry.terminal_qty = entry.resting_filled
             elif not entry.fill_evidence:
@@ -234,7 +239,7 @@ def observe_fills(bot, events, *, unchanged=False):
     earliest = min(entry.submitted_ms for entry in pending) - FILL_OVERLAP_MS
     by_scope = {}
     for entry in pending:
-        entry.filled = entry.net_contracts = 0.0
+        entry.filled = entry.net_contracts = Fraction(0)
         by_scope.setdefault((entry.symbol, entry.pside), []).append(entry)
     for fill in reversed(events):
         if fill.timestamp < earliest:
@@ -242,6 +247,7 @@ def observe_fills(bot, events, *, unchanged=False):
         scope = by_scope.get((fill.symbol, fill.position_side))
         if not scope:
             continue
+        qty = Fraction(str(abs(fill.qty)))
         adds = fill.side == ("buy" if fill.position_side == "long" else "sell")
         ids = set(realized_close_admission.fill_exchange_order_ids(fill))
         row = dict(id=next(iter(ids), ""), clientOrderId=fill.client_order_id)
@@ -253,7 +259,7 @@ def observe_fills(bot, events, *, unchanged=False):
                 and reconciler._row_has_identity(entry.identity, row)
             )
             if matched:
-                entry.filled += abs(fill.qty)
+                entry.filled += qty
                 entry.fill_evidence = True
             # Both position snapshots and canonical fill quantities are in
             # contracts. Tape psize is in base units and may lack opening history.
@@ -261,7 +267,7 @@ def observe_fills(bot, events, *, unchanged=False):
                 fill.timestamp >= entry.submitted_ms - FILL_OVERLAP_MS
                 and getattr(fill, "id", None) not in entry.known_fills
             ):
-                entry.net_contracts += abs(fill.qty) if adds else -abs(fill.qty)
+                entry.net_contracts += qty if adds else -qty
     for entry in pending:
         entry.observed_fills = True
 
@@ -317,7 +323,7 @@ def _settled(bot, entry):
     if (
         entry.sparse_cancel_ms is not None
         and entry.terminal_qty is not None
-        and target < entry.filled <= entry.qty
+        and target < float(entry.filled) <= entry.qty
     ):
         target = entry.filled
     size = position_size(bot, entry.symbol, entry.pside)
