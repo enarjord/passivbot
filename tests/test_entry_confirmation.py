@@ -21,6 +21,7 @@ RETRY = dict(ENTRY, custom_id="second", qty=0.95, price=101.0)
 @pytest.fixture
 def bot(monkeypatch):
     b = _WriteBot()
+    b.hedge_mode = b._config_hedge_mode = True
     b.clock = 0.0
     b.positions = {SYMBOL: {"long": {"size": 2.0}}}
     b._create_failure_guard = CreateFailureGuard()
@@ -134,7 +135,7 @@ async def test_exact_reappearance_and_subsequent_disappearance(bot):
     "reply,blocked",
     [
         ({"id": "venue", "filled": 0, "status": "canceled"}, False),
-        ({"id": "venue", "remaining": 1, "amount": 1}, False),
+        ({"id": "venue", "status": "canceled", "remaining": 1, "amount": 1}, False),
         ({"id": "venue"}, True),
         ({"id": "other", "filled": 0}, True),
         ({"id": "venue", "filled": 0, "info": {"cumExecQty": "0.5"}}, True),
@@ -262,7 +263,7 @@ async def test_guard_rechecks_after_queueing_and_sink_failure_is_isolated(bot):
         refresh(bot)
         return await bot.cca.fetch(order["custom_id"], method="POST")
 
-    assert isinstance(await queued(bot, RETRY), executor.DeferredOrderCreation)
+    assert (await queued(bot, RETRY)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
     assert bot.sent == ["first"]
     assert confirmation.blocked(bot, RETRY)
 
@@ -453,18 +454,22 @@ async def test_fill_before_ack_reuses_history_and_wakes_idle_refresh(tmp_path, m
     ledger.begin_epoch()
     ledger.stamp("open_orders", now_ms=NOW)
     confirmation.reconcile(b)
+    assert confirmation.blocked(b, RETRY)
+    ledger.stamp("positions", now_ms=NOW)
+    confirmation.reconcile(b)
     assert not confirmation.blocked(b, RETRY)
 
 
 @pytest.mark.asyncio
-async def test_full_fill_racing_sparse_cancel_requires_position(bot):
+@pytest.mark.parametrize("qty", [0.4, 1.0])
+async def test_fill_racing_sparse_cancel_requires_position(bot, qty):
     await create(bot, ENTRY)
     refresh(bot, ROW)
     await cancel(bot, ROW)
-    confirmation.observe_fills(bot, [fill(1.0, 3.0)])
+    confirmation.observe_fills(bot, [fill(qty, 2.0 + qty)])
     refresh(bot)
     assert confirmation.blocked(bot, RETRY)
-    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    bot.positions[SYMBOL]["long"]["size"] = 2.0 + qty
     refresh(bot)
     assert not confirmation.blocked(bot, RETRY)
 
@@ -497,3 +502,143 @@ async def test_book_read_started_before_cancel_cannot_retire_tracking(bot):
     confirmation.observe_fills(bot, [fill(1.0, 3.0)])
     refresh(bot)
     assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_one_way_blocks_opposite_entry_but_not_close(bot):
+    bot.hedge_mode = False
+    await create(bot, ENTRY)
+    refresh(bot)
+    short = dict(RETRY, position_side="short", side="sell")
+    assert (await create(bot, short)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
+    assert not confirmation.blocked(bot, _close())
+    assert not confirmation.blocked(bot, dict(short, symbol="OTHER"))
+    assert bot.sent == ["first"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending_cancel", "canceling", "cancelling", "PendingCancel"])
+@pytest.mark.parametrize("filled", [0.0, 0.4])
+async def test_cancel_in_progress_is_not_terminal(bot, status, filled):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.reply = dict(id="venue", filled=filled, status=status)
+    await cancel(bot, ROW)
+    if filled:
+        confirmation.observe_fills(bot, [fill(filled, 2.4)])
+        bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing_status", "remaining", "older", "bybit"])
+async def test_partial_cancel_requires_consistent_terminal_quantity(bot, case):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.reply = dict(id="venue", status="canceled", filled=0.4)
+    if case == "missing_status":
+        bot.reply.pop("status")
+    elif case == "remaining":
+        bot.reply.update(amount=1.0, remaining=0.2)
+    elif case == "older":
+        bot.reply.update(filled=0.8)
+        await cancel(bot, ROW)
+        bot.reply = dict(bot.reply, filled=0.4)
+    else:
+        bot.reply.update(info={"orderStatus": "PartiallyFilledCanceled", "cumExecQty": "0.4"})
+    await cancel(bot, ROW)
+    confirmation.observe_fills(bot, [fill(0.4, 2.4)])
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY) is (case != "bybit")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["expired", "canceled"])
+async def test_terminal_create_with_partial_fill_needs_position_and_tape(bot, status):
+    bot.reply = dict(id="venue", status=status, filled=0.4, amount=1.0, remaining=0.6)
+    assert not bot.did_create_order(bot.reply)
+    await create(bot, ENTRY)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    confirmation.observe_fills(bot, [fill(0.4, 2.4)])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["hyperliquid", "kucoin", "lighter", "already_gone"])
+async def test_sparse_cancel_target_bound_by_connector(bot, venue, monkeypatch):
+    from exchanges.hyperliquid import HyperliquidBot
+    from exchanges.kucoin import KucoinBot
+
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    if venue == "kucoin":
+        bot.did_cancel_order = KucoinBot.did_cancel_order.__get__(bot)
+        bot.reply = dict(id=None, info={"data": {"cancelledOrderIds": ["venue"]}})
+    elif venue == "lighter":
+        from unittest.mock import AsyncMock
+        import ccxt.async_support as ccxt
+        from exchanges.lighter import AsyncLighter
+
+        connector = AsyncLighter.__new__(AsyncLighter)
+        connector.fetch_open_orders = AsyncMock(return_value=[])
+        monkeypatch.setattr(ccxt.lighter, "cancel_order", AsyncMock())
+        monkeypatch.setattr("exchanges.lighter.asyncio.sleep", AsyncMock())
+        bot.reply = await connector.cancel_order("venue", SYMBOL)
+        assert bot.reply["_passivbot_cancel_requires_full_authoritative_confirmation"]
+    else:
+        bot.did_cancel_order = HyperliquidBot.did_cancel_order.__get__(bot)
+        bot.reply = dict(id=None, status="success")
+        if venue == "already_gone":
+            bot.reply["_passivbot_cancel_requires_full_authoritative_confirmation"] = True
+    await cancel(bot, ROW)
+    refresh(bot, fills=False)
+    assert confirmation.blocked(bot, RETRY) is (venue in {"lighter", "already_gone"})
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY) is (venue == "already_gone")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("known", [True, False])
+async def test_position_baseline_distinguishes_earlier_fill_from_late_report(bot, known):
+    # A can execute after the position read but just before submitting B.
+    # An already accounted trade can also carry a timestamp ahead of our clock.
+    first = fill(1.0, 2.0, id="a", timestamp=NOW + (10_500 if known else 9_500))
+    if known:
+        confirmation.observe_fills(bot, [first])
+    refresh(bot)
+    bot.clock = 10
+    second = dict(ENTRY, custom_id="second")
+    bot.reply = {"id": "B"}
+    await create(bot, second)
+    refresh(bot, dict(second, id="B", filled=0.0))
+    bot.clock = 30
+    tape = [first, fill(1.0, 3.0, id="b", timestamp=NOW + 29_000, client_order_id="second")]
+    confirmation.observe_fills(bot, tape)
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY) is (not known)
+    if not known:
+        bot.positions[SYMBOL]["long"]["size"] = 4.0
+        refresh(bot)
+        assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["fills", "positions"])
+async def test_pending_confirmation_cannot_settle_fill(bot, surface):
+    await create(bot, ENTRY)
+    refresh(bot)
+    confirmation.observe_fills(bot, [fill(1.0, 3.0)])
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    bot._request_authoritative_confirmation(surface, min_epoch=bot.ledger.epoch + 2)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)

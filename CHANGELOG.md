@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. Closes, cancellations and other symbols or position sides remain eligible.
+- Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. The hold covers one position side in hedge mode and both directions on the symbol in one-way mode. Closes, cancellations and independent entries remain eligible.
 
 - Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
 

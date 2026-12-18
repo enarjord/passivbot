@@ -100,13 +100,14 @@ def scope_bot(monkeypatch, execution_shell):
         "malformed_bucket", "raw_error", "gateio_canceled", "gateio_canceled_fill",
         "gateio_canceled_nan_fill", "gateio_canceled_remaining_fill",
         "singleton_list_fill", "client_mismatch", "echo_conflict", "echo_client_conflict",
+        "expired_partial",
     ],
 )
 async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenario):
     create_reply_scenarios = {
         "id_only", "id_only_post_only", "ws_echo", "echo_row", "resting_id", "raw_error",
         "gateio_canceled", "gateio_canceled_fill", "gateio_canceled_nan_fill",
-        "gateio_canceled_remaining_fill", "singleton_list_fill",
+        "gateio_canceled_remaining_fill", "singleton_list_fill", "expired_partial",
         "client_mismatch", "echo_conflict", "echo_client_conflict",
     }
     if action == "cancel" and scenario in create_reply_scenarios:
@@ -217,6 +218,8 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
                 result.update(clientOrderId=name, info={"status": "error"})
             elif scenario == "gateio_canceled":
                 result["status"] = "canceled"
+            elif scenario == "expired_partial":
+                result.update(status="expired", filled=0.125)
             elif scenario == "gateio_canceled_fill":
                 result.update(status="canceled", filled=0.125)
             elif scenario == "gateio_canceled_nan_fill":
@@ -288,7 +291,7 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
     # without a fill cannot acknowledge the submitted create.
     unidentified = {
         "ambiguous", "wrong_symbol", "duplicate_reply", "resting_id", "raw_error",
-        "gateio_canceled", "gateio_canceled_nan_fill",
+        "gateio_canceled", "gateio_canceled_nan_fill", "expired_partial",
         "client_mismatch", "echo_conflict", "echo_client_conflict",
     }
     ambiguous = unidentified | {
@@ -331,6 +334,11 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
         assert list(guard.unconfirmed_ids) == (
             [(SYMBOL, "other-side")] if scenario in unconfirmed else []
         )
+        if scenario == "expired_partial":
+            # The wave still stops. Its ambiguous-create accounting is separate
+            # from tracking a known execution for stale-position protection.
+            tracked = guard.entry_confirmations[(SYMBOL, ("other-side", "other-side"))]
+            assert tracked.terminal_qty == 0.125 and tracked.fill_evidence
         if scenario in {"gtc_sparse", "id_only"}:
             # A stopped wave still requires exact zero-fill proof for each create.
             assert len(bot._write_fill_proofs) == len(sent)

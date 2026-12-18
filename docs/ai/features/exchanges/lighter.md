@@ -20,8 +20,10 @@ side, price, or quantity. Quantities are base units, not `quote_multiplier` cont
 
 Serialize signed writes and propagate failures. A `sendTx` receipt is pending transaction evidence,
 not an active-order acknowledgement. Confirm the exact client ID through active/inactive orders;
-confirm cancellation by authoritative active-order removal. Never blindly resubmit an uncertain
-write. Fetch all active perpetual orders in one request, rather than only configured markets.
+confirm removal through authoritative active orders. The adapter marks confirmed absence
+separately from an ambiguous cancellation. Still require full account and fill confirmation
+because removal can reflect a fill. Never blindly resubmit an uncertain write. Fetch all active
+perpetual orders in one request, including markets outside the configured universe.
 Validate ownership in active, closed, and streamed order responses, and reject duplicate position markets
 instead of allowing a later row to overwrite exposure or invent hedged state.
 Stream ownership checks belong in per-row normalization so malformed updates request an account

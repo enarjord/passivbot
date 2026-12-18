@@ -115,15 +115,17 @@ If you see this stop condition, first check for:
 ## Missing entry orders
 
 An exchange can acknowledge an entry and then omit it from open orders before its fill and
-position update arrive. Passivbot pauses new entries on that symbol and position side for
-up to five minutes from the first unexplained absence. This applies even with entry cooldown
-disabled. Closes, cancellations and other entry scopes keep their usual checks.
+position update arrive. Passivbot pauses new entries for up to five minutes from the first
+unexplained absence, even with entry cooldown disabled. In hedge mode this affects only that
+side of the symbol. In one-way mode it affects both directions on the symbol. Closes,
+cancellations and independent entries keep their usual checks.
 
 Look for `execution.entry_confirmation` events. A matching resting order, confirmed cancellation
 or matching fills reflected in the position can end the wait early. An unresolved absence keeps
 fill polling on its active schedule. When an exchange omits canceled quantities, a successful
 targeted cancel can use the last reported resting quantity. A fill racing that cancel may still
-arrive late.
+arrive late. An order removed by the venue without a matching cancel or fill, including a
+late post-only rejection, can pause entries for the full five minutes.
 
 An `expired` warning means the next eligible plan can proceed using current exchange data.
 Check the exchange's order and fill history if this recurs. A process restart loses this

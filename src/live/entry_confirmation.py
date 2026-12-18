@@ -26,6 +26,7 @@ class Entry:
     epoch: int
     submitted_ms: int
     post_only: bool
+    known_fills: frozenset[str] = frozenset()
     fill_evidence: bool = False
     terminal_qty: float | None = None
     filled: float = 0.0
@@ -76,7 +77,31 @@ def prepare(bot, order):
         ledger.epoch,
         int(bot.get_exchange_time()),
         bot._create_order_is_post_only(order),
+        getattr(bot, "_entry_position_fill_ids", {}).get(order["symbol"], frozenset()),
     )
+
+
+def _terminal_cancel(statuses):
+    from live import executor
+
+    return bool(statuses & executor._NOT_RESTING_CREATE_STATUSES) and not (
+        statuses - executor._NOT_RESTING_CREATE_STATUSES
+        - {"partiallyfilledcanceled", "partiallyfilledcancelled", "success", "ok"}
+    )
+
+
+def _executed_qty(entry, row, *, status):
+    qty = row.get("filled")
+    if type(qty) not in (float, int) or not 0 < qty <= entry.qty:
+        return None
+    filled = Fraction(str(qty))
+    if realized_close_admission._row_raw_fill_contradicts_filled(
+        row, filled
+    ) or realized_close_admission._row_remaining_contradicts_filled(
+        row, filled, status=status
+    ):
+        return None
+    return qty
 
 
 def acknowledge(bot, order, result, entry):
@@ -89,11 +114,17 @@ def acknowledge(bot, order, result, entry):
     if (
         not isinstance(result, dict)
         or not reconciler.extract_order_exchange_id(result)
-        or not bot.did_create_order(result)
         or executor.create_reply_reports_failure(result)
         or reconciler.write_reply_conflicts_with_target(order, result, check_exchange_id=False)
     ):
         return
+    terminal = _terminal_cancel(executor._write_result_statuses(result))
+    if not bot.did_create_order(result) and not (
+        terminal and executor._write_reply_reports_positive_fill(result)
+    ):
+        return
+    if terminal:
+        entry.terminal_qty = _executed_qty(entry, result, status="canceled")
     entry.identity = reconciler._write_identity(order, result, "create")
     # Ignore any read already in progress when the reply arrived.
     entry.epoch = entry.ledger.epoch
@@ -114,9 +145,16 @@ def cancellation(bot, order, result):
         not isinstance(result, dict)
         or not bot.did_cancel_order(result, order)
         or reconciler.write_reply_conflicts_with_target(order, result)
-        or executor._write_result_contradicts_action(result, "cancel")
-        or result.get("_passivbot_cancel_requires_full_authoritative_confirmation")
+        or (
+            result.get("_passivbot_cancel_requires_full_authoritative_confirmation")
+            and not result.get("_passivbot_cancel_confirmed_absent")
+        )
     ):
+        return
+    statuses = executor._write_result_statuses(result)
+    terminal = _terminal_cancel(statuses)
+    if not terminal and statuses - {"ok", "success"}:
+        # A pending cancellation can still execute on the matching engine.
         return
     for entry in entries.values():
         if (
@@ -131,20 +169,26 @@ def cancellation(bot, order, result):
         # A book read already in flight cannot prove this cancellation.
         entry.ledger = bot._ensure_freshness_ledger()
         entry.epoch = entry.ledger.epoch
-        if realized_close_admission._cancel_reply_has_clean_zero_fill(bot, result):
-            if not entry.fill_evidence:
-                entry.terminal_qty = 0.0
+        clean_zero = realized_close_admission._cancel_reply_has_clean_zero_fill(bot, result)
+        if terminal and clean_zero and not entry.fill_evidence:
+            entry.terminal_qty = 0.0
         elif (
-            reconciler._open_row_zero_fill(bot, result) is None
+            (
+                clean_zero
+                or result.get("_passivbot_cancel_confirmed_absent")
+                or reconciler._open_row_zero_fill(bot, result) is None
+            )
             and not executor.write_reply_reports_fill_or_conflict(result)
+            and not any("fill" in status for status in statuses)
         ):
+            # The connector has already verified the targeted cancel. Some
+            # venues return only success or put the target ID in raw fields.
+            if entry.terminal_qty is not None:
+                continue
             entry.sparse_cancel_ms = int(utc_ms())
-            # Routine repricing: the exact resting order was observed and its
-            # targeted cancel succeeded. Still require a subsequent absence.
             if (
                 entry.resting_filled is not None
                 and entry.missing_since is None
-                and reconciler._row_has_identity(entry.identity, result)
                 and (entry.resting_filled > 0 or not entry.fill_evidence)
             ):
                 entry.terminal_qty = entry.resting_filled
@@ -152,18 +196,13 @@ def cancellation(bot, order, result):
                 entry.absence = realized_close_admission.AbsenceEvidence()
         else:
             entry.fill_evidence = True
-            qty = result.get("filled")
-            if (
-                type(qty) in (float, int)
-                and 0 < qty <= entry.qty
-                and not realized_close_admission._row_raw_fill_contradicts_filled(
-                    result, Fraction(str(qty))
-                )
-                and not realized_close_admission._row_remaining_contradicts_filled(
-                    result, Fraction(str(qty)), status="canceled"
-                )
-            ):
-                entry.terminal_qty = qty
+            qty = _executed_qty(entry, result, status="canceled") if terminal else None
+            if qty is None:
+                entry.terminal_qty = None
+            else:
+                # A delayed reply cannot undo an already reported execution.
+                entry.terminal_qty = max(entry.terminal_qty or 0, qty)
+            entry.sparse_cancel_ms = entry.absence = None
 
 
 def waiting(bot):
@@ -172,6 +211,18 @@ def waiting(bot):
 
 def observe_fills(bot, events, *, unchanged=False):
     """Match canonical fills, never a trade id or merely a matching order shape."""
+    # Freeze identities already present in the canonical tape. A trade can
+    # occur between the last position read and submission, or be stamped
+    # ahead of the local clock even though it was already accounted for.
+    if not unchanged or not hasattr(bot, "_entry_recent_fill_ids"):
+        recent = {}
+        cutoff = bot.get_exchange_time() - FILL_OVERLAP_MS
+        for fill in reversed(events):
+            if fill.timestamp < cutoff:
+                break
+            if getattr(fill, "id", None):
+                recent.setdefault(fill.symbol, set()).add(fill.id)
+        bot._entry_recent_fill_ids = {key: frozenset(ids) for key, ids in recent.items()}
     entries = _entries(bot)
     pending = [
         entry for entry in entries.values() if not unchanged or not entry.observed_fills
@@ -206,8 +257,10 @@ def observe_fills(bot, events, *, unchanged=False):
                 entry.fill_evidence = True
             # Both position snapshots and canonical fill quantities are in
             # contracts. Tape psize is in base units and may lack opening history.
-            # Only the exact order may use the clock-skew overlap.
-            if matched or fill.timestamp >= entry.submitted_ms:
+            if matched or (
+                fill.timestamp >= entry.submitted_ms - FILL_OVERLAP_MS
+                and getattr(fill, "id", None) not in entry.known_fills
+            ):
                 entry.net_contracts += abs(fill.qty) if adds else -abs(fill.qty)
     for entry in pending:
         entry.observed_fills = True
@@ -236,6 +289,10 @@ def _report(bot, entry, status, now):
 
 
 def _settled(bot, entry):
+    pending = getattr(bot, "_authoritative_pending_confirmations", {})
+    ledger = bot._ensure_freshness_ledger()
+    if any(ledger.surface_epoch(name) < pending.get(name, 0) for name in ("positions", "fills")):
+        return False
     if not entry.fill_evidence:
         if entry.terminal_qty == 0:
             return True
@@ -251,10 +308,18 @@ def _settled(bot, entry):
             client_id=entry.identity[1],
             exchange_id=entry.identity[0],
         )
+    minimum_epoch = entry.epoch + 1 if ledger is entry.ledger else 1
+    if any(ledger.surface_epoch(name) < minimum_epoch for name in ("positions", "fills")):
+        return False
     target = entry.qty if entry.terminal_qty is None else entry.terminal_qty
-    # A full fill that raced a sparse cancel supersedes the earlier resting quantity.
-    if entry.sparse_cancel_ms is not None and math.isclose(entry.filled, entry.qty, rel_tol=1e-12):
-        target = entry.qty
+    # A fill can race a targeted sparse cancel. Only advance a previously
+    # observed resting quantity after the tape and the position agree.
+    if (
+        entry.sparse_cancel_ms is not None
+        and entry.terminal_qty is not None
+        and target < entry.filled <= entry.qty
+    ):
+        target = entry.filled
     size = position_size(bot, entry.symbol, entry.pside)
     return (
         target > 0
@@ -298,19 +363,9 @@ def reconcile(bot):
         if working:
             row = matches[0]
             entry.fill_evidence |= _fill_evidence(bot, row)
-            qty = row.get("filled")
             if not entry.fill_evidence and reconciler._open_row_zero_fill(bot, row) is True:
                 entry.resting_filled = 0.0
-            elif (
-                type(qty) in (float, int)
-                and 0 < qty < entry.qty
-                and not realized_close_admission._row_raw_fill_contradicts_filled(
-                    row, Fraction(str(qty))
-                )
-                and not realized_close_admission._row_remaining_contradicts_filled(
-                    row, Fraction(str(qty)), status="open"
-                )
-            ):
+            elif (qty := _executed_qty(entry, row, status="open")) is not None and qty < entry.qty:
                 entry.resting_filled = qty
             if entry.missing_since is None:
                 continue
@@ -339,9 +394,17 @@ def reconcile(bot):
 
 
 def blocked(bot, order):
-    return order.get("reduce_only") is False and any(
+    from live.executor import _cancel_first_scope
+
+    if order.get("reduce_only") is not False or not (entries := _entries(bot)):
+        return False
+    scope = _cancel_first_scope(bot, order)
+    if scope is None:
+        return False
+    symbol, side = scope
+    return any(
         entry.missing_since is not None
-        and entry.symbol == order.get("symbol")
-        and entry.pside == order.get("position_side")
-        for entry in _entries(bot).values()
+        and entry.symbol == symbol
+        and (not side or entry.pside == side)
+        for entry in entries.values()
     )

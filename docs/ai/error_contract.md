@@ -150,24 +150,31 @@ unmet, the live owner waits at most one second before its next protective read.
 
 Successful reads can still show the pre-fill position and no fills. Track acknowledged entries
 by symbol and exact order identity beyond the first open-order proof, including orders that were
-visible before disappearing. Starting with the first unexplained absence, defer only new entries
-on that symbol and position side before capacity selection and at transport. Leave cancellation,
-close and independent entry admission intact. Cooldown settings and pending or repeated successful
-fill refreshes cannot independently clear the deferral.
+visible before disappearing. Include identified creates that partially filled before cancellation
+or expiry. Starting with the first unexplained absence, defer new entries in the exchange position
+scope before capacity selection and at transport. In hedge mode this is one side of the symbol.
+In one-way mode it covers both directions. Leave cancellation, close and independent entry
+admission intact. Cooldown settings and pending or repeated successful fill refreshes cannot
+independently clear the deferral.
 
 An exact resting zero-fill row (including the post-only exception above) or a consistent
 partial row ends that absence. Keep tracking the order and retain fill evidence in case it
-disappears again. A clean zero-fill cancel resolves on subsequent absence. A targeted cancel
-omitting quantities can use the last observed explicit resting quantity when identity matches
-and no disappearance intervened. Without that evidence, a sparse cancel with no sign of a fill
-requires three distinct covered open-order and fill refresh pairs without matching or ambiguous
-activity. An unresolved absence keeps periodic fill polling on its active cadence.
+disappears again. A terminal zero-fill cancel resolves on subsequent absence. Pending cancellation
+and contradictory quantities cannot establish a terminal fill. A connector-confirmed targeted
+cancel with sparse fields can use the last explicit resting quantity when no disappearance
+intervened. An omitted reply ID is acceptable if the connector confirms the target and no ID
+conflicts. Preserve full confirmation for venues that require it. Without resting evidence,
+a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
+refresh pairs without matching or ambiguous activity. An unresolved absence keeps periodic
+fill polling on its active cadence.
 
 For a fill, require exact order fills totaling the order quantity or the canceled partial
-quantity. Compare the net contract change since submission, including intervening closes, with
-the position change. The absolute reconstructed fill size can have a contract multiplier or
-incomplete opening history. Scan unchanged history once for newly acknowledged orders to cover
-fills received during submission.
+quantity. After a sparse cancel of a known resting order, include additional matched fills that
+raced cancellation. Require post-write position and fill reads and satisfy pending confirmations.
+Compare the position change with net contract fills, including closes. Use the recent trade IDs
+known at the position read to exclude previously observed fills in the 60-second overlap before
+submission. Absolute reconstructed fill size can have a contract multiplier or incomplete opening
+history. Scan unchanged history once for newly acknowledged orders to cover early fills.
 
 At the first open-order refresh at or after 300 seconds of unresolved absence, report degraded
 expiry and release this check. A longer lag can still permit a duplicate. The in-memory evidence

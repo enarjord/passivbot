@@ -10632,8 +10632,6 @@ class Passivbot:
         """Escalate follow-up confirmations only when the current refresh cohort was insufficient."""
         refreshed_surfaces = set(refreshed_surfaces or set())
         changed_all = set(self._ensure_freshness_ledger().changed_surfaces_at_epoch())
-        if "open_orders" in refreshed_surfaces:
-            entry_confirmation.reconcile(self)
         # Every open-order refresh, including the owner's three-surface read,
         # must prove that recent local writes did not fill.
         if "open_orders" in refreshed_surfaces and self._local_writes_lack_fill_proof():
@@ -10646,6 +10644,11 @@ class Passivbot:
             self._request_authoritative_confirmation(
                 {"balance", "positions", "open_orders", "fills"}
             )
+        if "positions" in refreshed_surfaces:
+            # Keep the known fill identities paired with this position read.
+            self._entry_position_fill_ids = getattr(self, "_entry_recent_fill_ids", {})
+        if "open_orders" in refreshed_surfaces:
+            entry_confirmation.reconcile(self)
         if getattr(self, "_console_close_replacements", None):
             run_diagnostic_step(
                 "observe close replacement confirmation",

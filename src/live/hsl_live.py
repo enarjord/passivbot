@@ -356,7 +356,8 @@ def connector_write(action):
                                 )
                             )
                             if entry_create and (
-                                scope_wave is None or scope_wave.accepted_create(bot, order, result)
+                                scope_wave is None
+                                or scope_wave.identifies_create(bot, order, result)
                             ):
                                 entry_confirmation.acknowledge(bot, order, result, pending_entry)
                             if action == "create" and transport.submitted:
@@ -462,6 +463,8 @@ def connector_write(action):
                                         instance._last_write_wave = order.get("_hsl_wave")
                                     bot._request_authoritative_confirmation(surfaces)
             except position_fill_sync.WriteDeferred:
+                if action == "create" and entry_confirmation.blocked(bot, order):
+                    return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
                 return deferred()
 
         return submit
@@ -681,9 +684,20 @@ class OrdinaryScopeWave:
         """
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
-        if not isinstance(result, dict) or not bot.did_create_order(result):
-            return False
+        return (
+            isinstance(result, dict)
+            and bot.did_create_order(result)
+            and self.identifies_create(bot, order, result)
+        )
+
+    def identifies_create(self, bot, order, result):
+        """Check wave identity even when a partial fill ended in cancellation."""
         from live.executor import create_reply_reports_failure
+
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict):
+            return False
 
         identity = order["symbol"], reconciler.extract_order_exchange_id(result)
         order_client_id = reconciler.canonical_passivbot_custom_id(
