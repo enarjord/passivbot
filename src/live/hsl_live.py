@@ -479,6 +479,13 @@ class OrdinaryPlanDeferred(RuntimeError):
         return self.reason in _CHURN_PRESERVING_DEFERRALS
 
 
+class _OrdinaryAccountExpired(OrdinaryPlanDeferred):
+    """Only account age blocked this handoff during an active expiry episode."""
+
+    def __init__(self, missing):
+        super().__init__("current_account_inputs_unavailable", missing)
+
+
 @dataclass(frozen=True, eq=False)
 class OrdinaryReceipts:
     """Strong references retained from actual ordinary input consumption."""
@@ -1578,6 +1585,17 @@ class Owner:
             )
         )
 
+    def _missing_ordinary_account(self, now):
+        # Classify at observation time. A later account refresh can replace
+        # the stamps before the owner collects the preparation task.
+        missing = self._current_account_unavailable(now)
+        if missing and self._ordinary_expiries and not self._unmet_confirmations():
+            ledger = self.bot._ensure_freshness_ledger()
+            cutoff = now - self.bot._live_market_snapshot_max_age_ms()
+            if all(0 < ledger.surfaces[name].updated_ms < cutoff for name in missing):
+                raise _OrdinaryAccountExpired(missing)
+        return missing
+
     async def refresh_ordinary_account(
         self, prepared_account, *, allow_new_refresh: bool = True,
         join_timeout_s: float | None = None,
@@ -1646,7 +1664,7 @@ class Owner:
             raise OrdinaryPlanDeferred(
                 "account_facts_changed_during_preparation", changed_account_facts=changed
             )
-        missing = self._current_account_unavailable(int(utc_ms()))
+        missing = self._missing_ordinary_account(int(utc_ms()))
         if missing:
             raise OrdinaryPlanDeferred("current_account_inputs_unavailable", missing)
         if self._refresh_lock.locked():
@@ -2500,7 +2518,7 @@ class Owner:
 
         if self._shutdown_requested():
             return None
-        missing = self._current_account_unavailable(int(utc_ms()))
+        missing = self._missing_ordinary_account(int(utc_ms()))
         if missing:
             self._defer_ordinary(
                 "current_account_inputs_unavailable", phase="preparation", missing=missing
@@ -2733,15 +2751,6 @@ class Owner:
         try:
             return await self._plan_with_current_account(preparation, account_cohort)
         except OrdinaryPlanDeferred as exc:
-            if (
-                self._ordinary_expiries
-                and exc.reason == "current_account_inputs_unavailable"
-                and not self._awaiting_account_confirmation()
-            ):
-                # A late full sweep can invert the race: the quotes are now
-                # current but the protected account aged out before handoff.
-                self._record_ordinary_expiry()
-                raise
             if exc.reason not in {
                 "prepared_market_inputs_unavailable", "prepared_strategy_inputs_expired"
             }:
@@ -2767,6 +2776,7 @@ class Owner:
 
         bot = self.bot
         phase_started = perf_counter()
+        expiries_before = self._ordinary_expiries
         try:
             if before_read:
                 # Never start more recovery work ahead of the scheduled read.
@@ -2776,6 +2786,11 @@ class Owner:
                 )
             return await self._plan_after_protection(preparation, account_cohort)
         except OrdinaryPlanDeferred as exc:
+            if isinstance(exc, _OrdinaryAccountExpired):
+                if self._ordinary_expiries == expiries_before:
+                    self._record_ordinary_expiry()
+            elif exc.reason == "current_account_inputs_unavailable":
+                self._reset_ordinary_expiry()
             self._defer_ordinary(
                 exc.reason, phase="consumption", missing=exc.missing,
                 changed_account_facts=exc.changed_account_facts,
@@ -3197,7 +3212,9 @@ class Owner:
             self._ordinary_prep_transient_exchange_error_failures = 0
             return result, elapsed_ms
         except OrdinaryPlanDeferred as exc:
-            if exc.reason == "prepared_strategy_inputs_expired":
+            if exc.reason == "prepared_strategy_inputs_expired" or (
+                isinstance(exc, _OrdinaryAccountExpired) and self._ordinary_expiries
+            ):
                 # Only a separate handoff advances the streak. A retry in
                 # this same pass already counted the initial expiry.
                 if record_expiry:

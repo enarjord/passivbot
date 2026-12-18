@@ -617,3 +617,126 @@ async def test_slow_ema_reuses_strategy_when_concurrent_retry_also_expires(owner
         assert owner._ordinary_expiries == 0
     finally:
         await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["first_turn", "balance_revision", "order_revision"])
+async def test_owned_account_age_continues_expiry_alarms(owner_handoff, monkeypatch, stage):
+    f = owner_handoff
+    bot, owner = f.bot, f.owner
+    bot._orchestrator_ema_bundle_allows_quote_retry = False
+    alarms = []
+    bot._emit_live_event = lambda name, **event: alarms.append(LiveEvent(name, **event))
+    monkeypatch.setattr(hsl_live, "monotonic", lambda: (f.clock[0] - NOW) / 1000)
+    if stage == "order_revision":
+        bot.open_orders[SYMBOL] = [dict(id="original", qty=1.0, price=100.0)]
+    task = await start_preparation(f)
+    try:
+        f.release.set()
+        await task
+        f.clock[0] += 12_000
+        assert not (await owner.cycle())["ordinary_executed"]
+        assert owner._ordinary_expiries == 1
+        # The fixture initially stamped fills at epoch zero. A revision
+        # requires a confirmed fill surface before checking the account TTL.
+        f.ledger.stamp("fills", now_ms=f.clock[0])
+        load = bot._load_orchestrator_ema_bundle
+
+        async def late_revision(*args):
+            bundle = await load(*args)
+            f.clock[0] += 12_000
+            if stage == "balance_revision":
+                value = bot.get_hysteresis_snapped_balance() + 1
+                bot.get_hysteresis_snapped_balance = lambda: value
+            else:
+                bot.open_orders[SYMBOL] = [dict(id=str(f.clock[0]), qty=1.0, price=100.0)]
+            return bundle
+
+        if stage != "first_turn":
+            bot._load_orchestrator_ema_bundle = late_revision
+        for attempt in range(10):
+            if stage == "first_turn":
+                f.clock[0] += 12_000
+            await asyncio.wait((owner._ordinary,), timeout=1)
+            assert owner._ordinary.done()
+            f.clock[0] += 48_000
+            # A later publication cannot change why this owned task deferred.
+            await bot.refresh_protective_authoritative_state(require_balance=True)
+            result = await owner.cycle()
+            assert result["updated"] and not result["ordinary_executed"]
+            assert f.events[-1] == "protection"
+            assert f.defers[-1]["context"] == "ordinary preparation: current_account_inputs_unavailable"
+            assert f.defers[-1]["missing"] == ["balance", "positions", "open_orders"]
+            assert owner._ordinary_expiries == attempt + 2
+        expiry = [e for e in alarms if e.reason_code == "prepared_inputs_expired"]
+        assert [e.level for e in expiry] == ["warning", "error", "error"]
+        assert [e.data["stalled_seconds"] for e in expiry] == [120, 300, 600]
+        assert not f.captures and owner._ordinary_deferral_count == 0
+    finally:
+        await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["age", "fills", "open_orders", "absent", "future"])
+async def test_recovery_account_age_counts_once_and_excludes_unavailable_facts(owner_handoff, cause):
+    f = owner_handoff
+    owner, bot = f.owner, f.bot
+    bot._orchestrator_ema_bundle_allows_quote_retry = False
+    task = await start_preparation(f)
+    try:
+        f.release.set()
+        await task
+        f.clock[0] += 12_000
+        await owner.cycle()
+        await owner._ordinary
+        f.clock[0] += 12_000
+        acquire = owner._acquire_ordinary_inputs
+
+        async def delayed_first_turn():
+            f.clock[0] += 12_000
+            if cause in {"fills", "open_orders"}:
+                bot._authoritative_pending_confirmations = {cause: f.ledger.epoch + 1}
+            elif cause in {"absent", "future"}:
+                stamp = 0 if cause == "absent" else f.clock[0] + 1
+                f.ledger.stamp("balance", now_ms=stamp)
+            return await acquire()
+
+        owner._acquire_ordinary_inputs = delayed_first_turn
+        result = await owner.cycle()
+        assert result["updated"] and not result["ordinary_executed"]
+        assert f.defers[-1]["defer_reason"] == "current_account_inputs_unavailable"
+        assert owner._ordinary_expiries == (2 if cause == "age" else 0)
+    finally:
+        await stop_preparation(owner, task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirming_fills", [False, True])
+async def test_immediate_handoff_excludes_pending_fill_confirmation(owner_handoff, confirming_fills):
+    f = owner_handoff
+    bot, owner = f.bot, f.owner
+    bot._orchestrator_ema_bundle_allows_quote_retry = False
+    task = await start_preparation(f)
+    try:
+        f.release.set()
+        await task
+        f.clock[0] += 12_000
+        await owner.cycle()
+        await owner._ordinary
+        f.clock[0] += 12_000
+        load = bot._load_orchestrator_ema_bundle
+
+        async def late_recovery(*args):
+            result = await load(*args)
+            f.clock[0] += 12_000
+            if confirming_fills:
+                bot._authoritative_pending_confirmations = {"fills": f.ledger.epoch + 1}
+            return result
+
+        bot._load_orchestrator_ema_bundle = late_recovery
+        result = await owner.cycle()
+        assert result["updated"] and not result["ordinary_executed"]
+        assert f.defers[-1]["context"] == "ordinary consumption: current_account_inputs_unavailable"
+        assert owner._ordinary_expiries == (0 if confirming_fills else 2)
+    finally:
+        await stop_preparation(owner, task)

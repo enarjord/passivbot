@@ -298,8 +298,11 @@ failures and malformed native output continue to propagate to their existing fai
 
 Repeated prepared quote or strategy expiry in the HSL-enabled handoff triggers
 [bounded recovery](features/equity_hard_stop_loss.md). Count missed quote-retry
-minutes and account expiry during recovery too. Count the initial expiry and
-its same-pass recovery at most once. Keep this count independent
+minutes too. During an active episode, count a previously observed account
+snapshot expiring during preparation or consumption, even if a newer refresh
+finishes before the owner collects the task. Missing or future timestamps
+and pending confirmations, including fills, do not qualify as account expiry.
+Count the initial expiry and its same-pass recovery at most once. Keep this count independent
 of the churn exception for scoped closes. Ordinary acceptance, interrupted account
 reads, acquisition outages and account confirmation waits end the expiry episode.
 Warn on the third unresolved expiry. At or beyond five minutes from the first expiry
