@@ -39,6 +39,12 @@ class Entry:
     absence: realized_close_admission.AbsenceEvidence | None = None
     removal_min_qty: float | None = None
 
+    def clear_cancellation(self):
+        self.terminal_qty = None
+        self.sparse_cancel_ms = None
+        self.absence = None
+        self.removal_min_qty = None
+
 
 def _entries(bot):
     # The write guard survives internal bot replacements, never a process restart.
@@ -188,6 +194,7 @@ def cancellation(bot, order, result):
         if terminal and clean_zero and not entry.fill_evidence and not any(
             "fill" in status for status in statuses
         ):
+            entry.clear_cancellation()
             entry.terminal_qty = 0.0
         elif (
             (
@@ -200,23 +207,25 @@ def cancellation(bot, order, result):
         ):
             # The connector has already verified the targeted cancel. Some
             # venues return only success or put the target ID in raw fields.
-            if entry.terminal_qty is not None:
-                continue
+            # A second cancel always needs its own post-reply fill fetch,
+            # even if the earlier response already supplied a quantity.
             entry.sparse_cancel_ms = int(utc_ms())
             if result.get("_passivbot_cancel_confirmed_absent"):
                 # Lighter proves removal only. A partial can still have filled
                 # its remainder while the connector was polling active orders.
                 entry.absence = realized_close_admission.AbsenceEvidence()
                 entry.removal_min_qty = max(
-                    entry.resting_filled or 0, float(entry.filled), entry.removal_min_qty or 0
+                    entry.terminal_qty or 0, entry.max_resting_fill,
+                    float(entry.filled), entry.removal_min_qty or 0,
                 )
+                entry.terminal_qty = None
             elif (
                 entry.resting_filled is not None
                 and entry.missing_since is None
                 and (entry.resting_filled > 0 or not entry.fill_evidence)
             ):
-                entry.terminal_qty = entry.resting_filled
-            elif not entry.fill_evidence:
+                entry.terminal_qty = max(entry.terminal_qty or 0, entry.resting_filled)
+            elif not entry.fill_evidence and entry.terminal_qty is None:
                 entry.absence = realized_close_admission.AbsenceEvidence()
         else:
             entry.fill_evidence = True
@@ -417,10 +426,24 @@ def reconcile(bot):
             entry.fill_evidence |= _fill_evidence(bot, row)
             if not entry.fill_evidence and reconciler._open_row_zero_fill(bot, row) is True:
                 entry.resting_filled = 0.0
-            elif (qty := _executed_qty(entry, row, status="open")) is not None and qty < entry.qty:
-                entry.resting_filled = qty
+            elif (qty := _executed_qty(entry, row, status="open")) is not None:
                 entry.max_resting_fill = max(entry.max_resting_fill, qty)
-            if entry.sparse_cancel_ms is not None:
+                if qty < entry.qty:
+                    entry.resting_filled = qty
+            if (
+                entry.missing_since is not None
+                or entry.resting_filled is None
+                or (
+                    entry.sparse_cancel_ms is None
+                    and entry.terminal_qty is not None
+                    and entry.max_resting_fill > entry.terminal_qty
+                )
+            ):
+                # A return after absence, an inconclusive/full row or a
+                # contradicted terminal reply invalidates old cancel proof.
+                # Preserve observed fills for a new cancel or full execution.
+                entry.clear_cancellation()
+            elif entry.sparse_cancel_ms is not None:
                 # The order may still execute. Do not reuse a fill read from
                 # before its last sighting if it disappears again.
                 entry.sparse_cancel_ms = int(utc_ms())
@@ -429,8 +452,6 @@ def reconcile(bot):
             if entry.resting_filled is not None or (entry.post_only and not entry.fill_evidence):
                 _report(bot, entry, "resting", now)
                 entry.missing_since = None
-                if entry.absence is not None:
-                    entry.absence = realized_close_admission.AbsenceEvidence()
                 continue
         if not matches and _settled(bot, entry):
             if entry.missing_since is not None:
@@ -444,8 +465,7 @@ def reconcile(bot):
             if working:
                 # An inconclusive row cannot retire tracking of a visible order.
                 entry.missing_since = None
-                entry.terminal_qty = entry.sparse_cancel_ms = entry.absence = None
-                entry.removal_min_qty = None
+                entry.clear_cancellation()
             else:
                 del entries[key]
 

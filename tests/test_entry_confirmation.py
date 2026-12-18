@@ -874,3 +874,81 @@ async def test_lighter_partial_requires_three_consistent_covered_pairs(bot, gap)
         bot._hsl_fill_capture_interval = (NOW + n * 1000, NOW + n * 1000 + 1)
         refresh(bot)
         assert confirmation.blocked(bot, RETRY) is (n < 6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filled", [0.0, 0.4])
+async def test_second_sparse_cancel_needs_another_fill_fetch(bot, filled):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=filled, amount=1.0, remaining=1.0 - filled)
+    refresh(bot, row)
+    bot.clock = 2
+    await cancel(bot, row)
+    bot.clock = 3
+    refresh(bot, row)
+    bot.clock = 4
+    bot._hsl_fill_capture_interval = (NOW + 3500, NOW + 3800)
+    if filled:
+        confirmation.observe_fills(bot, [fill(filled, 2.4)])
+        bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot, row)
+    bot.clock = 6
+    await cancel(bot, row)
+    bot.clock = 7
+    # Even a fetch completed after the reply can have started before it.
+    bot._hsl_fill_capture_interval = (NOW + 5500, NOW + 6500)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.clock = 10
+    bot._hsl_fill_capture_interval = (NOW + 8000, NOW + 9000)
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    "row",
+    [
+        dict(ROW, filled=1.0, amount=1.0, remaining=0.0),
+        dict(ROW, filled=0.4, amount=1.0, remaining=0.1),
+        dict(ROW, filled=0.6, amount=1.0, remaining=0.4),
+    ],
+)
+async def test_cancel_cannot_override_new_execution_on_book(bot, explicit, row):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    if explicit:
+        bot.reply = dict(id="venue", status="canceled", filled=0.0)
+    await cancel(bot, ROW)
+    bot.clock = 1
+    refresh(bot, row)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
+    confirmation.observe_fills(bot, [fill(0.1, 2.1)])
+    bot.positions[SYMBOL]["long"]["size"] = 2.1
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.clock = 10
+    bot._hsl_fill_capture_interval = (NOW + 8000, NOW + 9000)
+    confirmation.observe_fills(bot, [fill(0.1, 2.1), fill(0.9, 3.0)])
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_reappearing_order_needs_new_cancel_after_book_gap(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    await cancel(bot, ROW)
+    bot.clock = 1
+    refresh(bot, fills=False)
+    assert confirmation.blocked(bot, RETRY)
+    bot.clock = 2
+    refresh(bot, ROW)
+    assert not confirmation.blocked(bot, RETRY)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)

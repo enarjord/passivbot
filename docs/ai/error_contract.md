@@ -165,7 +165,10 @@ closed. Pending cancellation and contradictory quantities cannot establish a ter
 A connector-confirmed targeted cancel with sparse fields can use the last explicit resting
 quantity when no disappearance intervened. Never settle below the largest consistent partial
 seen on the book, including after the cancel reply. Wait for a fill fetch started after the
-reply and any later resting observation before using that quantity, even for zero fill.
+latest cancel reply and any later resting observation, even for zero fill. Discard earlier
+cancellation evidence when the exact order returns after an absence, reports a full or
+inconclusive execution, or contradicts an explicit terminal quantity. Retain the execution
+evidence and require a new cancellation or a confirmed full fill to settle before expiry.
 An omitted reply ID is acceptable if the connector confirms the target and no ID conflicts.
 Preserve full confirmation for venues that require it. Without resting evidence,
 a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
