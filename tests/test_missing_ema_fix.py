@@ -2181,7 +2181,8 @@ async def test_infinite_close_ema_is_fatal_before_projection_or_previous_fallbac
 
 
 @pytest.mark.asyncio
-async def test_late_open_tail_projection_recovers_nan_m1_log_range():
+@pytest.mark.parametrize("fallback_first", [False, True])
+async def test_late_open_tail_projection_recovers_nan_m1_log_range(fallback_first):
     try:
         import passivbot as pb_mod
     except ImportError:
@@ -2193,10 +2194,12 @@ async def test_late_open_tail_projection_recovers_nan_m1_log_range():
     span2 = (span0 * span1) ** 0.5
     bot = _BundleReproBot(
         symbol,
-        close_mode="value",
+        close_mode="timeout" if fallback_first else "value",
+        prev_close_ema={span0: 101.0, span1: 102.0, span2: 103.0},
         lr1m_mode="nan",
         entry_m1_weight=1.0,
-        project_open_tail_after_health_calls=1,
+        # A close timeout checks projection once more before using the fallback.
+        project_open_tail_after_health_calls=2 if fallback_first else 1,
         projected_close_ema={span0: 201.0, span1: 202.0, span2: 203.0},
         projected_log_range_ema={10.0: 0.0015, 60.0: 0.0042},
     )
@@ -2207,9 +2210,12 @@ async def test_late_open_tail_projection_recovers_nan_m1_log_range():
     )
 
     assert bot.completed_candle_health_calls >= 2
+    if fallback_first:
+        assert bot._orchestrator_close_ema_fallback_counts[(symbol, span0)] == 1
     assert bot.projected_open_tail_called is True
     assert result[0][symbol][span0] == pytest.approx(201.0)
     assert result[2][symbol][60.0] == pytest.approx(0.0042)
+    assert bot._orchestrator_close_ema_valid_until_ms is None
 
 
 @pytest.mark.asyncio

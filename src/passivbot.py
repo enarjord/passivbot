@@ -16497,6 +16497,7 @@ class Passivbot:
                 raise MissingCloseEma(symbol, primary_missing, detail)
 
             missing: list[tuple[float, str]] = []
+            retained_deadlines = {}
             for span, reason in primary_missing:
                 key = (symbol, span)
                 prev = prev_by_span.get(span)
@@ -16522,7 +16523,7 @@ class Passivbot:
                         )
                         self._orchestrator_close_ema_fallback_counts[key] = n_fallbacks
                         reason_code, error_type = close_ema_reason_detail(reason)
-                        close_ema_deadlines[key] = prev_ts + max_fallback_age_ms
+                        retained_deadlines[key] = prev_ts + max_fallback_age_ms
                         close_ema_fallbacks.setdefault(symbol, []).append(
                             (span, age_ms, n_fallbacks, reason_code, error_type)
                         )
@@ -16548,6 +16549,7 @@ class Passivbot:
                 if log_on_missing:
                     log_missing_close_ema(symbol, missing)
                 raise MissingCloseEma(symbol, missing, detail)
+            close_ema_deadlines.update(retained_deadlines)
             return out
 
         def projected_optional_map(
@@ -16837,6 +16839,10 @@ class Passivbot:
                         [f"span={span:.8g} reason={reason}" for span, reason in missing]
                     )
                     raise MissingRequiredEma(sym, "m1_log_range", missing, detail)
+            # A late projection replaces the close map, including any
+            # fallback values that shared these spans.
+            for span in close:
+                close_ema_deadlines.pop((sym, span), None)
             self._orchestrator_ema_projection_symbols.add(sym)
             self._orchestrator_ema_projection_details[sym] = dict(projection_ctx)
             return close, vol, lr1m
