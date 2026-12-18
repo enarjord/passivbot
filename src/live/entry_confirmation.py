@@ -217,7 +217,7 @@ def cancellation(bot, order, result):
             entry.terminal_qty = 0.0
         elif (
             (
-                clean_zero
+                (clean_zero and not entry.fill_evidence)
                 or result.get("_passivbot_cancel_confirmed_absent")
                 or reconciler._open_row_zero_fill(bot, result) is None
             )
@@ -246,13 +246,11 @@ def cancellation(bot, order, result):
         else:
             entry.fill_evidence = True
             qty = _record_executed_qty(entry, result, status="canceled") if terminal else None
-            if qty is None:
-                entry.terminal_qty = None
-            else:
-                # A delayed reply cannot undo an already reported execution.
-                entry.terminal_qty = max(entry.terminal_qty or 0, qty)
-            entry.sparse_cancel_ms = entry.absence = None
-            entry.removal_only = False
+            entry.clear_cancellation()
+            # A lower cumulative quantity contradicts an earlier execution.
+            # It cannot establish how much of the order was canceled.
+            if qty is not None and qty >= entry.max_reported_fill:
+                entry.terminal_qty = qty
 
 
 def waiting(bot):
@@ -378,7 +376,11 @@ def _settled(bot, entry):
     minimum_epoch = entry.epoch + 1 if ledger is entry.ledger else 1
     if any(ledger.surface_epoch(name) < minimum_epoch for name in ("positions", "fills")):
         return False
-    target = entry.qty if entry.terminal_qty is None else entry.terminal_qty
+    # Exact execution of the whole order supersedes a stale cancel quantity.
+    # Position agreement and the latest post-write receipts still apply.
+    target = entry.qty
+    if entry.terminal_qty is not None and not math.isclose(entry.filled, entry.qty, rel_tol=1e-12):
+        target = entry.terminal_qty
     # A fill can race a targeted sparse cancel. Only advance a previously
     # observed resting quantity after the tape and the position agree.
     if (
@@ -443,13 +445,13 @@ def reconcile(bot):
             entry.fill_evidence |= row_evidence
             # A lagging zero is conclusive only about this snapshot. It cannot
             # erase an earlier execution or invalidate its cancellation.
-            zero = (
-                not row_evidence
-                and reconciler._open_row_zero_fill(bot, row) is True
-                and not realized_close_admission._row_remaining_contradicts_filled(
-                    row, Fraction(0), status="open"
-                )
-            )
+            zero = not row_evidence and reconciler._open_row_zero_fill(bot, row) is True
+            if zero and realized_close_admission._row_remaining_contradicts_filled(
+                row, Fraction(0), status="open"
+            ):
+                # Contradictory amounts also rule out the post-only exception.
+                entry.fill_evidence = True
+                zero = False
             if zero and not entry.fill_evidence:
                 entry.resting_filled = 0.0
             elif (qty := _record_executed_qty(entry, row, status="open")) is not None:

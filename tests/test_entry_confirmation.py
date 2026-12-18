@@ -1092,3 +1092,67 @@ async def test_ambiguous_sighting_requires_new_fill_fetch_after_sparse_cancel(bo
     bot._hsl_fill_capture_interval = (NOW + 8000, NOW + 9000)
     refresh(bot)
     assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [0.0, 0.2])
+async def test_cancel_below_observed_partial_requires_new_proof(bot, reported):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=0.4, remaining=0.6, amount=1.0)
+    refresh(bot, row)
+    bot.reply = dict(
+        id="venue", status="canceled", filled=reported, amount=1.0, remaining=1.0 - reported
+    )
+    await cancel(bot, row)
+    bot.clock = 5
+    bot._hsl_fill_capture_interval = (NOW + 3000, NOW + 4000)
+    confirmation.observe_fills(bot, [fill(0.4, 2.4)])
+    bot.positions[SYMBOL]["long"]["size"] = 2.4
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    confirmation.observe_fills(bot, [fill(0.4, 2.4), fill(0.6, 3.0)])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported", [0.0, 0.4])
+async def test_full_execution_supersedes_smaller_cancel_only_after_position_update(bot, reported):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.reply = dict(id="venue", status="canceled", filled=reported)
+    await cancel(bot, ROW)
+    confirmation.observe_fills(bot, [fill(1.0, 3.0)])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining", [0.0, 0.5])
+@pytest.mark.parametrize("post_only", [False, True])
+async def test_inconsistent_resting_zero_is_not_a_post_only_exception(bot, remaining, post_only):
+    if post_only:
+        bot.time_in_force = "post_only"
+    await create(bot, ENTRY)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    row = dict(ROW, status="open", amount=1.0, remaining=remaining, filled=0.0)
+    refresh(bot, row)
+    assert confirmation.blocked(bot, RETRY)
+    await cancel(bot, row)
+    bot.fetched_open_orders = []
+    bot._pnls_manager = SimpleNamespace(
+        get_coverage_status=lambda **kw: {"ready": True}, get_events=lambda **kw: []
+    )
+    for n in range(1, 4):
+        bot.clock = n * 5
+        now = bot.get_exchange_time()
+        bot._hsl_fill_capture_interval = (now - 1000, now - 1)
+        refresh(bot)
+        assert confirmation.blocked(bot, RETRY)

@@ -164,6 +164,10 @@ partial row ends that absence. Keep tracking the order and retain fill evidence 
 disappears again. A terminal zero-fill cancel resolves on subsequent absence. Accept consistent
 raw and normalized cancellation states, including Bybit partial cancellation reported as
 closed. Pending cancellation and contradictory quantities cannot establish a terminal fill.
+A cancel reporting less than an observed execution, including an explicit zero, cannot use
+the sparse-cancel exception. A zero-fill open order with inconsistent remaining quantity
+cannot use the post-only exception. A confirmed full execution reflected in the position
+supersedes a smaller cancel quantity.
 A connector-confirmed targeted cancel with sparse fields can use the last explicit resting
 quantity when no disappearance intervened. Never settle below the largest consistent cumulative
 execution seen in a create reply, cancel reply, resting order or matched fill history. A stale
