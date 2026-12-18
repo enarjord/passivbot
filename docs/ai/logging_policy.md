@@ -37,7 +37,8 @@ degraded health, and unexpected failures. Keep unchanged polling, cache maintena
 full API payloads out of INFO.
 
 Ordinary planning starvation and expiration of unresolved write reservations project at
-WARNING. Held-position close liveness projects at ERROR once the stall exceeds ten minutes,
+WARNING. Exhausted [ordinary expiry recovery](error_contract.md#live-action-readiness)
+projects at ERROR. Held-position close liveness projects at ERROR once the stall exceeds ten minutes,
 with repeat alarms spaced by ten minutes and scope state cleared on recovery.
 
 Use stable text tags such as `[order]`, `[fill]`, `[pos]`, `[balance]`, `[health]`, `[candle]`,

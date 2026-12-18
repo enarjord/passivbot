@@ -134,6 +134,20 @@ Both paths should belong to the intended venv. Then follow the
 [locked rebuild and verification procedure](ai/runbooks/rust_extension.md#rebuild-and-verify).
 If necessary, recreate the venv with Python 3.12 or 3.14 and reinstall.
 
+## Ordinary planning stalls during slow account reads
+
+If `ordinary_accepted_age` keeps growing, check `planning.unavailable` for repeated
+`prepared_strategy_inputs_expired` or `prepared_market_inputs_unavailable`. Compare
+`cycle.completed` timing `timings_ms.authoritative` with the ten-second quote lifetime.
+This measures the account refresh as a whole, including overlapping reads.
+
+With HSL enabled, the bot retries after protection when the first retry path keeps
+missing the freshness window. A `planning.ordinary_planning_starved` warning with
+reason `prepared_inputs_expired` identifies repeated failures. If they persist for
+five minutes, the next failed expiry handoff escalates to runtime failure handling.
+Check account latency, quote availability and candle refresh time together. A
+completed protective cycle alone does not establish that ordinary orders were updated.
+
 ## Bitunix ordinary creates are paused
 
 Look for `[bitunix] ordinary create recovery pending` in the logs or

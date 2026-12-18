@@ -1084,7 +1084,10 @@ async def test_held_trailing_derives_from_corrected_cache_after_protection(owner
 
 
 @pytest.mark.asyncio
-async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expire_twice", [False, True])
+async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(
+    tmp_path, monkeypatch, expire_twice
+):
     import json
 
     import hjson
@@ -1132,6 +1135,9 @@ async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(t
 
         async def slow_emas(*args):
             prepared = await load_emas(*args)
+            if expire_twice:
+                # Model a bundle whose cache readiness requires a new sweep.
+                bot._orchestrator_ema_bundle_allows_quote_retry = False
             entered.set()
             await release.wait()
             return prepared
@@ -1170,13 +1176,29 @@ async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(t
             monkeypatch.setattr(passivbot.pbr, "compute_ideal_orders_json", capture_native)
             bot.cca.balance_total += 0.001
             creates_before = create_count()
+            if expire_twice:
+                refresh = bot.refresh_protective_authoritative_state
+
+                async def slow_refresh(**kwargs):
+                    nonlocal protect_done
+                    protect_done = False
+                    clock[0] += 12_000
+                    return await refresh(**kwargs)
+
+                monkeypatch.setattr(bot, "refresh_protective_authoritative_state", slow_refresh)
+                assert not (await owner.cycle())["ordinary_executed"]
+                assert not native_calls and create_count() == creates_before
+                await asyncio.wait_for(owner._ordinary, 5.0)
             result = await owner.cycle()
 
             assert result["ordinary_completed"] and result["ordinary_executed"]
             [(payload, snapshot)] = native_calls
             [quote] = snapshot.market_snapshots
             [symbol_input] = payload["symbols"]
-            assert quote.fetched_ms == preparation.quotes[quote.symbol].fetched_ms
+            if expire_twice:
+                assert quote.fetched_ms == clock[0] > preparation.quotes[quote.symbol].fetched_ms
+            else:
+                assert quote.fetched_ms == preparation.quotes[quote.symbol].fetched_ms
             assert symbol_input["order_book"] == {"bid": quote.bid, "ask": quote.ask}
             [stamp] = [surface for surface in snapshot.surfaces if surface.name == "market_snapshot"]
             assert stamp.epoch == snapshot.epoch

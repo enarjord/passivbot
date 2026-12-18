@@ -296,6 +296,15 @@ refreshed. Direct protective planning scopes this known input failure to unavail
 inputs. Never renew the captured facts or extend their freshness limits; unrelated structural
 failures and malformed native output continue to propagate to their existing failure boundary.
 
+Repeated prepared quote or strategy expiry in the HSL-enabled handoff triggers
+[bounded recovery](features/equity_hard_stop_loss.md). Count missed quote-retry
+minutes and account expiry during recovery too. Pending write confirmations and
+ordinary acquisition outages do not count as expiry. Keep this count independent
+of the churn exception for scoped closes. Clear it on ordinary acceptance. Warn on
+the third unresolved expiry. On a further failed handoff at or beyond five minutes
+from the first expiry (minimum three expiries), emit an error and propagate to
+runtime failure handling after protection. Never trade on an expired cohort.
+
 A failed urgent candle refresh is therefore an availability observation, not an account-wide
 planning barrier. Live Python may explicitly mark a symbol's known missing EMA inputs or one
 position side's trailing extrema as unavailable. Rust remains strict by default, including

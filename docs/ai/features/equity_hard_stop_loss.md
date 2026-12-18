@@ -148,11 +148,19 @@ with the bound plan and allocation until a fresh Rust plan confirms eligibility.
 
 Select the complete quote cohort at the canonical fetch age and retain its factual
 acquisition timestamps. Preparation and quote retries leave planner surface publication
-to the owner. For expired quotes the owner can start one background refresh for the full quote cohort
-alongside the scheduled account read while retaining the prepared candle and EMA inputs
-within the same completed-candle minute. Age-bounded EMA carry-forward and cache-only
-candidate readiness require new preparation. Apply the same reuse checks when the
-shared cache supplies a replacement for expired prepared quotes. The owner keeps its normal inter-cycle wait and consumes only completed quote work.
+to the owner. When quotes expire, one full-cohort quote retry can overlap the scheduled
+account read. Reusing the strategy with renewed quotes (including shared cache hits)
+requires the same completed minute and no Forager cache-dependent readiness. For
+carried close EMAs, freeze the earliest original observation deadline across spans and
+symbols. Check it before retry and at consumption, even with the original quotes.
+A renewal cannot extend that deadline.
+
+On repeated expiry before acceptance, give one ordinary task up to one second after
+protection. Renew quotes if still eligible, otherwise prepare all inputs again. Work
+that outlasts the wait remains owned across passes. Recheck the protected account,
+universe, trailing anchors, receipts and quotes before using a completed result.
+Keep the normal inter-cycle wait and the pre-read protective opportunity.
+See [expiry escalation](../error_contract.md#live-action-readiness).
 The planner, venue order caps and reconciliation ranking use the same accepted
 quote cohort.
 
