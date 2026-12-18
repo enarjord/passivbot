@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep bounded live EMA tail projections available when the required span is covered but older, optional bootstrap history is unavailable. This avoids minute-rollover input outages on fresh Hyperliquid caches with long EMA spans while retaining required-gap and tail-age checks.
+
 - Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
 
 - Fix Trailing Martingale GPU entry drift during long price EMA warmups. Directional NVIDIA CUDA replays with ordinary market orders disabled also retain higher precision for passive fills and portfolio exposure limits, preventing eligible quantity steps from being lost near the cap.

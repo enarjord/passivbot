@@ -214,6 +214,9 @@ data again. This does not apply to flat symbols or cache-only selection.
    portions outside the current EMA query. Authoritative or verified-zero rows inside older broad
    retry metadata split the original outage into its remaining uncovered spans; stale metadata
    bounds alone must not make a short residual gap unavailable.
+   As in ordinary EMA reads, the older part of a two-span bootstrap is optional: unresolved
+   history before the required one-span window must not block a bounded tail projection.
+   Required-window gaps and the authoritative tail anchor retain their existing checks.
    The open-tail age bound applies uniformly, including stock perps; venue category must not create
    an unbounded synthetic tail exception.
    Trailing-extrema reconstruction may append the same temporary flat rows only after proving dense

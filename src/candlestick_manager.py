@@ -11667,13 +11667,17 @@ class CandlestickManager:
         # Unknown-gap metadata wholly after last_cached describes the exact
         # bounded open tail this method is responsible for projecting. It must
         # not turn a permitted provisional tail into an "internal gap" failure.
-        # Gaps at or before the authoritative anchor remain strict, except when
-        # every named timestamp is already covered by a real row and the gap
-        # metadata is merely stale.
+        # Match ordinary EMA readiness: the required one-span window stays
+        # strict, while the older part of the two-span bootstrap is optional.
+        # Stale gap metadata is harmless when actual rows cover the interval.
+        required_start_ts = min(
+            int(latest_expected - ONE_MIN_MS * (max(1, math.ceil(max_span)) - 1)),
+            last_cached,
+        )
         if str(self.exchange_name or "").lower() != "fake":
             for gap_start, gap_end in self._unverified_candle_gap_ranges(
                 symbol,
-                start_ts,
+                required_start_ts,
                 min(last_cached, latest_expected),
             ):
                 mask = (arr["ts"] >= int(gap_start)) & (arr["ts"] <= int(gap_end))
