@@ -1,4 +1,4 @@
-"""Bitget UTA margin rejections are terminal and local to the rejected entry."""
+"""Bybit and Bitget UTA margin rejections are terminal and local to the rejected entry."""
 
 import asyncio
 import json
@@ -10,7 +10,7 @@ import ccxt
 import pytest
 
 from config.schema import get_expanded_config_prototype
-from exchanges import bitget
+from exchanges import bitget, bybit, entry_margin
 from live import executor
 from live.create_failure_guard import CreateFailureGuard
 from live.event_bus import (
@@ -22,26 +22,39 @@ from live.event_bus import (
 )
 
 
-@pytest.fixture
-def connector(monkeypatch):
-    bot = bitget.BitgetBot.__new__(bitget.BitgetBot)
+@pytest.fixture(params=["bitget", "bybit"])
+def connector(monkeypatch, request):
+    is_bybit = request.param == "bybit"
+    cls = bybit.BybitBot if is_bybit else bitget.BitgetBot
+    bot = cls.__new__(cls)
+    bot.exchange = request.param
     bot.config = get_expanded_config_prototype()
-    bot.is_uta = True
+    if not is_bybit:
+        bot.is_uta = True
     bot._entry_margin_retry_after = {}
     bot._hsl_live = SimpleNamespace(
         _write_lock=asyncio.Lock(), admit=lambda order, action=None: True
     )
     calls, confirmations, budget = [], [], []
     clock = [1.0]
-    code = ["25203"]
-    client = ccxt.bitget()
+    margin_code = "110007" if is_bybit else "25203"
+    code = [margin_code]
+    client = ccxt.bybit() if is_bybit else ccxt.bitget()
 
     async def create_order(**kwargs):
         calls.append(kwargs)
         if code[0] is not None:
-            response = {"code": code[0], "msg": "Insufficient margin", "data": None}
+            if is_bybit:
+                path = "/v5/order/create"
+                response = {
+                    "retCode": int(code[0]), "retMsg": "ab not enough for new order",
+                    "result": {}, "retExtInfo": {},
+                }
+            else:
+                path = "/api/v3/trade/place-order"
+                response = {"code": code[0], "msg": "Insufficient margin", "data": None}
             client.handle_errors(
-                200, "OK", "/api/v3/trade/place-order", "POST", {},
+                200, "OK", path, "POST", {},
                 json.dumps(response), response, None, None,
             )
         return {"id": "accepted", "status": "open"}
@@ -58,7 +71,7 @@ def connector(monkeypatch):
         executor, "record_create_connector_admission",
         lambda bot, order: bot._create_failure_guard.submitted(order),
     )
-    monkeypatch.setattr(bitget, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(entry_margin, "monotonic", lambda: clock[0])
     order = {
         "symbol": "TEST/USDT:USDT", "type": "limit", "side": "buy",
         "position_side": "long", "qty": 1.0, "price": 100.0, "reduce_only": False,
@@ -66,18 +79,21 @@ def connector(monkeypatch):
     }
     return SimpleNamespace(
         bot=bot, order=order, calls=calls, confirmations=confirmations,
-        budget=budget, clock=clock, code=code,
+        budget=budget, clock=clock, code=code, margin_code=margin_code,
     )
 
 
 @pytest.mark.asyncio
-async def test_uta_entry_margin_rejection_uses_scope_local_pre_transport_retry(connector):
+async def test_entry_margin_rejection_uses_scope_local_pre_transport_retry(connector):
     c = connector
     reject, = await c.bot.execute_orders([c.order])
     assert executor._create_rejection_reason(reject) == "terminal_rejection"
-    assert reject["info"]["code"] == "25203"
+    assert reject["info"]["code"] == c.margin_code
     assert not c.bot.did_create_order(reject)
-    assert c.calls[0]["params"]["posSide"] == "long"
+    if c.bot.exchange == "bybit":
+        assert c.calls[0]["params"]["positionIdx"] == 1
+    else:
+        assert c.calls[0]["params"]["posSide"] == "long"
     assert c.confirmations == [{"balance", "positions", "open_orders", "fills"}]
     assert c.budget == []
 
@@ -103,7 +119,7 @@ async def test_uta_entry_margin_rejection_uses_scope_local_pre_transport_retry(c
 
 
 @pytest.mark.asyncio
-async def test_uta_scoped_margin_rejections_neither_advance_nor_clear_create_streak(connector):
+async def test_scoped_margin_rejections_neither_advance_nor_clear_create_streak(connector):
     c = connector
     guard = c.bot._create_failure_guard
     guard.submitted(c.order)
@@ -123,7 +139,7 @@ async def test_uta_scoped_margin_rejections_neither_advance_nor_clear_create_str
 
 @pytest.mark.parametrize("console_enabled", [True, False])
 @pytest.mark.asyncio
-async def test_uta_margin_retry_is_recorded_in_execution_events(
+async def test_margin_retry_is_recorded_in_execution_events(
     connector, caplog, console_enabled
 ):
     c = connector
@@ -153,7 +169,7 @@ async def test_uta_margin_retry_is_recorded_in_execution_events(
     assert rejected.reason_code == "terminal_rejection"
     assert rejected.symbol == c.order["symbol"]
     assert rejected.pside == "long"
-    assert rejected.data["error_code"] == "25203"
+    assert rejected.data["error_code"] == c.margin_code
     assert rejected.data["retry_delay_seconds"] == 60.0
     assert skipped.event_type == EventTypes.EXECUTION_CREATE_SKIPPED
     assert skipped.reason_code == ReasonCodes.EXCHANGE_MARGIN_RETRY
@@ -246,21 +262,21 @@ async def test_margin_deferred_entry_leaves_capacity_for_ordinary_close(
 
 
 @pytest.mark.parametrize(
-    ("uta", "order_changes", "code"),
+    "order_changes",
     [
-        (False, {}, "25203"),
-        (True, {"reduce_only": True, "side": "sell"}, "25203"),
-        (True, {"side": "sell"}, "25203"),
-        (True, {}, "25212"),
+        {"reduce_only": True, "side": "sell"},
+        {"side": "sell"},
+        {"reduce_only": None},
+        {},
     ],
 )
 @pytest.mark.asyncio
 async def test_other_failures_retain_existing_order_write_error_budget(
-    connector, uta, order_changes, code
+    connector, order_changes
 ):
     c = connector
-    c.bot.is_uta = uta
-    c.code[0] = code
+    if not order_changes:
+        c.code[0] = "110004" if c.bot.exchange == "bybit" else "25212"
     order = dict(c.order, **order_changes)
     out, = await c.bot.execute_orders([order])
     assert isinstance(out, ccxt.ExchangeError)
@@ -269,3 +285,64 @@ async def test_other_failures_retain_existing_order_write_error_budget(
     assert not c.bot._create_failure_guard.in_flight
     assert c.bot._entry_margin_retry_after == {}
     assert c.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+
+
+@pytest.mark.parametrize("connector", ["bitget"], indirect=True)
+@pytest.mark.asyncio
+async def test_bitget_classic_does_not_opt_in(connector):
+    c = connector
+    c.bot.is_uta = False
+    out, = await c.bot.execute_orders([c.order])
+    assert isinstance(out, ccxt.ExchangeError)
+    assert c.budget == [("create", c.order, out)]
+    assert c.bot._create_failure_guard.failures == 1
+    assert not c.bot._create_failure_guard.in_flight
+    assert c.bot._entry_margin_retry_after == {}
+    assert c.confirmations == [{"balance", "positions", "open_orders", "fills"}]
+
+
+@pytest.mark.asyncio
+async def test_queued_short_entry_rechecks_margin_after_acquiring_write_lock(connector):
+    c = connector
+    short = dict(c.order, side="sell", position_side="short")
+    sibling = dict(short, custom_id="sibling")
+    # Let the sibling reach the locked connector before the first rejection.
+    create_order = c.bot.cca.create_order
+
+    async def yield_before_response(**kwargs):
+        await asyncio.sleep(0)
+        return await create_order(**kwargs)
+
+    c.bot.cca.create_order = yield_before_response
+    rejected, skipped = await c.bot.execute_orders([short, sibling])
+    assert rejected["status"] == "rejected"
+    assert skipped == executor.DeferredOrderCreation(
+        ReasonCodes.EXCHANGE_MARGIN_RETRY, retry_remaining_seconds=60.0
+    )
+    assert len(c.calls) == len(c.confirmations) == 1
+    assert not c.budget
+    c.code[0] = None
+    close = dict(short, side="buy", reduce_only=True, type="market")
+    assert (await c.bot.execute_orders([close]))[0]["id"] == "accepted"
+
+
+@pytest.mark.parametrize("connector", ["bybit"], indirect=True)
+@pytest.mark.parametrize(
+    "error",
+    [
+        ccxt.InsufficientFunds("bybit 110007"),
+        ccxt.InsufficientFunds('bybit {"code":110007}'),
+        ccxt.InsufficientFunds('bybit {"retCode":110004,"data":[{"code":110007}]}'),
+        ccxt.InsufficientFunds('bybit {"retCode":1100070}'),
+        ccxt.RequestTimeout('bybit {"retCode":110007}'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bybit_requires_exact_insufficient_funds_response(connector, error):
+    c = connector
+    c.bot.cca.create_order = AsyncMock(side_effect=error)
+    out, = await c.bot.execute_orders([c.order])
+    assert out is error
+    assert c.budget == [("create", c.order, error)]
+    assert c.bot._create_failure_guard.failures == 1
+    assert not c.bot._entry_margin_retry_after

@@ -324,8 +324,9 @@ logs remain private operational artifacts and must not be published without revi
 diagnostic projection does not alter event routing, emitter isolation, executor retries or
 re-raises, exchange calls, or trading behavior.
 
-`execution.create_rejected` reports a terminal Bitget UTA insufficient-margin rejection with
-`data.error_code="25203"` and `data.retry_delay_seconds`, the new retry window for the event's
+For a terminal entry rejection due to insufficient balance or margin,
+`execution.create_rejected` reports `data.error_code` (`"110007"` on Bybit or `"25203"`
+on Bitget UTA) and `data.retry_delay_seconds`, the new retry window for the event's
 symbol and position side. The console warning projects that duration from the event.
 `execution.create_skipped` with `reason_code=exchange_margin_retry` reports a subsequent attempt
 withheld before submission. It carries the scoped symbol in `data.symbols`, `data.position_side`,

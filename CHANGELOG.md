@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
+
 - Fix Trailing Martingale GPU entry drift during long price EMA warmups. Directional NVIDIA CUDA replays with ordinary market orders disabled also retain higher precision for passive fills and portfolio exposure limits, preventing eligible quantity steps from being lost near the cap.
 
 - Add `cagr_fraction_strategy_equity_median` to backtests, optimizer scores and limits. It annualizes the median return over rolling UTC windows. Set `backtest.median_window_days` once per campaign (default 30). Existing default objectives are unchanged.

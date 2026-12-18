@@ -5,6 +5,18 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 in [the error contract](../../error_contract.md).
 
 
+## Insufficient available balance on entry
+
+A CCXT `InsufficientFunds` with Bybit [V5 `retCode` 110007](https://bybit-exchange.github.io/docs/v5/error)
+on an explicit position-increasing order is a definitive rejection. Report it and defer
+entries for that symbol and position side for 60 seconds. Check the in-memory deadline
+before allocating batch capacity and again under the connector write lock. After expiry
+or bot replacement, only a current plan can submit an entry. Never resize or replay it.
+
+The submitted rejection requires account confirmation but does not consume the restart
+budget or change the sustained create-failure streak. Retain normal handling for closes,
+cancellations, ambiguous failures and all other codes.
+
 ## Broker referer header
 
 Problem: Bybit broker attribution depends on the `Referer` header on order POST requests. CCXT derives this from `options["brokerId"]`, whose default may not be Passivbot.

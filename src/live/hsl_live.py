@@ -269,6 +269,12 @@ def connector_write(action):
             instance = owner(bot)
             try:
                 async with instance._write_lock:
+                    # An earlier create may have started a backoff while we waited.
+                    if action == "create":
+                        get_deferral = getattr(bot, "_create_order_deferral", None)
+                        if callable(get_deferral):
+                            if delay := get_deferral(order):
+                                return delay
                     batch = getattr(instance, "_protective_batch", None)
                     cancel_wave = active_ordinary_cancel_wave(bot)
                     create_wave = active_ordinary_create_wave(bot)
