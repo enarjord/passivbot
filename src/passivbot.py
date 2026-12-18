@@ -12318,8 +12318,9 @@ class Passivbot:
             )
             guard = getattr(self, "_create_failure_guard", None)
             if guard is not None and fill_fetch_completed:
-                if not tape_unchanged_by_proof:
-                    entry_confirmation.observe_fills(self, all_events)
+                entry_confirmation.observe_fills(
+                    self, all_events, unchanged=tape_unchanged_by_proof
+                )
                 guard.confirm(
                     self,
                     (

@@ -336,9 +336,7 @@ def connector_write(action):
                             )
                         entry_create = action == "create" and order.get("reduce_only") is False
                         if entry_create:
-                            before = entry_confirmation.position_size(
-                                bot, order["symbol"], order["position_side"]
-                            )
+                            pending_entry = entry_confirmation.prepare(bot, order)
                         needs_confirmation = True
                         rejected = False
                         result = error = None
@@ -360,7 +358,7 @@ def connector_write(action):
                             if entry_create and (
                                 scope_wave is None or scope_wave.accepted_create(bot, order, result)
                             ):
-                                entry_confirmation.acknowledge(bot, order, result, before)
+                                entry_confirmation.acknowledge(bot, order, result, pending_entry)
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
                             elif action == "cancel" and not isinstance(
@@ -2156,6 +2154,7 @@ class Owner:
         if guard is not None and (
             getattr(guard, "unconfirmed_ids", None)
             or getattr(guard, "realized_close_attempts", None)
+            or entry_confirmation.waiting(bot)
         ):
             return False
         recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)

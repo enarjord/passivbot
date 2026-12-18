@@ -3398,7 +3398,9 @@ async def test_sub_tolerance_raw_balance_decrease_rejects_loss_spending_close_bu
     bot._hsl_live = instance
     bot.balance_hysteresis_snap_fraction = 0.01
     bot._loss_gate_enabled = lambda: True
-    bot._create_failure_guard = SimpleNamespace()
+    from live.create_failure_guard import CreateFailureGuard
+    bot._create_failure_guard = CreateFailureGuard()
+    bot.get_exchange_time = lambda: now
     bot._pnls_manager = SimpleNamespace(get_events=lambda **_: [])
     bot._realized_loss_memory_diagnostics = {"now": now}
     bot._canonical_open_order_reduce_only = hsl_live.reconciler.extract_order_reduce_only

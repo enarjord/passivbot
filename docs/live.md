@@ -120,9 +120,14 @@ up to five minutes from the first unexplained absence. This applies even with en
 disabled. Closes, cancellations and other entry scopes keep their usual checks.
 
 Look for `execution.entry_confirmation` events. A matching resting order, confirmed cancellation
-or matching fills reflected in the position can end the wait early. An `expired` warning means
-the next eligible plan can proceed using current exchange data. Check the exchange's order and
-fill history if this recurs. A process restart loses this in-memory check.
+or matching fills reflected in the position can end the wait early. An unresolved absence keeps
+fill polling on its active schedule. When an exchange omits canceled quantities, a successful
+targeted cancel can use the last reported resting quantity. A fill racing that cancel may still
+arrive late.
+
+An `expired` warning means the next eligible plan can proceed using current exchange data.
+Check the exchange's order and fill history if this recurs. A process restart loses this
+in-memory check.
 
 ## Stops after order creation failures
 

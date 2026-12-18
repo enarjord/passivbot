@@ -29,7 +29,9 @@ class Entry:
     fill_evidence: bool = False
     terminal_qty: float | None = None
     filled: float = 0.0
-    latest_size: float | None = None
+    net_contracts: float = 0.0
+    observed_fills: bool = False
+    resting_filled: float | None = None
     missing_since: float | None = None
     sparse_cancel_ms: int | None = None
     absence: realized_close_admission.AbsenceEvidence | None = None
@@ -59,11 +61,28 @@ def _fill_evidence(bot, row):
     )
 
 
-def acknowledge(bot, order, result, before):
+def prepare(bot, order):
+    """Capture pre-write facts before the connector can await an acknowledgment."""
+    if getattr(bot, "_create_failure_guard", None) is None:
+        return None
+    ledger = bot._ensure_freshness_ledger()
+    return Entry(
+        order["symbol"],
+        order["position_side"],
+        ("", ""),
+        abs(order["qty"]),
+        position_size(bot, order["symbol"], order["position_side"]),
+        ledger,
+        ledger.epoch,
+        int(bot.get_exchange_time()),
+        bot._create_order_is_post_only(order),
+    )
+
+
+def acknowledge(bot, order, result, entry):
     from live import executor
 
-    guard = getattr(bot, "_create_failure_guard", None)
-    if guard is None:
+    if entry is None:
         return
     if isinstance(result, list) and len(result) == 1:
         result = result[0]
@@ -75,24 +94,15 @@ def acknowledge(bot, order, result, before):
         or reconciler.write_reply_conflicts_with_target(order, result, check_exchange_id=False)
     ):
         return
-    identity = reconciler._write_identity(order, result, "create")
-    ledger = bot._ensure_freshness_ledger()
-    guard.entry_confirmations[(order["symbol"], identity)] = Entry(
-        order["symbol"],
-        order["position_side"],
-        identity,
-        abs(order["qty"]),
-        before,
-        ledger,
-        ledger.epoch,
-        int(bot.get_exchange_time()),
-        bot._create_order_is_post_only(order),
-        fill_evidence=_fill_evidence(bot, result),
-    )
+    entry.identity = reconciler._write_identity(order, result, "create")
+    # Ignore any read already in progress when the reply arrived.
+    entry.epoch = entry.ledger.epoch
+    entry.fill_evidence = _fill_evidence(bot, result)
+    bot._create_failure_guard.entry_confirmations[(entry.symbol, entry.identity)] = entry
 
 
 def cancellation(bot, order, result):
-    """Only raw terminal evidence can establish the final executed quantity."""
+    """Distinguish a targeted cancellation from unexplained disappearance."""
     from live import executor
 
     entries = _entries(bot)
@@ -118,18 +128,28 @@ def cancellation(bot, order, result):
             )
         ):
             continue
+        # A book read already in flight cannot prove this cancellation.
+        entry.ledger = bot._ensure_freshness_ledger()
+        entry.epoch = entry.ledger.epoch
         if realized_close_admission._cancel_reply_has_clean_zero_fill(bot, result):
             if not entry.fill_evidence:
                 entry.terminal_qty = 0.0
         elif (
             reconciler._open_row_zero_fill(bot, result) is None
             and not executor.write_reply_reports_fill_or_conflict(result)
-            and not entry.fill_evidence
         ):
-            # Acknowledging a targeted cancellation without quantities is
-            # weaker than an explicit zero. Require independent read pairs.
             entry.sparse_cancel_ms = int(utc_ms())
-            entry.absence = realized_close_admission.AbsenceEvidence()
+            # Routine repricing: the exact resting order was observed and its
+            # targeted cancel succeeded. Still require a subsequent absence.
+            if (
+                entry.resting_filled is not None
+                and entry.missing_since is None
+                and reconciler._row_has_identity(entry.identity, result)
+                and (entry.resting_filled > 0 or not entry.fill_evidence)
+            ):
+                entry.terminal_qty = entry.resting_filled
+            elif not entry.fill_evidence:
+                entry.absence = realized_close_admission.AbsenceEvidence()
         else:
             entry.fill_evidence = True
             qty = result.get("filled")
@@ -139,22 +159,31 @@ def cancellation(bot, order, result):
                 and not realized_close_admission._row_raw_fill_contradicts_filled(
                     result, Fraction(str(qty))
                 )
+                and not realized_close_admission._row_remaining_contradicts_filled(
+                    result, Fraction(str(qty)), status="canceled"
+                )
             ):
                 entry.terminal_qty = qty
 
 
-def observe_fills(bot, events):
+def waiting(bot):
+    return any(entry.missing_since is not None for entry in _entries(bot).values())
+
+
+def observe_fills(bot, events, *, unchanged=False):
     """Match canonical fills, never a trade id or merely a matching order shape."""
     entries = _entries(bot)
-    if not entries:
+    pending = [
+        entry for entry in entries.values() if not unchanged or not entry.observed_fills
+    ]
+    if not pending:
         return
-    # The tape is ordered and already materialized for the fill refresh. Only
-    # inspect its tail, allowing for clock skew between order and fill receipts.
-    earliest = min(entry.submitted_ms for entry in entries.values()) - FILL_OVERLAP_MS
+    # A fill can be ingested while the acknowledgment is still in flight.
+    # An unchanged tape still needs one scan for each newly registered entry.
+    earliest = min(entry.submitted_ms for entry in pending) - FILL_OVERLAP_MS
     by_scope = {}
-    for entry in entries.values():
-        entry.filled = 0.0
-        entry.latest_size = None
+    for entry in pending:
+        entry.filled = entry.net_contracts = 0.0
         by_scope.setdefault((entry.symbol, entry.pside), []).append(entry)
     for fill in reversed(events):
         if fill.timestamp < earliest:
@@ -162,22 +191,26 @@ def observe_fills(bot, events):
         scope = by_scope.get((fill.symbol, fill.position_side))
         if not scope:
             continue
-        for entry in scope:
-            if entry.latest_size is None:
-                entry.latest_size = abs(fill.psize)
-        if fill.side != ("buy" if fill.position_side == "long" else "sell"):
-            continue
+        adds = fill.side == ("buy" if fill.position_side == "long" else "sell")
         ids = set(realized_close_admission.fill_exchange_order_ids(fill))
-        if len(ids) > 1:
-            continue
         row = dict(id=next(iter(ids), ""), clientOrderId=fill.client_order_id)
         for entry in scope:
-            if (
-                fill.timestamp >= entry.submitted_ms - FILL_OVERLAP_MS
+            matched = (
+                adds
+                and len(ids) <= 1
+                and fill.timestamp >= entry.submitted_ms - FILL_OVERLAP_MS
                 and reconciler._row_has_identity(entry.identity, row)
-            ):
+            )
+            if matched:
                 entry.filled += abs(fill.qty)
                 entry.fill_evidence = True
+            # Both position snapshots and canonical fill quantities are in
+            # contracts. Tape psize is in base units and may lack opening history.
+            # Only the exact order may use the clock-skew overlap.
+            if matched or fill.timestamp >= entry.submitted_ms:
+                entry.net_contracts += abs(fill.qty) if adds else -abs(fill.qty)
+    for entry in pending:
+        entry.observed_fills = True
 
 
 def _report(bot, entry, status, now):
@@ -219,15 +252,21 @@ def _settled(bot, entry):
             exchange_id=entry.identity[0],
         )
     target = entry.qty if entry.terminal_qty is None else entry.terminal_qty
+    # A full fill that raced a sparse cancel supersedes the earlier resting quantity.
+    if entry.sparse_cancel_ms is not None and math.isclose(entry.filled, entry.qty, rel_tol=1e-12):
+        target = entry.qty
     size = position_size(bot, entry.symbol, entry.pside)
     return (
         target > 0
         and math.isclose(entry.filled, target, rel_tol=1e-12)
         and size is not None
         and entry.before is not None
-        and size != entry.before
-        and entry.latest_size is not None
-        and math.isclose(size, entry.latest_size, rel_tol=1e-12)
+        and math.isclose(
+            size - entry.before,
+            entry.net_contracts,
+            rel_tol=1e-12,
+            abs_tol=max(math.ulp(size), math.ulp(entry.before)),
+        )
     )
 
 
@@ -255,17 +294,32 @@ def reconcile(bot):
             and matches[0].get("side") in (None, "buy" if entry.pside == "long" else "sell")
             and matches[0].get("reduce_only") is not True
         )
+        entry.resting_filled = None
         if working:
-            entry.fill_evidence |= _fill_evidence(bot, matches[0])
+            row = matches[0]
+            entry.fill_evidence |= _fill_evidence(bot, row)
+            qty = row.get("filled")
+            if not entry.fill_evidence and reconciler._open_row_zero_fill(bot, row) is True:
+                entry.resting_filled = 0.0
+            elif (
+                type(qty) in (float, int)
+                and 0 < qty < entry.qty
+                and not realized_close_admission._row_raw_fill_contradicts_filled(
+                    row, Fraction(str(qty))
+                )
+                and not realized_close_admission._row_remaining_contradicts_filled(
+                    row, Fraction(str(qty)), status="open"
+                )
+            ):
+                entry.resting_filled = qty
             if entry.missing_since is None:
                 continue
-            if (
-                entry.terminal_qty is None
-                and not entry.fill_evidence
-                and (reconciler._open_row_zero_fill(bot, matches[0]) is True or entry.post_only)
+            if entry.terminal_qty is None and (
+                entry.resting_filled is not None or (entry.post_only and not entry.fill_evidence)
             ):
                 _report(bot, entry, "resting", now)
                 entry.missing_since = None
+                entry.absence = None
                 continue
         if not matches and _settled(bot, entry):
             if entry.missing_since is not None:
@@ -276,7 +330,12 @@ def reconcile(bot):
             _report(bot, entry, "waiting", now)
         elif now - entry.missing_since >= MAX_WAIT_SECONDS:
             _report(bot, entry, "expired", now)
-            del entries[key]
+            if working:
+                # An inconclusive row cannot retire tracking of a visible order.
+                entry.missing_since = None
+                entry.terminal_qty = entry.sparse_cancel_ms = entry.absence = None
+            else:
+                del entries[key]
 
 
 def blocked(bot, order):

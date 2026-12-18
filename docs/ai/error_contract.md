@@ -155,16 +155,24 @@ on that symbol and position side before capacity selection and at transport. Lea
 close and independent entry admission intact. Cooldown settings and pending or repeated successful
 fill refreshes cannot independently clear the deferral.
 
-An exact resting zero-fill row (including the post-only exception above) restores ordinary
-reconciliation. When absent, a matching clean zero-fill cancellation resolves the order. A clean
-targeted cancellation omitting fill quantities needs three distinct covered open-order and fill
-refresh pairs without matching or ambiguous activity. Fill evidence requires exact fills totaling
-the order quantity or the confirmed terminal partial quantity, and a changed position size
-consistent with the latest reconstructed fill size. At the first open-order refresh at or after
-300 seconds of unresolved absence, report degraded expiry and release this check. A longer lag
-can still permit a duplicate. The in-memory evidence survives internal bot replacement and resets
-on process restart. It grants no trading permission and never substitutes an order or position
-for current exchange facts and Rust intent.
+An exact resting zero-fill row (including the post-only exception above) or a consistent
+partial row ends that absence. Keep tracking the order and retain fill evidence in case it
+disappears again. A clean zero-fill cancel resolves on subsequent absence. A targeted cancel
+omitting quantities can use the last observed explicit resting quantity when identity matches
+and no disappearance intervened. Without that evidence, a sparse cancel with no sign of a fill
+requires three distinct covered open-order and fill refresh pairs without matching or ambiguous
+activity. An unresolved absence keeps periodic fill polling on its active cadence.
+
+For a fill, require exact order fills totaling the order quantity or the canceled partial
+quantity. Compare the net contract change since submission, including intervening closes, with
+the position change. The absolute reconstructed fill size can have a contract multiplier or
+incomplete opening history. Scan unchanged history once for newly acknowledged orders to cover
+fills received during submission.
+
+At the first open-order refresh at or after 300 seconds of unresolved absence, report degraded
+expiry and release this check. A longer lag can still permit a duplicate. The in-memory evidence
+survives internal bot replacement and resets on process restart. It grants no trading permission
+and never substitutes an order or position for current exchange facts and Rust intent.
 
 One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
 limit creates. Admit one write per independent exchange position scope, using

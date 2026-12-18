@@ -151,7 +151,7 @@ async def test_exact_reappearance_and_subsequent_disappearance(bot):
 )
 async def test_only_exact_zero_fill_cancellation_resolves_missing_entry(bot, reply, blocked):
     await create(bot, ENTRY)
-    refresh(bot, ROW)
+    refresh(bot)
     bot.reply = reply
     await cancel(bot, ROW)
     refresh(bot)
@@ -227,7 +227,8 @@ async def test_scope_and_capacity_and_restart(bot, monkeypatch):
 async def test_sparse_cancel_needs_distinct_covered_read_pairs(bot, monkeypatch):
     monkeypatch.setattr(confirmation, "utc_ms", lambda: NOW)
     await create(bot, ENTRY)
-    refresh(bot, ROW)
+    # No observed zero-fill row before the cancellation.
+    refresh(bot)
     await cancel(bot, ROW)
     bot.fetched_open_orders = []
     bot._pnls_manager = SimpleNamespace(
@@ -304,3 +305,195 @@ async def test_short_position_change_alone_does_not_confirm_entry(bot):
     confirmation.observe_fills(bot, [fill(-1.0, -3.0, position_side="short", side="sell")])
     refresh(bot)
     assert not confirmation.blocked(bot, short)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiplier", [0.01, 1.0, 10.0])
+@pytest.mark.parametrize("truncated", [True, False])
+async def test_contract_quantity_reconciles_with_real_fill_replay(bot, multiplier, truncated):
+    from fill_events_manager import compute_psize_pprice
+
+    await create(bot, ENTRY)
+    refresh(bot)
+    tape = [dict(vars(fill(1.0, 0.0)), price=100.0, c_mult=multiplier)]
+    initial = {} if truncated else {(SYMBOL, "long"): (2 * multiplier, 99.0)}
+    compute_psize_pprice(tape, initial_state=initial)
+    assert tape[0]["psize"] == pytest.approx((1 if truncated else 3) * multiplier)
+    confirmation.observe_fills(bot, [SimpleNamespace(**tape[0])])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_round_trip_and_overlapping_entries_need_their_own_fills(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.reply = {"id": "second-id"}
+    await create(bot, RETRY)
+    refresh(bot)
+    tape = [
+        fill(1.0, 3.0),
+        fill(-1.0, 2.0, timestamp=NOW + 1, side="sell", client_order_id="exit"),
+    ]
+    confirmation.observe_fills(bot, tape)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    assert [e.identity[0] for e in bot._create_failure_guard.entry_confirmations.values()] == [
+        "second-id"
+    ]
+    tape.append(fill(0.95, 2.95, timestamp=NOW + 2, client_order_id="second"))
+    confirmation.observe_fills(bot, tape)
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 2.95
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_slow_reply_does_not_exclude_early_fill(bot):
+    async def delayed(*args, **kwargs):
+        bot.clock += 120
+        return bot.reply
+
+    bot.cca.fetch = delayed
+    await create(bot, ENTRY)
+    refresh(bot)
+    confirmation.observe_fills(bot, [fill(1.0, 3.0, timestamp=NOW + 10)], unchanged=True)
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_resting_partial_is_tracked_across_another_absence(bot):
+    await create(bot, ENTRY)
+    refresh(bot)
+    for bot.clock in (10, 301):
+        refresh(bot, dict(ROW, filled=0.4, remaining=0.6, amount=1.0))
+        assert not confirmation.blocked(bot, RETRY)
+    bot.clock = 302
+    refresh(bot)
+    assert (await create(bot, RETRY)).reason_code == ReasonCodes.ENTRY_ORDER_MISSING
+    assert [event.data["outcome"] for event in bot.events] == ["waiting", "resting", "waiting"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filled", [0.0, 0.4])
+async def test_targeted_sparse_cancel_of_resting_order(bot, filled):
+    await create(bot, ENTRY)
+    row = dict(ROW, filled=filled, remaining=1.0 - filled, amount=1.0)
+    refresh(bot, row)
+    bot.reply = {"id": "venue", "status": None, "amount": None, "filled": None, "remaining": None}
+    await cancel(bot, row)
+    refresh(bot, fills=False)
+    if filled:
+        assert confirmation.blocked(bot, RETRY)
+        confirmation.observe_fills(bot, [fill(filled, 2.0 + filled)])
+        refresh(bot)
+        assert confirmation.blocked(bot, RETRY)
+        bot.positions[SYMBOL]["long"]["size"] += filled
+        refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+    await create(bot, RETRY)
+    assert bot.sent == ["first", "cancel", "second"]
+
+
+@pytest.mark.asyncio
+async def test_fill_before_ack_reuses_history_and_wakes_idle_refresh(tmp_path, monkeypatch):
+    from fill_events_manager import FillEventsManager
+    from test_hsl_since_ms_coverage import _StubFetcher, _make_hsl_bot, _raw_fill
+
+    fetcher = _StubFetcher(events=[_raw_fill("first", NOW)])
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(NOW - 3_600_000)
+    manager.set_history_scope("window")
+    fetcher.events = []
+    b = _make_hsl_bot(manager, now_ms=NOW, hsl_enabled=False)
+    b._create_failure_guard = CreateFailureGuard()
+    ledger = b._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    owner = hsl_live.Owner(b)
+    clock = [100.0]
+    owner._schedule_clock = lambda: clock[0]
+    owner._next_history = 0.0
+    order = dict(ENTRY, custom_id="cid-first")
+    pending = confirmation.prepare(b, order)
+    for clock[0] in (100.0, 105.0):
+        owner._schedule_periodic_history(clock[0])
+        assert await owner._fill_task
+    assert owner._next_history == 165.0
+    assert manager._empty_refresh_proof is not None
+    confirmation.acknowledge(b, order, {"id": "venue"}, pending)
+    ledger.begin_epoch()
+    ledger.stamp("open_orders", now_ms=NOW)
+    confirmation.reconcile(b)
+    assert confirmation.blocked(b, RETRY)
+    assert pending.filled == 0
+    scans = []
+    observe = confirmation.observe_fills
+
+    def track_scan(bot, events, *, unchanged):
+        scans.append(unchanged)
+        observe(bot, events, unchanged=unchanged)
+
+    monkeypatch.setattr(confirmation, "observe_fills", track_scan)
+    clock[0] = 110.0
+    owner._schedule_periodic_history(clock[0])
+    assert owner._next_history == 115.0
+    assert await owner._fill_task
+    assert pending.filled == 1
+    assert scans == [True]
+    b.positions[SYMBOL] = {"long": {"size": 1.0}}
+    ledger.begin_epoch()
+    ledger.stamp("open_orders", now_ms=NOW)
+    confirmation.reconcile(b)
+    assert not confirmation.blocked(b, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_full_fill_racing_sparse_cancel_requires_position(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    await cancel(bot, ROW)
+    confirmation.observe_fills(bot, [fill(1.0, 3.0)])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+    bot.positions[SYMBOL]["long"]["size"] = 3.0
+    refresh(bot)
+    assert not confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_contradictory_partial_row_cannot_settle_or_retire_tracking(bot):
+    await create(bot, ENTRY)
+    refresh(bot)
+    row = dict(ROW, filled=0.4, remaining=0.1, amount=1.0)
+    refresh(bot, row)
+    assert confirmation.blocked(bot, RETRY)
+    bot.clock = 301
+    refresh(bot, row)
+    assert bot.events[-1].data["outcome"] == "expired"
+    bot.clock = 302
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_book_read_started_before_cancel_cannot_retire_tracking(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.ledger.begin_epoch()
+    await cancel(bot, ROW)
+    bot.open_orders = {SYMBOL: []}
+    bot.ledger.stamp("open_orders", now_ms=NOW)
+    confirmation.reconcile(bot)
+    assert bot._create_failure_guard.entry_confirmations
+    confirmation.observe_fills(bot, [fill(1.0, 3.0)])
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
