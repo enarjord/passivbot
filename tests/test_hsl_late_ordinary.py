@@ -594,7 +594,7 @@ async def test_receipt_identity_is_bound_at_consumption(owner_handoff, kind, sta
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_ages_out", [False, True], ids=["ready", "expired-again"])
-async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, retry_ages_out):
+async def test_expired_entry_quotes_get_one_concurrent_and_one_late_retry(owner_handoff, retry_ages_out):
     fixture = owner_handoff
     owner, bot, ledger = fixture.owner, fixture.bot, fixture.ledger
     provider = bot.market_snapshot_provider
@@ -669,20 +669,20 @@ async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, ret
         result = await owner.cycle()
 
         assert result["ordinary_completed"]
-        assert result["ordinary_executed"] == (not retry_ages_out)
-        assert quote_options == [(5_000, False), (5_000, True)]
+        assert result["ordinary_executed"]
+        assert quote_options == [(5_000, False)] + [(5_000, True)] * (2 if retry_ages_out else 1)
         assert ema_calls == [True]
+        [(strategy, quotes, _)] = fixture.captures
+        assert strategy is preparation.strategy
+        assert market.revision == 1 and market.epoch == ledger.epoch
         if retry_ages_out:
-            assert not fixture.captures and market.revision == 0
+            assert all(quote.fetched_ms == NOW + 20_002 for quote in quotes.values())
             assert [details["defer_reason"] for details in fixture.defers] == [
                 "prepared_market_inputs_unavailable"
             ]
         else:
-            [(strategy, quotes, _)] = fixture.captures
-            assert strategy is preparation.strategy
             assert all(quote is renewed.quotes[symbol] for symbol, quote in quotes.items())
             assert all(quote.fetched_ms == NOW + 10_001 for quote in quotes.values())
-            assert market.revision == 1 and market.epoch == ledger.epoch
             assert fixture.events[-4:] == ["account", "protection", "calculate", "execute"]
     finally:
         release.set()

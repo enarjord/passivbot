@@ -144,9 +144,11 @@ This measures the account refresh as a whole, including overlapping reads.
 With HSL enabled, the bot retries after protection when the first retry path keeps
 missing the freshness window. A `planning.ordinary_planning_starved` warning with
 reason `prepared_inputs_expired` identifies repeated failures. If they persist for
-five minutes, the next failed expiry handoff escalates to runtime failure handling.
-Check account latency, quote availability and candle refresh time together. A
-completed protective cycle alone does not establish that ordinary orders were updated.
+five minutes, the bot reports an error and continues protection and recovery. The
+error can repeat every five minutes. Account outages and confirmation waits end
+the expiry episode. Check account latency, quote availability and candle refresh
+time together. A completed protective cycle alone does not establish that ordinary
+orders were updated.
 
 ## Bitunix ordinary creates are paused
 

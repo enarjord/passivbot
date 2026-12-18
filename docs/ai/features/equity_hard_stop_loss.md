@@ -152,14 +152,22 @@ to the owner. When quotes expire, one full-cohort quote retry can overlap the sc
 account read. Reusing the strategy with renewed quotes (including shared cache hits)
 requires the same completed minute and no Forager cache-dependent readiness. For
 carried close EMAs, freeze the earliest original observation deadline across spans and
-symbols. Check it before retry and at consumption, even with the original quotes.
+symbols. Check the minute and deadline before scheduling each renewal and again
+when it starts. Check the deadline at consumption even with the original quotes.
 A renewal cannot extend that deadline.
 
 On repeated expiry before acceptance, give one ordinary task up to one second after
-protection. Renew quotes if still eligible, otherwise prepare all inputs again. Work
-that outlasts the wait remains owned across passes. Recheck the protected account,
-universe, trailing anchors, receipts and quotes before using a completed result.
-Keep the normal inter-cycle wait and the pre-read protective opportunity.
+protection. An expired concurrent quote retry can still use one post-protection
+renewal for that strategy. Otherwise rebuild the full preparation if renewal is
+ineligible or already spent. The task must return against the exact cohort that
+ran protection. A change to its sizing balance also rules out close-only rebase. Work
+that outlasts the wait remains owned across passes. A recovery ready at the next
+pass can run immediately after pre-read protection, before another slow account
+read ages its quotes. This requires the original, still-current account cohort,
+no pending confirmations, no detected changes or protective writes, the same
+completed minute and current prepared quotes. Recheck the account stamps,
+universe, trailing anchors, receipts and quotes through normal admission.
+Keep the scheduled account read, its protection pass and the normal inter-cycle wait.
 See [expiry escalation](../error_contract.md#live-action-readiness).
 The planner, venue order caps and reconciliation ranking use the same accepted
 quote cohort.

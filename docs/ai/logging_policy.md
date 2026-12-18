@@ -37,9 +37,10 @@ degraded health, and unexpected failures. Keep unchanged polling, cache maintena
 full API payloads out of INFO.
 
 Ordinary planning starvation and expiration of unresolved write reservations project at
-WARNING. Exhausted [ordinary expiry recovery](error_contract.md#live-action-readiness)
-projects at ERROR. Held-position close liveness projects at ERROR once the stall exceeds ten minutes,
-with repeat alarms spaced by ten minutes and scope state cleared on recovery.
+WARNING. Persistent [ordinary expiry](error_contract.md#live-action-readiness)
+projects at ERROR at most once per five minutes. Held-position close liveness projects at
+ERROR once the stall exceeds ten minutes, with repeat alarms spaced by ten minutes and
+scope state cleared on recovery.
 
 Use stable text tags such as `[order]`, `[fill]`, `[pos]`, `[balance]`, `[health]`, `[candle]`,
 `[ws]`, `[risk]`, and `[ema]`. Structured producers use code-owned `EventTypes`, `EventTags`, and
