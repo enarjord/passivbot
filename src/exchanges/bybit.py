@@ -1,4 +1,5 @@
-from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
+from exchanges.ccxt_bot import format_exchange_config_response
+from exchanges.entry_margin import EntryMarginBackoffBot
 from passivbot import logging, clip_by_timestamp
 from uuid import uuid4
 import asyncio
@@ -8,6 +9,7 @@ from collections import defaultdict
 from utils import symbol_to_coin, ts_to_date, utc_ms
 from config.access import require_live_value
 from passivbot_exceptions import FatalBotException
+from live.diagnostic_safety import exchange_error_payload_code
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from pure_funcs import (
     floatify,
@@ -17,9 +19,13 @@ from pure_funcs import (
 )
 
 
-class BybitBot(CCXTBot):
-    def __init__(self, config: dict):
-        super().__init__(config)
+class BybitBot(EntryMarginBackoffBot):
+    def _entry_margin_rejection_code(self, error: Exception) -> str | None:
+        if isinstance(error, ccxt.InsufficientFunds):
+            code = exchange_error_payload_code(error, "retCode")
+            if code == "110007":
+                return code
+        return None
 
     def create_ccxt_sessions(self):
         """Bybit: set Passivbot broker id so CCXT signs POST requests with Referer."""

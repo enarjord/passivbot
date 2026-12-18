@@ -604,6 +604,14 @@ def bounded_exchange_error_context_from_mapping(payload: dict) -> dict[str, str]
     return result
 
 
+def exchange_error_payload_code(exc: BaseException, field: str) -> str | None:
+    """Read one exact top-level venue field without diagnostic fallbacks."""
+    payload = _exception_payload_mapping(exc)
+    if payload is None:
+        return None
+    return _bounded_payload_scalar(payload, (field,), _EXCEPTION_CODE_RE)
+
+
 def hyperliquid_wallet_rejected(exc: BaseException) -> bool:
     """Classify only the exact structured response, not generic error labels."""
     payload = _exception_payload_mapping(exc)

@@ -1,11 +1,11 @@
-from exchanges.ccxt_bot import CCXTBot, format_exchange_config_response
+from exchanges.ccxt_bot import format_exchange_config_response
+from exchanges.entry_margin import EntryMarginBackoffBot
 from passivbot import logging, custom_id_to_snake, clip_by_timestamp
 import asyncio
 import json
 import math
 import os
 import re
-from time import monotonic
 from typing import Dict, List, Tuple
 from bitget_fill_history import bitget_fill_pages
 from bitget_normalization import (
@@ -17,8 +17,6 @@ from utils import symbol_to_coin, utc_ms, ts_to_date
 from ccxt.base.errors import ExchangeError, MarginModeAlreadySet
 from config.access import require_live_value
 from live.diagnostic_safety import bounded_exchange_error_context
-from live.event_bus import ReasonCodes
-from live.executor import DeferredOrderCreation
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from passivbot_exceptions import FatalBotException
 from live.order_cap import trim_to_order_cap
@@ -26,7 +24,6 @@ from live.order_cap import trim_to_order_cap
 
 _CLASSIC_ACCOUNT_MODE_CODES = {"40084", "25245"}
 _UTA_INSUFFICIENT_MARGIN_CODE = "25203"
-_ENTRY_MARGIN_RETRY_SECONDS = 60.0
 
 
 def _bitget_error_code_from_exception(exc: Exception) -> str:
@@ -51,7 +48,7 @@ def _bitget_error_code_from_exception(exc: Exception) -> str:
     return match.group(1) if match else ""
 
 
-class BitgetBot(CCXTBot):
+class BitgetBot(EntryMarginBackoffBot):
     supports_close_lookup_by_client_id = True
 
     def __init__(self, config: dict):
@@ -62,62 +59,16 @@ class BitgetBot(CCXTBot):
         # is_uta == False and every code path below behaves exactly as before.
         self.is_uta = False
         self._account_mode_detected = False
-        self._entry_margin_retry_after: dict[tuple[str, str], float] = {}
 
     def _entry_margin_retry_scope(self, order: dict) -> tuple[str, str] | None:
-        direction = (order.get("side"), order.get("position_side"))
-        if (
-            self.is_uta
-            and order.get("reduce_only") is False
-            and direction in {("buy", "long"), ("sell", "short")}
-        ):
-            return order["symbol"], direction[1]
+        return super()._entry_margin_retry_scope(order) if self.is_uta else None
+
+    def _entry_margin_rejection_code(self, error: Exception) -> str | None:
+        if isinstance(error, ExchangeError):
+            code = bounded_exchange_error_context(error).get("error_code")
+            if code == _UTA_INSUFFICIENT_MARGIN_CODE:
+                return code
         return None
-
-    def _entry_margin_deferral(
-        self, scope: tuple[str, str]
-    ) -> DeferredOrderCreation | None:
-        retry_after = self._entry_margin_retry_after.get(scope)
-        if retry_after is None:
-            return None
-        retry_remaining_seconds = retry_after - monotonic()
-        if retry_remaining_seconds > 0:
-            return DeferredOrderCreation(
-                ReasonCodes.EXCHANGE_MARGIN_RETRY,
-                retry_remaining_seconds=retry_remaining_seconds,
-            )
-        return None
-
-    def _create_order_deferral(self, order: dict) -> DeferredOrderCreation | None:
-        scope = self._entry_margin_retry_scope(order)
-        return self._entry_margin_deferral(scope) if scope is not None else None
-
-    async def execute_order(self, order: dict) -> dict | DeferredOrderCreation:
-        scope = self._entry_margin_retry_scope(order)
-        if scope is not None:
-            if deferred := self._entry_margin_deferral(scope):
-                return deferred
-            self._entry_margin_retry_after.pop(scope, None)
-        return await super().execute_order(order)
-
-    def _normalize_scoped_create_rejection(
-        self, order: dict, error: Exception
-    ) -> dict | None:
-        """Handle a definitive UTA entry rejection before bot-wide accounting."""
-        if not isinstance(error, ExchangeError):
-            return None
-        scope = self._entry_margin_retry_scope(order)
-        if scope is None:
-            return None
-        error_code = bounded_exchange_error_context(error).get("error_code")
-        if error_code != _UTA_INSUFFICIENT_MARGIN_CODE:
-            return None
-        self._entry_margin_retry_after[scope] = monotonic() + _ENTRY_MARGIN_RETRY_SECONDS
-        return {
-            "status": "rejected",
-            "info": {"code": _UTA_INSUFFICIENT_MARGIN_CODE, "msg": "Insufficient margin"},
-            "_retry_delay_seconds": _ENTRY_MARGIN_RETRY_SECONDS,
-        }
 
     def create_ccxt_sessions(self):
         """Bitget: set Passivbot channel code for broker rebate attribution."""

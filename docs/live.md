@@ -116,8 +116,14 @@ If you see this stop condition, first check for:
 
 The bot exits with status 1 after sustained create failures or an explicit Hyperliquid
 API-wallet rejection. See the `execution.create_health` event for the stop reason.
-Bitget UTA insufficient-margin entry rejections use a 60-second backoff per symbol and
-position side and are excluded from the failure streak.
+
+Bybit `110007` (insufficient available balance) and Bitget UTA `25203` (insufficient
+margin) pause entries for the affected symbol and position side for 60 seconds.
+These entry rejections count toward neither the restart budget nor the sustained
+failure streak. Closes and cancellations remain eligible. The bot checks the current
+plan again after the delay. If warnings persist, check available margin, including
+margin reserved by open orders.
+
 A supervisor configured to restart on failure can still launch another process. Configure
 a restart delay and a retry limit so a persistent authorization failure does not cause
 an endless restart loop.
