@@ -148,6 +148,56 @@ order or account update requires full confirmation. An exact echo of a create st
 reply or batch record is a self-echo; a conflicting client ID or an unacknowledged reply ends that. While only an open-order confirmation is
 unmet, the live owner waits at most one second before its next protective read.
 
+Successful reads can still show the pre-fill position and no fills. Track acknowledged entries
+by symbol and exact order identity beyond the first open-order proof, including orders that were
+visible before disappearing. Include identified creates that partially filled before cancellation
+or expiry. On Lighter, retain positive execution evidence from the identified inactive order
+even if CCXT classifies the remaining quantity as rejected. This cannot turn a failed create
+into an accepted write. Starting with the first unexplained absence, defer new entries in the exchange position
+scope before capacity selection and at transport. In hedge mode this is one side of the symbol.
+In one-way mode it covers both directions. Leave cancellation, close and independent entry
+admission intact. Cooldown settings and pending or repeated successful fill refreshes cannot
+independently clear the deferral.
+
+An exact resting zero-fill row (including the post-only exception above) or a consistent
+partial row ends that absence. Keep tracking the order and retain fill evidence in case it
+disappears again. A terminal zero-fill cancel resolves on subsequent absence. Accept consistent
+raw and normalized cancellation states, including Bybit partial cancellation reported as
+closed. Pending cancellation and contradictory quantities cannot establish a terminal fill.
+A cancel reporting less than an observed execution, including an explicit zero, cannot use
+the sparse-cancel exception. A zero-fill open order with inconsistent remaining quantity
+cannot use the post-only exception. A confirmed full execution reflected in the position
+supersedes a smaller cancel quantity.
+A connector-confirmed targeted cancel with sparse fields can use the last explicit resting
+quantity when no disappearance intervened. Never settle below the largest consistent cumulative
+execution seen in a create reply, cancel reply, resting order or matched fill history. A stale
+zero before disappearance cannot erase a known partial. Wait for a fill fetch started after
+the latest cancel reply and any later sighting, including conflicting rows, even for zero fill. Discard earlier
+cancellation evidence when the exact order returns after an absence, reports a full or
+inconclusive execution, or contradicts an explicit terminal quantity. Retain the execution
+evidence and require a new cancellation or a confirmed full fill to settle before expiry.
+An omitted reply ID is acceptable if the connector confirms the target and no ID conflicts.
+Preserve full confirmation for venues that require it. Without resting evidence,
+a sparse cancel with no sign of a fill requires three distinct covered open-order and fill
+refresh pairs without matching or ambiguous activity. When a venue confirms only removal,
+require three covered pairs for both zero and partial execution. Each must agree on the exact
+matched quantity with no ambiguous fills. A changed or missing partial, a conflicting fill,
+or a position that disagrees with the partial restarts the count. A confirmed full fill settles
+normally. Unresolved absences keep periodic fill polling on its active cadence.
+
+For a fill, require exact order fills totaling the order quantity or the canceled partial
+quantity. After a sparse cancel of a known resting order, include additional matched fills that
+raced cancellation. Require post-write position and fill reads and satisfy pending confirmations.
+Compare the position change with net contract fills, including closes. Use the recent trade IDs
+known at the position read to exclude previously observed fills in the 60-second overlap before
+submission. Absolute reconstructed fill size can have a contract multiplier or incomplete opening
+history. Scan unchanged history once for newly acknowledged orders to cover early fills.
+
+At the first open-order refresh at or after 300 seconds of unresolved absence, report degraded
+expiry and release this check. A longer lag can still permit a duplicate. The in-memory evidence
+survives internal bot replacement and resets on process restart. It grants no trading permission
+and never substitutes an order or position for current exchange facts and Rust intent.
+
 One confirmed ordinary Rust plan may submit a bounded serial wave of cancels or
 limit creates. Admit one write per independent exchange position scope, using
 symbol and position side in hedge mode and symbol in one-way mode. The configured

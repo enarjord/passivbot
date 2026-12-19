@@ -199,6 +199,7 @@ class _LighterMixin:
                     "symbol": symbol,
                     "status": "success",
                     "_passivbot_cancel_requires_full_authoritative_confirmation": True,
+                    "_passivbot_cancel_confirmed_absent": True,
                 }
         raise ccxt_async.RequestTimeout(
             "Lighter cancellation has not left active orders"

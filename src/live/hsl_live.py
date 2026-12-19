@@ -38,7 +38,7 @@ from ccxt.base.errors import (
 )
 
 from live import hsl_runtime as runtime
-from live import position_fill_sync, realized_close_admission, reconciler
+from live import entry_confirmation, position_fill_sync, realized_close_admission, reconciler
 from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
 from live.events import run_diagnostic_step
@@ -273,6 +273,8 @@ def connector_write(action):
                 async with instance._write_lock:
                     # An earlier create may have started a backoff while we waited.
                     if action == "create":
+                        if entry_confirmation.blocked(bot, order):
+                            return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
                         get_deferral = getattr(bot, "_create_order_deferral", None)
                         if callable(get_deferral):
                             if delay := get_deferral(order):
@@ -311,7 +313,10 @@ def connector_write(action):
                             and instance.admit(order, action)
                             and (
                                 action != "create"
-                                or realized_close_admission.permits(bot, order)
+                                or (
+                                    not entry_confirmation.blocked(bot, order)
+                                    and realized_close_admission.permits(bot, order)
+                                )
                             )
                             and (
                                 ordinary_wave is None
@@ -331,6 +336,9 @@ def connector_write(action):
                             transport.callbacks.append(
                                 lambda: ordinary_wave.record_submission(order)
                             )
+                        entry_create = action == "create" and order.get("reduce_only") is False
+                        if entry_create:
+                            pending_entry = entry_confirmation.prepare(bot, order)
                         needs_confirmation = True
                         rejected = False
                         result = error = None
@@ -349,11 +357,17 @@ def connector_write(action):
                                     bot, result, order=order
                                 )
                             )
+                            if entry_create and (
+                                scope_wave is None
+                                or scope_wave.identifies_create(bot, order, result)
+                            ):
+                                entry_confirmation.acknowledge(bot, order, result, pending_entry)
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
                             elif action == "cancel" and not isinstance(
                                 result, executor.DeferredOrderCancellation
                             ):
+                                entry_confirmation.cancellation(bot, order, result)
                                 realized_close_admission.cancel_result(
                                     bot, order, response=result, request_confirmation=False
                                 )
@@ -451,6 +465,8 @@ def connector_write(action):
                                         instance._last_write_wave = order.get("_hsl_wave")
                                     bot._request_authoritative_confirmation(surfaces)
             except position_fill_sync.WriteDeferred:
+                if action == "create" and entry_confirmation.blocked(bot, order):
+                    return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
                 return deferred()
 
         return submit
@@ -676,11 +692,23 @@ class OrdinaryScopeWave:
         Exchanges may omit fill fields from a create reply. That reply still
         names an accepted order; fill and continuation checks are separate.
         """
+        from live.executor import create_reply_reports_failure
+
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
-        if not isinstance(result, dict) or not bot.did_create_order(result):
+        return (
+            isinstance(result, dict)
+            and not create_reply_reports_failure(result)
+            and bot.did_create_order(result)
+            and self.identifies_create(bot, order, result)
+        )
+
+    def identifies_create(self, bot, order, result):
+        """Check identity separately from acceptance for terminal executions."""
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict):
             return False
-        from live.executor import create_reply_reports_failure
 
         identity = order["symbol"], reconciler.extract_order_exchange_id(result)
         order_client_id = reconciler.canonical_passivbot_custom_id(
@@ -710,7 +738,6 @@ class OrdinaryScopeWave:
             and identity not in self.existing_orders
             and identity not in self.acknowledged_creates
             and not reconciler.write_reply_conflicts_with_target(order, result)
-            and not create_reply_reports_failure(result)
             and not any(
                 _row_conflicts_with_create(row)
                 for row in _open_order_rows(bot, order["symbol"])
@@ -2164,6 +2191,7 @@ class Owner:
         if guard is not None and (
             getattr(guard, "unconfirmed_ids", None)
             or getattr(guard, "realized_close_attempts", None)
+            or entry_confirmation.waiting(bot)
         ):
             return False
         recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)

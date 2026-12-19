@@ -8,6 +8,13 @@ reason code. Console summaries abbreviate realized-close admission, batch capaci
 state changes and write confirmation. Gate.io execution events use the venue-prefixed client
 order ID. A fill carries an exchange order ID when its sources identify one order unambiguously.
 
+## Missing entry confirmation
+
+`execution.entry_confirmation` reports a transition for one symbol, position side and venue order
+ID. The payload records `outcome` (waiting, resting, confirmed or expired), `age_seconds` since
+disappearance and `limit_seconds`. Expiry projects at warning level. A withheld create carries
+`entry_order_missing` in `execution.create_skipped`. Unchanged refreshes emit no new transition.
+
 ## Fill amounts and corrections
 
 `fill.ingested`, monitor history and `order.filled` expose gross `pnl` and signed quote

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 from passivbot_exceptions import RestartBotException, FatalBotException
-from live import close_replacement_diagnostics, hsl_live, position_fill_sync, realized_close_admission, reconciler
+from live import close_replacement_diagnostics, entry_confirmation, hsl_live, position_fill_sync, realized_close_admission, reconciler
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
@@ -420,6 +420,9 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
         message = "close order deferred by realized-close admission"
     elif reason_code == ReasonCodes.WRITE_CONFIRMATION_PENDING:
         message = "create order deferred until the previous write is confirmed"
+    elif reason_code == ReasonCodes.ENTRY_ORDER_MISSING:
+        message = "entry deferred until the previous missing order is reconciled"
+        data = {"position_side": order["position_side"]}
     elif reason_code == ReasonCodes.EXCHANGE_MARGIN_RETRY:
         message = "entry order deferred during the exchange margin retry interval"
         data = {
@@ -444,11 +447,12 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
 def _filter_connector_deferred_creations(bot, passivbot_cls, orders, wave) -> list[dict]:
     """Keep connector-deferred orders out of create batch capacity."""
     get_deferral = getattr(bot, "_create_order_deferral", None)
-    if not callable(get_deferral):
-        return orders
     admitted = []
     for order in orders:
-        deferred = get_deferral(order)
+        if entry_confirmation.blocked(bot, order):
+            deferred = DeferredOrderCreation(ReasonCodes.ENTRY_ORDER_MISSING)
+        else:
+            deferred = get_deferral(order) if callable(get_deferral) else None
         if deferred is None:
             admitted.append(order)
         else:

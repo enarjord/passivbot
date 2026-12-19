@@ -112,6 +112,32 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Missing entry orders
+
+An exchange can acknowledge an entry and then omit it from open orders before its fill and
+position update arrive. Passivbot pauses new entries for up to five minutes from the first
+unexplained absence, even with entry cooldown disabled. In hedge mode this affects only that
+side of the symbol. In one-way mode it affects both directions on the symbol. Closes,
+cancellations and independent entries keep their usual checks.
+
+Look for `execution.entry_confirmation` events. A matching resting order, confirmed cancellation
+or matching fills reflected in the position can end the wait early. An unresolved absence keeps
+fill polling on its active schedule. When an exchange omits canceled quantities, a successful
+targeted cancel can use the reported resting quantity after a fill check started after the
+latest cancel reply and any later sighting. The bot retains the largest confirmed fill even
+if later order or fill data shows less. If the order disappears and then returns, a
+subsequent disappearance needs a new cancellation or confirmation of a full fill.
+On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
+A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three consecutive
+order and fill refreshes must agree on the executed quantity. If the position disagrees with a
+partial fill, the count starts over. A fill racing a cancel may
+still arrive late. An order removed by the venue without a matching cancel or fill, including a
+late post-only rejection, can pause entries for the full five minutes.
+
+An `expired` warning means the next eligible plan can proceed using current exchange data.
+Check the exchange's order and fill history if this recurs. A process restart loses this
+in-memory check.
+
 ## Stops after order creation failures
 
 The bot exits with status 1 after sustained create failures or an explicit Hyperliquid

@@ -68,6 +68,7 @@ from fill_events_manager import (
 from live import (
     candle_ws,
     close_replacement_diagnostics,
+    entry_confirmation,
     executor,
     held_entry_availability,
     market_data,
@@ -10644,6 +10645,11 @@ class Passivbot:
             self._request_authoritative_confirmation(
                 {"balance", "positions", "open_orders", "fills"}
             )
+        if "positions" in refreshed_surfaces:
+            # Keep the known fill identities paired with this position read.
+            self._entry_position_fill_ids = getattr(self, "_entry_recent_fill_ids", {})
+        if "open_orders" in refreshed_surfaces:
+            entry_confirmation.reconcile(self)
         if getattr(self, "_console_close_replacements", None):
             run_diagnostic_step(
                 "observe close replacement confirmation",
@@ -12316,6 +12322,9 @@ class Passivbot:
             )
             guard = getattr(self, "_create_failure_guard", None)
             if guard is not None and fill_fetch_completed:
+                entry_confirmation.observe_fills(
+                    self, all_events, unchanged=tape_unchanged_by_proof
+                )
                 guard.confirm(
                     self,
                     (

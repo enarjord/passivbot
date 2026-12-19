@@ -235,6 +235,7 @@ class EventTypes:
     EXECUTION_CANCEL_SUCCEEDED = "execution.cancel_succeeded"
     EXECUTION_CANCEL_FAILED = "execution.cancel_failed"
     EXECUTION_CANCEL_AMBIGUOUS_TERMINAL = "execution.cancel_ambiguous_terminal"
+    ENTRY_CONFIRMATION = "execution.entry_confirmation"
     EXECUTION_AMBIGUOUS = "execution.ambiguous"
     EXECUTION_CONFIRMATION_REQUESTED = "execution.confirmation_requested"
     EXECUTION_CONFIRMATION_SATISFIED = "execution.confirmation_satisfied"
@@ -367,6 +368,7 @@ class ReasonCodes:
     ACCOUNT_CANCEL_FIRST_BARRIER = "account_cancel_first_barrier"
     UNRESOLVED_CREATE_ATTEMPT = "unresolved_create_attempt"
     ORDINARY_CREATE_WAVE_STOPPED = "ordinary_create_wave_stopped"
+    ENTRY_ORDER_MISSING = "entry_order_missing"
     PREPARED_INPUTS_EXPIRED = "prepared_inputs_expired"
     EXCHANGE_MARGIN_RETRY = "exchange_margin_retry"
     CANCEL_BATCH_CAPACITY = "cancel_batch_capacity"
@@ -639,6 +641,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_CANCEL_SUCCEEDED,
     EventTypes.EXECUTION_CANCEL_FAILED,
     EventTypes.EXECUTION_CANCEL_AMBIGUOUS_TERMINAL,
+    EventTypes.ENTRY_CONFIRMATION,
     EventTypes.EXECUTION_AMBIGUOUS,
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED,
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED,
@@ -1523,6 +1526,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_CANCEL_SUCCEEDED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CANCEL_FAILED: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CANCEL_AMBIGUOUS_TERMINAL: EventRoute(console=True, text=True),
+    EventTypes.ENTRY_CONFIRMATION: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_AMBIGUOUS: EventRoute(console=True, text=True),
     EventTypes.EXECUTION_CONFIRMATION_REQUESTED: EventRoute(console=False),
     EventTypes.EXECUTION_CONFIRMATION_SATISFIED: EventRoute(console=True, text=True),
@@ -4113,6 +4117,11 @@ def format_console_event(event: LiveEvent) -> str:
             f"[order] malformed open order snapshot; deferring {scope} | "
             f"affected_symbols={data['symbol_count']} malformed={data['order_count']} "
             f"symbols={sample} error_type={','.join(data['error_types'])}"
+        )
+    if event.event_type == EventTypes.ENTRY_CONFIRMATION:
+        return (
+            f"[order] {event.symbol} {event.pside} missing entry {event.data['outcome']} | "
+            f"age={event.data['age_seconds']:.1f}s limit={event.data['limit_seconds']}s"
         )
     if event.event_type == EventTypes.ORDINARY_PLANNING_STARVED:
         return (
