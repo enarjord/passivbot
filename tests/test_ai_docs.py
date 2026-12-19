@@ -43,6 +43,24 @@ def test_pr_review_contract_preserves_scheduler_and_verdict_semantics():
         assert required_contract in contract
 
 
+def test_multi_agent_review_routes_and_responsibilities():
+    agents = (AI_DOCS_DIR.parents[1] / "AGENTS.md").read_text(encoding="utf-8")
+    router = (AI_DOCS_DIR / "README.md").read_text(encoding="utf-8")
+    runbook = (AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8")
+    assert "(docs/ai/runbooks/pr_review.md#multi-agent-review)" in agents
+    assert "multi-agent coordination | `runbooks/pr_review.md`" in router
+
+    section = runbook.partition("## Multi-Agent Review\n")[2].partition("\n## ")[0]
+    for responsibility in (
+        "Correctness and regression",
+        "Architecture and simplification",
+        "Adversarial and differential testing",
+        "System-wide impact",
+    ):
+        assert f"| {responsibility} |" in section
+    assert "### Coordinator Synthesis" in section
+
+
 def test_trading_contract_boundaries_remain_explicit():
     principles = " ".join((AI_DOCS_DIR / "principles.md").read_text(encoding="utf-8").split())
     architecture = " ".join((AI_DOCS_DIR / "architecture.md").read_text(encoding="utf-8").split())
