@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Give ordinary planning another chance after HSL protection when slow account reads outlast quotes. Discard late recovery plans if their account snapshot expires. [Planning can still stall](docs/troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads) when full preparation takes 3.5 seconds and account reads take 12 seconds or more at the default execution delay. After five minutes of repeated expiry the bot reports an error and keeps running protection.
+
 - Back off Bybit entries for 60 seconds on the affected symbol and position side after an insufficient available balance rejection (`110007`). Repeated rejections no longer trigger bot-wide restarts or stops. Closes remain eligible.
 
 - Fix Trailing Martingale GPU entry drift during long price EMA warmups. Directional NVIDIA CUDA replays with ordinary market orders disabled also retain higher precision for passive fills and portfolio exposure limits, preventing eligible quantity steps from being lost near the cap.

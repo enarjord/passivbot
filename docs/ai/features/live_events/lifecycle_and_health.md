@@ -103,6 +103,9 @@ helper apply the same type-only boundary.
 also carries `ordinary_stall` with the wait duration, phase, reason, and missing surfaces.
 A preparation task pending for five minutes can establish a stall without a preceding
 deferral. Longer gaps between completed outer cycles carry forward the ordinary wait.
+`planning.ordinary_planning_starved` with reason `prepared_inputs_expired` reports
+`deferral_count` and monotonic `stalled_seconds` on warning and on repeated errors
+during [ordinary expiry recovery](../../error_contract.md#live-action-readiness).
 `health.held_position_uncovered_close_stalled` reports a held side without a resting
 reduce-only close for more than ten minutes, unless the last evaluated branch omitted a close
 legitimately. When the configured realized-loss gate blocks all planned closes for a side,

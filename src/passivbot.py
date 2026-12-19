@@ -233,6 +233,7 @@ class _OrchestratorPreparation:
     # (symbol, pside) pairs held when the EMA bundle was requested. Held sides
     # need close and unstuck inputs that a flat side does not request.
     held_position_sides: frozenset[tuple[str, str]] = frozenset()
+    close_ema_valid_until_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -15334,6 +15335,7 @@ class Passivbot:
         }
         self._orchestrator_ema_bundle_completed = False
         self._orchestrator_ema_bundle_allows_quote_retry = False
+        self._orchestrator_close_ema_valid_until_ms = None
         self._orchestrator_ema_bundle_symbols = set()
         self._orchestrator_forager_m1_log_range_emas = {}
         self._monitor_runtime_forager_hints = {}
@@ -15442,6 +15444,7 @@ class Passivbot:
         optional_ema_drops: dict[tuple[str, str, str], list[tuple[str, float]]] = {}
         close_ema_recoveries: dict[str, list[tuple[float, int]]] = {}
         close_ema_fallbacks: dict[str, list[tuple[float, int, int, str, str]]] = {}
+        close_ema_deadlines: dict[tuple[str, float], int] = {}
         forager_gap_inputs_evaluated: set[tuple[str, str]] = set()
         forager_gap_inputs_consumed: set[tuple[str, str]] = set()
 
@@ -16494,6 +16497,7 @@ class Passivbot:
                 raise MissingCloseEma(symbol, primary_missing, detail)
 
             missing: list[tuple[float, str]] = []
+            retained_deadlines = {}
             for span, reason in primary_missing:
                 key = (symbol, span)
                 prev = prev_by_span.get(span)
@@ -16519,6 +16523,7 @@ class Passivbot:
                         )
                         self._orchestrator_close_ema_fallback_counts[key] = n_fallbacks
                         reason_code, error_type = close_ema_reason_detail(reason)
+                        retained_deadlines[key] = prev_ts + max_fallback_age_ms
                         close_ema_fallbacks.setdefault(symbol, []).append(
                             (span, age_ms, n_fallbacks, reason_code, error_type)
                         )
@@ -16544,6 +16549,7 @@ class Passivbot:
                 if log_on_missing:
                     log_missing_close_ema(symbol, missing)
                 raise MissingCloseEma(symbol, missing, detail)
+            close_ema_deadlines.update(retained_deadlines)
             return out
 
         def projected_optional_map(
@@ -16833,6 +16839,10 @@ class Passivbot:
                         [f"span={span:.8g} reason={reason}" for span, reason in missing]
                     )
                     raise MissingRequiredEma(sym, "m1_log_range", missing, detail)
+            # A late projection replaces the close map, including any
+            # fallback values that shared these spans.
+            for span in close:
+                close_ema_deadlines.pop((sym, span), None)
             self._orchestrator_ema_projection_symbols.add(sym)
             self._orchestrator_ema_projection_details[sym] = dict(projection_ctx)
             return close, vol, lr1m
@@ -18274,12 +18284,18 @@ class Passivbot:
                         unready_held
                     )
                     self._held_post_prep_ema_unavailable_pending_entered = False
-        # An age-bounded carry-forward may expire before a retained quote retry.
-        # Refresh these features through the normal preparation on the next attempt.
+        # A partial close map can be discarded. Only carry deadlines for
+        # spans retained in the bundle, always from the original observations.
+        self._orchestrator_close_ema_valid_until_ms = min(
+            (
+                deadline for (symbol, span), deadline in close_ema_deadlines.items()
+                if span in m1_close_emas[symbol]
+            ),
+            default=None,
+        )
+        # Forager cache readiness still needs a fresh sweep on quote expiry.
         self._orchestrator_ema_bundle_allows_quote_retry = not (
-            close_ema_fallbacks
-            or forager_cached_ema_fallbacks
-            or forager_cached_metric_max_age_by_symbol
+            forager_cached_ema_fallbacks or forager_cached_metric_max_age_by_symbol
         )
         Passivbot._emit_ema_bundle_completed_event(
             self,
@@ -18490,6 +18506,7 @@ class Passivbot:
         return _OrchestratorPreparation(
             symbols=symbols,
             inputs=inputs,
+            close_ema_valid_until_ms=getattr(self, "_orchestrator_close_ema_valid_until_ms", None),
             allow_quote_retry=bool(
                 getattr(self, "_orchestrator_ema_bundle_allows_quote_retry", False)
             ),
