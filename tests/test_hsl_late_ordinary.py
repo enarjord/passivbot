@@ -594,7 +594,7 @@ async def test_receipt_identity_is_bound_at_consumption(owner_handoff, kind, sta
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_ages_out", [False, True], ids=["ready", "expired-again"])
-async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, retry_ages_out):
+async def test_expired_entry_quotes_get_one_concurrent_and_one_late_retry(owner_handoff, retry_ages_out):
     fixture = owner_handoff
     owner, bot, ledger = fixture.owner, fixture.bot, fixture.ledger
     provider = bot.market_snapshot_provider
@@ -669,20 +669,20 @@ async def test_expired_entry_quotes_get_one_nonblocking_retry(owner_handoff, ret
         result = await owner.cycle()
 
         assert result["ordinary_completed"]
-        assert result["ordinary_executed"] == (not retry_ages_out)
-        assert quote_options == [(5_000, False), (5_000, True)]
+        assert result["ordinary_executed"]
+        assert quote_options == [(5_000, False)] + [(5_000, True)] * (2 if retry_ages_out else 1)
         assert ema_calls == [True]
+        [(strategy, quotes, _)] = fixture.captures
+        assert strategy is preparation.strategy
+        assert market.revision == 1 and market.epoch == ledger.epoch
         if retry_ages_out:
-            assert not fixture.captures and market.revision == 0
+            assert all(quote.fetched_ms == NOW + 20_002 for quote in quotes.values())
             assert [details["defer_reason"] for details in fixture.defers] == [
                 "prepared_market_inputs_unavailable"
             ]
         else:
-            [(strategy, quotes, _)] = fixture.captures
-            assert strategy is preparation.strategy
             assert all(quote is renewed.quotes[symbol] for symbol, quote in quotes.items())
             assert all(quote.fetched_ms == NOW + 10_001 for quote in quotes.values())
-            assert market.revision == 1 and market.epoch == ledger.epoch
             assert fixture.events[-4:] == ["account", "protection", "calculate", "execute"]
     finally:
         release.set()
@@ -1084,7 +1084,10 @@ async def test_held_trailing_derives_from_corrected_cache_after_protection(owner
 
 
 @pytest.mark.asyncio
-async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expire_twice", [False, True])
+async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(
+    tmp_path, monkeypatch, expire_twice
+):
     import json
 
     import hjson
@@ -1132,6 +1135,9 @@ async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(t
 
         async def slow_emas(*args):
             prepared = await load_emas(*args)
+            if expire_twice:
+                # Model a bundle whose cache readiness requires a new sweep.
+                bot._orchestrator_ema_bundle_allows_quote_retry = False
             entered.set()
             await release.wait()
             return prepared
@@ -1170,13 +1176,29 @@ async def test_late_handoff_sends_refreshed_raw_balance_to_native_and_executes(t
             monkeypatch.setattr(passivbot.pbr, "compute_ideal_orders_json", capture_native)
             bot.cca.balance_total += 0.001
             creates_before = create_count()
+            if expire_twice:
+                refresh = bot.refresh_protective_authoritative_state
+
+                async def slow_refresh(**kwargs):
+                    nonlocal protect_done
+                    protect_done = False
+                    clock[0] += 12_000
+                    return await refresh(**kwargs)
+
+                monkeypatch.setattr(bot, "refresh_protective_authoritative_state", slow_refresh)
+                assert not (await owner.cycle())["ordinary_executed"]
+                assert not native_calls and create_count() == creates_before
+                await asyncio.wait_for(owner._ordinary, 5.0)
             result = await owner.cycle()
 
             assert result["ordinary_completed"] and result["ordinary_executed"]
             [(payload, snapshot)] = native_calls
             [quote] = snapshot.market_snapshots
             [symbol_input] = payload["symbols"]
-            assert quote.fetched_ms == preparation.quotes[quote.symbol].fetched_ms
+            if expire_twice:
+                assert quote.fetched_ms == clock[0] > preparation.quotes[quote.symbol].fetched_ms
+            else:
+                assert quote.fetched_ms == preparation.quotes[quote.symbol].fetched_ms
             assert symbol_input["order_book"] == {"bid": quote.bid, "ask": quote.ask}
             [stamp] = [surface for surface in snapshot.surfaces if surface.name == "market_snapshot"]
             assert stamp.epoch == snapshot.epoch

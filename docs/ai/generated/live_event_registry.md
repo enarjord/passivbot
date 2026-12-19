@@ -269,6 +269,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `pipeline_closing`
 - `pre_create_market_snapshot_unavailable`
 - `pre_create_planning_snapshot_invalid`
+- `prepared_inputs_expired`
 - `queue_full`
 - `ranking_features_unavailable`
 - `realized_close_admission_deferred`
