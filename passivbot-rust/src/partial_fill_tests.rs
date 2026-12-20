@@ -122,11 +122,13 @@ fn partial_fill_reprices_without_promoting_a_limit_and_obeys_market_panic_and_mo
     let repriced = partial_branch(&input, pside, false);
     assert_eq!((repriced[0].price, repriced[0].qty), (102.1, -0.7));
     assert!(repriced[0].keep_order_ref.is_none());
+    assert_eq!(repriced[0].residual_order_ref.as_deref(), Some("slice-0"));
     assert_eq!(repriced[0].execution_type, ExecutionType::Limit);
     input.global.market_orders_allowed = true;
     let market = partial_branch(&input, pside, false);
     assert_eq!(market[0].execution_type, ExecutionType::Market);
     assert!(market[0].keep_order_ref.is_none());
+    assert!(market[0].residual_order_ref.is_none());
     input.symbols[0].long.mode = Some(TradingMode::Panic);
     let panic = partial_branch(&input, pside, false);
     assert_eq!(
@@ -687,4 +689,36 @@ fn partial_fill_grid_behind_wel_uses_only_the_actual_reduction() {
         "{initial:?} {result:?}"
     );
     assert!(result.iter().map(|o| o.qty.abs()).sum::<f64>() <= 8.9 + 1e-12);
+}
+
+#[test]
+fn partial_fill_ema_subminimum_headroom_defers_exact_match_until_twel() {
+    let pside = PositionSide::Short;
+    for minutes in [0.0, 5.0] {
+        let mut input = activation_input(StrategyKind::EmaAnchor, pside, true);
+        let symbol = &mut input.symbols[0];
+        symbol.exchange.qty_step = 0.01;
+        symbol.exchange.min_qty = 0.05;
+        symbol.short.position.size = -9.91;
+        symbol.short.bot_params.wallet_exposure_limit_ratio = 1.0001;
+        symbol.short.bot_params.risk_entry_cooldown_minutes = minutes;
+        let target = &partial_branch(&input, pside, true)[0];
+        assert_eq!((target.qty, target.price), (-0.08, 100.2));
+        partial_snapshot(&mut input, &[(target, 0.06)]);
+        // WEL permits 0.03, below the new-order minimum. TWEL then trims
+        // that provisional quantity to the precise live remainder of 0.02.
+        let result = partial_branch(&input, pside, true);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].qty, -0.02);
+        assert_eq!(result[0].keep_order_ref.as_deref(), Some("slice-0"));
+        for twel in [0.999, 1.01] {
+            // Neither a smaller 0.01 nor a larger 0.03 may become a new order.
+            input
+                .global
+                .global_bot_params
+                .short
+                .total_wallet_exposure_limit_ratio = twel;
+            assert!(partial_branch(&input, pside, true).is_empty());
+        }
+    }
 }

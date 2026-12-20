@@ -2598,18 +2598,23 @@ def _submitted_partial_orders(inputs: dict, expected_idxs: set[int]) -> dict:
     return indexed
 
 
-def _validate_keep_binding(order, indexed, exchange, position_size, context):
-    ref = order["keep_order_ref"]
+def _validate_partial_reference(order, indexed, exchange, position_size, context):
+    keep = "keep_order_ref" in order
+    if keep and "residual_order_ref" in order:
+        raise FatalBotException(f"{context} has conflicting partial references")
+    field = "keep_order_ref" if keep else "residual_order_ref"
+    ref = order[field]
     pair = order["symbol_idx"], order["pside"]
     if not isinstance(ref, str) or (*pair, ref) not in indexed:
-        raise FatalBotException(f"{context} has unknown or duplicate keep_order_ref")
+        raise FatalBotException(f"{context} has unknown or duplicate {field}")
     group, member = indexed.pop((*pair, ref))
     role = order["order_type"]
     price = _validated_rust_finite_number(member.get("price"), "invalid working price")
     if (
         role != member["order_type"] or order.get("execution_type") != "limit"
         or _rust_order_requires_risk_critical_priority(role)
-        or position_size == 0.0 or order["price"] != price
+        or position_size == 0.0 or (keep and order["price"] != price)
+        or (not keep and "_grid_" in role)
     ):
         raise FatalBotException(f"{context} disagrees with submitted partial limit order")
     # Venue minima apply to submissions, never to an already resting remainder.
@@ -2777,11 +2782,13 @@ def validate_rust_orchestrator_output(
             )
         pair = (symbol_idx, pside)
         keep_group = None
-        if "keep_order_ref" in order:
-            keep_group = _validate_keep_binding(
+        if "keep_order_ref" in order or "residual_order_ref" in order:
+            group = _validate_partial_reference(
                 order, partial_orders, submitted_exchange_constraints[symbol_idx],
                 submitted_position_sizes[pair], f"Rust orchestrator order {order_idx}",
             )
+            if "keep_order_ref" in order:
+                keep_group = group
         if order_type.startswith("entry_") and not submitted_global_side_enablement[pside]:
             raise FatalBotException(
                 f"Rust orchestrator order {order_idx} is inconsistent with globally disabled {pside}"
@@ -3811,6 +3818,7 @@ def parse_and_validate_protective_closes(
             )
         if (
             "keep_order_ref" in order
+            or "residual_order_ref" in order
             or order.get("order_type") != f"close_panic_{pside}"
             or order.get("execution_type") != item["execution_type"]
             or order.get("execution_priority") != "risk_critical"
@@ -5686,9 +5694,7 @@ def apply_order_match_tolerance(
     # tolerance. Preserve ordinary matching on unrelated symbols and legs.
     changed_branches = {branch(order) for order in to_cancel if order.get("_working_partial")}
 
-    def requires_exact_match(order, *, resting=False):
-        if changed_branches and branch(order) in changed_branches:
-            return True
+    def risk_requires_exact_match(order, *, resting=False):
         if not _order_is_reduce_only(order):
             return False
         if _order_pb_type(order).startswith("close_unstuck_") or (
@@ -5700,6 +5706,45 @@ def apply_order_match_tolerance(
             or realized_close_admission.spends_headroom(bot, order, resting=resting)
         )
 
+    # Only the credited source may stand in for a repriced residual. It
+    # already passed new-order admission. Never increase quantity, entry
+    # notional or loss spending, even within the usual price tolerance.
+    own_matches = set()
+    own_creates = set()
+    for i, intent in enumerate(to_create):
+        ref = intent.get("residual_order_ref")
+        if not ref or risk_requires_exact_match(intent):
+            continue
+        candidates = [
+            (j, row) for j, row in enumerate(to_cancel)
+            if row.get("id") == ref and branch(row) == branch(intent)
+        ]
+        if len(candidates) != 1:
+            continue
+        j, row = candidates[0]
+        if (
+            j not in own_matches and row.get("_partial_keep_eligible")
+            and row.get("type") == intent.get("type") == "limit"
+            and row.get("pb_order_type") == intent.get("pb_order_type")
+            and row.get("reduce_only") == intent.get("reduce_only")
+            and row["qty"] == intent["qty"]
+            and (intent["reduce_only"] or row["price"] <= intent["price"])
+            and not risk_requires_exact_match(row, resting=True)
+            and abs(row["price"] - intent["price"]) / intent["price"] <= tolerance
+        ):
+            own_matches.add(j)
+            own_creates.add(i)
+    if own_matches:
+        to_cancel = [o for j, o in enumerate(to_cancel) if j not in own_matches]
+        to_create = [o for i, o in enumerate(to_create) if i not in own_creates]
+
+    def requires_exact_match(order, *, resting=False):
+        return (
+            "residual_order_ref" in order
+            or (bool(changed_branches) and branch(order) in changed_branches)
+            or risk_requires_exact_match(order, resting=resting)
+        )
+
     def pct_diff(a: float, b: float) -> float:
         if b == 0:
             return 0.0 if a == 0 else float("inf")
@@ -5708,7 +5753,7 @@ def apply_order_match_tolerance(
     if not connector_supports_order_churn_gate(bot):
         used_cancel: set[int] = set()
         kept_create: list[dict] = []
-        skipped = 0
+        skipped = len(own_matches)
         for order in to_create:
             match_idx = None
             match_budget_update = None
@@ -5782,7 +5827,7 @@ def apply_order_match_tolerance(
         # Current ideals are expected to be complete. Preserve the pre-existing
         # fail-open behavior here; validation at the producer boundary owns the
         # malformed-ideal failure contract.
-        return to_cancel, to_create, 0
+        return to_cancel, to_create, len(own_matches)
 
     matchable_cancel: list[dict] = []
     matchable_cancel_indices: list[int] = []
@@ -5834,7 +5879,7 @@ def apply_order_match_tolerance(
     kept_create = [
         order for idx, order in enumerate(to_create) if idx not in matched_create
     ]
-    skipped = len(matches)
+    skipped = len(matches) + len(own_matches)
 
     for current_idx, previous_idx in sorted(matches.items()):
         create_idx = matchable_create_indices[current[current_idx].source_index]
@@ -6020,13 +6065,16 @@ def to_executable_orders(
                 )
             binding = {}
             if len(order) > 6:
+                residual = len(order) == 8 and order[6] is None
+                ref = order[-1]
                 if (
-                    len(order) != 7 or not isinstance(order[6], str) or not order[6].strip()
+                    (len(order) != 7 and not residual)
+                    or not isinstance(ref, str) or not ref.strip()
                     or execution_type != "limit"
                     or _rust_order_requires_risk_critical_priority(str(order[2]))
                 ):
                     raise FatalBotException(f"Rust ideal order for {symbol} has invalid keep binding")
-                binding["keep_order_ref"] = order[6]
+                binding["residual_order_ref" if residual else "keep_order_ref"] = ref
             _record_conversion_identity(
                 seen, seen_key, len(ideal_orders_f[symbol]), binding.get("keep_order_ref"),
                 f"Rust ideal orders for {symbol}",

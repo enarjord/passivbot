@@ -455,12 +455,29 @@ is no commitment timer, forced completion, chase or journal of previous ideals.
    cooldown, require proof that removing this one entry's fills clears the
    wait. New orders, amendments and replacements receive no exemption. No
    binding may override a stop, unavailable input or protective priority.
+   If a deeper grid level fills first on a flat reference, an unbound
+   initial order must use the held-side initial-partial role.
 4. Python validates the complete batch and consumes exact bindings one-to-one
    before ordinary matching. No bound row may reach submission. Replan on
    disappearance or changed terms. Missing historical evidence uses ordinary
-   planning, without changing the existing freshness or risk gates. Observe
+   planning after bounded account synchronization. A repriced single
+   objective can carry a nonbinding `residual_order_ref` after ordinary
+   new-order admission. Allow price tolerance only against that source,
+   at equal leaves and role, without increasing entry notional or spending
+   loss headroom. No sibling may substitute for a changed partial. Observe
    transitions in `order.partial_fill`. Restart reconstructs from the same
    evidence with no saved decision.
+
+Open orders can show a new execution before either the position or the fill
+history reflects it. A change in working leaves, or a first observation with
+unproven history, invokes [bounded account settling](equity_hard_stop_loss.md#budgets-history-and-admission)
+for ordinary creates and cancels on that symbol and position side. Require a
+later position observation and a successful fill-tail fetch begun at least
+five seconds after the latest change. The wait ends after 15 seconds from
+the first unsettled observation even if history remains unavailable. Repeated
+observations of unchanged leaves cannot restart it. This delay grants no
+continuation credit. Dedicated HSL protection remains available. A real
+position change retains the normal aggregate HSL dependencies.
 
 Rust test fixtures script partial executions through the shared decision path.
 This is test-only. It exposes no setting, optimizer dimension or alternate GPU

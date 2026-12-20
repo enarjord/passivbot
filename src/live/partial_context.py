@@ -14,6 +14,7 @@ import math
 import numpy as np
 
 from fill_events_manager import _unique_position_chain_order
+from live import position_fill_sync
 from live.event_bus import EventTypes
 from live.events import DiagnosticEvent, emit_diagnostic_event
 from live.partial_fills import fill_order_id, matches_execution, working_partial
@@ -263,6 +264,12 @@ def build(bot, symbols, candles, last_prices, bundle):
         symbol, pside, entry = key
         reference = _reference(bot, symbol, pside, entry, orders)
         if reference is None:
+            # At startup there is no previous account snapshot against which
+            # to detect an open order leading its position and execution tail.
+            for order in orders:
+                position_fill_sync.state(bot).defer_partial(
+                    (symbol, pside, order["order_ref"]), order["remaining_qty"]
+                )
             reasons[key] = "unproven_history"
             continue
         position, anchor, last_other = reference

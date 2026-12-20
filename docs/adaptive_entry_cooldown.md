@@ -120,6 +120,11 @@ A changed signal, a risk limit or a protective action can still release the orde
 There is no timer and no promise of completion. Passivbot never crosses the
 spread simply to finish a partial fill.
 
+Outside cooldown, normal price tolerance can preserve the original order
+when a single target moves slightly and the remaining quantity is unchanged.
+The match cannot raise entry cost or spend protected loss headroom. Grid
+levels still need the same price tick.
+
 This requires a working bot limit, its exchange order ID, consistent execution
 and position history, and any required candles. If those facts cannot be proved,
 ordinary planning applies. The live event stream reports decisions under

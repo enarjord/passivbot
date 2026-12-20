@@ -149,6 +149,9 @@ mod core {
         /// Exact live order identity. This row can never authorize a new submission.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub keep_order_ref: Option<String>,
+        /// Repriced, independently admissible residual. No keep-only privileges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub residual_order_ref: Option<String>,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         pub qty: f64,
@@ -1037,6 +1040,7 @@ mod core {
         };
         ExecutableOrder {
             keep_order_ref: None,
+            residual_order_ref: None,
             symbol_idx: order.symbol_idx,
             pside: order.pside,
             qty: order.qty,
@@ -1609,7 +1613,7 @@ mod core {
                 order.price
             }
         };
-        let allow_below_min = closes.iter().all(|o| o.resting_slice.is_none()) && closes
+        let allow_below_min = closes.iter().all(|o| o.resting_at_limit().is_none()) && closes
             .iter()
             .all(|order| pos_abs + EPS < calc_min_entry_qty(minimum_price(order), exchange));
 
@@ -1637,7 +1641,7 @@ mod core {
 
         closes.retain(|order| {
             let minimum_qty = calc_min_entry_qty(minimum_price(order), exchange);
-            order.resting_slice.is_some() || order.qty.abs() + EPS >= minimum_qty
+            order.resting_at_limit().is_some() || order.qty.abs() + EPS >= minimum_qty
                 || (preserve_reducer_qty && allow_below_min
                     && is_protective_close_reducer(order.order_type, pside)
                     && order.qty.abs() == pos_abs)
@@ -1704,7 +1708,7 @@ mod core {
             let needed = (pos_abs - sum_other).max(0.0);
             let i = closes.len().saturating_sub(1);
             // A resting fragment cannot absorb dust without becoming a new order.
-            if closes[i].resting_slice.is_some() {
+            if closes[i].resting_at_limit().is_some() {
                 return;
             }
             // Preserve a proven integer budget through allocation. Subtracting
@@ -1960,7 +1964,7 @@ mod core {
             let step = symbol.exchange.qty_step;
             let qty = self.order.qty.abs();
             let headroom = gate.map(|state| state.remaining);
-            if let Some(slice) = self.order.resting_slice {
+            if let Some(slice) = self.order.resting_at_limit() {
                 let source = partial_fills::source(
                     input, self.order.symbol_idx, self.order.pside, false, slice,
                 )?;
@@ -2068,7 +2072,7 @@ mod core {
                     && gate.is_some() && outcome == "trimmed")
             {
                 diagnostics.close_allocations.push(CloseAllocationDiagnostic {
-                    keep_order_ref: order.resting_slice.and_then(|index| {
+                    keep_order_ref: order.resting_at_limit().and_then(|index| {
                         let source = partial_fills::source(input, order.symbol_idx, order.pside, false, index)?;
                         (selected && self.execution_type == ExecutionType::Limit &&
                             source.price == order.price && source.order_type == order.order_type &&
@@ -2985,6 +2989,7 @@ mod core {
             .ok_or("invalid protective close result")?;
             orders.push(ExecutableOrder {
                 keep_order_ref: None,
+                residual_order_ref: None,
                 symbol_idx: order.symbol_idx,
                 pside: order.pside,
                 qty: order.qty,
@@ -4004,7 +4009,7 @@ mod core {
                 o.price
             };
             let effective_min_qty = calc_min_entry_qty(fill_price, exch);
-            if o.resting_slice.is_none() && effective_min_qty.is_finite()
+            if o.resting_at_limit().is_none() && effective_min_qty.is_finite()
                 && effective_min_qty > QTY_EPS
                 && qty_abs + QTY_EPS < effective_min_qty
             {
@@ -4168,7 +4173,7 @@ mod core {
             let candidate = &candidates[cand_idx];
             let final_qty = round_dn(lo, candidate.qty_step);
             if final_qty > QTY_EPS
-                && (entries[candidate.order_idx].resting_slice.is_some()
+                && (entries[candidate.order_idx].resting_at_limit().is_some()
                     || !candidate.effective_min_qty.is_finite()
                     || candidate.effective_min_qty <= QTY_EPS
                     || final_qty + QTY_EPS >= candidate.effective_min_qty)
@@ -4216,7 +4221,7 @@ mod core {
                 o.price
             };
             let min_qty = calc_min_entry_qty(minimum_price, &sym.exchange);
-            if o.resting_slice.is_none() && min_qty.is_finite() && min_qty > QTY_EPS && o.qty.abs() + QTY_EPS < min_qty {
+            if o.resting_at_limit().is_none() && min_qty.is_finite() && min_qty > QTY_EPS && o.qty.abs() + QTY_EPS < min_qty {
                 continue;
             }
             out.push(o);

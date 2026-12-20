@@ -176,7 +176,15 @@ def physical_partial_leaves(order: dict, exchange: str) -> float | None:
     ):
         return None
     terms = _terms(order, info, exchange)
-    return terms[2] if terms else None
+    if terms:
+        return terms[2]
+    # Sparse open-order snapshots can prove progress for settling and
+    # cancel safety without proving an original strategy quantity.
+    if order.get("amount") is None and _positive(order.get("filled")):
+        leaves = _positive(order.get("remaining"))
+        if leaves:
+            return float(leaves)
+    return None
 
 
 def working_partial(

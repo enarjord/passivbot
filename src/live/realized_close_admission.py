@@ -1602,9 +1602,11 @@ def validate_allocations(rows, orders, inputs):
                 or after != max(0.0, before - loss) or overrun != max(0.0, loss - before)
             ):
                 raise ValueError("invalid close-allocation headroom")
+            # Allocation can trim the provisional objective to the exact
+            # working leaves. Match the final terms and identity below.
             if "keep_order_ref" in row and (
                 not isinstance(row["keep_order_ref"], str) or not row["keep_order_ref"]
-                or route != "limit" or outcome != "admitted"
+                or route != "limit" or outcome not in ("admitted", "trimmed")
             ):
                 raise ValueError("invalid keep-only close allocation")
             if outcome == "blocked":

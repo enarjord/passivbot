@@ -116,6 +116,7 @@ def _convert(bot, orders):
             order["execution_priority"],
         )
         + ((order["keep_order_ref"],) if "keep_order_ref" in order else ())
+        + ((None, order["residual_order_ref"]) if "residual_order_ref" in order else ())
         for order in orders
     ]
     converted, _ = reconciler.to_executable_orders(bot, {SYMBOL: tuples}, {SYMBOL: 100.0})
@@ -551,3 +552,123 @@ def test_position_delta_alone_cannot_bypass_cooldown(timestamp):
     assert all(o["qty"] < 0 for o in _validate(inputs, compute(pbr, inputs)))
     with pytest.raises(FatalBotException, match="entry cooldown"):
         _validate(inputs, output)
+
+
+def _repriced_ema():
+    inputs = _entry()
+    symbol = inputs["symbols"][0]
+    for side in ("long", "short"):
+        symbol[side]["strategy_params"] = dict(
+            base_qty_fraction=0.1, ema_span_0_minutes=10.0, ema_span_1_minutes=20.0,
+            offset_base=0.01, inventory_offset_exposure_coefficient=0.0,
+        )
+    symbol["long"]["bot_params"]["risk_entry_cooldown_minutes"] = 0
+    symbol["long"]["position"]["price"] = 99
+    for ema in symbol["emas"]["m1"]["close"]:
+        ema[1] = 100.02
+    inputs["global"]["strategy_kind"] = "ema_anchor"
+    inputs["partial_fills"][0]["orders"][0].update(
+        order_type="entry_ema_anchor_long", price=99, fill_price=99,
+        original_qty=1.01, remaining_qty=0.71,
+    )
+    return inputs
+
+
+@pytest.mark.parametrize("churn", [True, False])
+def test_repriced_ema_tolerance_applies_only_to_the_credited_source(churn):
+    bot = _bot()
+    bot._order_churn_gate_enabled_for_connector = churn
+    bot.live_value = lambda key: 0.0002
+    inputs = _repriced_ema()
+    output = compute(pbr, inputs)
+    (entry,) = [o for o in _validate(inputs, output) if o["qty"] > 0]
+    assert entry["residual_order_ref"] == "x1" and "keep_order_ref" not in entry
+    assert (entry["qty"], entry["price"]) == (0.71, 99.01)
+    (actual,) = _working(bot, inputs)
+    (ideal,) = _convert(bot, [entry])
+    cancel, create = _reconcile([actual], [ideal])
+    assert cancel == [actual] and create == [ideal]
+    sibling = dict(actual, id="sibling")
+    match = reconciler.apply_order_match_tolerance
+    assert match(bot, [sibling, actual], create) == ([sibling], [], 1)
+    assert match(bot, [sibling], create) == ([sibling], create, 0)
+    # No exemption when gross cost rises, the price moves too far, leaves
+    # differ, or the execution route, eligibility or role changed.
+    for changes in [
+        dict(price=99.02), dict(price=98.99), dict(qty=0.71001),
+        dict(type="market"), dict(_partial_keep_eligible=False),
+        dict(pb_order_type="entry_grid_normal_long"),
+    ]:
+        other = dict(actual, **changes)
+        assert match(bot, [other], create) == ([other], create, 0)
+    # A missing source leaves a regular, admissible new order.
+    assert _reconcile([], [ideal]) == ([], [ideal])
+    inputs["symbols"][0]["long"]["bot_params"]["risk_entry_cooldown_minutes"] = 1.0
+    assert not [o for o in _validate(inputs, compute(pbr, inputs)) if o["qty"] > 0]
+    with pytest.raises(FatalBotException, match="entry cooldown"):
+        _validate(inputs, output)
+
+
+@pytest.mark.parametrize("changes", [
+    dict(residual_order_ref="unknown"), dict(keep_order_ref="x1"),
+    dict(qty=0.72), dict(execution_type="market"),
+])
+def test_repriced_reference_is_validated_atomically(changes):
+    inputs = _repriced_ema()
+    output = compute(pbr, inputs)
+    next(o for o in output["orders"] if o["qty"] > 0).update(changes)
+    with pytest.raises(FatalBotException):
+        _validate(inputs, output)
+
+
+@pytest.mark.parametrize("churn", [True, False])
+def test_repriced_close_price_tolerance_respects_loss_gate(churn):
+    inputs = _repriced_ema()
+    symbol = inputs["symbols"][0]
+    symbol["long"]["position"] = dict(size=0.7, price=100)
+    group = inputs["partial_fills"][0]
+    group["position_before"] = dict(size=1, price=100)
+    group["orders"][0].update(
+        order_type="close_ema_anchor_long", price=101.02, fill_price=101.02,
+        original_qty=0.99, remaining_qty=0.69,
+    )
+    bot = _bot(size=0.7)
+    bot._order_churn_gate_enabled_for_connector = churn
+    bot.live_value = lambda key: 0.0002
+    (close,) = [o for o in _validate(inputs, compute(pbr, inputs)) if o["qty"] < 0]
+    assert close["residual_order_ref"] == "x1"
+    cancel, create = _reconcile(_working(bot, inputs), _convert(bot, [close]))
+    match = reconciler.apply_order_match_tolerance
+    assert match(bot, cancel, create) == ([], [], 1)
+    bot._loss_gate_enabled = lambda: True
+    assert match(bot, cancel, create) == (cancel, create, 0)
+
+
+@pytest.mark.parametrize("min_qty", [0.01, 0.4])
+def test_loss_trim_can_bind_exact_leaves_after_allocation(min_qty):
+    inputs = _repriced_ema()
+    symbol = inputs["symbols"][0]
+    symbol["exchange"]["min_qty"] = min_qty
+    symbol["long"]["position"] = dict(size=1.7, price=110)
+    group = inputs["partial_fills"][0]
+    group["position_before"] = dict(size=2.0, price=110)
+    group["orders"][0].update(
+        order_type="close_ema_anchor_long", price=101.03, fill_price=101.03,
+        original_qty=0.46, remaining_qty=0.16,
+    )
+    inputs["global"].update(loss_gate_enabled=True, loss_gate_max_drawdown_fraction=0.0014)
+    output = compute(pbr, inputs)
+    (allocation,) = output["diagnostics"]["close_allocations"]
+    assert allocation["outcome"] == "trimmed"
+    assert allocation["proposed_qty"] == -0.69
+    assert (allocation["keep_order_ref"], allocation["final_qty"]) == ("x1", -0.16)
+    (close,) = [o for o in _validate(inputs, output) if o["qty"] < 0]
+    bot = _bot(1.7)
+    assert _reconcile(_working(bot, inputs), _convert(bot, [close])) == ([], [])
+    for change in (
+        dict(outcome="blocked"), dict(outcome="admitted"),
+        dict(keep_order_ref="unknown"), dict(final_qty=-0.15),
+    ):
+        output["diagnostics"]["close_allocations"] = [dict(allocation, **change)]
+        with pytest.raises(FatalBotException, match="close allocation"):
+            _validate(inputs, output)

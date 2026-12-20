@@ -19151,6 +19151,8 @@ class Passivbot:
             )
             if "keep_order_ref" in o:
                 tup += (o["keep_order_ref"],)
+            elif "residual_order_ref" in o:
+                tup += (None, o["residual_order_ref"])
             ideal_orders.setdefault(symbol, []).append(tup)
 
         if partials or partial_reasons or getattr(self, "_partial_fill_reports", None):

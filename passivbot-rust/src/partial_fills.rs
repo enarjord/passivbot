@@ -66,6 +66,15 @@ impl PartialFillGroup {
 pub(super) struct RestingSlice {
     index: NonZeroU32,
     keep_only: bool,
+    repriced: bool,
+}
+
+impl IdealOrder {
+    // A repriced residual is a new order for every risk and minimum check.
+    // Its source is useful only for downstream price-tolerance matching.
+    pub(super) fn resting_at_limit(&self) -> Option<RestingSlice> {
+        self.resting_slice.filter(|s| !s.repriced)
+    }
 }
 
 // Working facts must be unambiguous in integer venue units. In particular,
@@ -512,7 +521,7 @@ fn enforce_headroom(
             // Anchor clips. A stricter per-lot check here must not invalidate
             // that same resting intent. Only a *new* order needs this cap.
             let leaves = order
-                .resting_slice
+                .resting_at_limit()
                 .and_then(|slice| source(input, order.symbol_idx, pside, true, slice))
                 .map(|o| o.remaining_qty);
             if leaves.is_some_and(|qty| qty > cap) {
@@ -522,8 +531,13 @@ fn enforce_headroom(
                     slice.keep_only = true;
                 }
             } else {
-                if cap < calc_min_entry_qty(price, &symbol.exchange) && leaves != Some(cap) {
-                    return false;
+                if cap < calc_min_entry_qty(price, &symbol.exchange) {
+                    // TWEL can still crop this provisional WEL cap to a
+                    // smaller exact remainder. Never create either dust lot.
+                    let Some(slice) = order.resting_slice.as_mut().filter(|s| !s.repriced) else {
+                        return false;
+                    };
+                    slice.keep_only = true;
                 }
                 order.qty = cap.copysign(order.qty);
             }
@@ -550,6 +564,9 @@ fn debit(
     for ((mut target, price), bucket) in desired.into_iter().zip(prices).zip(matches) {
         if bucket.is_empty() {
             if !cooldown {
+                // A deeper level may have filled before the initial order.
+                // Only an exact keep may retain a flat-only role on a held side.
+                target.order_type = replacement_type(target.order_type);
                 result.push(target);
             }
             continue;
@@ -585,6 +602,7 @@ fn debit(
                     candidate.resting_slice = Some(RestingSlice {
                         index: NonZeroU32::new((i + 1) as u32)?,
                         keep_only: cooldown,
+                        repriced: false,
                     });
                     result.push(candidate);
                     remaining -= allocated;
@@ -597,14 +615,25 @@ fn debit(
         }
         target.qty = round_qty_unit_product(remaining as f64, 1.0, step)?.copysign(target.qty);
         target.order_type = replacement_type(target.order_type);
-        let price = if market {
+        let minimum_price = if market {
             executable_touch_for_order_side(&symbol.order_book, target.qty)
         } else {
             target.price
         };
-        if target.qty.abs() >= calc_min_entry_qty(price, &symbol.exchange)
+        if target.qty.abs() >= calc_min_entry_qty(minimum_price, &symbol.exchange)
             || (target.order_type.is_close() && target.qty.abs() == side.position.size.abs())
         {
+            if !market && bucket.len() == 1 {
+                let i = bucket[0];
+                let order = &group.orders[i];
+                if price != order.price && target.order_type == order.order_type {
+                    target.resting_slice = Some(RestingSlice {
+                        index: NonZeroU32::new((i + 1) as u32)?,
+                        keep_only: false,
+                        repriced: true,
+                    });
+                }
+            }
             result.push(target);
         }
     }
@@ -636,6 +665,15 @@ pub(super) fn bind(
         order.order_type.is_entry(),
         slice,
     )?;
+    if slice.repriced {
+        if order.execution_type == ExecutionType::Limit
+            && order.qty.abs() == source.remaining_qty
+            && order.order_type == source.order_type
+        {
+            order.residual_order_ref = Some(source.order_ref.clone());
+        }
+        return Some(order);
+    }
     if order.execution_type == ExecutionType::Limit
         && order.price == source.price
         && order.qty.abs() == source.remaining_qty

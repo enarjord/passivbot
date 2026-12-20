@@ -409,3 +409,35 @@ def test_native_short_close_through_venue_rust_and_reconciliation(venue):
     assert [(o["qty"], o["keep_order_ref"]) for o in validated_rows] == [(7, OID)]
     actual = reconciler.snapshot_actual_orders(bot)[coin]
     assert _reconcile(actual, _convert(_bot(), validated_rows)) == ([], [])
+
+
+@pytest.mark.parametrize("pside,sign", [("long", 1), ("short", -1)])
+def test_deeper_grid_fills_first_from_flat_uses_held_initial_role(pside, sign):
+    from test_orchestrator_json_api import bot_params_pair
+
+    enabled = dict(n_positions=1, total_wallet_exposure_limit_ratio=1.0)
+    symbol = make_symbol(0, bid=100, ask=100, short_bp=enabled)
+    inp = make_input(
+        balance=1000, symbols=[symbol], global_bp=bot_params_pair(short_overrides=enabled)
+    )
+    first, deeper, *_ = [o for o in validated(inp) if o["pside"] == pside]
+    assert first["order_type"] == f"entry_initial_normal_{pside}"
+    assert deeper["order_type"] == f"entry_grid_normal_{pside}"
+    bot, history = setup_bot()
+    price = deeper["price"]
+    size = 0.3 * sign
+    symbol[pside]["position"] = dict(size=size, price=price)
+    bot.positions[SYMBOL] = {pside: symbol[pside]["position"]}
+    row = working(deeper["order_type"], abs(deeper["qty"]), 0.3, price)
+    row["remaining"] = round(row["remaining"], 2)
+    bot.open_orders[SYMBOL] = [row]
+    history[:] = [event("123", 1, size, price, size, side=pside)]
+    inp["partial_fills"], reasons = build(bot, last=100)
+    assert not reasons and inp["partial_fills"][0]["position_before"]["size"] == 0
+    orders = [o for o in validated(inp) if o["pside"] == pside]
+    assert [o["qty"] for o in orders if o.get("keep_order_ref") == "123"] == [
+        sign * row["remaining"]
+    ]
+    assert [o["order_type"] for o in orders if o["order_type"].startswith("entry_initial")] == [
+        f"entry_initial_partial_{pside}"
+    ]
