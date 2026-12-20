@@ -456,7 +456,9 @@ is no commitment timer, forced completion, chase or journal of previous ideals.
    wait. New orders, amendments and replacements receive no exemption. No
    binding may override a stop, unavailable input or protective priority.
    If a deeper grid level fills first on a flat reference, an unbound
-   initial order must use the held-side initial-partial role.
+   initial order must use the held-side initial-partial role. With grid
+   staging and no cooldown, the original initial remainder and distinct
+   deeper levels can each retain their own execution credit.
 4. Python validates the complete batch and consumes exact bindings one-to-one
    before ordinary matching. No bound row may reach submission. Replan on
    disappearance or changed terms. Missing historical evidence uses ordinary

@@ -241,6 +241,34 @@ fn partial_fill_grid_uses_one_unpruned_ladder_with_per_level_debits() {
 }
 
 #[test]
+fn partial_fill_initial_and_grid_are_distinct_but_initial_cannot_split() {
+    for pside in [PositionSide::Long, PositionSide::Short] {
+        let baseline = activation_input(StrategyKind::TrailingMartingale, pside, false);
+        let entries = partial_branch(&baseline, pside, true);
+        let mut input = baseline.clone();
+        partial_snapshot(&mut input, &[(&entries[1], 0.3), (&entries[0], 0.2)]);
+        let orders = partial_branch(&input, pside, true);
+        assert_eq!(orders.len(), entries.len());
+        for (i, qty) in [(0, 0.2), (1, 0.3)] {
+            let level = orders.iter().find(|o| o.price == entries[i].price).unwrap();
+            assert_eq!(level.qty.abs(), round_(entries[i].qty.abs() - qty, 0.1));
+            assert_eq!(level.keep_order_ref.as_ref(), Some(&format!("slice-{}", 1 - i)));
+        }
+
+        // Two independent fills cannot both use the own-cooldown exception.
+        partial_side(&mut input, pside).bot_params.risk_entry_cooldown_minutes = 2.0;
+        assert!(partial_branch(&input, pside, true).is_empty());
+
+        let mut split = baseline;
+        let mut half = entries[0].clone();
+        half.qty *= 0.5;
+        partial_snapshot(&mut split, &[(&half, 0.1), (&half, 0.1)]);
+        let result = partial_branch(&split, pside, true);
+        assert!(result.iter().all(|o| o.keep_order_ref.is_none()));
+    }
+}
+
+#[test]
 fn partial_fill_equal_tick_closes_are_physical_slices_even_when_quantities_tie() {
     let pside = PositionSide::Short;
     for (qty_a, qty_b) in [(0.5, 0.5), (0.6, 0.4)] {

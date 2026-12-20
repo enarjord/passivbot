@@ -426,19 +426,18 @@ pub(super) fn select(
                 return unavailable("ambiguous_allocation");
             };
             if entry {
-                // A positive effective duration still stages a single entry
-                // after the wait expires. A sequential or initial strategy
-                // objective must not expand into multiple physical entries.
-                if selected.len() > 1
-                    && (minutes > 0.0
-                        || selected.iter().any(|o| {
+                // Positive cooldown stages one entry, even after expiry.
+                // Otherwise a single initial slice can coexist with distinct
+                // grid levels. Never split the initial or sequential entry.
+                if (minutes > 0.0 && selected.len() > 1)
+                    || selected
+                        .iter()
+                        .filter(|o| {
                             o.resting_slice.is_some()
                                 && objective(o.order_type) != Objective::GridEntry
-                        }) && selected
-                            .iter()
-                            .filter(|o| o.resting_slice.is_some())
-                            .count()
-                            > 1)
+                        })
+                        .count()
+                        > 1
                 {
                     return unavailable("ambiguous_allocation");
                 }

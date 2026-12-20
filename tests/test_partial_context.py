@@ -441,3 +441,27 @@ def test_deeper_grid_fills_first_from_flat_uses_held_initial_role(pside, sign):
     assert [o["order_type"] for o in orders if o["order_type"].startswith("entry_initial")] == [
         f"entry_initial_partial_{pside}"
     ]
+
+    # The original initial order can subsequently fill too. Its credit
+    # belongs to a different objective than the earlier deeper execution.
+    initial = working(first["order_type"], abs(first["qty"]), 0.2, first["price"], ref="456")
+    bot.open_orders[SYMBOL].append(initial)
+    history.append(event("456", 2, sign * 0.2, first["price"], sign * 0.5, side=pside))
+    symbol[pside]["position"].update(
+        size=sign * 0.5, price=(0.3 * price + 0.2 * first["price"]) / 0.5
+    )
+    inp["partial_fills"], reasons = build(bot, last=100)
+    assert not reasons
+    combined = [o for o in validated(inp) if o["pside"] == pside]
+    bound = {
+        o["keep_order_ref"]: (o["qty"], o["price"])
+        for o in combined
+        if "keep_order_ref" in o
+    }
+    assert bound == {
+        "123": (sign * row["remaining"], price),
+        "456": (sign * initial["remaining"], first["price"]),
+    }
+    assert sum(o["order_type"].startswith("entry_initial") for o in combined) == 1
+    inp["partial_fills"][0]["orders"].reverse()
+    assert [o for o in validated(inp) if o["pside"] == pside] == combined
