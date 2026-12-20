@@ -86,6 +86,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order.churn_evidence`
 - `order.close_replacement_timing`
 - `order.malformed_open_orders`
+- `order.partial_fill`
 - `order.resting_close_preserved`
 - `order_wave.completed`
 - `order_wave.started`

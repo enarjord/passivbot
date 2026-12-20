@@ -959,7 +959,7 @@ class BitunixClient:
             "price": price,
             "amount": qty,
             "filled": filled,
-            "remaining": max(0.0, qty - filled),
+            "remaining": float(Decimal(str(qty)) - Decimal(str(filled))),
             "average": _float(
                 row.get("averagePrice"),
                 field="order.averagePrice",

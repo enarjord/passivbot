@@ -2521,6 +2521,8 @@ class HyperliquidBot(CCXTBot):
         # hyperliquid needs custom price rounding
         for sym, orders in ideal_orders.items():
             for order in orders:
+                if "keep_order_ref" in order:
+                    continue  # The order already has an exchange price.
                 order["price"] = hyperliquid_executable_price(
                     order["price"],
                     order["side"],

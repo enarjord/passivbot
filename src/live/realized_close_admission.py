@@ -126,7 +126,9 @@ def _project_executable_close(inputs, symbol, row, qty_abs, price):
 
 
 def _close_allocation_identity(symbol, row):
-    return (
+    # A keep contributes its loss to the batch but can never authorize a
+    # create. Only unbound allocations share the six-field create key.
+    key = (
         symbol,
         row["pside"],
         row["order_type"],
@@ -134,6 +136,7 @@ def _close_allocation_identity(symbol, row):
         row["price"],
         row["execution_type"],
     )
+    return (*key, row["keep_order_ref"]) if "keep_order_ref" in row else key
 
 
 def _match_executable_close(row, symbol, orders, consumed):
@@ -146,6 +149,7 @@ def _match_executable_close(row, symbol, orders, consumed):
             and order.get("position_side") == row["pside"]
             and order.get("pb_order_type") == row["order_type"]
             and order.get("type") == row["execution_type"]
+            and order.get("keep_order_ref") == row.get("keep_order_ref")
         ):
             candidates.append(order)
     exact = [
@@ -195,6 +199,10 @@ def allocations_for_executable_orders(bot, inputs, allocations, executable_order
         if order is None:
             continue
         bucket = next(bucket for bucket, candidate in located if candidate is order)
+        if "keep_order_ref" in order:
+            # This exact price is already on the venue. Never round it again.
+            consumed.add(id(order))
+            continue
         new_price = bot._venue_executable_price(bucket, order.get("side"), order["price"])
         new_qty = abs(order["qty"])
         consumed.add(id(order))
@@ -293,10 +301,7 @@ def bind(bot, inputs, allocations, snapshot):
         if row["outcome"] == "blocked":
             continue
         symbol = symbols_by_idx[row["symbol_idx"]]["symbol"]
-        key = (
-            symbol, row["pside"], row["order_type"], abs(row["final_qty"]),
-            row["price"], row["execution_type"],
-        )
+        key = _close_allocation_identity(symbol, row)
         if key in losses:
             raise FatalBotException("Native loss allocation repeated a close identity")
         loss = Fraction(row["estimated_loss"])
@@ -1545,7 +1550,8 @@ def validate_allocations(rows, orders, inputs):
         raise FatalBotException("Rust orchestrator close_allocations must be a list")
     symbols = {row["symbol_idx"]: row for row in inputs["symbols"]}
     expected = {
-        (row["symbol_idx"], row["pside"], row["order_type"], row["qty"], row["price"], row["execution_type"])
+        (row["symbol_idx"], row["pside"], row["order_type"], row["qty"], row["price"],
+         row["execution_type"], row.get("keep_order_ref"))
         for row in orders
         if row["order_type"].startswith("close_") and not row["order_type"].startswith("close_panic_")
     }
@@ -1596,6 +1602,11 @@ def validate_allocations(rows, orders, inputs):
                 or after != max(0.0, before - loss) or overrun != max(0.0, loss - before)
             ):
                 raise ValueError("invalid close-allocation headroom")
+            if "keep_order_ref" in row and (
+                not isinstance(row["keep_order_ref"], str) or not row["keep_order_ref"]
+                or route != "limit" or outcome != "admitted"
+            ):
+                raise ValueError("invalid keep-only close allocation")
             if outcome == "blocked":
                 if final_qty or loss:
                     raise ValueError("blocked close reserved quantity or loss")
@@ -1606,7 +1617,7 @@ def validate_allocations(rows, orders, inputs):
                 or final_qty == 0
             ):
                 raise ValueError("invalid close-allocation outcome")
-            key = (symbol_idx, pside, order_type, final_qty, price, route)
+            key = (symbol_idx, pside, order_type, final_qty, price, route, row.get("keep_order_ref"))
             if key not in expected or key in seen:
                 raise ValueError("close allocation disagrees with submitted order batch")
             seen.add(key)

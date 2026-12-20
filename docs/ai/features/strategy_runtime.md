@@ -425,6 +425,47 @@ unstuck span genes and materializes explicit runtime spans in saved candidates a
 Candidate finalization retains strategy coin pins and materializes the resulting spans
 before replay.
 
+## Working limit remainders
+
+A partial execution alone must not change an otherwise valid strategy objective.
+Compare the original strategy intent with the current market, effective balance,
+configuration and permissions on every decision. Rust remains stateless. There
+is no commitment timer, forced completion, chase or journal of previous ideals.
+
+1. Supply optional `partial_fills` groups by symbol, position side and entry or
+   close branch. [Order facts](exchange_integrations.md#partial-limit-evidence)
+   must agree with the [deduplicated execution history](fill_events_manager.md#execution-identity).
+   Replay a covered suffix against the real position and basis. Keep completed
+   siblings, remove only the credited executions, and use the preceding anchor
+   through the same completed candles and current quote for trailing signals.
+   Reject ambiguous ties, contradictory sizes, an intervening opposite action
+   or an unprovable boundary. A verified flat starting position is valid for an
+   initial entry. A reduction keeps the actual average entry price.
+2. Run the same strategy for the affected branch. Other branches, balances,
+   PnL, selection, budgets and protective orders remain factual. Match a single
+   objective by compatible role, grid levels by role and exact tick. Restore
+   disappeared grid members and reevaluate the remaining group monotonically.
+   Never concatenate independent ladders. Debit each objective in quantity
+   steps as `max(0, target - credited executions)`. A retained physical slice
+   consumes its own leaves once. Protective reducers already use net exposure
+   and never receive this second debit.
+3. Apply actual risk limits and loss admission. The Rust output may bind a
+   limit to `keep_order_ref` only for unchanged physical leaves and price. A
+   still-working slice can be smaller than a new order minimum. During active
+   cooldown, require proof that removing this one entry's fills clears the
+   wait. New orders, amendments and replacements receive no exemption. No
+   binding may override a stop, unavailable input or protective priority.
+4. Python validates the complete batch and consumes exact bindings one-to-one
+   before ordinary matching. No bound row may reach submission. Replan on
+   disappearance or changed terms. Missing historical evidence uses ordinary
+   planning, without changing the existing freshness or risk gates. Observe
+   transitions in `order.partial_fill`. Restart reconstructs from the same
+   evidence with no saved decision.
+
+Rust test fixtures script partial executions through the shared decision path.
+This is test-only. It exposes no setting, optimizer dimension or alternate GPU
+mode and makes no execution-probability claim.
+
 ## Backtest Limit Fill Buffer
 
 `backtest.limit_order_fill_buffer_fraction` is a simulation-only fraction with a canonical config
@@ -662,7 +703,7 @@ entries, not DCA on held graceful-stop positions. Keep held-side cooldown histor
 adverse inputs conservatively; effective trading modes remain Rust's decision.
 Current effective duration,
 not base alone, governs elapsed-time gating and entry-ladder staging. At effective
-zero retain existing strategy rules. Partial fills remain ordinary increasing fills.
+zero retain existing strategy rules. Partial entry fills start cooldown immediately. Only the [unchanged working remainder](#working-limit-remainders) may be exempt from its own wait.
 All new weights default to zero. Metal/CUDA screening supports these settings for
 EMA Anchor and Trailing Martingale, including directional and fused portfolios.
 GPU RMS uses a finite exponential recurrence, reads the expiring return from immutable

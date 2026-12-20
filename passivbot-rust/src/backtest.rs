@@ -5,6 +5,11 @@ pub(crate) use core_metric_observer::CoreMetricsSetupError;
 mod hsl_report;
 #[path = "backtest_hsl_runtime.rs"]
 pub(crate) mod hsl_runtime;
+/// Deterministic partial-execution venue. Compiled for tests only, so no
+/// production, optimizer or GPU caller can select or mislabel such a run.
+#[cfg(test)]
+#[path = "backtest_scripted_execution.rs"]
+mod scripted_execution;
 
 use crate::constants::{CLOSE, HIGH, LONG, LOW, SHORT, VOLUME};
 use crate::entries::{
@@ -472,6 +477,8 @@ pub struct BacktestEngine<'a, const ORGANILLO: bool> {
     last_fill_index: Option<usize>,
     last_raw_account_equity: Option<f64>,
     core_actual_end_timestamp_ms: Option<u64>,
+    #[cfg(test)]
+    scripted: Option<Box<scripted_execution::Venue>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1161,6 +1168,8 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                 strategy_kind: self.strategy_kind,
             },
             symbols,
+            // Ordinary backtest limits fill completely or not at all.
+            partial_fills: Vec::new(),
             peek_hints,
             forager_hysteresis,
             forager_ranking_ready: Default::default(),
@@ -1844,6 +1853,8 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             last_fill_index: None,
             last_raw_account_equity: None,
             core_actual_end_timestamp_ms: None,
+            #[cfg(test)]
+            scripted: None,
             // EMAs already initialized in `emas`; no rolling buffers needed
         })
     }
@@ -2568,6 +2579,10 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
     fn check_for_fills(&mut self, k: usize) -> Result<(), String> {
         self.did_fill_long.fill(false);
         self.did_fill_short.fill(false);
+        #[cfg(test)]
+        if self.scripted.is_some() {
+            return self.scripted_fills(k);
+        }
         if self.trading_enabled.long || self.positions.long.iter().any(|p| p.size != 0.0) {
             for idx in 0..self.n_coins {
                 // Process close fills long
@@ -3291,6 +3306,8 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             }
 
             if closed_any {
+                #[cfg(test)]
+                self.scripted_forced_close(k, idx, long_size, short_size);
                 self.open_orders.long[idx] = OpenOrderBundle::default();
                 self.open_orders.short[idx] = OpenOrderBundle::default();
             }
@@ -3418,6 +3435,10 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
     }
 
     fn update_open_orders_all(&mut self, k: usize) -> Result<(), String> {
+        #[cfg(test)]
+        if self.scripted.is_some() {
+            return self.scripted_decision(k);
+        }
         self.update_open_orders_all_orchestrator(k)
     }
 
@@ -3452,6 +3473,53 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
         }
     }
 
+    fn compute_ideal_orders(
+        &mut self,
+        k: usize,
+        input: &orchestrator::OrchestratorInput,
+    ) -> Result<orchestrator::OrchestratorOutput, String> {
+        let mut res = orchestrator::compute_ideal_orders_with_workspace(
+            input,
+            &mut self.orchestrator_workspace,
+        )
+        .map_err(|e| format!("orchestrator error at k {}: {:?}", k, e))?;
+        if self.hsl_enabled() {
+            res.orders.retain(|order| {
+                let side = if order.pside == orchestrator::PositionSide::Long {
+                    LONG
+                } else {
+                    SHORT
+                };
+                self.hsl_action(side, order.symbol_idx) == crate::hsl_intent::Action::Normal
+            });
+            res.orders.extend(self.hsl_protective_orders(k)?);
+        }
+        Ok(res)
+    }
+
+    #[inline]
+    fn backtest_order(&self, o: &orchestrator::ExecutableOrder) -> BacktestOrder {
+        let order = Order {
+            qty: o.qty,
+            price: o.price,
+            order_type: o.order_type,
+        };
+        let side = if o.pside == orchestrator::PositionSide::Long { LONG } else { SHORT };
+        let hsl_origin = if matches!(
+            order.order_type, OrderType::ClosePanicLong | OrderType::ClosePanicShort
+        ) && self.hsl_action(side, o.symbol_idx) == crate::hsl_intent::Action::Panic {
+            Some(self.hsl_report.execution_origin(self.hsl_report_key(side, o.symbol_idx))
+                .expect("HSL protective order requires its causal origin"))
+        } else {
+            None
+        };
+        BacktestOrder {
+            order,
+            execution_type: o.execution_type,
+            hsl_origin,
+        }
+    }
+
     fn update_open_orders_all_orchestrator(&mut self, k: usize) -> Result<(), String> {
         let profiling = self.orch_profile.is_some();
         let total_t0 = profiling.then(Instant::now);
@@ -3480,22 +3548,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             let input_update_elapsed = t0.map(|started| started.elapsed());
 
             let t1 = profiling.then(Instant::now);
-            let mut res = orchestrator::compute_ideal_orders_with_workspace(
-                &input,
-                &mut self.orchestrator_workspace,
-            )
-            .map_err(|e| format!("orchestrator error at k {}: {:?}", k, e))?;
-            if self.hsl_enabled() {
-                res.orders.retain(|order| {
-                    let side = if order.pside == orchestrator::PositionSide::Long {
-                        LONG
-                    } else {
-                        SHORT
-                    };
-                    self.hsl_action(side, order.symbol_idx) == crate::hsl_intent::Action::Normal
-                });
-                res.orders.extend(self.hsl_protective_orders(k)?);
-            }
+            let res = self.compute_ideal_orders(k, &input)?;
             let compute_elapsed = t1.map(|started| started.elapsed());
             self.orchestrator_input_cache = Some(input);
             (res, input_update_elapsed, compute_elapsed)
@@ -3522,25 +3575,8 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
             })
             .count() as u64;
         for o in res.orders {
-            let order = Order {
-                qty: o.qty,
-                price: o.price,
-                order_type: o.order_type,
-            };
-            let side = if o.pside == orchestrator::PositionSide::Long { LONG } else { SHORT };
-            let hsl_origin = if matches!(
-                order.order_type, OrderType::ClosePanicLong | OrderType::ClosePanicShort
-            ) && self.hsl_action(side, o.symbol_idx) == crate::hsl_intent::Action::Panic {
-                Some(self.hsl_report.execution_origin(self.hsl_report_key(side, o.symbol_idx))
-                    .expect("HSL protective order requires its causal origin"))
-            } else {
-                None
-            };
-            let bt_order = BacktestOrder {
-                order: order.clone(),
-                execution_type: o.execution_type,
-                hsl_origin,
-            };
+            let bt_order = self.backtest_order(&o);
+            let order = bt_order.order;
             match o.pside {
                 orchestrator::PositionSide::Long => {
                     let bundle = &mut self.open_orders.long[o.symbol_idx];

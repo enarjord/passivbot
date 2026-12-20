@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep the remaining quantity of a partially filled live limit order when the strategy still wants it and current risk limits permit it. This includes trailing orders whose own fills would otherwise reset the signal. Only the exact resting entry can continue through its own [entry cooldown](docs/adaptive_entry_cooldown.md#partially-filled-limit-orders).
+
 - Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. The hold covers one position side in hedge mode and both directions on the symbol in one-way mode. Closes, cancellations and independent entries remain eligible.
 
 - Give ordinary planning another chance after HSL protection when slow account reads outlast quotes. Discard late recovery plans if their account snapshot expires. [Planning can still stall](docs/troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads) when full preparation takes 3.5 seconds and account reads take 12 seconds or more at the default execution delay. After five minutes of repeated expiry the bot reports an error and keeps running protection.

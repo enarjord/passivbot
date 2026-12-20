@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -487,6 +489,16 @@ class FakeCCXTClient:
             self._next_order_id += 1
         position_side = str(order.get("position_side") or "long").lower()
         amount = abs(float(order["amount"]))
+        filled = Decimal(str(order.get("filled", 0)))
+        remaining = Decimal(str(amount)) - filled
+        if (
+            not filled.is_finite()
+            or not remaining.is_finite()
+            or filled < 0
+            or remaining <= 0
+            or ("remaining" in order and Decimal(str(order["remaining"])) != remaining)
+        ):
+            raise ValueError("Invalid fake boot order progress")
         side = str(order["side"]).lower()
         price = float(order["price"])
         client_order_id = str(order.get("clientOrderId") or order.get("custom_id") or "")
@@ -501,8 +513,8 @@ class FakeCCXTClient:
             "clientOrderId": client_order_id,
             "status": "open",
             "reduceOnly": bool(order.get("reduce_only") or order.get("reduceOnly")),
-            "filled": 0.0,
-            "remaining": amount,
+            "filled": float(filled),
+            "remaining": float(remaining),
             "info": {
                 "positionSide": position_side.upper(),
                 "reduceOnly": bool(order.get("reduce_only") or order.get("reduceOnly")),
@@ -890,16 +902,39 @@ class FakeCCXTClient:
                 break
             self.current_index += 1
             self.now_ms = int(self.timeline[self.current_index]["timestamp"])
-            self._apply_step_actions(self.get_current_step())
-            self._process_resting_orders_for_current_step()
+            scripted = self._apply_step_actions(self.get_current_step())
+            self._process_resting_orders_for_current_step(scripted)
             advanced = True
         return advanced
 
-    def _apply_step_actions(self, step: dict) -> None:
+    def _apply_step_actions(self, step: dict) -> set[str]:
+        scripted = set()
         for action in step.get("actions") or []:
             if not isinstance(action, dict):
                 raise TypeError(f"Fake step action must be a mapping, got {type(action).__name__}")
             action_type = str(action.get("type") or "").strip().lower()
+            if action_type == "fill_order":
+                order_id = str(action["id"])
+                order = self.open_orders.get(order_id)
+                if order is None or order["type"] != "limit":
+                    raise ValueError("Fake fill_order requires a working limit order ID")
+                price = float(action.get("price", order["price"]))
+                liquidity = action.get("liquidity", "maker")
+                if (
+                    not math.isfinite(price)
+                    or price <= 0
+                    or (order["side"] == "buy" and price > order["price"])
+                    or (order["side"] == "sell" and price < order["price"])
+                    or liquidity not in ("maker", "taker")
+                ):
+                    raise ValueError("Invalid fake execution price or liquidity")
+                self._fill_order(
+                    order, fill_price=price, liquidity=liquidity, execution_qty=float(action["qty"])
+                )
+                if order["status"] == "closed":
+                    del self.open_orders[order_id]
+                scripted.add(order_id)
+                continue
             if action_type == "manual_fill":
                 self._apply_manual_fill(action)
                 continue
@@ -907,6 +942,8 @@ class FakeCCXTClient:
                 self._cancel_matching_orders(action)
                 continue
             raise ValueError(f"Unsupported fake step action type: {action_type!r}")
+
+        return scripted
 
     def _apply_manual_fill(self, action: dict) -> None:
         symbol = str(action["symbol"])
@@ -1020,10 +1057,13 @@ class FakeCCXTClient:
         dumped["reduceOnly"] = bool(dumped.get("reduceOnly"))
         return dumped
 
-    def _process_resting_orders_for_current_step(self) -> None:
+    def _process_resting_orders_for_current_step(self, scripted=()) -> None:
         current_candles = self.get_current_step()["candles"]
         fill_ids = []
         for order_id, order in self.open_orders.items():
+            # A script specifies this step's entire liquidity for this order.
+            if order_id in scripted:
+                continue
             candle = current_candles[order["symbol"]]
             low_price = float(candle[3])
             high_price = float(candle[2])
@@ -1068,15 +1108,21 @@ class FakeCCXTClient:
             bucket[5] = float(bucket[5]) + float(row[5])
         return [buckets[key] for key in ordered]
 
-    def _fill_order(self, order: Dict[str, Any], *, fill_price: float, liquidity: str) -> None:
-        order["status"] = "closed"
-        order["filled"] = float(order["amount"])
-        order["remaining"] = 0.0
-        order["price"] = float(fill_price)
+    def _fill_order(
+        self, order: Dict[str, Any], *, fill_price: float, liquidity: str, execution_qty=None
+    ) -> None:
+        remaining = Decimal(str(order["remaining"]))
+        fragment = remaining if execution_qty is None else Decimal(str(execution_qty))
+        if not fragment.is_finite() or not 0 < fragment <= remaining:
+            raise ValueError("Fake execution quantity outside working leaves")
+        remaining -= fragment
+        order["status"] = "open" if remaining else "closed"
+        order["filled"] = float(Decimal(str(order["amount"])) - remaining)
+        order["remaining"] = float(remaining)
         info = dict(order.get("info") or {})
         position_side = str(info.get("positionSide") or "LONG").lower()
         position = self.positions[(order["symbol"], position_side)]
-        qty = abs(float(order["amount"]))
+        qty = float(fragment)
         pnl = 0.0
         if position_side == "long":
             if order["side"] == "buy":

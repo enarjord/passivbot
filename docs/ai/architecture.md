@@ -77,6 +77,10 @@ need it. The annotation is not a fallback value: backtest and unannotated inputs
 still owns the resulting ideal-order set, and reconciliation cancels resting orders absent from
 that set.
 
+Python supplies authoritative working-order and execution evidence alongside
+the ordinary account snapshot. Rust owns [partial limit decisions](features/strategy_runtime.md#working-limit-remainders).
+The reconciler consumes an identity-bound keep once and cannot submit it.
+
 ## Exchange-Write Safety
 
 Create/cancel retries must account for ambiguous outcomes: a timeout does not prove that the

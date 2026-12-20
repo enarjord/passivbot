@@ -109,6 +109,16 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
     requirements after fetching so delayed fills cannot be accepted under the
     earlier boundary and older discarded episodes cannot remain PnL blockers.
 
+## Execution identity
+
+Persist a proven exchange `order_id` separately from the execution `id`,
+`source_ids` and client marker. Older records can use retained raw attribution.
+An absent or contradictory link cannot earn a credit. It never removes the
+fill from position, PnL, fee, cooldown or protection accounting. Group within
+one account, symbol and position side. Fill quantity is in contracts and the
+annotated position size is in base units. Apply the multiplier once.
+See [working limit remainders](strategy_runtime.md#working-limit-remainders).
+
 ## Realized-loss replay reuse
 
 Rust may retain an immutable, in-memory checkpoint at the last canonical fill.
