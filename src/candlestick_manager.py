@@ -11622,6 +11622,9 @@ class CandlestickManager:
             max_age_ms=None,
             timeframe=timeframe,
             allow_remote_fetch=False,
+            # Only this projection may fill the tail, even if a minute rolled
+            # over since the caller captured latest_expected.
+            fill_trailing_gaps=False,
             allow_provisional_internal_gaps=True,
         )
         # get_candles may legitimately record bounded internal synthetic gaps.

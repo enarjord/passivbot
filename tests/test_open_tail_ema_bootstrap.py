@@ -105,6 +105,43 @@ async def test_weex_projection_requires_aligned_coverage_per_span(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clock_advance", [0, 1])
+async def test_open_tail_budget_uses_captured_cutoff_across_rollover(
+    tmp_path, monkeypatch, clock_advance
+):
+    cm, symbol, rows, _, anchor = _bootstrap_manager(
+        tmp_path, monkeypatch, gap_kind="none", exchange="bybit", count=49
+    )
+    end = anchor + 2 * ONE_MIN_MS
+    # The caller captured the same two-minute tail in both cases. Processing
+    # another symbol first can move the clock past the next minute boundary.
+    now = end + (1 + clock_advance) * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: now / 1000.0)
+    metrics = {"close": [20.0], "qv": [20.0]}
+    projected = await cm.get_projected_open_tail_ema_metrics(
+        symbol,
+        metrics,
+        latest_expected_ts=end,
+        last_cached_ts=anchor,
+        max_tail_gap_ms=10 * ONE_MIN_MS,
+    )
+    assert math.isfinite(projected["close"][20.0])
+    assert not cm._synthetic_timestamps.get(symbol)
+    assert int(cm._cache[symbol][-1]["ts"]) == anchor
+    # A true tail uses flat closes and zero volume, even at the later clock.
+    close = rows[-1]["c"]
+    flat = np.array(
+        [(ts, close, close, close, close, 0.0) for ts in (end - ONE_MIN_MS, end)],
+        dtype=CANDLE_DTYPE,
+    )
+    cm._persist_batch(symbol, flat, timeframe="1m", merge_cache=True, last_refresh_ms=end)
+    monkeypatch.setattr("time.time", lambda: (end + ONE_MIN_MS) / 1000.0)
+    ordinary = await cm.get_latest_ema_metric_spans(symbol, metrics, allow_remote_fetch=False)
+    for metric in metrics:
+        assert projected[metric][20.0] == pytest.approx(ordinary[metric][20.0])
+
+
+@pytest.mark.asyncio
 async def test_late_row_turns_part_of_projected_tail_into_internal_gap(tmp_path, monkeypatch):
     cm, symbol, rows, _, anchor = _bootstrap_manager(
         tmp_path, monkeypatch, gap_kind="none", count=80

@@ -219,7 +219,8 @@ data again. This does not apply to flat symbols or cache-only selection.
    Validate each span with the ordinary coverage rules on the temporary window, including
    exact aligned coverage on WEEX. A longer unavailable span leaves shorter valid spans usable.
    Only gaps bounded by later real rows count toward the internal gap budget, even when those
-   rows arrived after the caller observed the anchor. The projected tail has its own age limit.
+   rows arrived after the caller observed the anchor. Only the projection fills the remaining
+   tail, even if the caller's cutoff becomes historical while processing other symbols.
    The open-tail age bound applies uniformly, including stock perps; venue category must not create
    an unbounded synthetic tail exception.
    Trailing-extrema reconstruction may append the same temporary flat rows only after proving dense
