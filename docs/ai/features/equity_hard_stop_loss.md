@@ -148,11 +148,33 @@ with the bound plan and allocation until a fresh Rust plan confirms eligibility.
 
 Select the complete quote cohort at the canonical fetch age and retain its factual
 acquisition timestamps. Preparation and quote retries leave planner surface publication
-to the owner. For expired quotes the owner can start one background refresh for the full quote cohort
-alongside the scheduled account read while retaining the prepared candle and EMA inputs
-within the same completed-candle minute. Age-bounded EMA carry-forward and cache-only
-candidate readiness require new preparation. Apply the same reuse checks when the
-shared cache supplies a replacement for expired prepared quotes. The owner keeps its normal inter-cycle wait and consumes only completed quote work.
+to the owner. When quotes expire, one full-cohort quote retry can overlap the scheduled
+account read. Reusing the strategy with renewed quotes (including shared cache hits)
+requires the same completed minute and no Forager cache-dependent readiness. For
+carried close EMAs, freeze the earliest original observation deadline across spans and
+symbols. Check the minute and deadline before scheduling each renewal and again
+when it starts. Check the deadline at consumption even with the original quotes.
+A renewal cannot extend that deadline.
+
+On repeated expiry before acceptance, give one ordinary task up to one second after
+protection. An expired concurrent quote retry can still use one post-protection
+renewal for that strategy. Otherwise rebuild the full preparation if renewal is
+ineligible or already spent. The task must return against the exact cohort that
+ran protection. A change to its sizing balance also rules out close-only rebase. Work
+that outlasts the wait remains owned across passes. A recovery ready at the next
+pass can run immediately after pre-read protection, before another slow account
+read ages its quotes. This requires the original, still-current account cohort,
+no pending confirmations, no detected changes or protective writes, the same
+completed minute, valid close EMAs and current prepared quotes. Recheck the
+completed minute, close EMA deadlines and the quotes used in the calculation
+before service. A newer cached quote cannot extend the plan's lifetime.
+Keep normal account, universe, trailing anchor and receipt checks. If the account
+expires during calculation, discard this recovery plan. Do not retry it against
+a later account read, even if the account facts appear unchanged.
+Keep the scheduled account read, its protection pass and the normal inter-cycle wait.
+When preparation consistently finishes during the next slow account read,
+[ordinary planning can still stall](../../troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads).
+See [expiry escalation](../error_contract.md#live-action-readiness).
 The planner, venue order caps and reconciliation ranking use the same accepted
 quote cohort.
 
@@ -176,8 +198,8 @@ With HSL disabled, ordinary preparation retains initial receipt and readiness ch
 Periodic fill-history polling backs off from 5 seconds to 60 seconds once HSL is disabled and
 fill history is confirmed, covered, and idle, waking immediately back to the 5-second cadence
 (while respecting explicit retry-after deadlines) when fill confirmation, coverage recovery,
-position/fill settling, trailing anchor confirmation, unresolved write/close recovery, or a
-failed fill refresh requires prompt polling.
+position/fill settling, trailing anchor confirmation, a missing acknowledged entry, unresolved
+write/close recovery, or a failed fill refresh requires prompt polling.
 It can join an account refresh already in flight before native calculation and
 reacquires canonical quotes after the wait. If another refresh starts during quote
 renewal or the final local candle read, the background task can join it once and

@@ -336,6 +336,7 @@ class AbsenceEvidence:
     revisions: tuple[int, int] = (0, 0)
     fill_completed_ms: int = 0
     clean_refreshes: int = 0
+    confirmed_entry_qty: Fraction = Fraction(0)
 
     def observe(
         self,
@@ -350,6 +351,7 @@ class AbsenceEvidence:
         exchange_id,
         wire_symbol=None,
         submitted_close_at_ms=None,
+        confirmed_entry_qty=Fraction(0),
     ):
         if fill_interval is None or fill_interval[0] <= refresh_after_ms:
             return
@@ -411,6 +413,30 @@ class AbsenceEvidence:
                 and not wrong_sign
             )
 
+        def conflicting_fills():
+            # Only a position-confirmed entry partial can be present in an
+            # otherwise clean read. Close attempts always require full absence.
+            remaining = confirmed_entry_qty
+            for fill in manager.get_events(start_ms=since_ms):
+                if fill.symbol not in {symbol, wire_symbol} or fill.position_side != pside:
+                    continue
+                ids = set(fill_exchange_order_ids(fill))
+                if not matches_or_ambiguous(
+                    fill.client_order_id, ids,
+                    possible=bool(fill.client_order_id) or could_be_submitted_close(fill),
+                ):
+                    continue
+                if not remaining or fill.side != entry_side or len(ids) > 1:
+                    return True
+                row = dict(id=next(iter(ids), ""), clientOrderId=fill.client_order_id)
+                if not reconciler._row_has_identity((exchange_id, canonical_id), row):
+                    return True
+                remaining -= Fraction(str(abs(fill.qty)))
+            return remaining != 0
+
+        if self.confirmed_entry_qty != confirmed_entry_qty:
+            self.clean_refreshes = 0
+            self.confirmed_entry_qty = confirmed_entry_qty
         if any(
             not isinstance(row, dict)
             or row.get("position_side") in (None, pside)
@@ -424,15 +450,7 @@ class AbsenceEvidence:
                 ),
             )
             for row in orders
-        ) or any(
-            fill.symbol in {symbol, wire_symbol}
-            and fill.position_side == pside
-            and matches_or_ambiguous(
-                fill.client_order_id, set(fill_exchange_order_ids(fill)),
-                possible=bool(fill.client_order_id) or could_be_submitted_close(fill),
-            )
-            for fill in manager.get_events(start_ms=since_ms)
-        ):
+        ) or conflicting_fills():
             self.clean_refreshes = 0
         else:
             self.clean_refreshes = min(

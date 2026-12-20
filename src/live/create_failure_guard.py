@@ -27,6 +27,7 @@ class CreateFailureGuard:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.in_flight = set()
+        self.entry_confirmations = {}
         self._reset_streak()
 
     def _reset_streak(self):

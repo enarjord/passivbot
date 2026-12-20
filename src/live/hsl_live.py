@@ -38,7 +38,7 @@ from ccxt.base.errors import (
 )
 
 from live import hsl_runtime as runtime
-from live import position_fill_sync, realized_close_admission, reconciler
+from live import entry_confirmation, position_fill_sync, realized_close_admission, reconciler
 from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
 from live.events import run_diagnostic_step
@@ -53,6 +53,8 @@ if TYPE_CHECKING:
 
 ORDINARY_DEFERRAL_LIMIT = 3
 ORDINARY_DEFERRAL_SECONDS = 30
+_ORDINARY_RECOVERY_WAIT_SECONDS = 1.0
+_ORDINARY_EXPIRY_ALARM_SECONDS = 300
 _PERIODIC_HISTORY_INTERVAL_SECONDS = 5.0
 _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS = 60.0
 # Multi-currency/unified accounts can jitter by ~0.01%-0.05% between reads from
@@ -271,6 +273,8 @@ def connector_write(action):
                 async with instance._write_lock:
                     # An earlier create may have started a backoff while we waited.
                     if action == "create":
+                        if entry_confirmation.blocked(bot, order):
+                            return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
                         get_deferral = getattr(bot, "_create_order_deferral", None)
                         if callable(get_deferral):
                             if delay := get_deferral(order):
@@ -309,7 +313,10 @@ def connector_write(action):
                             and instance.admit(order, action)
                             and (
                                 action != "create"
-                                or realized_close_admission.permits(bot, order)
+                                or (
+                                    not entry_confirmation.blocked(bot, order)
+                                    and realized_close_admission.permits(bot, order)
+                                )
                             )
                             and (
                                 ordinary_wave is None
@@ -329,6 +336,9 @@ def connector_write(action):
                             transport.callbacks.append(
                                 lambda: ordinary_wave.record_submission(order)
                             )
+                        entry_create = action == "create" and order.get("reduce_only") is False
+                        if entry_create:
+                            pending_entry = entry_confirmation.prepare(bot, order)
                         needs_confirmation = True
                         rejected = False
                         result = error = None
@@ -347,11 +357,17 @@ def connector_write(action):
                                     bot, result, order=order
                                 )
                             )
+                            if entry_create and (
+                                scope_wave is None
+                                or scope_wave.identifies_create(bot, order, result)
+                            ):
+                                entry_confirmation.acknowledge(bot, order, result, pending_entry)
                             if action == "create" and transport.submitted:
                                 realized_close_admission.result(bot, order, response=result)
                             elif action == "cancel" and not isinstance(
                                 result, executor.DeferredOrderCancellation
                             ):
+                                entry_confirmation.cancellation(bot, order, result)
                                 realized_close_admission.cancel_result(
                                     bot, order, response=result, request_confirmation=False
                                 )
@@ -449,6 +465,8 @@ def connector_write(action):
                                         instance._last_write_wave = order.get("_hsl_wave")
                                     bot._request_authoritative_confirmation(surfaces)
             except position_fill_sync.WriteDeferred:
+                if action == "create" and entry_confirmation.blocked(bot, order):
+                    return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
                 return deferred()
 
         return submit
@@ -475,6 +493,13 @@ class OrdinaryPlanDeferred(RuntimeError):
     def preserves_churn_history(self) -> bool:
         """True when this retry observed no exchange or order divergence."""
         return self.reason in _CHURN_PRESERVING_DEFERRALS
+
+
+class _OrdinaryAccountExpired(OrdinaryPlanDeferred):
+    """Only account age blocked this handoff during an active expiry episode."""
+
+    def __init__(self, missing):
+        super().__init__("current_account_inputs_unavailable", missing)
 
 
 @dataclass(frozen=True, eq=False)
@@ -505,6 +530,7 @@ class _OrdinaryPreparation:
     trailing_anchors: dict
     quotes: dict
     quotes_reacquired: bool = False
+    post_protection_retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -666,11 +692,23 @@ class OrdinaryScopeWave:
         Exchanges may omit fill fields from a create reply. That reply still
         names an accepted order; fill and continuation checks are separate.
         """
+        from live.executor import create_reply_reports_failure
+
         if isinstance(result, list) and len(result) == 1:
             result = result[0]
-        if not isinstance(result, dict) or not bot.did_create_order(result):
+        return (
+            isinstance(result, dict)
+            and not create_reply_reports_failure(result)
+            and bot.did_create_order(result)
+            and self.identifies_create(bot, order, result)
+        )
+
+    def identifies_create(self, bot, order, result):
+        """Check identity separately from acceptance for terminal executions."""
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict):
             return False
-        from live.executor import create_reply_reports_failure
 
         identity = order["symbol"], reconciler.extract_order_exchange_id(result)
         order_client_id = reconciler.canonical_passivbot_custom_id(
@@ -700,7 +738,6 @@ class OrdinaryScopeWave:
             and identity not in self.existing_orders
             and identity not in self.acknowledged_creates
             and not reconciler.write_reply_conflicts_with_target(order, result)
-            and not create_reply_reports_failure(result)
             and not any(
                 _row_conflicts_with_create(row)
                 for row in _open_order_rows(bot, order["symbol"])
@@ -1044,6 +1081,8 @@ class Owner:
         self._fill_task_is_idle_periodic = False
         self._ordinary = None
         self._ordinary_quote_retry = None
+        self._ordinary_recovery_cohort = None
+        self._reset_ordinary_expiry()
         self._account_report = None
         self._ordinary_started_ms = None
         self._cycle_running = False
@@ -1573,6 +1612,17 @@ class Owner:
             )
         )
 
+    def _missing_ordinary_account(self, now):
+        # Classify at observation time. A later account refresh can replace
+        # the stamps before the owner collects the preparation task.
+        missing = self._current_account_unavailable(now)
+        if missing and self._ordinary_expiries and not self._unmet_confirmations():
+            ledger = self.bot._ensure_freshness_ledger()
+            cutoff = now - self.bot._live_market_snapshot_max_age_ms()
+            if all(0 < ledger.surfaces[name].updated_ms < cutoff for name in missing):
+                raise _OrdinaryAccountExpired(missing)
+        return missing
+
     async def refresh_ordinary_account(
         self, prepared_account, *, allow_new_refresh: bool = True,
         join_timeout_s: float | None = None,
@@ -1641,7 +1691,7 @@ class Owner:
             raise OrdinaryPlanDeferred(
                 "account_facts_changed_during_preparation", changed_account_facts=changed
             )
-        missing = self._current_account_unavailable(int(utc_ms()))
+        missing = self._missing_ordinary_account(int(utc_ms()))
         if missing:
             raise OrdinaryPlanDeferred("current_account_inputs_unavailable", missing)
         if self._refresh_lock.locked():
@@ -2141,6 +2191,7 @@ class Owner:
         if guard is not None and (
             getattr(guard, "unconfirmed_ids", None)
             or getattr(guard, "realized_close_attempts", None)
+            or entry_confirmation.waiting(bot)
         ):
             return False
         recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
@@ -2495,7 +2546,7 @@ class Owner:
 
         if self._shutdown_requested():
             return None
-        missing = self._current_account_unavailable(int(utc_ms()))
+        missing = self._missing_ordinary_account(int(utc_ms()))
         if missing:
             self._defer_ordinary(
                 "current_account_inputs_unavailable", phase="preparation", missing=missing
@@ -2571,18 +2622,25 @@ class Owner:
         except MarketSnapshotUnavailable as exc:
             raise OrdinaryPlanDeferred("prepared_market_inputs_unavailable") from exc
 
-    def _require_reusable_strategy(self, preparation):
-        if (
-            not preparation.strategy.allow_quote_retry
-            or preparation.strategy_minute != self.bot._completed_candle_health_now_ms() // 60_000
-        ):
-            raise OrdinaryPlanDeferred("prepared_strategy_inputs_expired")
+    def _current_close_emas(self, preparation):
+        from utils import utc_ms
+
+        deadline = getattr(preparation.strategy, "close_ema_valid_until_ms", None)
+        return deadline is None or int(utc_ms()) <= deadline
+
+    def _reusable_strategy(self, preparation):
+        return (
+            preparation.strategy.allow_quote_retry
+            and preparation.strategy_minute == self.bot._completed_candle_health_now_ms() // 60_000
+            and self._current_close_emas(preparation)
+        )
 
     async def _reacquire_prepared_quotes(self, preparation):
         from live import reconciler
 
         try:
-            self._require_reusable_strategy(preparation)
+            if not self._reusable_strategy(preparation):
+                raise OrdinaryPlanDeferred("prepared_strategy_inputs_expired")
             # Refresh the full set once. Successive partial reads can keep
             # aging the previous cache hits on symbol-scoped connectors.
             quotes = await self._acquire_ordinary_quotes(
@@ -2641,12 +2699,174 @@ class Owner:
         )
 
     def _require_ordinary_quotes(self, preparation):
+        if not self._current_close_emas(preparation):
+            raise OrdinaryPlanDeferred("prepared_strategy_inputs_expired")
         quotes = self._ready_ordinary_quotes(preparation)
         if quotes is None:
             raise OrdinaryPlanDeferred("prepared_market_inputs_unavailable")
         if preparation.quotes_reacquired or not self._prepared_ordinary_quotes_current(preparation):
-            self._require_reusable_strategy(preparation)
+            if not self._reusable_strategy(preparation):
+                raise OrdinaryPlanDeferred("prepared_strategy_inputs_expired")
         return quotes
+
+    def _can_renew_quotes(self, preparation, reason):
+        return (
+            reason == "prepared_market_inputs_unavailable"
+            and not preparation.post_protection_retry
+            and self._reusable_strategy(preparation)
+        )
+
+    async def _recover_expired_preparation(self, preparation, *, renew):
+        """Give one owned task a short turn after protection, outside the slow read."""
+        import asyncio
+        from utils import utc_ms
+
+        if (
+            self._shutdown_requested()
+            or self._current_account_unavailable(int(utc_ms()))
+            or self._ordinary is not None
+        ):
+            return None
+        cohort = self._ordinary_account_cohort()
+        if renew:
+            preparation = replace(preparation, post_protection_retry=True)
+        self._ordinary_started_ms = int(utc_ms())
+        self._ordinary = asyncio.create_task(
+            self._reacquire_prepared_quotes(preparation) if renew else self._acquire_ordinary_inputs()
+        )
+        # Leave slow work with the normal owner. Its result (including read
+        # errors and backpressure) still passes through the same collector.
+        await asyncio.wait((self._ordinary,), timeout=_ORDINARY_RECOVERY_WAIT_SECONDS)
+        if not self._ordinary.done():
+            # Only this task can use the next pre-read handoff, and only on
+            # the very same account cohort that started the recovery.
+            self._ordinary_recovery_cohort = cohort
+            return None
+        recovered, _ = self._collect_completed_ordinary(int(utc_ms()), record_expiry=False)
+        self.poll_inputs()
+        return recovered
+
+    def _can_use_late_recovery(self, preparation, cohort):
+        from utils import utc_ms
+
+        return (
+            cohort is not None
+            and not self._refresh_lock.locked()
+            and not self._unmet_confirmations()
+            and not self.bot.state_change_detected_by_symbol
+            and not self._current_account_unavailable(int(utc_ms()))
+            and self._ordinary_account_cohort() == cohort
+            and not self._ordinary_account_fact_changes(preparation.account)
+            and self._late_recovery_expiry(preparation) is None
+        )
+
+    def _late_recovery_expiry(self, preparation):
+        if (
+            preparation.strategy_minute != self.bot._completed_candle_health_now_ms() // 60_000
+            or not self._current_close_emas(preparation)
+        ):
+            return "prepared_strategy_inputs_expired"
+        if not self._prepared_ordinary_quotes_current(preparation):
+            return "prepared_market_inputs_unavailable"
+        return None
+
+    def _reset_ordinary_expiry(self):
+        self._ordinary_expiries = 0
+        self._ordinary_expired_since = None
+        self._ordinary_expiry_alarm_at = None
+
+    def _record_ordinary_expiry(self):
+        # This streak must never grant the close-only account churn exception.
+        if not self._ordinary_expiries:
+            self._ordinary_expired_since = monotonic()
+            self._ordinary_expiry_alarm_at = (
+                self._ordinary_expired_since + _ORDINARY_EXPIRY_ALARM_SECONDS
+            )
+        self._ordinary_expiries += 1
+
+    async def _plan_after_protection(self, preparation, account_cohort):
+        try:
+            return await self._plan_with_current_account(preparation, account_cohort)
+        except OrdinaryPlanDeferred as exc:
+            if exc.reason not in {
+                "prepared_market_inputs_unavailable", "prepared_strategy_inputs_expired"
+            }:
+                raise
+            self._record_ordinary_expiry()
+            renew = self._can_renew_quotes(preparation, exc.reason)
+            if self._ordinary_expiries == 1 and not (renew and preparation.quotes_reacquired):
+                if renew:
+                    self._ordinary_quote_retry = preparation
+                raise
+            self._defer_ordinary(exc.reason, phase="consumption")
+            recovered = await self._recover_expired_preparation(preparation, renew=renew)
+        if recovered is None or self._shutdown_requested():
+            return None
+        # Full recovery may have captured new facts. Never rebase it against
+        # itself as a churn-scoped close without protecting those facts first.
+        if self._ordinary_account_cohort() != account_cohort:
+            raise OrdinaryPlanDeferred("account_cohort_changed_during_protection")
+        return await self._plan_with_current_account(recovered, account_cohort)
+
+    async def _calculate_ordinary(self, preparation, account_cohort, timings, *, before_read=False):
+        from time import perf_counter
+
+        bot = self.bot
+        phase_started = perf_counter()
+        expiries_before = self._ordinary_expiries
+        try:
+            if before_read:
+                # Never start more recovery work ahead of the scheduled read.
+                self.require_ordinary_account(preparation.account, joined_epoch=account_cohort[0])
+                return await self._plan_with_current_account(
+                    preparation, account_cohort, before_read=True
+                )
+            return await self._plan_after_protection(preparation, account_cohort)
+        except OrdinaryPlanDeferred as exc:
+            if before_read and (self._unmet_confirmations() or bot.state_change_detected_by_symbol):
+                self._reset_ordinary_expiry()
+            elif isinstance(exc, _OrdinaryAccountExpired) or (
+                before_read and exc.reason in {
+                    "prepared_strategy_inputs_expired", "prepared_market_inputs_unavailable"
+                }
+            ):
+                if self._ordinary_expiries == expiries_before:
+                    self._record_ordinary_expiry()
+            elif exc.reason == "current_account_inputs_unavailable":
+                self._reset_ordinary_expiry()
+            self._defer_ordinary(
+                exc.reason, phase="consumption", missing=exc.missing,
+                changed_account_facts=exc.changed_account_facts,
+            )
+        except RuntimeError as exc:
+            handled, details = bot._handle_staged_execution_precondition_error(exc)
+            if not handled:
+                raise
+            bot._log_staged_execution_defer(details, ordinary_discard=True)
+        finally:
+            timings["ordinary_calculate"] = int((perf_counter() - phase_started) * 1000)
+
+    def _check_ordinary_expiry(self, previous_count):
+        from live import event_emitters
+        from live.event_bus import EventTypes, ReasonCodes
+
+        if self._ordinary_expiries < ORDINARY_DEFERRAL_LIMIT:
+            return
+        now = monotonic()
+        alarm_due = now >= self._ordinary_expiry_alarm_at
+        if alarm_due:
+            self._ordinary_expiry_alarm_at = now + _ORDINARY_EXPIRY_ALARM_SECONDS
+        if previous_count < ORDINARY_DEFERRAL_LIMIT or alarm_due:
+            event_emitters.emit_close_liveness_alarm(
+                self.bot,
+                EventTypes.ORDINARY_PLANNING_STARVED,
+                level="error" if alarm_due else "warning",
+                reason_code=ReasonCodes.PREPARED_INPUTS_EXPIRED,
+                data={
+                    "deferral_count": self._ordinary_expiries,
+                    "stalled_seconds": now - self._ordinary_expired_since,
+                },
+            )
 
     def _ordinary_account_cohort(self):
         bot = self.bot
@@ -2690,7 +2910,7 @@ class Owner:
             return self._raw_balances_equal(exp_raw_balance, cur_raw_balance)
         return self._raw_balance_within_jitter(exp_raw_balance, cur_raw_balance)
 
-    async def _plan_with_current_account(self, preparation, account_cohort):
+    async def _plan_with_current_account(self, preparation, account_cohort, *, before_read=False):
         """Calculate and reconcile under the account cohort that just ran protection."""
         from live import reconciler
 
@@ -2710,6 +2930,7 @@ class Owner:
                 if (
                     not self._next_deferral_is_starved()
                     or "strategy_balance" in changed
+                    or current_cohort[3] != account_cohort[3]
                 ):
                     raise OrdinaryPlanDeferred(
                         rebase_reason, changed_account_facts=changed
@@ -2739,6 +2960,12 @@ class Owner:
                     raise OrdinaryPlanDeferred("prepared_trailing_inputs_changed")
                 if not bot._orchestrator_preparation_is_current(strategy):
                     raise OrdinaryPlanDeferred("prepared_universe_changed")
+                if before_read:
+                    # Even a local trailing read can cross a completed minute.
+                    if preparation.strategy_minute != bot._completed_candle_health_now_ms() // 60_000:
+                        raise OrdinaryPlanDeferred("prepared_strategy_inputs_expired")
+                    if self._unmet_confirmations() or bot.state_change_detected_by_symbol:
+                        raise OrdinaryPlanDeferred("current_account_inputs_unavailable")
                 quotes = self._require_ordinary_quotes(preparation)
             receipts = await self._consume_ordinary_candles(
                 account, candles, quotes=quotes
@@ -2750,6 +2977,15 @@ class Owner:
             reconciling = True
             cancels, creates = await bot._reconcile_prepared_ordinary(strategy, quotes, receipts)
             ready = self._freeze_ordinary_plan(account, cancels, creates)
+            if before_read and ready is not None:
+                if self._unmet_confirmations() or bot.state_change_detected_by_symbol:
+                    raise OrdinaryPlanDeferred("current_account_inputs_unavailable")
+                if self._ordinary_account_cohort() != account_cohort:
+                    raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
+                # Recheck the quotes that Rust consumed. A new cache hit cannot
+                # extend the lifetime of an already calculated recovery plan.
+                if reason := self._late_recovery_expiry(replace(preparation, quotes=quotes)):
+                    raise OrdinaryPlanDeferred(reason)
             if ready is None or rebase_reason is None:
                 plan = ready
             else:
@@ -3016,21 +3252,34 @@ class Owner:
                 task.cancel()
                 task.add_done_callback(_retrieve_on_shutdown)
 
-    def _collect_completed_ordinary(self, now_ms):
+    def _collect_completed_ordinary(self, now_ms, *, record_expiry=True):
+        self._ordinary_recovery_cohort = None
         task, self._ordinary = self._ordinary, None
         started_ms, self._ordinary_started_ms = self._ordinary_started_ms, None
         elapsed_ms = None if started_ms is None else max(0, now_ms - started_ms)
         try:
             result = task.result()
+            if result is None:
+                self._reset_ordinary_expiry()
             self._ordinary_prep_transient_exchange_error_failures = 0
             return result, elapsed_ms
         except OrdinaryPlanDeferred as exc:
+            if exc.reason == "prepared_strategy_inputs_expired" or (
+                isinstance(exc, _OrdinaryAccountExpired) and self._ordinary_expiries
+            ):
+                # Only a separate handoff advances the streak. A retry in
+                # this same pass already counted the initial expiry.
+                if record_expiry:
+                    self._record_ordinary_expiry()
+            else:
+                self._reset_ordinary_expiry()
             self._defer_ordinary(
                 exc.reason, phase="preparation", missing=exc.missing,
                 changed_account_facts=exc.changed_account_facts,
             )
             return None, elapsed_ms
         except MarketSnapshotUnavailable:
+            self._reset_ordinary_expiry()
             self._defer_ordinary(
                 "prepared_market_inputs_unavailable",
                 phase="preparation",
@@ -3040,6 +3289,7 @@ class Owner:
         except InvalidNonce:
             raise
         except NetworkError as exc:
+            self._reset_ordinary_expiry()
             # Preserve exchange-request backoff and time-sync recovery.
             if (
                 isinstance(exc, _EXCHANGE_BACKPRESSURE_ERRORS)
@@ -3049,6 +3299,7 @@ class Owner:
             self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
             return None, elapsed_ms
         except ExchangeError as exc:
+            self._reset_ordinary_expiry()
             if not _is_transient_exchange_read_error(self.bot, exc):
                 raise
             self._ordinary_prep_transient_exchange_error_failures += 1
@@ -3093,6 +3344,7 @@ class Owner:
             self._defer_ordinary("ordinary_transport_unavailable", phase="preparation")
             return None, elapsed_ms
         except RuntimeError as exc:
+            self._reset_ordinary_expiry()
             handled, details = self.bot._handle_staged_execution_precondition_error(exc)
             if not handled:
                 raise
@@ -3256,15 +3508,22 @@ class Owner:
         recoverable_io_failure = False
         ordinary_executed = False
         retry_after_refresh = False
+        pre_read_recovery = False
         timings = dict(authoritative=0, protection=0, ordinary_execute=0)
         cycle_id = None
         ordinary_admission = None
         ordinary_elapsed_ms = None
         completed_receipts = None
         try:
+            if self._awaiting_account_confirmation():
+                self._reset_ordinary_expiry()
+            expiries_before = self._ordinary_expiries
             bot._begin_live_event_cycle(loop_start_ms=started_ms)
             cycle_id = getattr(bot, "_live_event_current_cycle_id", None)
             bot.execution_scheduled = False
+            recovery_cohort = self._ordinary_recovery_cohort
+            if getattr(bot, "state_change_detected_by_symbol", None):
+                recovery_cohort = None
             bot.state_change_detected_by_symbol = set()
             self.poll_inputs()
             plan = None
@@ -3304,15 +3563,38 @@ class Owner:
                         ordinary_executed=False,
                         protective_work=protective_work,
                     )
+                if (
+                    preparation is not None
+                    and not protective_work
+                    and self._can_use_late_recovery(preparation, recovery_cohort)
+                ):
+                    self.poll_inputs()
+                    pre_read_recovery = True
+                    plan = await self._calculate_ordinary(
+                        preparation, recovery_cohort, timings, before_read=True
+                    )
+                    preparation = None
+                    if plan is not None:
+                        completed_receipts = plan[3].ordinary_receipts
             if plan is not None:
                 gate_ms = int(utc_ms())
                 reason = await self._service_ordinary(plan, timings, now=gate_ms)
                 ordinary_executed = reason is None
                 if reason is not None:
-                    retry_after_refresh = (
+                    account_expired = (
                         reason == "current_account_inputs_unavailable"
                         and self._can_retry_expired_account(plan[3], gate_ms)
                     )
+                    # A late recovery is valid only on its original protected
+                    # cohort. The next read can outlive its quotes and EMAs.
+                    retry_after_refresh = account_expired and not pre_read_recovery
+                    if (
+                        pre_read_recovery
+                        and account_expired
+                        and not self._unmet_confirmations()
+                        and not bot.state_change_detected_by_symbol
+                    ):
+                        self._record_ordinary_expiry()
                     ordinary_admission = self._describe_ordinary_rejection(
                         plan, now_ms=gate_ms, handoff="ready_at_entry", reason=reason
                     )
@@ -3321,12 +3603,17 @@ class Owner:
             quote_retry, self._ordinary_quote_retry = self._ordinary_quote_retry, None
             if (
                 preparation is not None
+                and not self._ordinary_expiries
                 and not preparation.quotes_reacquired
-                and preparation.strategy.allow_quote_retry
                 and self._ready_ordinary_quotes(preparation) is None
+                and self._reusable_strategy(preparation)
             ):
                 quote_retry = preparation
                 preparation, completed_plan = None, False
+            if quote_retry is not None and not self._reusable_strategy(quote_retry):
+                self._record_ordinary_expiry()
+                self._defer_ordinary("prepared_strategy_inputs_expired", phase="preparation")
+                quote_retry = None
             if quote_retry is not None:
                 # Renew expired quotes alongside the normal owner read while
                 # keeping the completed candle and EMA preparation.
@@ -3407,27 +3694,7 @@ class Owner:
                     if plan is not None:
                         completed_receipts = plan[3].ordinary_receipts
                 if preparation is not None:
-                    phase_started = perf_counter()
-                    try:
-                        plan = await self._plan_with_current_account(preparation, account_cohort)
-                    except OrdinaryPlanDeferred as exc:
-                        if (
-                            exc.reason == "prepared_market_inputs_unavailable"
-                            and not preparation.quotes_reacquired
-                            and preparation.strategy.allow_quote_retry
-                        ):
-                            self._ordinary_quote_retry = preparation
-                        self._defer_ordinary(
-                            exc.reason, phase="consumption", missing=exc.missing,
-                            changed_account_facts=exc.changed_account_facts,
-                        )
-                    except RuntimeError as exc:
-                        handled, details = bot._handle_staged_execution_precondition_error(exc)
-                        if not handled:
-                            raise
-                        bot._log_staged_execution_defer(details, ordinary_discard=True)
-                    finally:
-                        timings["ordinary_calculate"] = int((perf_counter() - phase_started) * 1000)
+                    plan = await self._calculate_ordinary(preparation, account_cohort, timings)
                     if plan is not None:
                         completed_receipts = plan[3].ordinary_receipts
                 if plan is not None:
@@ -3442,6 +3709,10 @@ class Owner:
                             plan, now_ms=gate_ms, handoff=handoff, reason=reason
                         )
                         self._defer_ordinary(reason, phase="after_protection")
+            if ordinary_executed or confirming_write or self._awaiting_account_confirmation():
+                self._reset_ordinary_expiry()
+            elif self._ordinary_expiries > expiries_before and not self._shutdown_requested():
+                self._check_ordinary_expiry(expiries_before)
             self.schedule_account_reporting()
             if (
                 self._ordinary is None
@@ -3506,6 +3777,9 @@ class Owner:
                     "observe held close liveness",
                     lambda: observe_held_close_liveness(bot),
                 )
+            if not completed_cycle:
+                self._reset_ordinary_expiry()
+                self._ordinary_recovery_cohort = None
             if completed_receipts is not None:
                 self._retired_ordinary_receipts.add(completed_receipts)
             self._running = was_running
