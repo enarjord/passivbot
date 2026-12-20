@@ -54,6 +54,7 @@ fn activation_input(kind: StrategyKind, side: PositionSide, held: bool) -> Orche
         global,
         symbols: vec![symbol],
         peek_hints: None,
+        partial_fills: Vec::new(),
         forager_hysteresis: None,
         forager_ranking_ready: Default::default(),
     }

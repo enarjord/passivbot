@@ -71,6 +71,7 @@ from live import (
     entry_confirmation,
     executor,
     held_entry_availability,
+    partial_context,
     market_data,
     planning_gates,
     reconciler,
@@ -9000,6 +9001,7 @@ class Passivbot:
 
         expected_io = (NetworkError, OSError, OhlcvFetchError)
         anchors = self._get_last_position_change_anchors()
+        earlier = partial_context.preload_starts(self, anchors)
         requests = []
         for symbol, sides in anchors.items():
             starts = []
@@ -9013,6 +9015,8 @@ class Passivbot:
                     # Truncated history cannot confirm this fill. Load the fallback window.
                     timestamp = state.first_observed_ms
                 starts.append((timestamp // ONE_MIN_MS + 1) * ONE_MIN_MS)
+            if symbol in earlier:
+                starts.append((earlier[symbol] // ONE_MIN_MS + 1) * ONE_MIN_MS)
             if starts:
                 requests.append((symbol, min(starts)))
         budget = getattr(self.cm, "remote_fetch_budget", None)
@@ -9070,6 +9074,9 @@ class Passivbot:
             )
         elif allow_remote_fetch:
             raise ValueError("prepared trailing candles require cache-only derivation")
+        # Use the same finalized rows and quote cohort for both trailing views.
+        # The next synchronous calculation consumes this reference exactly once.
+        self._partial_fill_candles = prepared_candles if quotes is not None else {}
         if not hasattr(self, "trailing_prices"):
             self.trailing_prices = {}
         unavailable_reasons: dict[str, set[str]] = defaultdict(set)
@@ -10057,6 +10064,9 @@ class Passivbot:
                     str(order.get("side") or ""),
                     str(order.get("position_side") or ""),
                     numeric_fact(order.get("qty", order.get("amount"))),
+                    numeric_fact(order.get("amount")),
+                    numeric_fact(order.get("filled")),
+                    numeric_fact(order.get("remaining")),
                     numeric_fact(order.get("price")),
                     bool(order.get("reduce_only") or order.get("reduceOnly")),
                     str(
@@ -10083,6 +10093,7 @@ class Passivbot:
             return (
                 int(getattr(ev, "timestamp", 0) or 0),
                 str(getattr(ev, "id", "") or ""),
+                str(getattr(ev, "order_id", "") or ""),
                 source_ids,
                 str(getattr(ev, "symbol", "") or ""),
                 str(getattr(ev, "position_side", "") or ""),
@@ -18939,6 +18950,12 @@ class Passivbot:
         balance_validation.validate_balances(
             input_dict["balance_raw"], input_dict["balance"]
         )
+        partials, partial_reasons = partial_context.build(
+            self, symbol_to_idx, vars(self).pop("_partial_fill_candles", {}),
+            last_prices, _trailing_bundle_from_arrays,
+        )
+        if partials:
+            input_dict["partial_fills"] = partials
         input_json = json.dumps(input_dict)
         rust_call_id = self._next_live_event_remote_call_id("rust")
         orchestrator_started_ms = int(utc_ms())
@@ -19132,7 +19149,19 @@ class Passivbot:
                 execution_type,
                 execution_priority,
             )
+            if "keep_order_ref" in o:
+                tup += (o["keep_order_ref"],)
+            elif "residual_order_ref" in o:
+                tup += (None, o["residual_order_ref"])
             ideal_orders.setdefault(symbol, []).append(tup)
+
+        if partials or partial_reasons or getattr(self, "_partial_fill_reports", None):
+            run_diagnostic_step(
+                "partial fill decisions",
+                lambda: partial_context.observe(
+                    self, idx_to_symbol, partials, partial_reasons, orders, diagnostics["warnings"]
+                ),
+            )
 
         # Log EMA gating for symbols in normal mode with no position and no initial entry
         self._log_ema_gating(ideal_orders, m1_close_emas, last_prices, symbols)

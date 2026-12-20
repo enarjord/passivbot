@@ -301,7 +301,8 @@ def write_confirmation_surfaces(
     escalates to full confirmation (see ``reconciler.local_writes_lack_fill_proof``).
     Fill evidence, failed or contradictory replies, uncertainty, market, panic and
     risk-critical execution, and creates or cancels of loss-spending or unstuck
-    closes require fills directly.
+    closes require fills directly. A working partial also requires all surfaces:
+    its absence cannot tell us whether another fragment raced cancellation.
     """
     if isinstance(result, list) and len(result) == 1:
         # Connectors may return the supported singleton-list reply shape.
@@ -330,7 +331,8 @@ def write_confirmation_surfaces(
         )
     elif action == "cancel":
         clean = (
-            bot.did_cancel_order(result, order)
+            not order.get("_working_partial")
+            and bot.did_cancel_order(result, order)
             and not reconciler.write_reply_conflicts_with_target(order, result)
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
@@ -1207,6 +1209,11 @@ def _observe_close_create_defer(bot, orders, reason):
         )
 
 
+def assert_creatable(order: dict) -> None:
+    if "keep_order_ref" in order:
+        raise FatalBotException("A keep-only partial limit order cannot be submitted")
+
+
 async def execute_order_plan(
     bot,
     to_cancel: list[dict],
@@ -1215,6 +1222,8 @@ async def execute_order_plan(
     configure_creations: bool = True,
 ):
     """Execute a precomputed order plan against the exchange."""
+    for order in to_create:
+        assert_creatable(order)
     passivbot_cls = _pb_attr("Passivbot")
     snapshot = getattr(bot, "_current_planning_snapshot", None)
     planned_creations = to_create
@@ -1262,7 +1271,10 @@ async def execute_order_plan(
             for order in close_cancels
         )
     )
-    connector_cancel_barrier = connector_supports_order_churn_gate(bot)
+    partial_cancel = any(
+        order.get("_working_partial") for order in (to_cancel or postponed_cancels)
+    )
+    connector_cancel_barrier = connector_supports_order_churn_gate(bot) or partial_cancel
     scope_cancel_wave = (
         hsl_live.bind_ordinary_scope_wave(bot, "cancel", to_cancel, snapshot)
         if may_batch_ordinary and not account_close_barrier
@@ -1387,6 +1399,7 @@ async def execute_order_plan(
                     res is None or (postponed_cancels and len(res) != len(to_cancel))
                     or not configure_creations
                     or account_close_barrier
+                    or partial_cancel
                     or any(
                         write_fill_may_spend_loss_headroom(bot, order, resting=True)
                         for order in to_cancel
@@ -1961,6 +1974,7 @@ async def execute_order_plan(
 
 def record_create_connector_admission(bot, order: dict) -> None:
     """Publish ownership only after the final guarded transport admission."""
+    assert_creatable(order)
     if position_fill_sync.defer_submission(
         lambda: record_create_connector_admission(bot, order)
     ):
@@ -2155,6 +2169,8 @@ async def _execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                 data={"max_n_creations_per_batch": len(selected)},
             )
         orders = selected
+    for order in orders:
+        assert_creatable(order)
     requested_orders = list(orders)
     orders = [order for order in orders if position_fill_sync.permits(bot, order, "create")]
     settling_orders = _orders_removed_by_identity(requested_orders, orders)
@@ -2694,7 +2710,10 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                 pside=elm.get("position_side"),
             )
         bot._health_orders_cancelled += len(to_return)
-        confirmation_surfaces = {"open_orders"}
+        confirmation_surfaces = (
+            set(ACCOUNT_SURFACES) if any(o.get("_working_partial") for o in orders)
+            else {"open_orders"}
+        )
         ambiguous_symbols = sorted(
             {
                 elm.get("symbol")

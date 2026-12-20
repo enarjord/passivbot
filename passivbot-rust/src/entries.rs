@@ -325,6 +325,9 @@ fn gate_reentry_price_ask(
     }
 }
 
+/// Reentries crop to the exposure target only above this threshold.
+pub(crate) const REENTRY_CROP_TRIGGER_RATIO: f64 = 1.01;
+
 pub fn calc_cropped_reentry_qty(
     exchange_params: &ExchangeParams,
     bot_params: &BotParams,
@@ -351,7 +354,7 @@ pub fn calc_cropped_reentry_qty(
         &exchange_params,
     );
     let min_entry_qty = calc_min_entry_qty(entry_price, &exchange_params);
-    if wallet_exposure_if_filled > effective_wallet_exposure_limit_ratio * 1.01 {
+    if wallet_exposure_if_filled > effective_wallet_exposure_limit_ratio * REENTRY_CROP_TRIGGER_RATIO {
         // reentry too big. Crop current reentry qty.
         let entry_qty_abs = interpolate(
             effective_wallet_exposure_limit_ratio,

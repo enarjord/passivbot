@@ -1132,12 +1132,11 @@ async def test_hsl_real_close_reconstructs_halt_on_fresh_bot_then_expires(
         if partial:
 
             def partial_ioc(order, *, fill_price, liquidity):
-                requested = order["amount"]
-                order["amount"] = requested / 2.0
-                fill(order, fill_price=fill_price, liquidity=liquidity)
-                order.update(
-                    amount=requested, remaining=requested / 2.0, status="canceled"
+                fill(
+                    order, fill_price=fill_price, liquidity=liquidity,
+                    execution_qty=order["amount"] / 2.0,
                 )
+                order["status"] = "canceled"  # IOC expires its unfilled remainder.
 
             bot.cca._fill_order = partial_ioc
         try:
@@ -2517,10 +2516,11 @@ async def test_partial_panic_recovery_retires_resting_close_without_ordinary_pla
         fill = bot.cca._fill_order
 
         def half_close(order, *, fill_price, liquidity):
-            requested = order["amount"]
-            order["amount"] = requested / 2
-            fill(order, fill_price=fill_price, liquidity=liquidity)
-            order.update(amount=requested, remaining=requested / 2, status="canceled")
+            fill(
+                order, fill_price=fill_price, liquidity=liquidity,
+                execution_qty=order["amount"] / 2.0,
+            )
+            order["status"] = "canceled"
 
         bot.cca._fill_order = half_close
         try:

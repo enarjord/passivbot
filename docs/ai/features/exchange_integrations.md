@@ -4,6 +4,24 @@ Shared exchange contracts live here; venue-specific contracts live under
 `exchanges/`. Authenticated verification
 requires explicit user approval; prefer offline request-construction tests.
 
+## Partial limit evidence
+
+Use an authoritative open limit, a compatible strategy marker, exact venue order
+ID and canonical side and reduce-only effect. Reject terminal, conditional,
+IOC and FOK rows. Preserve the submitted amount separately from live leaves.
+Cross-check unified and native quantities in contract units. Original quantity
+must equal cumulative executed plus remaining, both positive. A single trade
+amount, canceled quantity, quote turnover or last websocket delta cannot
+substitute for cumulative execution. Never use a float for order IDs.
+
+The shared normalizer in `src/live/partial_fills.py` maps Binance and WEEX
+original/executed quantities, Bybit and Bitget UTA cumulative execution,
+Bitget Classic base volume, Bitunix trade quantity, signed Gate size and left,
+Hyperliquid original and current size, KuCoin filled size, OKX accumulated fill
+size and Lighter base quantities. The Lighter fill must identify the account's
+own side of the trade. See [working limit remainders](strategy_runtime.md#working-limit-remainders)
+for the independent fill-history and strategy requirements.
+
 ## Broker Attribution
 
 Changes to broker-code or broker-agreement attribution require explicit approval. Registry

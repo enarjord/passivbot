@@ -27,6 +27,13 @@ pub struct ForagerHysteresisState {
 }
 
 mod core {
+    mod partial_fills {
+        include!("partial_fills.rs");
+    }
+    pub use partial_fills::PartialFillGroup;
+    #[cfg(test)]
+    pub use partial_fills::PartialFillOrder;
+
     use crate::close_risk::{active_gate_cap, close_fill_priority, compare_close_fill_priority, project_close, size_to_loss_budget, CloseProjection};
     use crate::closes::{
         calc_close_threshold_fraction, calc_wel_auto_reduce_long, calc_wel_auto_reduce_short,
@@ -125,6 +132,9 @@ mod core {
     pub struct IdealOrder {
         #[serde(skip)]
         passive_only: bool,
+        /// Index into this branch's verified working partials. Rechecked after allocation.
+        #[serde(skip)]
+        resting_slice: Option<partial_fills::RestingSlice>,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         /// Signed: buy qty > 0, sell qty < 0
@@ -136,6 +146,12 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ExecutableOrder {
+        /// Exact live order identity. This row can never authorize a new submission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub keep_order_ref: Option<String>,
+        /// Repriced, independently admissible residual. No keep-only privileges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub residual_order_ref: Option<String>,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         pub qty: f64,
@@ -160,6 +176,12 @@ mod core {
             symbol_idx: usize,
             pside: PositionSide,
             scope: StrategyInputScope,
+        },
+        PartialFillUnavailable {
+            symbol_idx: usize,
+            pside: PositionSide,
+            is_entry: bool,
+            reason: String,
         },
         TwelRepairBlockedByLossGate {
             pside: PositionSide,
@@ -215,6 +237,8 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct CloseAllocationDiagnostic {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub keep_order_ref: Option<String>,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         pub order_type: OrderType,
@@ -611,6 +635,8 @@ mod core {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct OrchestratorInput {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub partial_fills: Vec<PartialFillGroup>,
         #[serde(default)]
         pub timestamp_ms: u64,
         /// Hysteresis-snapped balance used for sizing/order-shaping logic.
@@ -1013,6 +1039,8 @@ mod core {
             ExecutionPriority::Ordinary
         };
         ExecutableOrder {
+            keep_order_ref: None,
+            residual_order_ref: None,
             symbol_idx: order.symbol_idx,
             pside: order.pside,
             qty: order.qty,
@@ -1585,7 +1613,7 @@ mod core {
                 order.price
             }
         };
-        let allow_below_min = closes
+        let allow_below_min = closes.iter().all(|o| o.resting_at_limit().is_none()) && closes
             .iter()
             .all(|order| pos_abs + EPS < calc_min_entry_qty(minimum_price(order), exchange));
 
@@ -1613,7 +1641,7 @@ mod core {
 
         closes.retain(|order| {
             let minimum_qty = calc_min_entry_qty(minimum_price(order), exchange);
-            order.qty.abs() + EPS >= minimum_qty
+            order.resting_at_limit().is_some() || order.qty.abs() + EPS >= minimum_qty
                 || (preserve_reducer_qty && allow_below_min
                     && is_protective_close_reducer(order.order_type, pside)
                     && order.qty.abs() == pos_abs)
@@ -1679,6 +1707,10 @@ mod core {
             }
             let needed = (pos_abs - sum_other).max(0.0);
             let i = closes.len().saturating_sub(1);
+            // A resting fragment cannot absorb dust without becoming a new order.
+            if closes[i].resting_at_limit().is_some() {
+                return;
+            }
             // Preserve a proven integer budget through allocation. Subtracting
             // sum_other again can lose whole steps even after dust was proven.
             let needed_q = proven_remaining_steps
@@ -1932,6 +1964,26 @@ mod core {
             let step = symbol.exchange.qty_step;
             let qty = self.order.qty.abs();
             let headroom = gate.map(|state| state.remaining);
+            if let Some(slice) = self.order.resting_at_limit() {
+                let source = partial_fills::source(
+                    input, self.order.symbol_idx, self.order.pside, false, slice,
+                )?;
+                if source.remaining_qty < self.projection.minimum_qty {
+                    // A resting fragment may satisfy a loss allocation smaller
+                    // than the minimum *new* order. Apply the same one-lot
+                    // rounding policy, but never submit the exception anew.
+                    let mut resting = self.projection;
+                    resting.minimum_qty = step;
+                    let position = symbol_side_input(symbol, self.order.pside).position.size.abs();
+                    let approved = size_to_loss_budget(qty, position, step, resting, headroom, true);
+                    if approved == Some(source.remaining_qty) {
+                        return approved;
+                    }
+                    if qty < self.projection.minimum_qty && qty != position {
+                        return None;
+                    }
+                }
+            }
             if let Some(unstuck) = self.unstuck {
                 unstuck.size(qty, step, self.projection, headroom)
             } else {
@@ -2020,6 +2072,12 @@ mod core {
                     && gate.is_some() && outcome == "trimmed")
             {
                 diagnostics.close_allocations.push(CloseAllocationDiagnostic {
+                    keep_order_ref: order.resting_at_limit().and_then(|index| {
+                        let source = partial_fills::source(input, order.symbol_idx, order.pside, false, index)?;
+                        (selected && self.execution_type == ExecutionType::Limit &&
+                            source.price == order.price && source.order_type == order.order_type &&
+                            source.remaining_qty == qty).then(|| source.order_ref.clone())
+                    }),
                     symbol_idx: order.symbol_idx,
                     pside: order.pside,
                     order_type: order.order_type,
@@ -2100,6 +2158,7 @@ mod core {
             }
             if let Some(unstuck) = unstuck.get(&(s.symbol_idx, pside)).copied() {
                 let order = IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: s.symbol_idx, pside, qty: unstuck.order.qty,
                     price: unstuck.order.price, order_type: unstuck.order.order_type,
@@ -2929,6 +2988,8 @@ mod core {
             )
             .ok_or("invalid protective close result")?;
             orders.push(ExecutableOrder {
+                keep_order_ref: None,
+                residual_order_ref: None,
                 symbol_idx: order.symbol_idx,
                 pside: order.pside,
                 qty: order.qty,
@@ -2970,6 +3031,7 @@ mod core {
             return None;
         }
         Some(IdealOrder {
+            resting_slice: None,
             passive_only: false,
             symbol_idx,
             pside,
@@ -3121,6 +3183,7 @@ mod core {
     ) {
         for order in orders {
             target.push(IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx,
                 pside,
@@ -3180,6 +3243,7 @@ mod core {
             ),
         }?;
         Some(IdealOrder {
+            resting_slice: None,
             passive_only: false,
             symbol_idx: symbol.symbol_idx,
             pside,
@@ -3328,7 +3392,9 @@ mod core {
         runtime_budget: RuntimeBudgetState,
         wants_entries: bool,
         wants_closes: bool,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>), OrchestratorError> {
+        // Reference branches reuse the factual cooldown and expand without peek hints.
+        reference_cooldown: Option<f64>,
+    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, f64), OrchestratorError> {
         let (strategy_side, side) = match pside {
             PositionSide::Long => (StrategySide::Long, &symbol.long),
             PositionSide::Short => (StrategySide::Short, &symbol.short),
@@ -3439,7 +3505,9 @@ mod core {
                 field,
             });
         }
-        let cooldown_minutes = if wants_entries {
+        let cooldown_minutes = if let Some(actual) = reference_cooldown {
+            actual
+        } else if wants_entries {
             effective_cooldown(symbol, pside, input.balance, runtime_budget)?
         } else {
             0.0
@@ -3460,13 +3528,13 @@ mod core {
                 close_grid_from_current_snapshot: input.global.loss_gate_enabled
                     || (input.global.auto_unstuck_allowed == Some(true)
                         && side.bot_params.unstuck_enabled),
-                next_candle: symbol.next_candle.as_ref().map(|candle| NextStepHint {
+                next_candle: symbol.next_candle.as_ref().filter(|_| reference_cooldown.is_none()).map(|candle| NextStepHint {
                     limit_order_fill_buffer_fraction: candle.limit_order_fill_buffer_fraction,
                     low: candle.low,
                     high: candle.high,
                     tradable: candle.tradable,
                 }),
-                peek: input.peek_hints.as_ref().map(|hints| PeekBehavior {
+                peek: input.peek_hints.as_ref().filter(|_| reference_cooldown.is_none()).map(|hints| PeekBehavior {
                     expand_entries: match pside {
                         PositionSide::Long => hints.expand_grid_long.contains(&symbol.symbol_idx),
                         PositionSide::Short => hints.expand_grid_short.contains(&symbol.symbol_idx),
@@ -3492,7 +3560,7 @@ mod core {
         );
         let mut closes = Vec::new();
         append_strategy_orders_as_ideal(&mut closes, generated.closes, symbol.symbol_idx, pside);
-        Ok((entries, closes))
+        Ok((entries, closes, cooldown_minutes))
     }
 
     /// Live degraded close fallback for a held side whose trailing extrema are
@@ -3587,6 +3655,7 @@ mod core {
                 return Ok(None);
             }
             closes.push(IdealOrder {
+                resting_slice: None,
                 passive_only: true,
                 symbol_idx: symbol.symbol_idx,
                 pside,
@@ -3622,6 +3691,7 @@ mod core {
         runtime_budget: RuntimeBudgetState,
         wants_entries: bool,
         wants_closes: bool,
+        allow_initial: bool,
         diagnostics: &mut OrchestratorDiagnostics,
     ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, CloseBranchOutcome), OrchestratorError> {
         let side = symbol_side_input(symbol, pside);
@@ -3681,8 +3751,32 @@ mod core {
                 runtime_budget,
                 request_entries,
                 request_closes,
+                None,
             ) {
-                Ok((generated_entries, generated_closes)) => {
+                Ok((mut generated_entries, mut generated_closes, cooldown_minutes)) => {
+                    if !input.partial_fills.is_empty() {
+                        for group in input.partial_fills.iter().filter(|group| {
+                            group.symbol_idx == symbol.symbol_idx && group.pside == pside
+                        }) {
+                            let branch = if group.orders[0].order_type.is_entry() {
+                                if !request_entries { continue; }
+                                // Its own execution does not turn a flat initial into
+                                // an authorized averaging order after a mode change.
+                                if group.position_before.size == 0.0 && !allow_initial {
+                                    generated_entries.clear();
+                                    continue;
+                                }
+                                &mut generated_entries
+                            } else {
+                                if !request_closes { continue; }
+                                &mut generated_closes
+                            };
+                            partial_fills::select(
+                                input, symbol, cache, runtime_budget, cooldown_minutes,
+                                group, branch, diagnostics,
+                            )?;
+                        }
+                    }
                     entries.extend(generated_entries);
                     closes.extend(generated_closes);
                 }
@@ -3915,7 +4009,7 @@ mod core {
                 o.price
             };
             let effective_min_qty = calc_min_entry_qty(fill_price, exch);
-            if effective_min_qty.is_finite()
+            if o.resting_at_limit().is_none() && effective_min_qty.is_finite()
                 && effective_min_qty > QTY_EPS
                 && qty_abs + QTY_EPS < effective_min_qty
             {
@@ -4079,7 +4173,8 @@ mod core {
             let candidate = &candidates[cand_idx];
             let final_qty = round_dn(lo, candidate.qty_step);
             if final_qty > QTY_EPS
-                && (!candidate.effective_min_qty.is_finite()
+                && (entries[candidate.order_idx].resting_at_limit().is_some()
+                    || !candidate.effective_min_qty.is_finite()
                     || candidate.effective_min_qty <= QTY_EPS
                     || final_qty + QTY_EPS >= candidate.effective_min_qty)
             {
@@ -4126,7 +4221,7 @@ mod core {
                 o.price
             };
             let min_qty = calc_min_entry_qty(minimum_price, &sym.exchange);
-            if min_qty.is_finite() && min_qty > QTY_EPS && o.qty.abs() + QTY_EPS < min_qty {
+            if o.resting_at_limit().is_none() && min_qty.is_finite() && min_qty > QTY_EPS && o.qty.abs() + QTY_EPS < min_qty {
                 continue;
             }
             out.push(o);
@@ -4199,6 +4294,10 @@ mod core {
                     details,
                 });
             }
+        }
+
+        if !input.partial_fills.is_empty() {
+            partial_fills::validate(input)?;
         }
 
         // Compute selection sets and effective n_positions per pside.
@@ -4662,6 +4761,7 @@ mod core {
                                 workspace.runtime_budget_long[s.symbol_idx],
                                 wants_entries,
                                 wants_closes,
+                                allow_initial,
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
@@ -4757,6 +4857,7 @@ mod core {
                                 workspace.runtime_budget_short[s.symbol_idx],
                                 wants_entries,
                                 wants_closes,
+                                allow_initial,
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
@@ -5055,6 +5156,7 @@ mod core {
             for (idx, order) in actions {
                 if let Some(s) = per_long.get_mut(idx).and_then(|v| v.as_mut()) {
                     s.closes.push(IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: idx,
                         pside: PositionSide::Long,
@@ -5121,6 +5223,7 @@ mod core {
             for (idx, order) in actions {
                 if let Some(s) = per_short.get_mut(idx).and_then(|v| v.as_mut()) {
                     s.closes.push(IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: idx,
                         pside: PositionSide::Short,
@@ -5394,7 +5497,7 @@ mod core {
 
         let orders: Vec<ExecutableOrder> = orders
             .into_iter()
-            .map(|order| {
+            .filter_map(|order| {
                 let symbol = &input.symbols[order.symbol_idx];
                 let side = symbol_side_input(symbol, order.pside);
                 // Use the configured mode here, not generation's effective mode. In
@@ -5402,13 +5505,18 @@ mod core {
                 // normal so it can emit closes, but those closes remain risk-critical
                 // for live execution priority.
                 let mode = side.mode.unwrap_or(TradingMode::Normal);
-                to_executable_order(
+                let slice = order.resting_slice;
+                let executable = to_executable_order(
                     order,
                     &input.global,
                     &symbol.order_book,
                     mode,
                     &side.bot_params,
-                )
+                );
+                match slice {
+                    None => Some(executable),
+                    Some(idx) => partial_fills::bind(input, executable, idx),
+                }
             })
             .collect();
 
@@ -5553,6 +5661,7 @@ mod core {
         use crate::utils::{calc_pnl_long, qty_to_cost};
 
         include!("orchestrator_activation_tests.rs");
+        include!("partial_fill_tests.rs");
 
         fn tm_params_for_test(
             bot_params: &BotParams,
@@ -5768,6 +5877,7 @@ mod core {
             )
             .into_iter()
             .map(|decision| IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: decision.idx,
                 pside,
@@ -5860,6 +5970,7 @@ mod core {
                 global,
                 symbols: vec![symbol],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             }
@@ -6244,6 +6355,7 @@ mod core {
                 ask: 100.0,
             };
             let order = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -6297,6 +6409,7 @@ mod core {
                 OrderType::CloseEmaAnchorLong,
             ] {
                 let mut order = IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -6336,6 +6449,7 @@ mod core {
                 ..Default::default()
             };
             let mut order = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
@@ -6628,6 +6742,7 @@ mod core {
                 ask: 101.0,
             };
             let make = |order_type, qty| IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -6721,6 +6836,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -6761,6 +6877,7 @@ mod core {
                 global,
                 symbols: vec![symbol],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -6809,6 +6926,7 @@ mod core {
                 global,
                 symbols,
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             }
@@ -6934,6 +7052,7 @@ mod core {
                 ask: 100.0,
             };
             let buy = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -6942,6 +7061,7 @@ mod core {
                 order_type: OrderType::EntryGridNormalLong,
             };
             let sell = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -6993,6 +7113,7 @@ mod core {
                 ask: 100.0,
             };
             let order = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -7027,6 +7148,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7035,6 +7157,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceWelLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7043,6 +7166,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7071,6 +7195,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7079,6 +7204,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceTwelLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7103,6 +7229,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
@@ -7111,6 +7238,7 @@ mod core {
                     order_type: OrderType::CloseAutoReduceTwelShort,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
@@ -7135,6 +7263,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7143,6 +7272,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7151,6 +7281,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7173,6 +7304,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7181,6 +7313,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7209,6 +7342,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7217,6 +7351,7 @@ mod core {
                     order_type: OrderType::ClosePanicLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7225,6 +7360,7 @@ mod core {
                     order_type: OrderType::CloseUnstuckLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -7257,6 +7393,7 @@ mod core {
                 ask: 100.0,
             };
             let long_order = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -7265,6 +7402,7 @@ mod core {
                 order_type: OrderType::ClosePanicLong,
             };
             let short_order = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
@@ -7357,6 +7495,7 @@ mod core {
                 },
                 symbols: vec![sym.clone()],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -7427,6 +7566,7 @@ mod core {
                 global,
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -7497,6 +7637,7 @@ mod core {
                 global,
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -7560,6 +7701,7 @@ mod core {
                 global: global.clone(),
                 symbols: vec![sym.clone()],
                 peek_hints: Some(EntryPeekHints::default()),
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
                 timestamp_ms: 0,
@@ -7616,6 +7758,7 @@ mod core {
                 global,
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
                 timestamp_ms: 0,
@@ -7635,6 +7778,7 @@ mod core {
                 ask: 100.0,
             };
             let close = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -7643,6 +7787,7 @@ mod core {
                 order_type: OrderType::CloseGridLong,
             };
             let entry = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -7694,6 +7839,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -7755,6 +7901,7 @@ mod core {
                             },
                             symbols: vec![sym],
                             peek_hints: None,
+                            partial_fills: Vec::new(),
                             forager_hysteresis: None,
                             forager_ranking_ready: Default::default(),
                         };
@@ -7831,6 +7978,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -7884,6 +8032,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -7947,6 +8096,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8007,6 +8157,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8067,6 +8218,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8121,6 +8273,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8176,6 +8329,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8206,6 +8360,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8214,6 +8369,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8262,6 +8418,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8270,6 +8427,7 @@ mod core {
                     order_type: OrderType::CloseGridLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8310,6 +8468,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8318,6 +8477,7 @@ mod core {
                     order_type: OrderType::CloseTrailingLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8404,6 +8564,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8477,6 +8638,7 @@ mod core {
                 },
                 symbols: syms,
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8534,6 +8696,7 @@ mod core {
                 },
                 symbols: syms,
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -8582,6 +8745,7 @@ mod core {
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8590,6 +8754,7 @@ mod core {
                     order_type: OrderType::EntryGridNormalLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8655,6 +8820,7 @@ mod core {
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = (0..2)
                 .map(|symbol_idx| IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx,
                     pside: PositionSide::Long,
@@ -8709,6 +8875,7 @@ mod core {
             let symbols = vec![sym];
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -8765,6 +8932,7 @@ mod core {
             let symbols = vec![sym];
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -8827,6 +8995,7 @@ mod core {
                 c_mult: 1.0,
             }];
             let entries = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -8859,6 +9028,7 @@ mod core {
             let far_first_symbols = vec![far_first_sym];
             let far_first_entries = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8867,6 +9037,7 @@ mod core {
                     order_type: OrderType::EntryGridNormalLong,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -8891,6 +9062,7 @@ mod core {
                 c_mult: 1.0,
             }];
             let short_entries = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
@@ -8935,6 +9107,7 @@ mod core {
 
             let positions: Vec<GateEntriesPosition> = Vec::new();
             let mut entries = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx,
                 pside: PositionSide::Long,
@@ -9003,6 +9176,7 @@ mod core {
             };
             let symbols = vec![symbol];
             let make_entry = |qty| IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
@@ -9041,6 +9215,7 @@ mod core {
 
             // pos larger than effective min => drop dust close
             let mut closes = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -9061,6 +9236,7 @@ mod core {
 
             // pos smaller than effective min => allow full close of tiny pos
             let mut closes = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -9096,6 +9272,7 @@ mod core {
                 ..Default::default()
             };
             let mut closes = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
@@ -9142,6 +9319,7 @@ mod core {
                     let mut closes: Vec<IdealOrder> = [16000.0, 16767.991]
                         .iter()
                         .map(|qty| IdealOrder {
+                            resting_slice: None,
                             passive_only: false,
                             symbol_idx: 0,
                             pside,
@@ -9191,6 +9369,7 @@ mod core {
                         ..Default::default()
                     };
                     let mut closes = vec![IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 0,
                         pside,
@@ -9266,6 +9445,7 @@ mod core {
                             let mut closes: Vec<IdealOrder> = quantities
                                 .iter()
                                 .map(|qty| IdealOrder {
+                                    resting_slice: None,
                                     passive_only: false,
                                     symbol_idx: 0,
                                     pside,
@@ -9351,6 +9531,7 @@ mod core {
                     let mut closes: Vec<IdealOrder> = quantities
                         .iter()
                         .map(|qty| IdealOrder {
+                            resting_slice: None,
                             passive_only: false,
                             symbol_idx: 0,
                             pside,
@@ -9418,6 +9599,7 @@ mod core {
             };
             let mut closes = vec![
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
@@ -9426,6 +9608,7 @@ mod core {
                     order_type: OrderType::CloseGridShort,
                 },
                 IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Short,
@@ -9468,6 +9651,7 @@ mod core {
             global.market_orders_allowed = true;
             global.market_order_near_touch_fraction = 0.001;
             let mut closes = vec![IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Short,
@@ -9499,6 +9683,7 @@ mod core {
                 global: make_basic_global(),
                 symbols: vec![],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9541,6 +9726,7 @@ mod core {
                 global: make_basic_global(),
                 symbols: vec![],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9570,6 +9756,7 @@ mod core {
                 global: make_basic_global(),
                 symbols: vec![],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9626,6 +9813,7 @@ mod core {
                 },
                 symbols: vec![sym.clone()],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9719,6 +9907,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9786,6 +9975,7 @@ mod core {
                 },
                 symbols: vec![sym0.clone(), sym1.clone()],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9794,6 +9984,7 @@ mod core {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
@@ -9808,6 +9999,7 @@ mod core {
                     symbol_idx: 1,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 1,
                         pside: PositionSide::Long,
@@ -9884,6 +10076,7 @@ mod core {
                 },
                 symbols: vec![sym0.clone(), sym1.clone()],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9892,6 +10085,7 @@ mod core {
                     symbol_idx: 0,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
@@ -9906,6 +10100,7 @@ mod core {
                     symbol_idx: 1,
                     entries: vec![],
                     closes: vec![IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 1,
                         pside: PositionSide::Long,
@@ -9959,6 +10154,7 @@ mod core {
                 },
                 symbols: vec![sym.clone()],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -9967,6 +10163,7 @@ mod core {
                 entries: vec![],
                 closes: vec![
                     IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
@@ -9975,6 +10172,7 @@ mod core {
                         order_type: OrderType::CloseAutoReduceWelLong,
                     },
                     IdealOrder {
+                        resting_slice: None,
                         passive_only: false,
                         symbol_idx: 0,
                         pside: PositionSide::Long,
@@ -10040,6 +10238,7 @@ mod core {
                         entries: vec![],
                         closes: vec![
                             IdealOrder {
+                                resting_slice: None,
                                 passive_only: false,
                                 symbol_idx: 0,
                                 pside: PositionSide::Long,
@@ -10048,6 +10247,7 @@ mod core {
                                 order_type: OrderType::CloseAutoReduceWelLong,
                             },
                             IdealOrder {
+                                resting_slice: None,
                                 passive_only: false,
                                 symbol_idx: 0,
                                 pside: PositionSide::Long,
@@ -10073,6 +10273,7 @@ mod core {
                     },
                     symbols: vec![sym.clone()],
                     peek_hints: None,
+                    partial_fills: Vec::new(),
                     forager_hysteresis: None,
                     forager_ranking_ready: Default::default(),
                 };
@@ -10163,6 +10364,7 @@ mod core {
                 },
                 symbols: vec![sym.clone()],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10170,6 +10372,7 @@ mod core {
                 symbol_idx: 0,
                 entries: vec![],
                 closes: vec![IdealOrder {
+                    resting_slice: None,
                     passive_only: false,
                     symbol_idx: 0,
                     pside: PositionSide::Long,
@@ -10228,6 +10431,7 @@ mod core {
                     },
                     symbols: vec![sym.clone()],
                     peek_hints: None,
+                    partial_fills: Vec::new(),
                     forager_hysteresis: None,
                     forager_ranking_ready: Default::default(),
                 };
@@ -10236,6 +10440,7 @@ mod core {
                     entries: vec![],
                     closes: vec![
                         IdealOrder {
+                            resting_slice: None,
                             passive_only: false,
                             symbol_idx: 0,
                             pside: PositionSide::Long,
@@ -10244,6 +10449,7 @@ mod core {
                             order_type: OrderType::CloseAutoReduceWelLong,
                         },
                         IdealOrder {
+                            resting_slice: None,
                             passive_only: false,
                             symbol_idx: 0,
                             pside: PositionSide::Long,
@@ -10317,6 +10523,7 @@ mod core {
                             slots[idx] = Some(PerSymbolOrders {
                                 symbol_idx: idx, entries: vec![],
                                 closes: vec![IdealOrder {
+                                    resting_slice: None,
                                     passive_only: false,
                                     symbol_idx: idx, pside, qty: -pos.size, price, order_type,
                                 }],
@@ -10334,6 +10541,7 @@ mod core {
                                 ..make_basic_global()
                             },
                             symbols, peek_hints: None, forager_hysteresis: None,
+                            partial_fills: Vec::new(),
                             forager_ranking_ready: Default::default(),
                         };
                         let mut diagnostics = OrchestratorDiagnostics::default();
@@ -10371,6 +10579,7 @@ mod core {
             global.market_order_near_touch_fraction = 0.0;
             global.market_order_slippage_fraction = 0.01;
             let order = IdealOrder {
+                resting_slice: None,
                 passive_only: false,
                 symbol_idx: 0,
                 pside: PositionSide::Long,
@@ -10399,6 +10608,7 @@ mod core {
                 global: make_basic_global(),
                 symbols: vec![make_basic_symbol(0)],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10471,6 +10681,7 @@ mod core {
                     },
                     symbols: vec![sym],
                     peek_hints: None,
+                    partial_fills: Vec::new(),
                     forager_hysteresis: None,
                     forager_ranking_ready: Default::default(),
                 };
@@ -10495,6 +10706,7 @@ mod core {
                         global: make_basic_global(),
                         symbols: vec![make_basic_symbol(0)],
                         peek_hints: None,
+                        partial_fills: Vec::new(),
                         forager_hysteresis: None,
                         forager_ranking_ready: Default::default(),
                     };
@@ -10568,6 +10780,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10644,6 +10857,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10727,6 +10941,7 @@ mod core {
                 },
                 symbols: vec![sym0, sym1],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10792,6 +11007,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10868,6 +11084,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10923,6 +11140,7 @@ mod core {
                 },
                 symbols: vec![sym],
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             };
@@ -10982,6 +11200,7 @@ mod core {
                 global,
                 symbols,
                 peek_hints: None,
+                partial_fills: Vec::new(),
                 forager_hysteresis: None,
                 forager_ranking_ready: Default::default(),
             }

@@ -261,6 +261,8 @@ def connector_write(action):
         async def submit(bot, order):
             from live import executor
 
+            if action == "create":
+                executor.assert_creatable(order)
             deferred = (
                 executor.DeferredOrderCreation
                 if action == "create"

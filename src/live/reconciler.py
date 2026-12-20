@@ -1836,6 +1836,7 @@ def _submitted_rust_input_context(
     expected_symbol_idxs: set[int],
     *,
     active_entry_cooldowns: set[tuple[int, str]] | None = None,
+    cooldown_cutoffs: dict[tuple[int, str], int] | None = None,
 ) -> tuple[
     dict[tuple[int, str], object],
     dict[int, tuple[float, float]],
@@ -2126,6 +2127,8 @@ def _submitted_rust_input_context(
                     if not math.isfinite(delay_float)
                     else min(math.ceil(delay_float), (1 << 64) - 1)
                 )
+                if cooldown_cutoffs is not None and not cooldown_unavailable:
+                    cooldown_cutoffs[(symbol_idx, pside)] = timestamp_ms - delay_ms
                 cooldown_until_ms = min(
                     last_fill_timestamp_ms + delay_ms, (1 << 64) - 1
                 )
@@ -2541,6 +2544,126 @@ def observe_degraded_unstuck_psides(
     return pairs
 
 
+def _record_conversion_identity(seen, identity, index, ref, context):
+    """Only separate, non-creatable physical slices may share terms."""
+    if identity not in seen:
+        seen[identity] = (index, {ref} if ref else None)
+        return
+    previous, refs = seen[identity]
+    if (
+        ref is None or refs is None or ref in refs
+        or not identity[3].startswith(
+            ("entry_grid_", "close_grid_", "close_trailing_", "close_ema_anchor_")
+        )
+    ):
+        raise FatalBotException(
+            f"{context} {previous} and {index} collide under conversion identity"
+        )
+    refs.add(ref)
+
+
+def _submitted_partial_orders(inputs: dict, expected_idxs: set[int]) -> dict:
+    """Index the submitted working orders once. An exchange id can bind only once."""
+    groups = inputs.get("partial_fills", [])
+    if not isinstance(groups, list):
+        raise FatalBotException("Rust orchestrator input has invalid partial_fills")
+    indexed = {}
+    seen_branches = set()
+    for group in groups:
+        if not isinstance(group, dict):
+            raise FatalBotException("Rust orchestrator input has invalid partial fill group")
+        idx, pside, orders = group.get("symbol_idx"), group.get("pside"), group.get("orders")
+        if (
+            type(idx) is not int or idx not in expected_idxs or pside not in ("long", "short")
+            or not isinstance(orders, list) or not orders
+        ):
+            raise FatalBotException("Rust orchestrator input has invalid partial fill scope")
+        branches = set()
+        for member in orders:
+            if not isinstance(member, dict):
+                raise FatalBotException("Rust orchestrator input has invalid partial fill member")
+            ref, role = member.get("order_ref"), member.get("order_type")
+            if (
+                not isinstance(ref, str) or not ref.strip() or ref != ref.strip()
+                or (idx, pside, ref) in indexed
+                or not isinstance(role, str) or not role.startswith(("entry_", "close_"))
+                or not role.endswith("_" + pside)
+            ):
+                raise FatalBotException("Rust orchestrator input has invalid partial fill identity")
+            branches.add((idx, pside, role.startswith("entry_")))
+            indexed[idx, pside, ref] = (group, member)
+        if len(branches) != 1 or branches & seen_branches:
+            raise FatalBotException("Rust orchestrator input has ambiguous partial fill branch")
+        seen_branches.update(branches)
+    return indexed
+
+
+def _validate_partial_reference(order, indexed, exchange, position_size, context):
+    keep = "keep_order_ref" in order
+    if keep and "residual_order_ref" in order:
+        raise FatalBotException(f"{context} has conflicting partial references")
+    field = "keep_order_ref" if keep else "residual_order_ref"
+    ref = order[field]
+    pair = order["symbol_idx"], order["pside"]
+    if not isinstance(ref, str) or (*pair, ref) not in indexed:
+        raise FatalBotException(f"{context} has unknown or duplicate {field}")
+    group, member = indexed.pop((*pair, ref))
+    role = order["order_type"]
+    price = _validated_rust_finite_number(member.get("price"), "invalid working price")
+    if (
+        role != member["order_type"] or order.get("execution_type") != "limit"
+        or _rust_order_requires_risk_critical_priority(role)
+        or position_size == 0.0 or (keep and order["price"] != price)
+        or (not keep and "_grid_" in role)
+    ):
+        raise FatalBotException(f"{context} disagrees with submitted partial limit order")
+    # Venue minima apply to submissions, never to an already resting remainder.
+    # Require exact conservation in integer lots, independently of live tolerance.
+    qty_step = Decimal(str(exchange[0]))
+    steps = []
+    for field in ("original_qty", "filled_qty", "remaining_qty"):
+        qty = _validated_rust_finite_number(member.get(field), f"invalid working {field}")
+        count = Decimal(str(qty)) / qty_step
+        if not 0 < count < 2**53 or count != count.to_integral_value():
+            raise FatalBotException(f"{context} has invalid working {field} in lot steps")
+        steps.append(int(count))
+    if (
+        steps[0] != steps[1] + steps[2]
+        or abs(order["qty"]) != member["remaining_qty"]
+    ):
+        raise FatalBotException(f"{context} disagrees with submitted partial quantities")
+    if role.startswith("entry_initial_normal_"):
+        before = group.get("position_before")
+        if not isinstance(before, dict) or _validated_rust_finite_number(
+            before.get("size"), "invalid initial position before partial"
+        ) != 0.0:
+            raise FatalBotException(f"{context} requires a flat initial reference")
+    return group
+
+
+def _only_own_entry_cooldown(group, ref, cutoff_ms: int | None) -> bool:
+    """Require evidence that removing this one order's fills clears cooldown."""
+    if group is None or cutoff_ms is None or "last_increase_before_ms" not in group:
+        return False
+    before = group["last_increase_before_ms"]
+    if before is not None and _validated_rust_u64(
+        before, "invalid last_increase_before_ms"
+    ) > cutoff_ms:
+        return False
+    # The group excludes every working partial, but only the bound order's
+    # own fills may be ignored. All other fills must have aged out.
+    for member in group["orders"]:
+        last = member.get("last_fill_ms")
+        if last is None or (
+            len(group["orders"]) > 1 and not member["order_type"].startswith("entry_grid_")
+        ):
+            return False
+        active = _validated_rust_u64(last, "invalid last_fill_ms") > cutoff_ms
+        if active != (member["order_ref"] == ref):
+            return False
+    return True
+
+
 def validate_rust_orchestrator_output(
     out: object,
     idx_to_symbol: dict[int, str],
@@ -2567,6 +2690,8 @@ def validate_rust_orchestrator_output(
     if not isinstance(orders, list):
         raise FatalBotException("Rust orchestrator orders must be a list")
     expected_symbol_idxs = set(idx_to_symbol)
+    partial_orders = _submitted_partial_orders(orchestrator_input, expected_symbol_idxs)
+    cooldown_cutoffs = {}
     (
         submitted_input_modes,
         submitted_order_books,
@@ -2584,13 +2709,13 @@ def validate_rust_orchestrator_output(
         submitted_close_retracement_enabled,
         submitted_hsl_execution_policy,
     ) = _submitted_rust_input_context(
-        orchestrator_input, expected_symbol_idxs, active_entry_cooldowns=active_entry_cooldowns
+        orchestrator_input, expected_symbol_idxs,
+        active_entry_cooldowns=active_entry_cooldowns, cooldown_cutoffs=cooldown_cutoffs,
     )
-    seen_conversion_identities: dict[tuple[object, float, float, str], int] = {}
+    seen_conversion_identities = {}
     aggregate_close_qty: dict[tuple[int, str], float] = {}
     ema_anchor_entry_count: dict[tuple[int, str], int] = {}
-    ema_anchor_close_count: dict[tuple[int, str], int] = {}
-    trailing_martingale_close_count: dict[tuple[int, str], int] = {}
+    single_close_prices = {}
     initial_partial_entry_count: dict[tuple[int, str], int] = {}
     entry_order_count: dict[tuple[int, str], int] = {}
     panic_close_pairs: set[tuple[int, str]] = set()
@@ -2656,6 +2781,14 @@ def validate_rust_orchestrator_output(
                 f"Rust orchestrator order {order_idx} qty sign disagrees with order_type"
             )
         pair = (symbol_idx, pside)
+        keep_group = None
+        if "keep_order_ref" in order or "residual_order_ref" in order:
+            group = _validate_partial_reference(
+                order, partial_orders, submitted_exchange_constraints[symbol_idx],
+                submitted_position_sizes[pair], f"Rust orchestrator order {order_idx}",
+            )
+            if "keep_order_ref" in order:
+                keep_group = group
         if order_type.startswith("entry_") and not submitted_global_side_enablement[pside]:
             raise FatalBotException(
                 f"Rust orchestrator order {order_idx} is inconsistent with globally disabled {pside}"
@@ -2663,7 +2796,8 @@ def validate_rust_orchestrator_output(
         _validate_rust_order_family_for_submitted_mode(
             order_type,
             submitted_input_modes[pair],
-            submitted_position_sizes[pair],
+            0.0 if keep_group and order_type.startswith("entry_initial_normal_")
+            else submitted_position_sizes[pair],
             submitted_symbol_side_eligibility[pair]
             and submitted_global_side_enablement[pside],
             f"Rust orchestrator order {order_idx}",
@@ -2685,6 +2819,7 @@ def validate_rust_orchestrator_output(
             if (
                 order_type == f"entry_initial_normal_{pside}"
                 and submitted_position_sizes[pair] != 0.0
+                and keep_group is None
             ):
                 held_initial_normal_orders.append((order_idx, pside))
             if order_type == f"entry_initial_partial_{pside}":
@@ -2703,7 +2838,9 @@ def validate_rust_orchestrator_output(
                         f"Rust orchestrator {pside} EMA Anchor entry batch for symbol_idx "
                         f"{symbol_idx} contains more than one entry"
                     )
-            if submitted_entry_cooldown_active[pair]:
+            if submitted_entry_cooldown_active[pair] and not _only_own_entry_cooldown(
+                keep_group, order.get("keep_order_ref"), cooldown_cutoffs.get(pair)
+            ):
                 raise FatalBotException(
                     f"Rust orchestrator order {order_idx} is inconsistent with submitted entry cooldown"
                 )
@@ -2719,25 +2856,22 @@ def validate_rust_orchestrator_output(
                 )
             protective_reducer_order_indices[pair] = order_idx
         if order_type.startswith("close_"):
-            if order_type == f"close_ema_anchor_{pside}":
-                ema_anchor_close_count[pair] = ema_anchor_close_count.get(pair, 0) + 1
-                if ema_anchor_close_count[pair] > 1:
+            if order_type.startswith(("close_ema_anchor_", "close_trailing_")):
+                # A single objective may be satisfied by distinct, independently
+                # proven physical slices. Never admit a second create or price.
+                key = (*pair, order_type)
+                if key in single_close_prices and (
+                    keep_group is None or single_close_prices[key] != price
+                ):
+                    family = ("EMA Anchor close" if order_type.startswith("close_ema_anchor_")
+                              else "trailing-martingale close")
+                    description = ("close" if order_type.startswith("close_ema_anchor_")
+                                   else "trailing close")
                     raise FatalBotException(
-                        f"Rust orchestrator {pside} EMA Anchor close batch for symbol_idx "
-                        f"{symbol_idx} contains more than one close"
+                        f"Rust orchestrator {pside} {family} batch for symbol_idx "
+                        f"{symbol_idx} contains more than one {description}"
                     )
-            if (
-                submitted_strategy_kind == "trailing_martingale"
-                and order_type == f"close_trailing_{pside}"
-            ):
-                trailing_martingale_close_count[pair] = (
-                    trailing_martingale_close_count.get(pair, 0) + 1
-                )
-                if trailing_martingale_close_count[pair] > 1:
-                    raise FatalBotException(
-                        f"Rust orchestrator {pside} trailing-martingale close batch for "
-                        f"symbol_idx {symbol_idx} contains more than one trailing close"
-                    )
+                single_close_prices[key] = price if keep_group else None
             if order_type.startswith("close_panic_"):
                 panic_close_pairs.add(pair)
             if order_type.startswith("close_panic_") and not math.isclose(
@@ -2793,7 +2927,7 @@ def validate_rust_orchestrator_output(
                 f"Rust orchestrator order {order_idx} has execution_type "
                 "inconsistent with its submitted input"
             )
-        if order_type.startswith("close_"):
+        if keep_group is None and order_type.startswith("close_"):
             _validate_rust_close_exchange_constraints(
                 qty,
                 submitted_position_sizes[pair],
@@ -2802,7 +2936,7 @@ def validate_rust_orchestrator_output(
                 f"Rust orchestrator order {order_idx}",
                 minimum_price=price if execution_type == "limit" else None,
             )
-        if order_type.startswith("entry_"):
+        if keep_group is None and order_type.startswith("entry_"):
             bid, ask = submitted_order_books[symbol_idx]
             entry_cost_price = (
                 (ask if qty > 0.0 else bid) if execution_type == "market" else price
@@ -2844,13 +2978,10 @@ def validate_rust_orchestrator_output(
         conversion_identity = rust_order_conversion_identity(
             idx_to_symbol[symbol_idx], qty, price, order_type
         )
-        if conversion_identity in seen_conversion_identities:
-            previous_idx = seen_conversion_identities[conversion_identity]
-            raise FatalBotException(
-                "Rust orchestrator orders "
-                f"{previous_idx} and {order_idx} collide under conversion identity"
-            )
-        seen_conversion_identities[conversion_identity] = order_idx
+        _record_conversion_identity(
+            seen_conversion_identities, conversion_identity, order_idx,
+            order.get("keep_order_ref"), "Rust orchestrator orders",
+        )
         if (
             order_type.startswith("entry_")
             and submitted_entry_sequential_staging[pair] != "grid"
@@ -2890,6 +3021,7 @@ def validate_rust_orchestrator_output(
         "disabled_pside_has_position": {"symbol_idx", "pside"},
         "non_tradable_has_position": {"symbol_idx", "pside"},
         "strategy_input_unavailable": {"symbol_idx", "pside", "scope"},
+        "partial_fill_unavailable": {"symbol_idx", "pside", "is_entry", "reason"},
         "twel_repair_blocked_by_loss_gate": {
             "pside",
             "current_twe",
@@ -2922,6 +3054,7 @@ def validate_rust_orchestrator_output(
             "disabled_pside_has_position",
             "non_tradable_has_position",
             "strategy_input_unavailable",
+            "partial_fill_unavailable",
         }:
             symbol_idx = details.get("symbol_idx")
             if (
@@ -2932,6 +3065,14 @@ def validate_rust_orchestrator_output(
                 raise FatalBotException(
                     f"Rust orchestrator {context} has invalid symbol_idx"
                 )
+            if variant == "partial_fill_unavailable":
+                if type(details["is_entry"]) is not bool or details["reason"] not in (
+                    "independent_entry_cooldown", "reference_input_unavailable",
+                    "ambiguous_objective", "ambiguous_allocation", "mixed_objectives",
+                    "missing_execution_basis", "invalid_executable_price", "merged_wel_level",
+                    "unproven_independent_cooldown", "unproven_own_cooldown",
+                ):
+                    raise FatalBotException(f"Rust orchestrator {context} has invalid partial fill warning")
             if variant == "strategy_input_unavailable":
                 scope = details.get("scope")
                 if not isinstance(scope, str) or scope not in {
@@ -3676,7 +3817,9 @@ def parse_and_validate_protective_closes(
                 "Rust protective close must close the whole current position"
             )
         if (
-            order.get("order_type") != f"close_panic_{pside}"
+            "keep_order_ref" in order
+            or "residual_order_ref" in order
+            or order.get("order_type") != f"close_panic_{pside}"
             or order.get("execution_type") != item["execution_type"]
             or order.get("execution_priority") != "risk_critical"
         ):
@@ -4117,6 +4260,10 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             forced = [order for order in cancel_ if order["position_side"] in psides]
             cancel_ = [order for order in cancel_ if order["position_side"] not in psides]
         preserved_psides = set(close_unavailable_psides.get(symbol, ()))
+        preserved_psides.update(
+            row["position_side"] for row in ideal_list
+            if "keep_order_ref" in row and row["reduce_only"]
+        )
         for candidate in degraded_blocked_by_symbol.get(symbol, ()):
             if isinstance(candidate, dict):
                 pside = str(candidate.get("position_side") or "")
@@ -4230,6 +4377,8 @@ def snapshot_actual_orders(
     close_unavailable: Optional[dict[str, set[str]]] = None,
 ) -> dict[str, list[dict]]:
     """Return a normalized snapshot of currently open orders keyed by symbol."""
+    from live.partial_fills import physical_partial_leaves, working_partial
+
     connector_enabled = connector_supports_order_churn_gate(bot) or bot._loss_gate_enabled()
     actual_orders: dict[str, list[dict]] = {}
     malformed_counts: dict[str, int] = {}
@@ -4331,7 +4480,36 @@ def snapshot_actual_orders(
                 if preserve_candidate and not connector_enabled:
                     resolver = getattr(bot, "_canonical_open_order_reduce_only", extract_order_reduce_only)
                     reduce_only = resolver(order) is True
-                if connector_enabled or (preserve_candidate and reduce_only):
+                # Even a legacy match must prove close-only semantics before
+                # binding a partially filled order to the strategy.
+                partial = working_partial(
+                    order, getattr(bot, "exchange", ""),
+                    reduce_only=reduce_only if connector_enabled else getattr(
+                        bot, "_canonical_open_order_reduce_only", extract_order_reduce_only
+                    )(order),
+                )
+                # Protection applies to all working limits, including panic and
+                # exposure reducers. Only attributed strategy orders may satisfy
+                # a Rust continuation binding.
+                partial_leaves = (
+                    partial["remaining_qty"] if partial
+                    else physical_partial_leaves(order, getattr(bot, "exchange", ""))
+                )
+                raw_execution_type = str(
+                    order.get("type") or order.get("execution_type") or ""
+                ).lower()
+                execution_type = "limit" if raw_execution_type == "limit" else "unknown"
+                if preserve_candidate and raw_execution_type == "market":
+                    execution_type = "market"
+                # Some unified open orders omit the original amount. Positive
+                # fills and leaves still require a fresh account after cancel.
+                has_partial = partial_leaves is not None or (
+                    execution_type == "limit"
+                    and (extract_order_float(order, ("filled",)) or 0) > 0
+                )
+                if partial_leaves is not None:
+                    remaining_qty = partial_leaves
+                elif has_partial or connector_enabled or (preserve_candidate and reduce_only):
                     remaining_qty = extract_order_remaining_qty(order)
                 else:
                     remaining_qty = abs(float(order["qty"])) if "qty" in order else None
@@ -4348,12 +4526,6 @@ def snapshot_actual_orders(
                     or price <= 0.0
                 ):
                     raise ValueError("non-positive or non-finite qty or price")
-                raw_execution_type = str(
-                    order.get("type") or order.get("execution_type") or ""
-                ).lower()
-                execution_type = "limit" if raw_execution_type == "limit" else "unknown"
-                if preserve_candidate and raw_execution_type == "market":
-                    execution_type = "market"
                 custom_id = extract_order_custom_id(order)
                 pb_order_type = (
                     str(_pb_attr("custom_id_to_snake")(custom_id)).lower()
@@ -4390,8 +4562,14 @@ def snapshot_actual_orders(
                     allowed_psides is not None and position_side not in allowed_psides
                 ):
                     continue
+                if partial:
+                    exchange_order_id = partial["order_ref"]
+                    pb_order_type = partial["order_type"]
+                    execution_type = "limit"
                 symbol_orders.append(
                     {
+                        **({"_working_partial": True} if has_partial else {}),
+                        **({"_partial_keep_eligible": True} if partial else {}),
                         "symbol": order_symbol,
                         "side": side,
                         "position_side": position_side,
@@ -4430,6 +4608,46 @@ def snapshot_actual_orders(
         ),
     )
     return actual_orders
+
+
+def _stale_keep():
+    from live.hsl_live import OrdinaryPlanDeferred
+
+    # A revision or disappearance requires a fresh portfolio decision. Never
+    # recreate from the stale leaves or silently skip part of a planned wave.
+    raise OrdinaryPlanDeferred("account_cohort_changed_during_consumption")
+
+
+def _consume_keeps(actual, ideal):
+    """Reserve each physical order before ordinary exact or tolerant matching."""
+    if not any("keep_order_ref" in order for order in ideal):
+        return actual, ideal
+    consumed = set()
+    ordinary = []
+    for intent in ideal:
+        if "keep_order_ref" not in intent:
+            ordinary.append(intent)
+            continue
+        ref = intent["keep_order_ref"]
+        matches = [
+            row for row in actual
+            if row["position_side"] == intent["position_side"] and row.get("id") == ref
+        ]
+        if len(matches) != 1 or id(matches[0]) in consumed:
+            _stale_keep()
+        row = matches[0]
+        if (
+            not row.get("_working_partial")
+            or not row.get("_partial_keep_eligible")
+            or row.get("type") != "limit"
+            or any(
+                row.get(key) != intent[key]
+                for key in ("symbol", "side", "reduce_only", "type", "pb_order_type", "qty", "price")
+            )
+        ):
+            _stale_keep()
+        consumed.add(id(row))
+    return [order for order in actual if id(order) not in consumed], ordinary
 
 
 def reconcile_symbol_orders(
@@ -4475,23 +4693,24 @@ def reconcile_symbol_orders(
             classified_ideal.append(classified)
         else:
             classified_ideal.append(order)
+    match_actual, match_ideal = _consume_keeps(classified_actual, classified_ideal)
     if close_unavailable_psides:
         # A legacy connector normally matches on price, size and direction.
         # Its inferred direction alone cannot satisfy an independent risk close.
         ineligible = [
-            order for order in classified_actual
+            order for order in match_actual
             if order["position_side"] in close_unavailable_psides
             and order.get("reduce_only") is not True
         ]
         ineligible_ids = {id(order) for order in ineligible}
         matchable = [
-            order for order in classified_actual if id(order) not in ineligible_ids
+            order for order in match_actual if id(order) not in ineligible_ids
         ]
-        to_cancel, to_create = filter_orders(matchable, classified_ideal, keys)
+        to_cancel, to_create = filter_orders(matchable, match_ideal, keys)
         cancel_ids = ineligible_ids | {id(order) for order in to_cancel}
         to_cancel = [order for order in classified_actual if id(order) in cancel_ids]
     else:
-        to_cancel, to_create = filter_orders(classified_actual, classified_ideal, keys)
+        to_cancel, to_create = filter_orders(match_actual, match_ideal, keys)
     if (
         close_unavailable_psides
         or degraded_loss_gate_blocked_closes
@@ -5467,7 +5686,15 @@ def apply_order_match_tolerance(
             create_qty = Decimal("0")
         return pair, resting_qty - create_qty
 
-    def exact_close(order, *, resting=False):
+    def branch(order):
+        return order.get("symbol"), order.get("position_side"), order.get("side")
+
+    # A changed partial may have no one-to-one replacement (a grid can
+    # merge or split). No sibling may stand in for the new residual within
+    # tolerance. Preserve ordinary matching on unrelated symbols and legs.
+    changed_branches = {branch(order) for order in to_cancel if order.get("_working_partial")}
+
+    def risk_requires_exact_match(order, *, resting=False):
         if not _order_is_reduce_only(order):
             return False
         if _order_pb_type(order).startswith("close_unstuck_") or (
@@ -5479,6 +5706,45 @@ def apply_order_match_tolerance(
             or realized_close_admission.spends_headroom(bot, order, resting=resting)
         )
 
+    # Only the credited source may stand in for a repriced residual. It
+    # already passed new-order admission. Never increase quantity, entry
+    # notional or loss spending, even within the usual price tolerance.
+    own_matches = set()
+    own_creates = set()
+    for i, intent in enumerate(to_create):
+        ref = intent.get("residual_order_ref")
+        if not ref or risk_requires_exact_match(intent):
+            continue
+        candidates = [
+            (j, row) for j, row in enumerate(to_cancel)
+            if row.get("id") == ref and branch(row) == branch(intent)
+        ]
+        if len(candidates) != 1:
+            continue
+        j, row = candidates[0]
+        if (
+            j not in own_matches and row.get("_partial_keep_eligible")
+            and row.get("type") == intent.get("type") == "limit"
+            and row.get("pb_order_type") == intent.get("pb_order_type")
+            and row.get("reduce_only") == intent.get("reduce_only")
+            and row["qty"] == intent["qty"]
+            and (intent["reduce_only"] or row["price"] <= intent["price"])
+            and not risk_requires_exact_match(row, resting=True)
+            and abs(row["price"] - intent["price"]) / intent["price"] <= tolerance
+        ):
+            own_matches.add(j)
+            own_creates.add(i)
+    if own_matches:
+        to_cancel = [o for j, o in enumerate(to_cancel) if j not in own_matches]
+        to_create = [o for i, o in enumerate(to_create) if i not in own_creates]
+
+    def requires_exact_match(order, *, resting=False):
+        return (
+            "residual_order_ref" in order
+            or (bool(changed_branches) and branch(order) in changed_branches)
+            or risk_requires_exact_match(order, resting=resting)
+        )
+
     def pct_diff(a: float, b: float) -> float:
         if b == 0:
             return 0.0 if a == 0 else float("inf")
@@ -5487,15 +5753,15 @@ def apply_order_match_tolerance(
     if not connector_supports_order_churn_gate(bot):
         used_cancel: set[int] = set()
         kept_create: list[dict] = []
-        skipped = 0
+        skipped = len(own_matches)
         for order in to_create:
             match_idx = None
             match_budget_update = None
-            if exact_close(order):
+            if requires_exact_match(order):
                 kept_create.append(order)
                 continue
             for idx, existing in enumerate(to_cancel):
-                if idx in used_cancel or exact_close(existing, resting=True):
+                if idx in used_cancel or requires_exact_match(existing, resting=True):
                     continue
                 try:
                     if gate_enabled and (
@@ -5553,7 +5819,7 @@ def apply_order_match_tolerance(
         )
 
     matchable_create_indices = [
-        idx for idx, order in enumerate(to_create) if not exact_close(order)
+        idx for idx, order in enumerate(to_create) if not requires_exact_match(order)
     ]
     try:
         current = normalize_ideal_orders([to_create[idx] for idx in matchable_create_indices])
@@ -5561,12 +5827,12 @@ def apply_order_match_tolerance(
         # Current ideals are expected to be complete. Preserve the pre-existing
         # fail-open behavior here; validation at the producer boundary owns the
         # malformed-ideal failure contract.
-        return to_cancel, to_create, 0
+        return to_cancel, to_create, len(own_matches)
 
     matchable_cancel: list[dict] = []
     matchable_cancel_indices: list[int] = []
     for idx, order in enumerate(to_cancel):
-        if exact_close(order, resting=True):
+        if requires_exact_match(order, resting=True):
             continue
         try:
             normalize_ideal_orders([order])
@@ -5613,7 +5879,7 @@ def apply_order_match_tolerance(
     kept_create = [
         order for idx, order in enumerate(to_create) if idx not in matched_create
     ]
-    skipped = len(matches)
+    skipped = len(matches) + len(own_matches)
 
     for current_idx, previous_idx in sorted(matches.items()):
         create_idx = matchable_create_indices[current[current_idx].source_index]
@@ -5752,7 +6018,7 @@ def to_executable_orders(
     for symbol, orders in ideal_orders.items():
         ideal_orders_f[symbol] = []
         last_mprice = last_prices[symbol]
-        seen: set[tuple[object, float, float, str]] = set()
+        seen = {}
         with_mprice_diff = []
         for order in orders:
             side = determine_side_from_order_tuple(order)
@@ -5775,14 +6041,10 @@ def to_executable_orders(
             seen_key = rust_order_conversion_identity(
                 symbol, order[0], order[1], order[2]
             )
-            if seen_key in seen:
-                raise FatalBotException(
-                    f"Rust ideal orders for {symbol} collide under conversion identity"
-                )
             pb_order_type = snake_of(order[3])
             # The Rust orchestrator is the single source of execution-type
-            # truth (every live path builds 6-tuples from its execution_type
-            # and execution_priority fields); a short tuple here means a broken producer, and
+            # truth. Every live tuple carries execution_type, execution_priority
+            # and an optional keep reference. A short tuple indicates a broken producer and
             # silently defaulting could downgrade a panic market close.
             if len(order) < 6:
                 raise ValueError(
@@ -5801,6 +6063,22 @@ def to_executable_orders(
                     f"ideal order for {symbol} has invalid execution_priority "
                     f"{order[5]!r}; expected ordinary or risk_critical"
                 )
+            binding = {}
+            if len(order) > 6:
+                residual = len(order) == 8 and order[6] is None
+                ref = order[-1]
+                if (
+                    (len(order) != 7 and not residual)
+                    or not isinstance(ref, str) or not ref.strip()
+                    or execution_type != "limit"
+                    or _rust_order_requires_risk_critical_priority(str(order[2]))
+                ):
+                    raise FatalBotException(f"Rust ideal order for {symbol} has invalid keep binding")
+                binding["residual_order_ref" if residual else "keep_order_ref"] = ref
+            _record_conversion_identity(
+                seen, seen_key, len(ideal_orders_f[symbol]), binding.get("keep_order_ref"),
+                f"Rust ideal orders for {symbol}",
+            )
             _validate_intrinsic_rust_execution_priority(
                 str(order[2]),
                 execution_priority,
@@ -5808,6 +6086,7 @@ def to_executable_orders(
             )
             ideal_orders_f[symbol].append(
                 {
+                    **binding,
                     "symbol": symbol,
                     "side": order_side,
                     "position_side": position_side,
@@ -5820,7 +6099,6 @@ def to_executable_orders(
                     "execution_priority": execution_priority,
                 }
             )
-            seen.add(seen_key)
     bot._fresh_entry_conversion_blocked_counts = dict(conversion_blocked_counts)
     return (
         bot._finalize_reduce_only_orders(ideal_orders_f, last_prices),
@@ -5842,6 +6120,12 @@ def finalize_reduce_only_orders(
             pos = bot.positions.get(order["symbol"], {}).get(order["position_side"], {})
             pos_size_abs = abs(float(pos.get("size", 0.0)))
             if abs(order["qty"]) > pos_size_abs:
+                if "keep_order_ref" in order:
+                    if abs(order["qty"]) - pos_size_abs <= _rust_representation_tolerance(
+                        order["qty"], pos_size_abs
+                    ):
+                        continue
+                    _stale_keep()
                 logging.warning(
                     "trimmed reduce-only qty to position size | order=%s | position=%s",
                     order,
@@ -5866,6 +6150,8 @@ def finalize_reduce_only_orders(
             aggregate_tolerance = _rust_representation_tolerance(total, pos_size_abs)
             if total <= pos_size_abs + aggregate_tolerance:
                 continue
+            if any("keep_order_ref" in order for order in ro):
+                _stale_keep()
             excess = total - pos_size_abs
             # Rust already caps a planned wave, but the position may shrink before live
             # reconciliation. Preserve the selected protective reducer and trim ordinary closes
