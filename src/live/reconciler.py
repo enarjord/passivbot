@@ -2596,11 +2596,6 @@ def _submitted_partial_orders(inputs: dict, expected_idxs: set[int]) -> dict:
     return indexed
 
 
-def _same_exchange_value(left: float, right: float) -> bool:
-    # Rust's JSON decoder may differ by an ulp. Never use live order-match tolerance here.
-    return math.isclose(left, right, rel_tol=0.0, abs_tol=_rust_representation_tolerance(left, right))
-
-
 def _validate_keep_binding(order, indexed, exchange, position_size, context):
     ref = order["keep_order_ref"]
     pair = order["symbol_idx"], order["pside"]
@@ -2612,21 +2607,22 @@ def _validate_keep_binding(order, indexed, exchange, position_size, context):
     if (
         role != member["order_type"] or order.get("execution_type") != "limit"
         or _rust_order_requires_risk_critical_priority(role)
-        or position_size == 0.0 or not _same_exchange_value(order["price"], price)
+        or position_size == 0.0 or order["price"] != price
     ):
         raise FatalBotException(f"{context} disagrees with submitted partial limit order")
-    qty_step, price_step, _, _, c_mult = exchange
     # Venue minima apply to submissions, never to an already resting remainder.
+    # Require exact conservation in integer lots, independently of live tolerance.
+    qty_step = Decimal(str(exchange[0]))
     steps = []
     for field in ("original_qty", "filled_qty", "remaining_qty"):
         qty = _validated_rust_finite_number(member.get(field), f"invalid working {field}")
-        _validate_rust_entry_exchange_constraints(
-            qty, price, (qty_step, price_step, 0.0, 0.0, c_mult), context
-        )
-        steps.append(round(qty / qty_step))
+        count = Decimal(str(qty)) / qty_step
+        if not 0 < count < 2**53 or count != count.to_integral_value():
+            raise FatalBotException(f"{context} has invalid working {field} in lot steps")
+        steps.append(int(count))
     if (
-        min(steps) <= 0 or steps[0] != steps[1] + steps[2]
-        or not _same_exchange_value(abs(order["qty"]), member["remaining_qty"])
+        steps[0] != steps[1] + steps[2]
+        or abs(order["qty"]) != member["remaining_qty"]
     ):
         raise FatalBotException(f"{context} disagrees with submitted partial quantities")
     if role.startswith("entry_initial_normal_"):
@@ -4625,10 +4621,8 @@ def _consume_keeps(actual, ideal):
             or row.get("type") != "limit"
             or any(
                 row.get(key) != intent[key]
-                for key in ("symbol", "side", "reduce_only", "type", "pb_order_type")
+                for key in ("symbol", "side", "reduce_only", "type", "pb_order_type", "qty", "price")
             )
-            or not _same_exchange_value(row["qty"], intent["qty"])
-            or not _same_exchange_value(row["price"], intent["price"])
         ):
             _stale_keep()
         consumed.add(id(row))
@@ -6058,7 +6052,9 @@ def finalize_reduce_only_orders(
             pos_size_abs = abs(float(pos.get("size", 0.0)))
             if abs(order["qty"]) > pos_size_abs:
                 if "keep_order_ref" in order:
-                    if _same_exchange_value(abs(order["qty"]), pos_size_abs):
+                    if abs(order["qty"]) - pos_size_abs <= _rust_representation_tolerance(
+                        order["qty"], pos_size_abs
+                    ):
                         continue
                     _stale_keep()
                 logging.warning(

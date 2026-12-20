@@ -356,3 +356,22 @@ def test_partial_cancel_cannot_take_clean_open_order_only_path_in_scope_wave(rep
     wave.submitted.append(order)
     assert not wave.acknowledge(bot, order, reply)
     assert wave.confirmations == {"balance", "positions", "open_orders", "fills"}
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "unproven_independent_cooldown", "unproven_own_cooldown", "independent_entry_cooldown",
+        "reference_input_unavailable", "invalid_executable_price", "ambiguous_objective",
+        "ambiguous_allocation", "mixed_objectives", "missing_execution_basis",
+    ],
+)
+def test_native_partial_unavailable_diagnostic_contract(reason):
+    inputs = _entry(before=60_001)
+    output = compute(pbr, inputs)
+    details = dict(symbol_idx=0, pside="long", is_entry=True, reason=reason)
+    output["diagnostics"]["warnings"] = [{"partial_fill_unavailable": details}]
+    assert _validate(inputs, output) == output["orders"]
+    details["reason"] = "unknown"
+    with pytest.raises(FatalBotException, match="invalid partial fill warning"):
+        _validate(inputs, output)
