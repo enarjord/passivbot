@@ -189,8 +189,7 @@ def parse_order(venue, raw):
     return client.parse_order(raw, MARKET)
 
 
-@pytest.mark.parametrize("venue", NATIVE)
-def test_authoritative_open_orders(venue):
+def parsed_working_close(venue):
     order = parse_order(venue, NATIVE[venue])
     exchange = venue.removesuffix("_uta")
     cls = {
@@ -210,6 +209,14 @@ def test_authoritative_open_orders(venue):
         bot.is_uta = venue == "bitget_uta"
         order["side"] = bot._determine_side(order)
     order["position_side"] = bot._get_position_side_for_order(order)
+    bot.exchange = exchange
+    return bot, order
+
+
+@pytest.mark.parametrize("venue", NATIVE)
+def test_authoritative_open_orders(venue):
+    bot, order = parsed_working_close(venue)
+    exchange = bot.exchange
     assert bot._canonical_open_order_reduce_only(order) is True
     expected = dict(
         order_ref=OID,
@@ -605,3 +612,31 @@ def test_bitget_uta_and_okx_executions_are_attributed_before_coalescing():
         OID,
         "different",
     ]
+
+
+def test_terminal_weex_native_state_overrides_unified_open():
+    row = parse_order("weex", dict(NATIVE["weex"], status="CANCELED"))
+    row.update(status="open", position_side="short")
+    assert working_partial(row, "weex", reduce_only=True) is None
+
+
+@pytest.mark.asyncio
+async def test_scripted_fragments_conserve_position_and_cannot_reduce_past_flat():
+    data = scenario(
+        dict(type="fill_order", id=OID, qty=0.1),
+        dict(type="fill_order", id=OID, qty=0.2),
+    )
+    data["account"]["open_orders"][0].update(amount=0.5, remaining=0.5)
+    client = FakeCCXTClient(data, quote="USDT")
+    assert client.advance_time()
+    assert (await client.fetch_positions())[0]["contracts"] == 0.3
+    close = dict(
+        client.open_orders[OID], side="sell", amount=0.5, remaining=0.5, filled=0.0, reduceOnly=True
+    )
+    with pytest.raises(ValueError, match="exceeds held"):
+        client._fill_order(close, fill_price=99, liquidity="maker", execution_qty=0.4)
+    assert close["filled"] == 0
+    client._fill_order(close, fill_price=99, liquidity="maker")
+    assert client.fills[-1]["amount"] == 0.3
+    assert close["status"] == "canceled"
+    assert client.positions[SYMBOL, "long"]["size"] == 0

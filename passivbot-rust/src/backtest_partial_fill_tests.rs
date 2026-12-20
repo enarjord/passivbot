@@ -1007,6 +1007,7 @@ fn ledger(side: usize, opening: f64, rows: &[(&str, bool, i64)], originals: &[(&
         opening: [vec![Position::default()], vec![Position::default()]],
         opening_increase_ms: [vec![None], vec![None]],
         qty_steps: vec![step],
+        price_steps: vec![0.01],
     };
     if opening != 0.0 {
         facts.opening[side][0] = Position { size: sign(side) * opening, price: PRICE };
@@ -1047,7 +1048,7 @@ fn ledger(side: usize, opening: f64, rows: &[(&str, bool, i64)], originals: &[(&
             coin: 0,
             side,
             steps: steps * if is_close { -direction } else { direction },
-            price: PRICE,
+            price: if id == "discount" { 94.0 } else { PRICE },
             bar: i + 1,
             timestamp_ms: (i as u64 + 1) * 60_000,
             liquidity: "maker",
@@ -1097,6 +1098,11 @@ fn position_episodes_and_independent_changes_bound_the_context() {
         assert_eq!(groups[0].last_increase_before_ms, Some(60_000));
         let groups = ledger(side, 10.0, &[("a", false, 5)], &[("a", false, 30)]);
         assert_eq!(groups[0].last_increase_before_ms, None);
+        // An intervening close changes the weight of an entry execution.
+        // Fall back to actual planning if the aggregate cannot prove this basis.
+        let groups = ledger(side, 10.0, &[("discount", false, 20), ("manual", true, 30)],
+                            &[("discount", false, 40)]);
+        assert!(groups.is_empty());
         // Both roles can be live. Each retains the other's fills.
         let groups = ledger(side, 10.0,
             &[("in", false, 5), ("out", true, 8)], &[("in", false, 30), ("out", true, 40)]);

@@ -931,7 +931,7 @@ class FakeCCXTClient:
                 self._fill_order(
                     order, fill_price=price, liquidity=liquidity, execution_qty=float(action["qty"])
                 )
-                if order["status"] == "closed":
+                if order["status"] != "open":
                     del self.open_orders[order_id]
                 scripted.add(order_id)
                 continue
@@ -1115,49 +1115,38 @@ class FakeCCXTClient:
         fragment = remaining if execution_qty is None else Decimal(str(execution_qty))
         if not fragment.is_finite() or not 0 < fragment <= remaining:
             raise ValueError("Fake execution quantity outside working leaves")
-        remaining -= fragment
-        order["status"] = "open" if remaining else "closed"
-        order["filled"] = float(Decimal(str(order["amount"])) - remaining)
-        order["remaining"] = float(remaining)
         info = dict(order.get("info") or {})
         position_side = str(info.get("positionSide") or "LONG").lower()
         position = self.positions[(order["symbol"], position_side)]
+        size = Decimal(str(position["size"]))
+        increase = (position_side == "long") == (order["side"] == "buy")
+        if not increase and fragment > size:
+            if execution_qty is not None:
+                raise ValueError("Fake execution quantity exceeds held position")
+            fragment = size
+        remaining -= fragment
+        order["status"] = "open" if remaining else "closed"
+        if not increase and fragment == size and remaining:
+            order["status"] = "canceled"
+        order["filled"] = float(Decimal(str(order["amount"])) - remaining)
+        order["remaining"] = float(remaining)
+        if not fragment:
+            return
+
         qty = float(fragment)
         pnl = 0.0
-        if position_side == "long":
-            if order["side"] == "buy":
-                new_size = float(position["size"]) + qty
-                if new_size == 0.0:
-                    new_entry = 0.0
-                else:
-                    new_entry = (
-                        float(position["entry_price"]) * float(position["size"]) + fill_price * qty
-                    ) / new_size
-                position["size"] = new_size
-                position["entry_price"] = new_entry
-            else:
-                close_qty = min(float(position["size"]), qty)
-                pnl = (fill_price - float(position["entry_price"])) * close_qty * self._c_mult(order["symbol"])
-                position["size"] = max(0.0, float(position["size"]) - close_qty)
-                if float(position["size"]) == 0.0:
-                    position["entry_price"] = 0.0
+        if increase:
+            new_size = float(size + fragment)
+            position["entry_price"] = (
+                float(position["entry_price"]) * float(size) + fill_price * qty
+            ) / new_size
+            position["size"] = new_size
         else:
-            if order["side"] == "sell":
-                new_size = float(position["size"]) + qty
-                if new_size == 0.0:
-                    new_entry = 0.0
-                else:
-                    new_entry = (
-                        float(position["entry_price"]) * float(position["size"]) + fill_price * qty
-                    ) / new_size
-                position["size"] = new_size
-                position["entry_price"] = new_entry
-            else:
-                close_qty = min(float(position["size"]), qty)
-                pnl = (float(position["entry_price"]) - fill_price) * close_qty * self._c_mult(order["symbol"])
-                position["size"] = max(0.0, float(position["size"]) - close_qty)
-                if float(position["size"]) == 0.0:
-                    position["entry_price"] = 0.0
+            direction = 1 if position_side == "long" else -1
+            pnl = direction * (fill_price - float(position["entry_price"])) * qty * self._c_mult(order["symbol"])
+            position["size"] = float(size - fragment)
+            if position["size"] == 0.0:
+                position["entry_price"] = 0.0
 
         fee_rate = self._fee_rate(order["symbol"], liquidity)
         fee_cost = fill_price * qty * self._c_mult(order["symbol"]) * fee_rate

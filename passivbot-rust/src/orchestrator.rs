@@ -134,7 +134,7 @@ mod core {
         passive_only: bool,
         /// Index into this branch's verified working partials. Rechecked after allocation.
         #[serde(skip)]
-        resting_slice: Option<std::num::NonZeroU32>,
+        resting_slice: Option<partial_fills::RestingSlice>,
         pub symbol_idx: usize,
         pub pside: PositionSide,
         /// Signed: buy qty > 0, sell qty < 0
@@ -1960,9 +1960,25 @@ mod core {
             let step = symbol.exchange.qty_step;
             let qty = self.order.qty.abs();
             let headroom = gate.map(|state| state.remaining);
-            if self.order.resting_slice.is_some() && qty < self.projection.minimum_qty {
-                // A proven subminimum resting fragment can only survive whole.
-                return headroom.map_or(true, |cap| self.projection.loss(qty) <= cap).then_some(qty);
+            if let Some(slice) = self.order.resting_slice {
+                let source = partial_fills::source(
+                    input, self.order.symbol_idx, self.order.pside, false, slice,
+                )?;
+                if source.remaining_qty < self.projection.minimum_qty {
+                    // A resting fragment may satisfy a loss allocation smaller
+                    // than the minimum *new* order. Apply the same one-lot
+                    // rounding policy, but never submit the exception anew.
+                    let mut resting = self.projection;
+                    resting.minimum_qty = step;
+                    let position = symbol_side_input(symbol, self.order.pside).position.size.abs();
+                    let approved = size_to_loss_budget(qty, position, step, resting, headroom, true);
+                    if approved == Some(source.remaining_qty) {
+                        return approved;
+                    }
+                    if qty < self.projection.minimum_qty && qty != position {
+                        return None;
+                    }
+                }
             }
             if let Some(unstuck) = self.unstuck {
                 unstuck.size(qty, step, self.projection, headroom)
@@ -4152,7 +4168,8 @@ mod core {
             let candidate = &candidates[cand_idx];
             let final_qty = round_dn(lo, candidate.qty_step);
             if final_qty > QTY_EPS
-                && (!candidate.effective_min_qty.is_finite()
+                && (entries[candidate.order_idx].resting_slice.is_some()
+                    || !candidate.effective_min_qty.is_finite()
                     || candidate.effective_min_qty <= QTY_EPS
                     || final_qty + QTY_EPS >= candidate.effective_min_qty)
             {

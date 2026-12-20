@@ -29,17 +29,21 @@ def _units(value, step):
 
 def _groups(bot, symbols):
     groups = defaultdict(list)
+    snapshot = getattr(bot, "open_orders", None)
+    if not isinstance(snapshot, dict) or not getattr(bot, "exchange", None):
+        return groups
     for symbol in symbols:
-        for row in (getattr(bot, "open_orders", {}) or {}).get(symbol, ()):
+        rows = snapshot.get(symbol)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
             if not isinstance(row, dict) or row.get("symbol") != symbol:
                 continue
             pside = row.get("position_side")
             if pside not in ("long", "short"):
                 continue
-            if not getattr(bot, "exchange", None):
-                continue
             order = working_partial(
-                row, bot.exchange, reduce_only=bot._canonical_open_order_reduce_only(row)
+                row, bot.exchange, resolve_reduce_only=bot._canonical_open_order_reduce_only
             )
             if order is None:
                 continue
@@ -52,8 +56,8 @@ def _groups(bot, symbols):
     return groups
 
 
-def _matching_suffix(bot, symbol, pside, orders):
-    """Stop as soon as every execution and its preceding position are covered."""
+def _matching_suffix(bot, symbol, pside, entry, orders):
+    """Prove the cumulative across the order lifetime, replay only the affected tail."""
     by_id = {o["order_ref"]: o for o in orders}
     if len(by_id) != len(orders):
         return None
@@ -79,9 +83,26 @@ def _matching_suffix(bot, symbol, pside, orders):
     seen = set()
     suffix = []
     prior = None
+    earliest = min(o.get("created_ms", 0) for o in orders)
+    sign = 1 if pside == "long" else -1
+    last_other = None
     events = manager.iter_symbol_fills_newest_first(symbol)
-    for _, cohort in groupby(events, key=lambda e: e.timestamp):
+    for timestamp, cohort in groupby(events, key=lambda e: e.timestamp):
+        if prior is not None and timestamp < earliest and (not entry or last_other is not None):
+            break
         rows = [e for e in cohort if e.position_side == pside]
+        if (
+            entry
+            and last_other is None
+            and any(e.qty * sign > 0 and e.order_id not in by_id for e in rows)
+        ):
+            last_other = timestamp
+        if prior is not None:
+            # A stale cumulative can equal just the latest fragment. An older
+            # execution hidden behind an unrelated change invalidates it.
+            if any(e.order_id in by_id for e in rows):
+                return None
+            continue
         if not rows:
             continue
         if len(rows) > 1:
@@ -93,7 +114,6 @@ def _matching_suffix(bot, symbol, pside, orders):
                 # the store's arbitrary tie break for opposing actions.
                 if len({e.side for e in rows}) != 1:
                     return None
-                sign = 1 if pside == "long" else -1
                 chains = [(abs(e.psize) / mult - sign * e.qty, abs(e.psize) / mult) for e in rows]
             if None in chains:
                 return None
@@ -108,8 +128,9 @@ def _matching_suffix(bot, symbol, pside, orders):
             if not missing:
                 if fill_order_id(event, bot.exchange) in by_id:
                     return None
-                prior = event
-                break
+                if prior is None:
+                    prior = event
+                continue
             ref = fill_order_id(event, bot.exchange)
             suffix.append((event, ref))
             if ref in by_id:
@@ -129,8 +150,6 @@ def _matching_suffix(bot, symbol, pside, orders):
                     missing.discard(ref)
                 elif qty > expected:
                     return None
-        if prior is not None:
-            break
     if missing or not suffix:
         return None
     # A missing prefix cannot establish an old trailing anchor. A flat initial
@@ -143,14 +162,14 @@ def _matching_suffix(bot, symbol, pside, orders):
         by_id[ref]["fill_price"] = (
             math.fsum(abs(e.qty) * e.price for e in fills) / by_id[ref]["filled_qty"]
         )
-    return prior, list(reversed(suffix)), by_id
+    return prior, list(reversed(suffix)), by_id, last_other
 
 
 def _reference(bot, symbol, pside, entry, orders):
-    proof = _matching_suffix(bot, symbol, pside, orders)
+    proof = _matching_suffix(bot, symbol, pside, entry, orders)
     if proof is None:
         return None
-    prior, suffix, by_id = proof
+    prior, suffix, by_id, last_other = proof
     pos = bot.positions.get(symbol, {}).get(pside, {})
     size = abs(float(pos.get("size", 0.0)))
     price = float(pos.get("price", 0.0))
@@ -177,7 +196,8 @@ def _reference(bot, symbol, pside, entry, orders):
         if not entry and qty > 0:
             # An independent increase invalidates older closing objectives.
             # A different order first filled afterwards may still qualify.
-            earlier_ids = {r for e, r in suffix if e.timestamp <= event.timestamp}
+            last_add = max(e.timestamp for e, _ in suffix if e.qty * sign > 0)
+            earlier_ids = {r for e, r in suffix if e.timestamp <= last_add}
             survivors = [o for o in orders if o["order_ref"] not in earlier_ids]
             if not survivors or len(survivors) == len(orders):
                 return None
@@ -205,18 +225,6 @@ def _reference(bot, symbol, pside, entry, orders):
         return None
     if not entry:
         basis = price  # Reductions preserve the exchange entry basis.
-    last_other = None
-    if entry:
-        excluded = {e.id for e, ref in suffix if ref in by_id}
-        events = bot._pnls_manager.iter_symbol_fills_newest_first(symbol)
-        last_other = next(
-            (
-                e.timestamp
-                for e in events
-                if e.position_side == pside and e.id not in excluded and e.qty * sign > 0
-            ),
-            None,
-        )
     # Avoid exposing accumulated binary drift from psize or contract conversion
     # to the strict Rust input validator.
     lots = _units(size, step) - (1 if entry else -1) * sum(
@@ -268,8 +276,9 @@ def build(bot, symbols, candles, last_prices, bundle):
                 continue
             subset, detail = bot._completed_trailing_candle_subset(result.candles, anchor)
             if detail and detail["reason"] == "missing_minutes":
-                reasons[key] = "incomplete_candles"
-                continue
+                # Ordinary trailing uses available finalized rows even with a
+                # gap. Surface degradation without inventing unseen extrema.
+                reasons[key] = "degraded_candles"
             arrays = tuple(np.append(subset[k], last) for k in ("h", "l", "c"))
         for order in orders:
             del order["_row"]
@@ -290,6 +299,8 @@ def build(bot, symbols, candles, last_prices, bundle):
 
 def observe(bot, symbols, groups, reasons, orders, warnings):
     """Publish transitions only. The diagnostic cache never informs planning."""
+    from live.event_emitters import _event_fingerprint
+
     previous = getattr(bot, "_partial_fill_reports", {})
     current = {}
     kept = {
@@ -310,6 +321,9 @@ def observe(bot, symbols, groups, reasons, orders, warnings):
             current[key] = dict(
                 decision="keep" if (idx, side, ref) in kept else "reconcile",
                 order_type=order["order_type"],
+                order_id_hash=_event_fingerprint(ref),
+                price=order["price"],
+                last_fill_ms=order["last_fill_ms"],
                 original_qty=order["original_qty"],
                 filled_qty=order["filled_qty"],
                 remaining_qty=order["remaining_qty"],
@@ -319,10 +333,16 @@ def observe(bot, symbols, groups, reasons, orders, warnings):
                 current[key].update(decision="unavailable", reason=reason)
     for key, reason in reasons.items():
         current[key] = dict(
-            decision="unavailable", reason=reason, branch="entry" if key[2] else "close"
+            decision="degraded" if reason == "degraded_candles" else "unavailable",
+            reason=reason,
+            branch="entry" if key[2] else "close",
         )
     for key in previous.keys() | current.keys():
-        data = current.get(key, {"decision": "ended"})
+        data = current.get(key)
+        if data is None:
+            data = {"decision": "ended"}
+            if "order_id_hash" in previous[key]:
+                data["order_id_hash"] = previous[key]["order_id_hash"]
         if data != previous.get(key):
             emit_diagnostic_event(
                 bot,

@@ -164,7 +164,24 @@ def _terms(order: dict, info: dict, exchange: str):
     return float(amount), float(filled), float(leaves)
 
 
-def working_partial(order: dict, exchange: str, *, reduce_only=_UNSET) -> dict | None:
+def physical_partial_leaves(order: dict, exchange: str) -> float | None:
+    """Identify in-flight quantity for cancel safety, without granting continuation."""
+    info = order.get("info", {})
+    if (
+        exchange not in _PROGRESS
+        or not isinstance(info, dict)
+        or order.get("status") != "open"
+        or order.get("type") != "limit"
+        or order.get("filled") == 0
+    ):
+        return None
+    terms = _terms(order, info, exchange)
+    return terms[2] if terms else None
+
+
+def working_partial(
+    order: dict, exchange: str, *, reduce_only=_UNSET, resolve_reduce_only=None
+) -> dict | None:
     """Normalize an authoritative open order. Missing proof gives no continuation.
 
     Pass the connector's *canonical* reduce-only value in hedge mode. The
@@ -195,8 +212,12 @@ def working_partial(order: dict, exchange: str, *, reduce_only=_UNSET) -> dict |
                 return None
         if info.get("cancelExist") not in (None, False, "false"):
             return None
-    if exchange == "weex" and str(info.get("type", "LIMIT")).upper() != "LIMIT":
-        return None
+    if exchange == "weex":
+        # The open endpoint overwrites the unified status even on a terminal row.
+        if str(info.get("type", "LIMIT")).upper() != "LIMIT" or str(
+            info.get("status", "PARTIAL_FILL")
+        ).upper() not in {"PARTIAL_FILL", "PARTIALLY_FILLED"}:
+            return None
     for key in ("orderId", "ordId", "oid", "order_id", "id"):
         if info.get(key) not in (None, "") and _id(info[key]) != ref:
             return None
@@ -240,7 +261,14 @@ def working_partial(order: dict, exchange: str, *, reduce_only=_UNSET) -> dict |
         return None
     if order.get("side") != ("buy" if (pside == "long") != closing else "sell"):
         return None
-    if reduce_only is _UNSET:
+    if resolve_reduce_only is not None:
+        try:
+            reduce_only = resolve_reduce_only(order)
+        except (TypeError, KeyError, ValueError, OverflowError):
+            # The normal open-order validator owns malformed-row diagnostics
+            # and scoped deferral. No optional evidence on this path.
+            return None
+    elif reduce_only is _UNSET:
         reduce_only = extract_order_reduce_only(order)
     if reduce_only is not closing:
         return None

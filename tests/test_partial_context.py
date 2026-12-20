@@ -144,7 +144,6 @@ def test_trailing_split_restarts_preserve_only_current_leaves(mult):
         "wrong_price",
         "wrong_sign",
         "off_step",
-        "missing_minutes",
         "coverage",
         "late_create",
         "amend",
@@ -175,7 +174,7 @@ def test_ambiguous_evidence_is_scoped(failure):
         order["timestamp"] = history[-1].timestamp
     elif failure == "amend":
         order.update(filled=4, remaining=6)
-    groups, reasons = build(bot, missing=failure == "missing_minutes")
+    groups, reasons = build(bot)
     assert not groups
     assert set(reasons) == {(SYMBOL, "long", False)}
 
@@ -273,7 +272,8 @@ def test_diagnostics_are_transition_only_and_never_publish_order_ids(monkeypatch
     partial_context.observe(bot, {0: SYMBOL}, [], {}, [], [])
     assert [e.payload["decision"] for e in events] == ["keep", "reconcile", "unavailable", "ended"]
     assert events[-2].payload["reason"] == "ambiguous_objective"
-    assert "123" not in repr(events)
+    assert all("123" not in e.payload.values() for e in events)
+    assert len({e.payload["order_id_hash"] for e in events}) == 1
 
 
 def test_hyperliquid_executable_tick_propagates_to_rust():
@@ -284,3 +284,128 @@ def test_hyperliquid_executable_tick_propagates_to_rust():
     assert not reasons
     assert groups[0]["price_precision"] == [6, 5]
     assert groups[0]["orders"][0]["last_fill_ms"] == START + 3 * MINUTE
+
+
+def test_stale_cumulative_cannot_hide_earlier_fill_across_independent_increase():
+    bot, history = setup_bot()
+    history[1:] = [
+        event("123", 1, -1, 104, 9),
+        event("777", 2, 1, 100, 10),
+        event("123", 3, -3, 104, 7),
+    ]
+    assert build(bot) == ([], {(SYMBOL, "long", False): "unproven_history"})
+
+
+def test_malformed_snapshot_stays_with_ordinary_scoped_validator():
+    bot, _ = setup_bot()
+
+    def malformed(row):
+        raise ValueError("ambiguous position side")
+
+    bot._canonical_open_order_reduce_only = malformed
+    assert build(bot) == ([], {})
+    bot.open_orders[SYMBOL] = None
+    assert build(bot) == ([], {})
+
+
+def test_same_price_trailing_slices_form_one_logical_close():
+    bot, _ = setup_bot()
+    groups, _ = build(bot)
+    member = groups[0]["orders"][0]
+    groups[0]["orders"] = [
+        dict(member, order_ref=ref, original_qty=5, filled_qty=1.5, remaining_qty=3.5)
+        for ref in ("A", "B")
+    ]
+    symbol = make_symbol(
+        0,
+        bid=103.99,
+        ask=104,
+        long_mode="tp_only",
+        long_pos_size=7,
+        long_pos_price=100,
+        long_strategy=adaptive_strategy_params(close={"retracement_base": 0.01}),
+    )
+    inp = make_input(balance=10000, symbols=[symbol])
+    inp["partial_fills"] = groups
+    assert {row["keep_order_ref"]: row["qty"] for row in validated(inp)} == {"A": -3.5, "B": -3.5}
+
+
+def test_degraded_candle_subset_matches_normal_trailing_policy():
+    bot, _ = setup_bot()
+    groups, reasons = build(bot, missing=True)
+    assert reasons == {(SYMBOL, "long", False): "degraded_candles"}
+    assert groups[0]["trailing_before"]["max_since_open"] == 106
+
+
+@pytest.mark.parametrize(
+    "venue",
+    [
+        "binance",
+        "bybit",
+        "bitget",
+        "bitget_uta",
+        "bitunix",
+        "gateio",
+        "hyperliquid",
+        "kucoin",
+        "lighter",
+        "okx",
+        "weex",
+    ],
+)
+def test_native_short_close_through_venue_rust_and_reconciliation(venue):
+    from test_orchestrator_json_api import bot_params_pair
+    from test_partial_fill_facts import OID, parsed_working_close
+    from test_partial_fill_reconciliation import _bot, _convert, _reconcile, SYMBOL as coin
+
+    bot, order = parsed_working_close(venue)
+    order.update(symbol=coin, qty=order["amount"])
+    bot.open_orders = {coin: [order]}
+    bot.n_decimal_places, bot.n_significant_figures = 6, 5
+    bot.qty_steps, bot.price_steps, bot.c_mults = {coin: 0.01}, {coin: 0.01}, {coin: 1.0}
+    bot.positions = {coin: {"short": {"size": -7, "price": 100}}}
+    bot._completed_candle_health_now_ms = lambda: START + 4 * MINUTE
+    bot.config = {}
+    history = [
+        event("100", 0, -10, 100, 10, side="short"),
+        event(OID, 2, 1, 99, 9, side="short"),
+        event(OID, 3, 2, 99, 7, side="short"),
+    ]
+    for row in history:
+        row.symbol = coin
+    bot._pnls_manager = NS(
+        iter_symbol_fills_newest_first=lambda symbol: reversed(history),
+        get_coverage_status=lambda **kw: {"ready": True},
+    )
+    arr = np.array(
+        [(START + i * MINUTE, p, p, p) for i, p in enumerate([100, 94, 99, 99])],
+        dtype=[("ts", "i8"), ("h", "f8"), ("l", "f8"), ("c", "f8")],
+    )
+    groups, reasons = partial_context.build(
+        bot, {coin: 0}, {coin: NS(candles=arr)}, {coin: 99}, _trailing_bundle_from_arrays
+    )
+    assert groups and not reasons
+    short = dict(n_positions=1, total_wallet_exposure_limit_ratio=1.0)
+    symbol = make_symbol(
+        0,
+        bid=99,
+        ask=99.01,
+        long_mode="manual",
+        short_mode="tp_only",
+        short_bp=short,
+        short_pos_size=-7,
+        short_pos_price=100,
+        short_strategy=adaptive_strategy_params(close={"retracement_base": 0.01}),
+    )
+    symbol["symbol"] = coin
+    inp = make_input(
+        balance=10000, global_bp=bot_params_pair(short_overrides=short), symbols=[symbol]
+    )
+    inp["partial_fills"] = groups
+    output = pbr.compute_ideal_orders_json(json.dumps(inp))
+    _, validated_rows = reconciler.parse_and_validate_rust_orchestrator_output(
+        output, {0: coin}, inp
+    )
+    assert [(o["qty"], o["keep_order_ref"]) for o in validated_rows] == [(7, OID)]
+    actual = reconciler.snapshot_actual_orders(bot)[coin]
+    assert _reconcile(actual, _convert(_bot(), validated_rows)) == ([], [])

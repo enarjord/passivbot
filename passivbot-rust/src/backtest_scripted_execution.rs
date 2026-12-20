@@ -72,6 +72,7 @@ pub(super) struct Facts {
     pub opening: [Vec<Position>; 2],
     pub opening_increase_ms: [Vec<Option<u64>>; 2],
     pub qty_steps: Vec<f64>,
+    pub price_steps: Vec<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -156,7 +157,7 @@ impl Facts {
                     return Err(format!("ledger {position:?} does not explain position {held:?}"));
                 }
                 for is_close in [false, true] {
-                    self.group(k, coin, side, is_close, &events, &candle, &mut result.groups);
+                    self.group(k, coin, side, is_close, held, &events, &candle, &mut result.groups);
                 }
             }
         }
@@ -207,6 +208,7 @@ impl Facts {
         coin: usize,
         side: usize,
         is_close: bool,
+        held: Position,
         events: &[&Execution],
         candle: &impl Fn(usize, usize) -> Option<(f64, f64, f64)>,
         groups: &mut Vec<orchestrator::PartialFillGroup>,
@@ -220,6 +222,7 @@ impl Facts {
             .filter(|o| {
                 o.role() == (coin, side, is_close)
                     && o.standing()
+                    && o.terms.execution_type == orchestrator::ExecutionType::Limit
                     && 0 < o.executed
                     && o.executed < o.original
                     && !is_protective(o.terms.order.order_type)
@@ -287,7 +290,7 @@ impl Facts {
                 }
             })
             .collect();
-        groups.push(orchestrator::PartialFillGroup {
+        let group = orchestrator::PartialFillGroup {
             price_precision: None,
             symbol_idx: coin,
             pside: pside(side),
@@ -295,7 +298,10 @@ impl Facts {
             trailing_before,
             last_increase_before_ms,
             orders,
-        });
+        };
+        if group.basis_matches(held, self.price_steps[coin]) {
+            groups.push(group);
+        }
     }
 }
 
@@ -560,6 +566,7 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
                     self.last_increase_fill_timestamp_short.clone(),
                 ],
                 qty_steps: self.exchange_params_list.iter().map(|e| e.qty_step).collect(),
+                price_steps: self.exchange_params_list.iter().map(|e| e.price_step).collect(),
             },
             script: BTreeMap::new(),
             mirror_ordinary: false,
@@ -670,6 +677,8 @@ impl<const ORGANILLO: bool> BacktestEngine<'_, ORGANILLO> {
         order.executed += steps;
         if order.executed == order.original {
             order.status = Status::Filled;
+        } else if order.terms.execution_type == orchestrator::ExecutionType::Market {
+            order.status = Status::Canceled;
         }
         let order_id = order.id.clone();
         let timestamp_ms = self.fill_timestamp_ms(k, exec)?;

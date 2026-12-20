@@ -8,6 +8,18 @@ reason code. Console summaries abbreviate realized-close admission, batch capaci
 state changes and write confirmation. Gate.io execution events use the venue-prefixed client
 order ID. A fill carries an exchange order ID when its sources identify one order unambiguously.
 
+## Working partial limits
+
+`order.partial_fill` reports changes in the decision for an open limit.
+A `keep` is an identity-bound reservation, `reconcile` returns the order to
+ordinary matching, and `ended` means the previous evidence is no longer
+present. It does not assert completion. `unavailable` gives a scoped proof
+failure. `degraded` reports gaps when trailing calculations use the same
+available finalized candles as ordinary planning. Where proven, include
+the order type, price, latest fill time and original, executed and remaining
+quantities. Correlate transitions with `order_id_hash`. Never emit
+raw IDs or execution payloads. These transitions do not govern trading.
+
 ## Missing entry confirmation
 
 `execution.entry_confirmation` reports a transition for one symbol, position side and venue order

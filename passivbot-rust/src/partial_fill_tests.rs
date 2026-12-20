@@ -506,3 +506,185 @@ fn partial_fill_cooldown_excludes_only_the_exact_member_not_the_whole_group() {
         assert!(partial_branch(&input, pside, true).is_empty());
     }
 }
+
+#[test]
+fn partial_fill_native_wel_rounding_minimum_and_ema_clip_survive() {
+    let pside = PositionSide::Long;
+    for (kind, balance, limit, minimum, held, quantity, filled) in [
+        (StrategyKind::EmaAnchor, 1000.0, 1.0, 0.0, 9.5, 1.0, 0.5),
+        (
+            StrategyKind::TrailingMartingale,
+            517.3,
+            1.0,
+            0.0,
+            0.0,
+            5.2,
+            0.1,
+        ),
+        (
+            StrategyKind::TrailingMartingale,
+            100.0,
+            0.5,
+            0.6,
+            0.0,
+            0.6,
+            0.2,
+        ),
+    ] {
+        for minutes in [0.0, 5.0] {
+            let mut input = activation_input(kind, pside, held != 0.0);
+            input
+                .global
+                .global_bot_params
+                .long
+                .total_wallet_exposure_limit_ratio = 3.0;
+            input.balance = balance;
+            input.balance_raw = balance;
+            input.symbols[0].exchange.min_qty = minimum;
+            let side = partial_side(&mut input, pside);
+            side.position.size = held;
+            side.bot_params.risk_entry_cooldown_minutes = minutes;
+            side.bot_params.wallet_exposure_limit_ratio = limit;
+            if let Some(StrategyParams::TrailingMartingale(tm)) = &mut side.parsed_strategy_params {
+                tm.entry.initial_qty_fraction = 1.0;
+            }
+            let order = &partial_branch(&input, pside, true)[0];
+            assert_eq!(order.qty, quantity);
+            assert!(held * 100.0 + order.qty * order.price > balance * limit);
+            partial_snapshot(&mut input, &[(order, filled)]);
+            let entries = partial_branch(&input, pside, true);
+            assert_eq!(entries.len(), 1, "{order:?} {entries:?}");
+            assert_eq!(entries[0].qty, round_(quantity - filled, 0.1));
+            assert_eq!(entries[0].keep_order_ref.as_deref(), Some("slice-0"));
+            // The portfolio ceiling must still be checked on the current position.
+            input
+                .global
+                .global_bot_params
+                .long
+                .total_wallet_exposure_limit_ratio = 0.01;
+            assert!(partial_branch(&input, pside, true).is_empty());
+        }
+    }
+}
+
+#[test]
+fn partial_fill_twel_cropped_entry_binds_only_after_portfolio_sizing() {
+    let pside = PositionSide::Long;
+    for minutes in [0.0, 5.0] {
+        for (step, minimum, filled) in [(0.01, 0.01, 0.3), (0.001, 0.005, 0.509)] {
+            let mut input = activation_input(StrategyKind::TrailingMartingale, pside, true);
+            input
+                .global
+                .global_bot_params
+                .long
+                .total_wallet_exposure_limit_ratio = 0.95;
+            input.symbols[0].exchange.qty_step = step;
+            input.symbols[0].exchange.min_qty = minimum;
+            let side = partial_side(&mut input, pside);
+            side.position.size = 9.0;
+            side.bot_params.risk_entry_cooldown_minutes = minutes;
+            let Some(StrategyParams::TrailingMartingale(tm)) = &mut side.parsed_strategy_params
+            else {
+                unreachable!()
+            };
+            tm.entry.threshold_base = 0.02;
+            let target = &partial_branch(&input, pside, true)[0];
+            assert_eq!((target.qty, target.price), (0.51, 98.0));
+            partial_snapshot(&mut input, &[(target, filled)]);
+            let entries = partial_branch(&input, pside, true);
+            assert_eq!(
+                entries.len(),
+                1,
+                "{target:?} {filled} {minutes} {entries:?}"
+            );
+            assert_eq!(entries[0].qty, round_(target.qty - filled, step));
+            assert_eq!(entries[0].keep_order_ref.as_deref(), Some("slice-0"));
+            input
+                .global
+                .global_bot_params
+                .long
+                .total_wallet_exposure_limit_ratio = 0.94;
+            let changed = partial_branch(&input, pside, true);
+            assert!(changed
+                .iter()
+                .all(|e| e.keep_order_ref.is_none() && e.qty >= minimum));
+            if minutes > 0.0 || filled > 0.5 {
+                assert!(changed.is_empty());
+            } else {
+                assert_eq!(changed.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_fill_loss_gate_cropped_close_binds_only_after_allocation() {
+    let pside = PositionSide::Long;
+    for minimum in [0.1, 0.4] {
+        let mut input = activation_input(StrategyKind::EmaAnchor, pside, true);
+        input.global.loss_gate_enabled = true;
+        input.global.loss_gate_max_drawdown_fraction = Some(0.0045);
+        input.symbols[0].exchange.min_qty = minimum;
+        input.symbols[0].long.position = Position {
+            size: 2.0,
+            price: 110.0,
+        };
+        let target = &partial_branch(&input, pside, false)[0];
+        assert_eq!(target.qty, -0.5);
+        partial_snapshot(&mut input, &[(target, 0.3)]);
+        input.global.loss_gate_max_drawdown_fraction = Some(0.0015);
+        let output = compute_ideal_orders(&input).unwrap();
+        let closes = side_orders(&output, 0, pside).0;
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].qty, -0.2);
+        assert_eq!(closes[0].keep_order_ref.as_deref(), Some("slice-0"));
+        let selected = &output.diagnostics.close_allocations[0];
+        assert_eq!(selected.keep_order_ref, closes[0].keep_order_ref);
+        assert_eq!(selected.final_qty, closes[0].qty);
+        input.global.realized_pnl_drawdown = 10.0;
+        assert!(partial_branch(&input, pside, false).is_empty());
+    }
+}
+
+#[test]
+fn partial_fill_grid_behind_wel_uses_only_the_actual_reduction() {
+    let pside = PositionSide::Long;
+    let mut input = activation_input(StrategyKind::TrailingMartingale, pside, true);
+    let side = partial_side(&mut input, pside);
+    side.position.size = 9.0;
+    side.bot_params.risk_wel_enforcer_enabled = true;
+    side.bot_params.risk_wel_enforcer_threshold_ratio = 0.5;
+    let Some(StrategyParams::TrailingMartingale(tm)) = &mut side.parsed_strategy_params else {
+        unreachable!()
+    };
+    tm.close.threshold_base = 0.03;
+    tm.close.threshold_exposure_ratio_slope = -0.005;
+    tm.close.qty_fraction = 0.2;
+    let initial = partial_branch(&input, pside, false);
+    let reducer = |orders: &[ExecutableOrder]| {
+        orders
+            .iter()
+            .find(|o| o.order_type == OrderType::CloseAutoReduceWelLong)
+            .unwrap()
+            .qty
+    };
+    let target = initial
+        .iter()
+        .find(|o| o.order_type == OrderType::CloseGridLong)
+        .unwrap();
+    partial_snapshot(&mut input, &[(target, 0.1)]);
+    let mut factual = input.clone();
+    factual.partial_fills.clear();
+    let actual = partial_branch(&factual, pside, false);
+    let result = partial_branch(&input, pside, false);
+    assert_ne!(reducer(&initial), reducer(&actual));
+    assert_eq!(reducer(&result), reducer(&actual));
+    assert!(
+        result
+            .iter()
+            .any(|o| o.keep_order_ref.as_deref() == Some("slice-0")
+                && o.qty == round_(target.qty + 0.1, 0.1)),
+        "{initial:?} {result:?}"
+    );
+    assert!(result.iter().map(|o| o.qty.abs()).sum::<f64>() <= 8.9 + 1e-12);
+}

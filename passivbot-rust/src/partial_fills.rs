@@ -36,6 +36,38 @@ pub struct PartialFillOrder {
     pub last_fill_ms: Option<u64>,
 }
 
+impl PartialFillGroup {
+    // Reductions preserve basis. Additions must reconcile using their actual
+    // execution VWAP, never the limit or an inverted rounded basis.
+    pub(crate) fn basis_matches(&self, actual: Position, tick: f64) -> bool {
+        let before = self.position_before;
+        let expected = if self.orders[0].order_type.is_entry() {
+            let Some(cost) = self
+                .orders
+                .iter()
+                .try_fold(before.size.abs() * before.price, |cost, order| {
+                    Some(cost + order.filled_qty * order.fill_price?)
+                })
+            else {
+                return false;
+            };
+            cost / actual.size.abs()
+        } else {
+            before.price
+        };
+        let tolerance = tick + 8.0 * f64::EPSILON * actual.price;
+        expected.is_finite() && (expected - actual.price).abs() <= tolerance
+    }
+}
+
+/// Provisional attribution through allocation. A candidate is a keep only
+/// if its final approved terms still match the physical order.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RestingSlice {
+    index: NonZeroU32,
+    keep_only: bool,
+}
+
 // Working facts must be unambiguous in integer venue units. In particular,
 // rounding an off-step execution to the nearest lot could grant a false keep.
 fn units(value: f64, step: f64) -> Option<u64> {
@@ -134,22 +166,7 @@ pub(super) fn validate(input: &OrchestratorInput) -> Result<(), OrchestratorErro
         {
             return Err(invalid());
         }
-        // Pure reductions preserve basis. Additions must reconcile using their
-        // actual execution VWAP, never the limit or an inverted rounded basis.
-        let expected = if entry {
-            let cost = group
-                .orders
-                .iter()
-                .try_fold(before.size.abs() * before.price, |cost, order| {
-                    Some(cost + order.filled_qty * order.fill_price?)
-                })
-                .ok_or_else(invalid)?;
-            cost / actual.size.abs()
-        } else {
-            before.price
-        };
-        let tolerance = symbol.exchange.price_step + 8.0 * f64::EPSILON * actual.price;
-        if !expected.is_finite() || (expected - actual.price).abs() > tolerance {
+        if !group.basis_matches(actual, symbol.exchange.price_step) {
             return Err(invalid());
         }
     }
@@ -258,11 +275,24 @@ pub(super) fn select(
         Ok(())
     };
     let side = symbol_side_input(symbol, pside);
-    if actual
+    // A close grid can follow the factual WEL reduction. Preserve that
+    // reduction exactly, and evaluate only the grid against the remaining
+    // position. The strategy never stages a trailing close behind a reducer.
+    let reducer = actual
         .iter()
-        .any(|order| is_protective_close_reducer(order.order_type, pside))
-    {
-        return Ok(());
+        .find(|order| is_protective_close_reducer(order.order_type, pside));
+    if let Some(reducer) = reducer {
+        if !matches!(
+            reducer.order_type,
+            OrderType::CloseAutoReduceWelLong | OrderType::CloseAutoReduceWelShort
+        ) || reducer.qty.abs() >= side.position.size.abs()
+            || group
+                .orders
+                .iter()
+                .any(|o| objective(o.order_type) != Objective::GridClose)
+        {
+            return Ok(());
+        }
     }
     let timing = crate::entry_cooldown::EntryCooldown::new(minutes);
     let cooldown =
@@ -273,6 +303,9 @@ pub(super) fn select(
         PositionSide::Short => &mut reference.short,
     };
     branch.position = group.position_before;
+    if let Some(reducer) = reducer {
+        branch.position.size = round_(branch.position.size + reducer.qty, symbol.exchange.qty_step);
+    }
     branch.trailing = group.trailing_before.clone();
     branch.last_increase_fill_timestamp_ms = group.last_increase_before_ms;
     // The ordinary branch above owns any WEL reducer. A hypothetical position
@@ -290,6 +323,12 @@ pub(super) fn select(
     let mut active: Vec<usize> = (0..group.orders.len()).collect();
     active.sort_by_key(|&i| (group.orders[i].created_ms, &group.orders[i].order_ref));
     let step = symbol.exchange.qty_step;
+    if cooldown
+        && active.len() == 1
+        && !timing.is_active(input.timestamp_ms, group.orders[0].last_fill_ms)
+    {
+        return unavailable("unproven_own_cooldown");
+    }
     if cooldown && active.len() > 1 {
         if group
             .orders
@@ -378,7 +417,30 @@ pub(super) fn select(
                 return unavailable("ambiguous_allocation");
             };
             if entry {
+                // A positive effective duration still stages a single entry
+                // after the wait expires. A sequential or initial strategy
+                // objective must not expand into multiple physical entries.
+                if selected.len() > 1
+                    && (minutes > 0.0
+                        || selected.iter().any(|o| {
+                            o.resting_slice.is_some()
+                                && objective(o.order_type) != Objective::GridEntry
+                        }) && selected
+                            .iter()
+                            .filter(|o| o.resting_slice.is_some())
+                            .count()
+                            > 1)
+                {
+                    return unavailable("ambiguous_allocation");
+                }
                 enforce_headroom(input, symbol, pside, budget, &mut selected);
+            } else if let Some(reducer) = reducer {
+                // A same-tick WEL/grid merge is inseparable in the native
+                // strategy. Never split the protective quantity by guesswork.
+                if selected.iter().any(|order| order.price == reducer.price) {
+                    return unavailable("merged_wel_level");
+                }
+                selected.insert(0, reducer.clone());
             }
             *actual = selected;
             return Ok(());
@@ -446,10 +508,25 @@ fn enforce_headroom(
         ) && used + order.qty.abs() * price
             <= capacity * crate::entries::REENTRY_CROP_TRIGGER_RATIO;
         if order.qty.abs() > cap && !within_reentry_tolerance {
-            if order.resting_slice.is_some() || cap < calc_min_entry_qty(price, &symbol.exchange) {
-                return false;
+            // Strategy sizing already admits minimum/rounded lots and EMA
+            // Anchor clips. A stricter per-lot check here must not invalidate
+            // that same resting intent. Only a *new* order needs this cap.
+            let leaves = order
+                .resting_slice
+                .and_then(|slice| source(input, order.symbol_idx, pside, true, slice))
+                .map(|o| o.remaining_qty);
+            if leaves.is_some_and(|qty| qty > cap) {
+                // TWEL may still resize a provisional candidate to its exact
+                // leaves. It must not be used to create an over-cap order.
+                if let Some(slice) = order.resting_slice.as_mut() {
+                    slice.keep_only = true;
+                }
+            } else {
+                if cap < calc_min_entry_qty(price, &symbol.exchange) && leaves != Some(cap) {
+                    return false;
+                }
+                order.qty = cap.copysign(order.qty);
             }
-            order.qty = cap.copysign(order.qty);
         }
         used += order.qty.abs() * price;
         order.qty != 0.0
@@ -496,16 +573,21 @@ fn debit(
             for &i in &bucket {
                 let order = &group.orders[i];
                 let leaves = units(order.remaining_qty, step)?;
-                if order.price == price
-                    && (leaves == remaining || (bucket.len() > 1 && leaves < remaining))
-                {
-                    let mut keep = target.clone();
-                    keep.price = price;
-                    keep.qty = order.remaining_qty.copysign(target.qty);
-                    keep.order_type = order.order_type;
-                    keep.resting_slice = NonZeroU32::new((i + 1) as u32);
-                    result.push(keep);
-                    remaining -= leaves;
+                if order.price == price && leaves <= remaining {
+                    // A single objective may have been sized down by TWEL or
+                    // the realized-loss gate before it was first submitted.
+                    // Defer final equality until those same gates run again.
+                    let allocated = if bucket.len() == 1 { remaining } else { leaves };
+                    let mut candidate = target.clone();
+                    candidate.price = price;
+                    candidate.qty =
+                        round_qty_unit_product(allocated as f64, 1.0, step)?.copysign(target.qty);
+                    candidate.resting_slice = Some(RestingSlice {
+                        index: NonZeroU32::new((i + 1) as u32)?,
+                        keep_only: cooldown,
+                    });
+                    result.push(candidate);
+                    remaining -= allocated;
                 }
             }
         }
@@ -514,11 +596,7 @@ fn debit(
             continue;
         }
         target.qty = round_qty_unit_product(remaining as f64, 1.0, step)?.copysign(target.qty);
-        target.order_type = match target.order_type {
-            OrderType::EntryInitialNormalLong => OrderType::EntryInitialPartialLong,
-            OrderType::EntryInitialNormalShort => OrderType::EntryInitialPartialShort,
-            ty => ty,
-        };
+        target.order_type = replacement_type(target.order_type);
         let price = if market {
             executable_touch_for_order_side(&symbol.order_book, target.qty)
         } else {
@@ -538,41 +616,53 @@ pub(super) fn source(
     symbol_idx: usize,
     pside: PositionSide,
     entry: bool,
-    index: NonZeroU32,
+    slice: RestingSlice,
 ) -> Option<&PartialFillOrder> {
     let group = input.partial_fills.iter().find(|g| {
         g.symbol_idx == symbol_idx && g.pside == pside && g.orders[0].order_type.is_entry() == entry
     })?;
-    group.orders.get(index.get() as usize - 1)
+    group.orders.get(slice.index.get() as usize - 1)
 }
 
 pub(super) fn bind(
     input: &OrchestratorInput,
     mut order: ExecutableOrder,
-    index: NonZeroU32,
+    slice: RestingSlice,
 ) -> Option<ExecutableOrder> {
     let source = source(
         input,
         order.symbol_idx,
         order.pside,
         order.order_type.is_entry(),
-        index,
+        slice,
     )?;
     if order.execution_type == ExecutionType::Limit
         && order.price == source.price
         && order.qty.abs() == source.remaining_qty
-        && order.order_type == source.order_type
+        && objective(order.order_type) == objective(source.order_type)
     {
+        order.order_type = source.order_type;
         order.keep_order_ref = Some(source.order_ref.clone());
         return Some(order);
     }
-    // A risk-trimmed close remains an ordinary close. A resized keep-only
-    // entry cannot inherit a cooldown or other admission exception.
-    if order.order_type.is_close()
-        && order.qty.abs()
-            >= calc_min_entry_qty(order.price, &input.symbols[order.symbol_idx].exchange)
+    // An amendment is a new submission. It cannot inherit the cooldown
+    // exception, a subminimum lot, or a flat-position initial role.
+    let symbol = &input.symbols[order.symbol_idx];
+    if slice.keep_only
+        || (order.qty.abs() < calc_min_entry_qty(order.price, &symbol.exchange)
+            && !(order.order_type.is_close()
+                && order.qty.abs() == symbol_side_input(symbol, order.pside).position.size.abs()))
     {
-        return Some(order);
+        return None;
     }
-    None
+    order.order_type = replacement_type(order.order_type);
+    Some(order)
+}
+
+fn replacement_type(ty: OrderType) -> OrderType {
+    match ty {
+        OrderType::EntryInitialNormalLong => OrderType::EntryInitialPartialLong,
+        OrderType::EntryInitialNormalShort => OrderType::EntryInitialPartialShort,
+        ty => ty,
+    }
 }
