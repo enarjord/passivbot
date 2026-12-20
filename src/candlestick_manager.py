@@ -11287,7 +11287,6 @@ class CandlestickManager:
         *,
         synthesized_ts: Optional[set[int]] = None,
         index: Optional[dict] = None,
-        window_candles: Optional[int] = None,
     ) -> bool:
         """Return True if unverified synthesized minutes in [start_ts, end_ts] exceed 5%."""
         window_mask = (timestamps >= int(start_ts)) & (timestamps <= int(end_ts))
@@ -11297,11 +11296,7 @@ class CandlestickManager:
         )
         if unverified_mask is None:
             return False
-        total_candles = (
-            int(window_candles)
-            if window_candles is not None
-            else max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
-        )
+        total_candles = max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
         return int(np.count_nonzero(unverified_mask)) > self._max_unverified_gap_minutes(
             total_candles
         )
@@ -11660,37 +11655,6 @@ class CandlestickManager:
                 f"authoritative tail anchor missing last_cached_ts={last_cached} "
                 f"newest_ts={newest_ts}"
             )
-        # The deterministic fake-live harness intentionally permits sparse
-        # scenario timelines. Those rows are authoritative test inputs rather
-        # than incomplete exchange history.
-        #
-        # Unknown-gap metadata wholly after last_cached describes the exact
-        # bounded open tail this method is responsible for projecting. It must
-        # not turn a permitted provisional tail into an "internal gap" failure.
-        # Match ordinary EMA readiness: the required one-span window stays
-        # strict, while the older part of the two-span bootstrap is optional.
-        # Stale gap metadata is harmless when actual rows cover the interval.
-        required_start_ts = min(
-            int(latest_expected - ONE_MIN_MS * (max(1, math.ceil(max_span)) - 1)),
-            last_cached,
-        )
-        if str(self.exchange_name or "").lower() != "fake":
-            for gap_start, gap_end in self._unverified_candle_gap_ranges(
-                symbol,
-                required_start_ts,
-                min(last_cached, latest_expected),
-            ):
-                mask = (arr["ts"] >= int(gap_start)) & (arr["ts"] <= int(gap_end))
-                if not self._candle_range_has_full_coverage(
-                    arr[mask],
-                    int(gap_start),
-                    int(gap_end),
-                    ONE_MIN_MS,
-                ):
-                    raise RuntimeError(
-                        f"open-tail projection unavailable for {symbol}: "
-                        "unverified internal candle gap"
-                    )
         if newest_ts < latest_expected:
             prev_close = float(arr[-1]["c"])
             rows = []
@@ -11709,52 +11673,46 @@ class CandlestickManager:
             self._synthetic_timestamps[symbol] = before_synthetic
 
         out: Dict[str, Dict[float, float]] = {}
-        pre_tail_end = int(min(last_cached, latest_expected))
-        arr_ts = np.asarray(arr["ts"], dtype=np.int64)
-        proj_index = (
-            self._ensure_symbol_index(symbol)
-            if period_ms == ONE_MIN_MS and str(self.exchange_name or "").lower() != "fake"
-            else None
-        )
+        # Appended tail rows cover the permitted delay. Only internal rows
+        # synthesized by get_candles count against the ordinary gap budget.
+        # All windows end together, so a hole in the shortest affects every
+        # span. Preserve the projection error only for that shared failure.
+        windows = {math.ceil(span) for spans in normalized.values() for span in spans}
+        shortest = min(windows)
+        index = self._ensure_symbol_index(symbol) if self.exchange_name != "fake" else None
+        covered = {
+            width: self._ema_window_has_required_coverage(
+                arr,
+                latest_expected - period_ms * (width - 1),
+                latest_expected,
+                symbol=symbol,
+                timeframe=timeframe,
+                index=index,
+                synthesized_ts=synthesized_ts,
+                raise_on_uncovered_gap=width == shortest,
+            )
+            for width in windows
+        }
         for metric_key, spans in normalized.items():
             series = self._ema_metric_series(metric_key, arr)
             metric_out: Dict[float, float] = {}
             for span in spans:
-                span_candles = max(1, int(math.ceil(2.0 * span)))
-                tail = series[-span_candles:] if series.shape[0] > span_candles else series
-                if tail.shape[0] == 0:
+                if not covered[math.ceil(span)]:
                     metric_out[span] = float("nan")
-                else:
-                    req_window_candles = max(1, int(math.ceil(span)))
-                    req_start = int(latest_expected - period_ms * (req_window_candles - 1))
-                    if (
-                        period_ms == ONE_MIN_MS
-                        and str(self.exchange_name or "").lower() != "fake"
-                        and self._exceeds_unverified_internal_gap_budget(
-                            symbol,
-                            arr_ts,
-                            req_start,
-                            pre_tail_end,
-                            synthesized_ts=synthesized_ts,
-                            index=proj_index,
-                            window_candles=req_window_candles,
-                        )
-                    ):
-                        metric_out[span] = float("nan")
-                        continue
-                    metric_arr = arr[-span_candles:]
-                    key = (metric_key, float(span), str(period_ms))
-                    metric_out[span] = self._ema_from_completed_window(
-                        symbol,
-                        key,
-                        metric_arr,
-                        span,
-                        latest_expected,
-                        self._now_ms(),
-                        values=tail,
-                        commit=False,
-                        synthesized_ts=synthesized_ts,
-                    )
+                    continue
+                span_candles = math.ceil(2.0 * span)
+                key = (metric_key, float(span), str(period_ms))
+                metric_out[span] = self._ema_from_completed_window(
+                    symbol,
+                    key,
+                    arr[-span_candles:],
+                    span,
+                    latest_expected,
+                    self._now_ms(),
+                    values=series[-span_candles:],
+                    commit=False,
+                    synthesized_ts=synthesized_ts,
+                )
             out[metric_key] = metric_out
         if shard_files_signature is not None:
             projection_cache[cache_key] = {
@@ -11939,6 +11897,7 @@ class CandlestickManager:
         tf: Optional[str] = None,
         index: Optional[dict] = None,
         synthesized_ts: Optional[set[int]] = None,
+        raise_on_uncovered_gap: bool = False,
     ) -> bool:
         # WEEX's recent endpoint silently tail-anchors a 1,000-row response.
         # Requiring the whole window prevents a truncated warmup from looking
@@ -11968,6 +11927,11 @@ class CandlestickManager:
                     int(gap_end),
                     ONE_MIN_MS,
                 ):
+                    if raise_on_uncovered_gap:
+                        raise RuntimeError(
+                            f"open-tail projection unavailable for {symbol}: "
+                            "unverified internal candle gap"
+                        )
                     return False
             # Enforce bounded total unverified missing fraction across the
             # required window so many small gaps cannot accumulate into an

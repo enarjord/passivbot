@@ -13,19 +13,19 @@ from candlestick_manager import (
 )
 
 
-def _bootstrap_manager(tmp_path, monkeypatch, *, gap_kind):
+def _bootstrap_manager(tmp_path, monkeypatch, *, gap_kind, exchange="hyperliquid", count=5_000):
     """Build synthetic history without any exchange or production-cache access."""
     latest_expected = 1_800_000_000_000
     last_cached = latest_expected - ONE_MIN_MS
     monkeypatch.setattr("time.time", lambda: (latest_expected + ONE_MIN_MS) / 1000.0)
     cm = CandlestickManager(
         exchange=None,
-        exchange_name="hyperliquid",
+        exchange_name=exchange,
         cache_dir=str(tmp_path / "caches"),
         archive_enabled=False,
     )
     symbol = "BOOTSTRAP/USDC:USDC"
-    first = last_cached - 4_999 * ONE_MIN_MS
+    first = last_cached - (count - 1) * ONE_MIN_MS
     timestamps = np.arange(first, last_cached + ONE_MIN_MS, ONE_MIN_MS)
     if gap_kind == "required_prefix":
         timestamps = timestamps[-2_000:]
@@ -57,6 +57,90 @@ def _bootstrap_manager(tmp_path, monkeypatch, *, gap_kind):
             symbol, *gap_bounds, reason=GAP_REASON_FETCH_FAILED, retry_count=3
         )
     return cm, symbol, rows, latest_expected, last_cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [999, 3_199, 3_200])
+@pytest.mark.parametrize("older_gap", [False, True])
+async def test_weex_projection_requires_aligned_coverage_per_span(
+    tmp_path, monkeypatch, count, older_gap
+):
+    cm, symbol, rows, end, anchor = _bootstrap_manager(
+        tmp_path, monkeypatch, gap_kind="none", exchange="weex", count=count
+    )
+    if older_gap:
+        # Only the optional history has metadata. The required leading shortage
+        # is unmarked, as it can be after a truncated recent-candles response.
+        cm._add_known_gap(
+            symbol,
+            end - 6_401 * ONE_MIN_MS,
+            end - 4_000 * ONE_MIN_MS,
+            reason=GAP_REASON_FETCH_FAILED,
+            retry_count=3,
+        )
+    metrics = {"close": [100.0, 3_200.5], "qv": [3_200.5]}
+    projected = await cm.get_projected_open_tail_ema_metrics(
+        symbol,
+        metrics,
+        latest_expected_ts=end,
+        last_cached_ts=anchor,
+        max_tail_gap_ms=10 * ONE_MIN_MS,
+    )
+    assert math.isfinite(projected["close"][100.0])
+    assert not cm._ema_cache.get(symbol)
+
+    # Compare against an ordinary read after the identical flat minute arrives.
+    price = float(rows[-1]["c"])
+    real = np.array([(end, price, price, price, price, 0.0)], dtype=CANDLE_DTYPE)
+    cm._persist_batch(symbol, real, timeframe="1m", merge_cache=True, last_refresh_ms=end)
+    ordinary = await cm.get_latest_ema_metric_spans(symbol, metrics, allow_remote_fetch=False)
+    for metric, spans in metrics.items():
+        for span in spans:
+            if count + 1 >= math.ceil(span):
+                assert math.isfinite(ordinary[metric][span])
+                assert projected[metric][span] == pytest.approx(ordinary[metric][span])
+            else:
+                assert math.isnan(ordinary[metric][span])
+                assert math.isnan(projected[metric][span])
+
+
+@pytest.mark.asyncio
+async def test_late_row_turns_part_of_projected_tail_into_internal_gap(tmp_path, monkeypatch):
+    cm, symbol, rows, _, anchor = _bootstrap_manager(
+        tmp_path, monkeypatch, gap_kind="none", count=80
+    )
+    # A newer row arrives after the caller recorded the anchor. Two missing
+    # minutes are now internal. Only the final minute is still an open tail.
+    end = anchor + 4 * ONE_MIN_MS
+    monkeypatch.setattr("time.time", lambda: (end + ONE_MIN_MS) / 1000.0)
+    late = rows[-1:].copy()
+    late["ts"] = end - ONE_MIN_MS
+    cm._persist_batch(symbol, late, timeframe="1m", merge_cache=True, last_refresh_ms=end)
+    projected = await cm.get_projected_open_tail_ema_metrics(
+        symbol,
+        {"close": [20.0, 40.0]},
+        latest_expected_ts=end,
+        last_cached_ts=anchor,
+        max_tail_gap_ms=10 * ONE_MIN_MS,
+    )
+    assert math.isnan(projected["close"][20.0])
+    assert math.isfinite(projected["close"][40.0])
+
+
+@pytest.mark.asyncio
+async def test_required_gap_for_long_metric_preserves_short_projection(tmp_path, monkeypatch):
+    cm, symbol, _, end, anchor = _bootstrap_manager(
+        tmp_path, monkeypatch, gap_kind="required_internal"
+    )
+    projected = await cm.get_projected_open_tail_ema_metrics(
+        symbol,
+        {"qv": [3_200.5], "close": [100.0]},
+        latest_expected_ts=end,
+        last_cached_ts=anchor,
+        max_tail_gap_ms=10 * ONE_MIN_MS,
+    )
+    assert math.isnan(projected["qv"][3_200.5])
+    assert math.isfinite(projected["close"][100.0])
 
 
 @pytest.mark.asyncio

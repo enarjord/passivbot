@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Keep bounded live EMA tail projections available when the required span is covered but older, optional bootstrap history is unavailable. This avoids minute-rollover input outages on fresh Hyperliquid caches with long EMA spans while retaining required-gap and tail-age checks.
+- Keep bounded live EMA tail projections available when only older, optional bootstrap history is missing, including on fresh Hyperliquid caches. Check each span independently so truncated WEEX history cannot supply a long EMA and valid shorter spans remain available.
 
 - Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. The hold covers one position side in hedge mode and both directions on the symbol in one-way mode. Closes, cancellations and independent entries remain eligible.
 
