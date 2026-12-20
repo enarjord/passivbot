@@ -59,6 +59,30 @@ def test_multi_agent_review_routes_and_responsibilities():
     ):
         assert f"| {responsibility} |" in section
     assert "### Coordinator Synthesis" in section
+    duties = " ".join(section.split())
+    for requirement in (
+        "Record their expected behavior and simplest design before sharing the PR link",
+        "derive a separate test from the contract",
+        "Each reviewer covers the full change",
+        "Even with unanimous approval, verify that the reviews cover the same base, head and merge base",
+        "Independently check the most consequential gap",
+        "Complete synthesis before publishing formal approvals unless the user requests independent posting",
+    ):
+        assert requirement in duties
+
+
+def test_review_blockers_and_automated_fix_limits():
+    contract = " ".join(
+        (AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8").split()
+    )
+    for requirement in (
+        "Advisory suggestions never prevent approval",
+        "A round is unsuccessful if any blocking finding remains, including a new one",
+        "Keep the count and last counted revision with the PR across restarts and head changes",
+        "After three unsuccessful rounds, stop automatic edits",
+        "Passive monitoring, CI refreshes and human pushes do not count as rounds",
+    ):
+        assert requirement in contract
 
 
 def test_trading_contract_boundaries_remain_explicit():

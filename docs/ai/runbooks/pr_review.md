@@ -29,12 +29,27 @@ diffs, test output, or exchange data.
 - After interruption or a transient failure, reconcile live PR metadata and continue with bounded
   retry rather than relying on stale state.
 
+For authorized automated fixes, count one round per fix and completed re-review, regardless of
+reviewer count. A round is unsuccessful if any blocking finding remains, including a new one.
+Keep the count and last counted revision with the PR across restarts and head changes. Reconcile
+with completed reviews before resuming so retries do not count twice. After three unsuccessful
+rounds, stop automatic edits and ask the maintainer to choose redesign, adjudication or closure.
+Revisit ownership earlier if fixes accumulate around the same failure. Leave unresolved findings
+visible. Passive monitoring, CI refreshes and human pushes do not count as rounds.
+
 ## Multi-Agent Review
 
-When multiple reviewers are requested, the coordinator gives each reviewer the same refs, scope,
-authority limits and posting instructions. Assign different primary questions. Combine roles for
-smaller teams and rotate assignments across reviews. Each reviewer still covers the full change
-and reports material findings outside their assignment.
+When multiple reviewers are requested, give everyone the same scope, authority limits and posting
+instructions. Assign different primary questions, combine roles for smaller teams and rotate
+assignments across reviews.
+
+1. Give one reviewer only the problem, target SHA and target contracts within those limits.
+   Record their expected behavior and simplest design before sharing the PR link, head, diff,
+   rationale or other verdicts. If prior context already revealed the proposal, disclose the
+   exposure and derive a separate test from the contract. Do not claim a blind assessment.
+2. Then give all reviewers the same base, head and merge base. Each reviewer covers the full
+   change and reports material findings outside their assignment. Form initial conclusions
+   independently, then consider prior findings and objections before sign-off.
 
 | Primary responsibility | Independent question |
 |---|---|
@@ -43,20 +58,18 @@ and reports material findings outside their assignment.
 | Adversarial and differential testing | Which counterexample would falsify the proposed guarantee? Compare the changed path with its reference on the same inputs. |
 | System-wide impact | Which callers, venue rules, operating modes, cache states or recovery paths could change the outcome? |
 
-Give at least one reviewer the problem and target contracts first. Have them derive expected
-behavior and a simple design from the target before reading the proposed fix, its rationale or
-other verdicts. If already exposed to the proposal, state that limitation and derive a separate
-test from the contract. Form initial conclusions independently, then consider prior findings and
-objections before sign-off.
-
 ### Coordinator Synthesis
 
 Even with unanimous approval, verify that the reviews cover the same base, head and merge base.
 Reconcile any differences before combining conclusions. Identify shared assumptions, repeated
 coverage and untested cases. Independently check the most consequential gap and assess whether
-a simpler design preserves the contract. Report the resulting judgment,
-material dissent and remaining uncertainty. If a check is blocked, say what remains unverified.
+a simpler design preserves the contract. Report the resulting judgment, material dissent and
+remaining uncertainty. If a check is blocked, say what remains unverified.
 Keep individual verdicts and the coordinator's assessment distinct.
+
+Complete synthesis before publishing formal approvals unless the user requests independent
+posting as reviewers finish. In that case, flag outstanding synthesis and report any subsequent
+blocker. Respect read-only assignments and refresh refs at sign-off.
 
 ## Review
 
@@ -114,12 +127,6 @@ reply and ask for authorization before posting instead of silently rejecting the
 Continuous-review state may record that adjudication is pending, but it must not record the thread
 as addressed.
 
-For authorized automated review and fix cycles, count a fix and its re-review as one round.
-After three unsuccessful rounds, stop automatic edits and ask the maintainer to choose between
-redesign, adjudication or closing the effort. Revisit ownership earlier if successive fixes add
-workarounds for the same failure. Leave unresolved findings visible. This limit does not apply
-to passive monitoring.
-
 ## Architectural Proposal Check
 
 Before recommending a trading-critical fix or fallback:
@@ -175,9 +182,10 @@ SHAs, and decision, and ends with:
 reviewed by <model/harness name>
 ```
 
-This marker records completion by that reviewer, not approval. When actionable findings remain,
+This marker records completion by that reviewer, not approval. When blocking findings remain,
 post them through the appropriate review mechanism, record a changes-requested decision, and do not
-approve. When no actionable findings remain, approve when available. A requested draft review
+approve. Advisory suggestions never prevent approval. When no blocking findings remain, approve
+when authorized and available. A requested draft review
 remains advisory and uses `COMMENT` unless formal approval of the draft was explicitly requested.
 If self-approval is unavailable, a completed-review comment is not a formal GitHub approval.
 
