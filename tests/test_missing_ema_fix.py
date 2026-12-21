@@ -7604,59 +7604,269 @@ async def test_held_position_swap_beyond_sample_limit_surfaces_console_and_text_
         assert bot._live_event_pipeline.close(timeout=2.0) is True
 
 
-@pytest.mark.asyncio
-async def test_only_held_hourly_strategy_can_consume_minute_rollup(tmp_path, monkeypatch):
-    import numpy as np
-    import passivbot as pb
-    from candlestick_manager import CANDLE_DTYPE, CandlestickManager
+@pytest.fixture
+def held_hour_bundle(tmp_path, monkeypatch):
+    from passivbot import Passivbot
 
     symbol = "COIN/USDT:USDT"
     bot = _BundleReproBot(symbol, close_mode="value", entry_h1_span_hours=4.0)
-    bot.cm = cm = CandlestickManager(exchange=None, exchange_name="test", cache_dir=str(tmp_path))
-    hour = 3_600_000
-    monkeypatch.setattr(cm, "_now_ms", lambda: 10 * hour + 12_000)
-    minutes = np.array([
-        (9 * hour + i * 60_000, 1, 2, 1, 1, 1) for i in range(60)
-    ], dtype=CANDLE_DTYPE)
-    cm._cache[symbol] = minutes
-    n_hours = [9]
-
-    async def read(_symbol, *, timeframe, **kwargs):
-        if timeframe == "1h":
-            return np.array([(i * hour, 1, 2, 1, 1, 1) for i in range(n_hours[0])],
-                            dtype=CANDLE_DTYPE)
-        return minutes.copy()
-
-    monkeypatch.setattr(cm, "get_candles", read)
-    events = []
-    bot._emit_live_event = lambda kind, **kw: events.append(kw["data"])
+    bot.cm = cm = _make_cm(tmp_path)
+    bot.positions[symbol]["long"]["size"] = 1.0
     bot.has_position = lambda **kwargs: bool(bot.positions[symbol]["long"]["size"])
+    hour = ONE_HOUR_MS
+    monkeypatch.setattr(cm, "_now_ms", lambda: 10 * hour + 20_000)
+    native = np.array([
+        (i * hour, 1, 1.01 + i * 0.01, 1, 1, 1) for i in range(10)
+    ], dtype=CANDLE_DTYPE)
+    minutes = np.array([
+        (9 * hour + i * ONE_MIN_MS, 1, 1.01, 1, 1, 1) for i in range(60)
+    ], dtype=CANDLE_DTYPE)
+    minutes["h"][23] = native["h"][-1]
+    cm._cache[symbol] = minutes
+    reads = []
 
-    async def bundle():
-        result = await pb.Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+    async def bundle(hourly):
+        async def read(sym, *, timeframe, allow_remote_fetch, **kwargs):
+            if timeframe != "1h":
+                return minutes.copy()
+            reads.append(allow_remote_fetch)
+            return await hourly(
+                sym, timeframe=timeframe, allow_remote_fetch=allow_remote_fetch, **kwargs
+            )
+
+        monkeypatch.setattr(cm, "get_candles", read)
+        result = await Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
         return result[3][symbol]
 
-    assert await bundle() == {}
-    bot.positions[symbol]["long"]["size"] = 1.0
-    # A finite long span alone cannot satisfy the two-sided hourly bundle.
+    return bot, native, reads, bundle
+
+
+@pytest.mark.asyncio
+async def test_only_held_hourly_strategy_can_consume_minute_rollup(held_hour_bundle):
+    bot, native, reads, bundle = held_hour_bundle
+    events = []
+    bot._emit_live_event = lambda kind, **kw: events.append(kw["data"])
+
+    async def hourly(sym, **kwargs):
+        return native[:-1] if len(reads) <= 3 else native
+
+    bot.positions[bot.symbol]["long"]["size"] = 0.0
+    assert await bundle(hourly) == {}
+    bot.positions[bot.symbol]["long"]["size"] = 1.0
+    preview = await bundle(hourly)
+    assert preview[4.0] > 0
+    assert await bundle(hourly) == preview
+    uses = [row["held_hour_rollups"] for row in events if "held_hour_rollups" in row]
+    assert [row["sample"][0]["consecutive"] for row in uses] == [1, 2]
+    assert await bundle(hourly) == pytest.approx(preview)
+    assert bot._held_hour_rollup_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_held_hour_budget_already_expired_stays_local(held_hour_bundle):
+    bot, native, reads, bundle = held_hour_bundle
+
+    async def hourly(sym, **kwargs):
+        return native[:-1]
+
+    with bot.cm.remote_fetch_budget(1.0):
+        bot.cm._remote_fetch_deadline.set(0.0)
+        assert (await bundle(hourly))[4.0] > 0
+    assert reads == [False]
+
+
+@pytest.mark.asyncio
+async def test_held_hour_cooldown_does_not_block_local_preview(held_hour_bundle):
+    from candlestick_manager import OhlcvFetchCooldown
+
+    bot, native, reads, bundle = held_hour_bundle
+    await bot.cm._set_global_rate_limit(60.0)
+    backoff = bot.cm._rate_limit_until
+
+    async def hourly(sym, *, allow_remote_fetch, **kwargs):
+        if allow_remote_fetch:
+            raise OhlcvFetchCooldown
+        return native[:-1]
+
+    assert (await bundle(hourly))[4.0] > 0
+    assert reads == [True, False]
+    assert bot.cm._rate_limit_until == backoff
+
+
+def _hourly_close(symbol, spans):
+    import passivbot_rust as pbr
+
+    payload = _make_orchestrator_payload(
+        symbol, [(span, 30.0) for span in (10.0, math.sqrt(200), 20.0)], [], []
+    )
+    row = payload["symbols"][0]
+    row["emas"]["h1"]["log_range"] = sorted(spans.items())
+    row["long"]["position"] = {"size": 1.0, "price": 30.0}
+    params = row["long"]["strategy_params"]
+    params["log_range_ema_span_1h_candles"] = 4.0
+    params["close"]["threshold_log_range_1h_slope"] = 1.0
+    orders = json.loads(pbr.compute_ideal_orders_json(json.dumps(payload)))["orders"]
+    closes = [order for order in orders if "close" in order["order_type"]]
+    assert closes
+    return closes
+
+
+@pytest.mark.asyncio
+async def test_held_hour_timeout_uses_persisted_prefix_then_native(held_hour_bundle, monkeypatch):
+    bot, native, reads, bundle = held_hour_bundle
+    cm, symbol = bot.cm, bot.symbol
+    # Exercise native shard persistence, including a partial page before expiry.
+    cm.exchange = object()
+    starts = []
+
+    async def fetch(sym, since, until, *, on_batch, **kwargs):
+        starts.append((since, until))
+        rows = native[(native["ts"] >= since) & (native["ts"] < until)]
+        if len(starts) == 1:
+            on_batch(rows[:-1])
+            cm._remote_fetch_deadline.set(0.0)
+            cm._remote_fetch_time_remaining()
+        return rows
+
+    monkeypatch.setattr(cm, "_fetch_ohlcv_paginated", fetch)
+    hourly = cm.get_candles
+    minutes_before = cm._cache[symbol].copy()
+    preview = await bundle(hourly)
+    assert reads == [True, False]
+    assert len(starts) == 1
+    assert bot._held_hour_rollup_counts == {symbol: (9 * ONE_HOUR_MS, 1)}
+    assert (symbol, ("log_range", 4.0, str(ONE_HOUR_MS))) not in cm._ema_bias_state
+    assert not any(key[2] == str(ONE_HOUR_MS) for key in cm._ema_cache[symbol])
+    assert not any(key[2] == str(ONE_HOUR_MS) for key in cm._ema_inputs[symbol])
+    np.testing.assert_array_equal(cm._cache[symbol], minutes_before)
+    persisted = cm._load_from_disk(symbol, 0, 9 * ONE_HOUR_MS, timeframe="1h")
+    np.testing.assert_array_equal(persisted, native[2:-1])
+
+    cm._cache[symbol]["h"][23] = 2.0  # would change a second preview
+    recovered = await bundle(hourly)
+    assert reads == [True, False, True]
+    assert len(starts) == 2
+    assert bot._held_hour_rollup_counts == {}
+    assert recovered == pytest.approx(preview)
+    assert _hourly_close(symbol, preview) == _hourly_close(symbol, recovered)
+    assert _hourly_close(symbol, preview) != _hourly_close(symbol, {4.0: 0.0})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["local_preview", "retry_preview", "retry_native", "local_native"])
+async def test_held_hour_transient_timeout(held_hour_bundle, recovery):
+    bot, native, reads, bundle = held_hour_bundle
+    deadlines = []
+
+    async def hourly(sym, **kwargs):
+        deadlines.append(bot.cm._remote_fetch_deadline.get())
+        if len(reads) == 1:
+            raise TimeoutError
+        if len(reads) == 2 and recovery.startswith("retry"):
+            return native[:0]
+        return native if recovery.endswith("native") else native[:-1]
+
+    assert (await bundle(hourly))[4.0] > 0
+    assert reads == ([True, False, True] if recovery.startswith("retry") else [True, False])
+    assert len(set(deadlines)) == 1 and deadlines[0] is not None
+    assert bool(getattr(bot, "_held_hour_rollup_counts", {})) == recovery.endswith("preview")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,expected_reads",
+    [
+        ("normal", [True]),
+        ("timeout", [True, False, True]),
+        ("expired", [True, False]),
+        ("wide_read_failed", [True, False, True, True]),
+    ],
+)
+async def test_held_hour_keeps_narrow_span_when_wider_missing(
+    held_hour_bundle, failure, expected_reads
+):
+    bot, native, reads, bundle = held_hour_bundle
+    symbol = bot.symbol
     bot.PB_modes["short"][symbol] = "normal"
     bot.positions[symbol]["short"]["size"] = -1.0
-    original_params = bot._strategy_params_to_rust_dict
+    original = bot._strategy_params_to_rust_dict
 
     def params(pside, symbol=None):
-        values = original_params(pside, symbol)
+        values = original(pside, symbol)
         if pside == "short":
             values["log_range_ema_span_1h_candles"] = 12.0
         return values
 
-    with monkeypatch.context() as patch:
-        patch.setattr(bot, "_strategy_params_to_rust_dict", params)
-        assert await bundle() == {}
-        assert not any("held_hour_rollups" in row for row in events)
-    assert (await bundle())[4.0] == pytest.approx(np.log(2))
-    assert (await bundle())[4.0] == pytest.approx(np.log(2))
-    uses = [row["held_hour_rollups"] for row in events if "held_hour_rollups" in row]
-    assert [row["sample"][0]["consecutive"] for row in uses] == [1, 2]
-    n_hours[0] = 10
-    assert (await bundle())[4.0] == pytest.approx(np.log(2))
-    assert bot._held_hour_rollup_counts == {}
+    bot._strategy_params_to_rust_dict = params
+
+    async def hourly(sym, *, allow_remote_fetch, start_ts, **kwargs):
+        if failure == "wide_read_failed":
+            if start_ts < 0:
+                raise TimeoutError
+        elif failure != "normal" and allow_remote_fetch:
+            assert start_ts < 0  # retry only the wide span
+            if failure == "expired":
+                bot.cm._remote_fetch_deadline.set(0.0)
+            raise TimeoutError
+        return native[:-1]
+
+    result = await bundle(hourly)
+    assert set(result) == {4.0} and math.isfinite(result[4.0])
+    assert symbol in bot._orchestrator_allow_missing_strategy_inputs_symbols
+    assert reads == expected_reads
+    assert bot._held_hour_rollup_counts == {symbol: (9 * ONE_HOUR_MS, 1)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "duplicate", "synthetic", "invalid", "nan", "late", "history", "flat"])
+async def test_held_hour_expired_rejects_unproven_preview(held_hour_bundle, case):
+    bot, native, reads, bundle = held_hour_bundle
+    cm, symbol = bot.cm, bot.symbol
+    minutes = cm._cache[symbol]
+    if case == "missing":
+        cm._cache[symbol] = np.delete(minutes, 5)
+    elif case == "duplicate":
+        minutes["ts"][5] = minutes["ts"][4]
+    elif case == "synthetic":
+        cm._synthetic_timestamps[symbol] = {minutes["ts"][5]}
+    elif case == "invalid":
+        minutes["l"][5] = 2.0
+    elif case == "nan":
+        minutes["h"][5] = math.nan
+    elif case == "late":
+        cm._now_ms = lambda: 10 * ONE_HOUR_MS + 120_000
+    elif case == "flat":
+        bot.positions[symbol]["long"]["size"] = 0.0
+
+    async def hourly(sym, **kwargs):
+        if len(reads) == 1:
+            cm._remote_fetch_deadline.set(0.0)
+            raise TimeoutError
+        return native[:-2] if case == "history" else native[:-1]
+
+    assert await bundle(hourly) == {}
+    assert not getattr(bot, "_held_hour_rollup_counts", {})
+    if case != "flat":
+        assert reads == [True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["cancel", "shutdown", "malformed", "bad_local", "bad_retry"])
+async def test_held_hour_recovery_propagates_errors(held_hour_bundle, case):
+    bot, native, reads, bundle = held_hour_bundle
+
+    async def hourly(sym, **kwargs):
+        if case == "cancel":
+            raise asyncio.CancelledError
+        if case == "shutdown":
+            bot.stop_signal_received = True
+            raise TimeoutError
+        if case.startswith("bad_") and len(reads) == 1:
+            raise TimeoutError
+        if case == "bad_retry" and len(reads) == 2:
+            return native[:0]
+        raise ValueError("malformed hourly data")
+
+    with pytest.raises(asyncio.CancelledError if case in {"cancel", "shutdown"} else ValueError):
+        await bundle(hourly)
+    assert len(reads) == {"bad_local": 2, "bad_retry": 3}.get(case, 1)

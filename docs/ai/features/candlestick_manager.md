@@ -193,6 +193,13 @@ minutes with finite positive, ordered ranges. It excludes synthetic minutes, nee
 fetch, and writes neither native candles nor EMA continuation. Each new read tries native
 data again. This does not apply to flat symbols or cache-only selection.
 
+On a held hourly acquisition timeout or transport failure, check local native rows once
+for all requested spans, including pages saved before the failure. This read may use the
+same minute preview even after the remote budget expires. Retry only unresolved spans
+individually through the same reader while the original budget permits, respecting normal
+backoff. Retain covered spans for Rust and report the remaining spans as missing. Malformed
+results and cancellation propagate.
+
 1. Runtime synthetic candles are not always persisted to disk shards.
 2. Real candles replacing synthetic candles must trigger EMA cache invalidation.
 3. Gap semantics differ within-page vs between-page boundaries.
