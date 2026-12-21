@@ -98,12 +98,12 @@ async def test_real_candle_stages_and_pacing_are_observed(tmp_path, monkeypatch)
         exchange=Exchange(), exchange_name="okx", cache_dir=str(tmp_path),
         remote_fetch_min_interval_ms=40,
     )
-    clock_ms = [1000]
-    monkeypatch.setattr("candlestick_manager._utc_now_ms", lambda: clock_ms[0])
+    clock = [1.0]
+    monkeypatch.setattr("candlestick_manager.time.monotonic", lambda: clock[0])
 
     async def sleep(seconds, *, stage):
         assert stage == "remote_fetch_spacing"
-        clock_ms[0] += round(seconds * 1000)
+        clock[0] += seconds
 
     monkeypatch.setattr(cm, "_sleep_interruptible", sleep)
     timings = ema_timing.EmaBundleTimings()
