@@ -150,7 +150,10 @@ restart from exchange observations, new exposure clearing cooldown, missing hist
 stale account/quote inputs, and bounded position-to-fill settling. See
 [HSL testing](hsl_testing.md) for the executable coverage matrix.
 
-The harness uses fake exchange time from the scenario, not wall-clock time.
+The harness uses fake exchange time from the scenario. Before candle warmup, it gives
+reads started during market initialization up to eight 250 ms waits to finish. This keeps
+the first warmup HSL observation from racing a pending fill receipt. If acquisition is
+still pending, replay stops without advancing the scenario clock.
 Scenario candle rows are authoritative deterministic inputs. Timelines may
 deliberately skip minutes to accelerate an unrelated state-machine test, so the
 fake exchange does not apply real-exchange unresolved-gap readiness checks to

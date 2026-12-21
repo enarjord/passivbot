@@ -61,7 +61,7 @@ async def test_renewal_before_consumption_does_not_starve_ordinary_plans(tmp_pat
         monkeypatch.setattr(bot, "_load_orchestrator_ema_bundle" if stage=="ema" else "_get_orchestrator_market_snapshots", slow)
         # Keep background ownership out of this experiment; the genuine fill
         # acquisition is explicitly scheduled at its real five-second cadence.
-        instance.schedule_history = instance.schedule_sources = lambda: None
+        instance.schedule_history = instance.schedule_sources = lambda *_: None
         preparations = []
         actual_calculate = bot.calc_orders_to_cancel_and_create
 

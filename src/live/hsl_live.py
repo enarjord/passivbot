@@ -1115,7 +1115,9 @@ class Owner:
         self._observation_clock_offset = getattr(bot, "_hsl_observation_clock_offset", None)
         self._account_clock_projector = getattr(bot, "_hsl_account_clock_projector", None)
 
-    def capture(self, quotes=None, *, target=None, ordinary_receipts=None):
+    def capture(
+        self, quotes=None, *, target=None, ordinary_receipts=None, on_source_symbols=None
+    ):
         # Factual caches only. The adapter clips every observation again to the
         # current window; neither prior GREEN nor prior RED is an input.
         bot = self.bot
@@ -1136,6 +1138,7 @@ class Owner:
             max_current_age_ms=max_age,
             position_observation=self._position_observation,
             use_observed_fills=True,
+            on_source_symbols=on_source_symbols,
             target=target,
             observation_clock_offset_ms=(
                 0 if self._observation_clock_offset is None
@@ -1891,7 +1894,7 @@ class Owner:
         quotes = await self.acquire_quotes(symbols)
         if self._shutdown_requested():
             return False
-        wave = self.capture(quotes)
+        wave = self.capture(quotes, on_source_symbols=self.schedule_sources)
         try:
             targets, execution_types = {}, {}
             for symbol in sorted(symbols):
@@ -1968,21 +1971,6 @@ class Owner:
             else:
                 deferred_reports.append(wave)
 
-    def history_symbols(self):
-        bot = self.bot
-        if not runtime.enabled(bot) or bot._pnls_manager is None:
-            return set()
-        now = int(bot.get_exchange_time())
-        start = runtime.history_start_ms(bot, now)
-        tape = runtime.capture_fills(
-            bot._pnls_manager.get_events(start_ms=start), bot.c_mults
-        )
-        return {
-            pair.symbol
-            for pair in tape.pairs
-            if any(start <= fill.timestamp <= now for fill in pair.fills)
-        }
-
     async def acquire_quotes(self, symbols):
         import asyncio
         from time import monotonic
@@ -2050,6 +2038,12 @@ class Owner:
             task = getattr(self, name, None)
             if task is not None and task.done():
                 task.result()
+
+        # A timed-out manager read can fail after its wrapper completes.
+        # Surface that failure even if the last symbol has since gone flat.
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            reader._raise_late_failure()
 
     async def wait_for_ordinary_fill_refresh(self):
         """Give the owned fill refresh a bounded head start before ordinary capture."""
@@ -2379,7 +2373,7 @@ class Owner:
                         self._strict_lookback_retry_at = 0.0
         return ready
 
-    def schedule_sources(self):
+    def schedule_sources(self, symbols):
         if not runtime.enabled(self.bot):
             return
         import asyncio
@@ -2390,10 +2384,19 @@ class Owner:
             if not task.done():
                 return
             task.result()
-        now = self._schedule_clock()
-        if now < self._next_sources:
+        # Only an idle reader can prune. An in-flight cohort stays frozen;
+        # the next protective capture coalesces all still-relevant additions.
+        for symbol in self.sources.keys() - symbols:
+            del self.sources[symbol]
+        if not symbols:
             return
-        self._next_sources = now + 60.0
+        now = self._schedule_clock()
+        local = sorted(symbols - self.sources.keys())
+        remote = sorted(symbols) if now >= self._next_sources else []
+        if not local and not remote:
+            return
+        if remote:
+            self._next_sources = now + 60.0
         if not hasattr(self, "_reader"):
             from utils import utc_ms
 
@@ -2401,35 +2404,22 @@ class Owner:
                 self.bot.cm, observation_clock=lambda: int(utc_ms()),
                 receipt_observer=getattr(self.bot, "_hsl_candle_receipt_observer", None),
             )
-        bot = self.bot
-        symbols = {
-            symbol
-            for symbol, sides in bot.positions.items()
-            if any(position["size"] != 0 for position in sides.values())
-        }
-        symbols.update(self.history_symbols())
-        # Own the requested cohort before protection can close its last held
-        # position and before the canonical closing fill becomes visible.
-        self._source_task = asyncio.create_task(self._read_sources(tuple(sorted(symbols))))
+        self._source_task = asyncio.create_task(self._read_sources(local, remote))
 
-    async def _read_sources(self, symbols):
-        bot = self.bot
-        self.sources = {
-            symbol: source
-            for symbol, source in self.sources.items()
-            if symbol in symbols
-        }
-        now = int(bot.get_exchange_time())
-        start = runtime.history_start_ms(bot, now)
-        # Publish each factual result as it arrives; no all-symbol barrier.
-        for symbol in sorted(symbols):
-            self.sources[symbol] = await self._reader.acquire(
-                symbol,
-                start=start,
-                end=now,
-                timeout_seconds=15.0,
-                allow_remote_fetch=True,
-            )
+    async def _read_sources(self, local, remote):
+        now = int(self.bot.get_exchange_time())
+        start = runtime.history_start_ms(self.bot, now)
+        # Publish new members' cached facts before any slow remote work. Even
+        # empty or failed reads count as attempts until the periodic refresh.
+        for cohort, fetch in ((local, False), (remote, True)):
+            for symbol in cohort:
+                self.sources[symbol] = await self._reader.acquire(
+                    symbol,
+                    start=start,
+                    end=now,
+                    timeout_seconds=15.0,
+                    allow_remote_fetch=fetch,
+                )
 
     def required_fill_facts(self):
         bot = self.bot
@@ -3229,7 +3219,6 @@ class Owner:
                         self._transient_exchange_error_failures = 0
                         self.remember_position()
                         self.schedule_history()
-                        self.schedule_sources()
                         await self.protect()
                         self.schedule_account_reporting()
                         self._current_io_retry.recover()
@@ -3667,7 +3656,6 @@ class Owner:
             )
             if not history_after_ordinary:
                 self._schedule_periodic_history(now)
-            self.schedule_sources()
             if (
                 late_calculation
                 and self._ordinary is None
