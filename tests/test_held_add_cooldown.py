@@ -285,7 +285,10 @@ def test_restart_after_increase_leaves_confirmed_lookback(side):
         symbol = _set_basic_state(bot)
         bot._bp_defaults.update(row["bot_params"])
         bot._pnls_manager = _DummyPnlsManager([
-            _DummyFillEvent(symbol, side, FILL, side="buy" if side == "long" else "sell")
+            _DummyFillEvent(
+                symbol, side, FILL, side="buy" if side == "long" else "sell",
+                qty=row["position"]["size"],
+            )
         ])
         bot._pnls_manager.get_coverage_status = lambda **kw: {"ready": True}
         bot._fills_confirmed_for_risk = lambda: True
@@ -297,6 +300,9 @@ def test_restart_after_increase_leaves_confirmed_lookback(side):
         positions[side]["size"] = row["position"]["size"]
         if warm:
             bot._update_entry_cooldown_position_delta_guard([symbol], now_ms=FILL + 500)
+        # Prove this is an increase before it ages out of the bounded lookup.
+        recent = bot._get_last_increase_fill_timestamps([symbol], now_ms=FILL + 500)
+        assert recent[symbol][side] == FILL
         coverage = bot._restrict_uncovered_entry_cooldowns([symbol], modes, now)
         fills = bot._get_last_increase_fill_timestamps([symbol], now_ms=now)
         delta = bot._update_entry_cooldown_position_delta_guard([symbol], now_ms=now)
