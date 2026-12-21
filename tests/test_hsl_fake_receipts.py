@@ -406,6 +406,52 @@ async def test_final_wait_inspects_a_new_underlying_read_after_its_wrapper_finis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["observed", "failed", "stalled"])
+async def test_fake_startup_settles_market_fill_read_before_warmup(tmp_path, outcome):
+    from tools.run_fake_live import _start_fake_bot
+
+    instance = SimpleNamespace(_quote_tasks={}, _discard_quote_tasks=set())
+    bot = SimpleNamespace(_hsl_live=instance)
+    release = asyncio.Event()
+    phases = []
+
+    async def read():
+        await release.wait()
+        if outcome == "failed":
+            raise ValueError("bad fill receipt")
+        phases.append("observed")
+
+    async def init_markets():
+        instance._fill_task = asyncio.create_task(read())
+        if outcome != "stalled":
+            release.set()
+
+    async def start_bot():
+        await bot.init_markets()
+        phases.append("warmup")
+
+    bot.init_markets, bot.start_bot = init_markets, start_bot
+    try:
+        if outcome == "observed":
+            await _start_fake_bot(bot, None)
+            assert phases == ["observed", "warmup"]
+        elif outcome == "failed":
+            with pytest.raises(ValueError, match="bad fill receipt"):
+                await _start_fake_bot(bot, None)
+            assert not phases
+        else:
+            with pytest.raises(RuntimeError, match="cannot advance"):
+                await _start_fake_bot(bot, tmp_path / "snapshots")
+            assert not phases and not instance._fill_task.done()
+            incomplete = json.loads((tmp_path / "incomplete.json").read_text())
+            assert incomplete["reason"] == "input_acquisition_pending"
+        assert bot.init_markets is init_markets
+    finally:
+        release.set()
+        await asyncio.gather(instance._fill_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("channel", ["source", "provider"])
 @pytest.mark.parametrize("finishes", [False, True])
 async def test_skipped_initial_cycle_settles_or_refuses_boot_inputs_without_trading(

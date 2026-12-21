@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Live [Hard Stop Loss](docs/equity_hard_stop_loss.md#live-reconstruction-and-availability) checks local candles for newly held symbols and symbols found in fill history without waiting for the next one-minute remote refresh. An empty startup pass no longer delays the first refresh.
+- Live [Hard Stop Loss](docs/equity_hard_stop_loss.md#live-reconstruction-and-availability) checks local candles for newly held symbols and symbols found in fill history without waiting for the next one-minute remote refresh. An empty startup pass no longer delays the first refresh. The offline fake runner also settles pending startup reads before candle warmup for repeatable HSL traces.
 
 - Avoid replaying and rewriting unchanged Bybit fills when only the trade history page cursor changes.
 

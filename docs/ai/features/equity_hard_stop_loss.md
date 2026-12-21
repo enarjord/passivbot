@@ -218,6 +218,11 @@ refresh and protection if account age alone blocked it. The plan retains its ori
 snapshot and acquisition times. Admission requires exact account facts, valid clocks,
 no pending confirmations and current consumed receipts.
 
+The offline fake runner settles reads started during market initialization before candle
+warmup so their completion order cannot change the first warmup capture. It uses the same
+bounded startup drain as a skipped initial trading cycle. Failed reads retain their error
+contract and unresolved acquisition stops replay. This adds no live wait or fill requirement.
+
 The offline fake runner drains unmet account confirmations, owner-required fill readiness and
 ordinary execution changes before advancing a bar. After a typed create/cancel connector deferral
 or an ordinary account-confirmation request, a fresh accepted ordinary plan must complete without
