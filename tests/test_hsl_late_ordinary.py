@@ -36,7 +36,8 @@ def owner_handoff(monkeypatch):
     bot._live_market_snapshot_fetch_max_age_ms = lambda: 5_000
     bot._orchestrator_ema_bundle_allows_quote_retry = True
     bot._begin_live_event_cycle = lambda **kwargs: None
-    owner.schedule_history = owner.schedule_sources = owner.schedule_account_reporting = lambda: None
+    owner.schedule_history = owner.schedule_account_reporting = lambda: None
+    owner.schedule_sources = lambda symbols: None
     owner.sources[SYMBOL] = Sources((), (), 0)
     bot._hsl_fill_observation = observe_fills(bot, (NOW, NOW))
     monkeypatch.setattr(market_snapshot, "utc_ms", lambda: fixture.clock[0])

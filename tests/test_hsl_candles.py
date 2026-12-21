@@ -379,6 +379,12 @@ async def test_late_programming_failure_is_fatal_on_next_capture():
     finally:
         release.set()
         await asyncio.gather(*list(reader._pending.values()), return_exceptions=True)
+    from live.hsl_live import Owner
+
+    owner = Owner(SimpleNamespace())
+    owner._reader = reader
+    with pytest.raises(ValueError, match="late producer failure"):
+        owner.poll_inputs()
     with pytest.raises(ValueError, match="late producer failure"):
         await reader.acquire("TEST", start=0, end=M, timeout_seconds=1)
 

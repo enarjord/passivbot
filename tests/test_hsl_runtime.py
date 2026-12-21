@@ -1466,7 +1466,7 @@ async def test_owner_candle_acquisition_uses_utc_with_exchange_timeline_manager(
         get_candles=read,
     )
     instance = owner(value)
-    instance.schedule_sources()
+    instance.schedule_sources({SYMBOL})
     await asyncio.wait_for(instance._source_task, 1.0)
     assert calls[0]["end_ts"] == NOW
     assert instance.sources[SYMBOL].payload()[0]["available_at"] == utc_now

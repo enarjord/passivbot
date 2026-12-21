@@ -770,7 +770,6 @@ async def test_ordinary_preparation_retry_after_escalates_through_owner_run_and_
     owner._schedule_clock = lambda: clock[0]
     owner.remember_position = Mock()
     owner.schedule_history = Mock()
-    owner.protect = AsyncMock(return_value=False)
     owner._defer_ordinary = Mock()
     owner._ordinary_plan = AsyncMock(return_value=None)
 
@@ -786,7 +785,7 @@ async def test_ordinary_preparation_retry_after_escalates_through_owner_run_and_
         fut.set_exception(exc)
         owner._ordinary = fut
 
-    owner.schedule_sources = schedule_failing_ordinary
+    owner.protect = AsyncMock(side_effect=schedule_failing_ordinary)
     monkeypatch.setattr(hsl_live, "uniform", lambda start, end: 1.0)
     try:
         with pytest.raises(ExchangeError) as raised:

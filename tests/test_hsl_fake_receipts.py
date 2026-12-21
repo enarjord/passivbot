@@ -246,18 +246,21 @@ async def test_source_cohort_is_owned_before_a_scheduled_close_can_remove_exposu
     value = bot()
     value.get_exchange_time = lambda: NOW
     instance = Owner(value)
-    instance.history_symbols = lambda: set()
     acquired = []
 
-    async def acquire(symbol, **kwargs):
-        acquired.append(symbol)
+    async def acquire(symbol, *, allow_remote_fetch, **kwargs):
+        acquired.append((symbol, allow_remote_fetch))
         return Sources((), (), 0)
 
     instance._reader = SimpleNamespace(acquire=acquire)
-    instance.schedule_sources()
+    capture(
+        value, {}, instance.sources, symbols={"long": [], "short": []},
+        now_ms=NOW, utc_now_ms=NOW, max_current_age_ms=10_000,
+        on_source_symbols=instance.schedule_sources,
+    )
     value.positions = {}
     await instance._source_task
-    assert acquired == [SYMBOL]
+    assert acquired == [(SYMBOL, False), (SYMBOL, True)]
     assert set(instance.sources) == {SYMBOL}
 
 
@@ -333,7 +336,8 @@ async def test_account_outage_cannot_bypass_an_owned_input_acquisition(channel, 
     elif channel == "provider":
         value.market_snapshot_provider = SimpleNamespace(_fetch_task=task)
     elif channel == "reader":
-        instance._reader = SimpleNamespace(_pending={SYMBOL: task})
+        instance._reader = CandleSourceReader(value)
+        instance._reader._pending[SYMBOL] = task
     try:
         result = await asyncio.wait_for(_run_fake_cycle_ready(value), 4.)
         assert result["updated"] is False
@@ -399,6 +403,52 @@ async def test_final_wait_inspects_a_new_underlying_read_after_its_wrapper_finis
     finally:
         release.set()
         await asyncio.gather(*children)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["observed", "failed", "stalled"])
+async def test_fake_startup_settles_market_fill_read_before_warmup(tmp_path, outcome):
+    from tools.run_fake_live import _start_fake_bot
+
+    instance = SimpleNamespace(_quote_tasks={}, _discard_quote_tasks=set())
+    bot = SimpleNamespace(_hsl_live=instance)
+    release = asyncio.Event()
+    phases = []
+
+    async def read():
+        await release.wait()
+        if outcome == "failed":
+            raise ValueError("bad fill receipt")
+        phases.append("observed")
+
+    async def init_markets():
+        instance._fill_task = asyncio.create_task(read())
+        if outcome != "stalled":
+            release.set()
+
+    async def start_bot():
+        await bot.init_markets()
+        phases.append("warmup")
+
+    bot.init_markets, bot.start_bot = init_markets, start_bot
+    try:
+        if outcome == "observed":
+            await _start_fake_bot(bot, None)
+            assert phases == ["observed", "warmup"]
+        elif outcome == "failed":
+            with pytest.raises(ValueError, match="bad fill receipt"):
+                await _start_fake_bot(bot, None)
+            assert not phases
+        else:
+            with pytest.raises(RuntimeError, match="cannot advance"):
+                await _start_fake_bot(bot, tmp_path / "snapshots")
+            assert not phases and not instance._fill_task.done()
+            incomplete = json.loads((tmp_path / "incomplete.json").read_text())
+            assert incomplete["reason"] == "input_acquisition_pending"
+        assert bot.init_markets is init_markets
+    finally:
+        release.set()
+        await asyncio.gather(instance._fill_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -556,3 +606,93 @@ async def test_fill_projection_requires_the_actual_new_same_bar_observation(cros
         for index, receipt in enumerate(created):
             for kind in ("fill_start", "fill_end"):
                 assert value._hsl_fact_clock_projector(kind, receipt, NOW) == initial + index*60_000
+
+
+@pytest.mark.asyncio
+async def test_late_sources_coalesce_without_replacing_current_receipts_or_pacing():
+    clock = [0.0]
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    instance = Owner(value)
+    instance._schedule_clock = lambda: clock[0]
+    started, release = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    async def acquire(symbol, *, allow_remote_fetch, **kwargs):
+        reads.append((symbol, allow_remote_fetch))
+        if allow_remote_fetch and not release.is_set():
+            started.set()
+            await release.wait()
+        return Sources((), (), 0)
+
+    instance._reader = SimpleNamespace(acquire=acquire)
+    instance.schedule_sources({"A", "B"})
+    task = instance._source_task
+    await asyncio.wait_for(started.wait(), 1)
+    assert set(instance.sources) == {"A", "B"}
+    clock[0] = 9.0
+    instance.schedule_sources({"A", "C"})
+    instance.schedule_sources({"A", "C", "D"})
+    assert instance._source_task is task
+    release.set()
+    await task
+    assert reads == [("A", False), ("B", False), ("A", True), ("B", True)]
+    receipt = instance.sources["A"]
+    instance.schedule_sources({"A", "C", "D"})
+    await instance._source_task
+    assert reads[4:] == [("C", False), ("D", False)]
+    assert set(instance.sources) == {"A", "C", "D"}
+    assert instance.sources["A"] is receipt
+    clock[0] = 59.9
+    for _ in range(3):
+        instance.schedule_sources({"A", "C", "D"})
+        await instance._source_task
+    assert len(reads) == 6
+    clock[0] = 60.0
+    instance.schedule_sources({"A", "C", "D"})
+    await instance._source_task
+    assert reads[6:] == [("A", True), ("C", True), ("D", True)]
+    instance.schedule_sources(set())
+    assert not instance.sources
+    assert instance._next_sources == 120.0
+
+
+def test_source_projection_precedes_permission_filter_and_tracks_current_tape():
+    from test_hsl_inputs import event
+    from live.hsl_runtime import history_start_ms
+
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    start = history_start_ms(value, NOW)
+    events = [
+        event(id="old", symbol="OLD", timestamp=start - 1),
+        event(id="current", symbol="CURRENT", timestamp=start),
+        event(id="later", symbol="FUTURE", timestamp=NOW + 1),
+        event(id="", symbol="UNDATED", timestamp=NOW),
+    ]
+    scans = []
+
+    def get_events(*, start_ms):
+        scans.append(start_ms)
+        return events
+
+    value._pnls_manager.get_events = get_events
+    value._hsl_fill_observation = observe_fills(value, (NOW - 10, NOW))
+    value.open_orders = {"ORDER": [{"position_side": "long"}]}
+    cohorts = []
+
+    def project():
+        capture(
+            value, {}, {}, symbols={"long": ["FLAT"], "short": []},
+            now_ms=NOW, utc_now_ms=NOW, max_current_age_ms=10_000,
+            target=("FLAT", "long"), use_observed_fills=True,
+            on_source_symbols=cohorts.append,
+        )
+
+    project()
+    events[1] = replace(events[1], symbol="CORRECTED")
+    project()
+    events[1] = replace(events[1], timestamp=start - 1)
+    project()
+    assert cohorts == [{SYMBOL, "CURRENT"}, {SYMBOL, "CORRECTED"}, {SYMBOL}]
+    assert scans == [start] * 4
