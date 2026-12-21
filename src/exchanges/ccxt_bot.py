@@ -46,6 +46,7 @@ import ccxt.pro as ccxt_pro
 import ccxt.async_support as ccxt_async
 from procedures import assert_correct_ccxt_version
 from config.access import get_optional_live_value, require_live_value
+from live import order_quantities, reconciler
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 
 assert_correct_ccxt_version(ccxt=ccxt_async)
@@ -151,28 +152,8 @@ class CCXTBot(Passivbot):
 
     @staticmethod
     def _ws_order_update_has_fill_progress(order: dict) -> bool:
-        """Return whether an order update proves that some quantity filled."""
-
-        def _number(key: str) -> float | None:
-            for source in (order, order.get("info", {})):
-                if not isinstance(source, dict) or source.get(key) in (None, ""):
-                    continue
-                try:
-                    value = float(source[key])
-                except (TypeError, ValueError, OverflowError):
-                    return None
-                return value if math.isfinite(value) and value >= 0.0 else None
-            return None
-
-        filled = _number("filled")
-        if filled is not None and filled > 0.0:
-            return True
-        amount = _number("amount")
-        remaining = _number("remaining")
-        if amount is None or remaining is None:
-            return False
-        tolerance = max(1e-12, amount * 1e-12)
-        return remaining < amount - tolerance
+        """Require authoritative refresh for any execution or contradictory quantity."""
+        return order_quantities.zero_fill(order) is False
 
     def _sparse_ws_order_has_emitted_identity(self, order: dict) -> bool:
         """Return whether a sparse WS row identifies an order emitted by this process.
@@ -187,29 +168,7 @@ class CCXTBot(Passivbot):
         try:
             now_ts = int(self.get_exchange_time())
             self._prune_emitted_order_custom_ids(now_ts)
-            exchange_ids = self._sparse_ws_order_identity_aliases(
-                order,
-                ("id", "order_id", "orderId", "orderID", "ordId"),
-            )
-            custom_ids = {
-                self._canonical_passivbot_custom_id(value)
-                for value in self._sparse_ws_order_identity_aliases(
-                    order,
-                    (
-                        "custom_id",
-                        "customId",
-                        "client_order_id",
-                        "clientOrderId",
-                        "client_oid",
-                        "clientOid",
-                        "order_link_id",
-                        "orderLinkId",
-                        "clOrdId",
-                        "cloid",
-                        "text",
-                    ),
-                )
-            }
+            exchange_ids, custom_ids = reconciler.order_identity_aliases(order)
             custom_ids.discard("")
             if not exchange_ids and not custom_ids:
                 return False
@@ -229,21 +188,6 @@ class CCXTBot(Passivbot):
         except (AttributeError, TypeError, ValueError, OverflowError):
             return False
         return False
-
-    @staticmethod
-    def _sparse_ws_order_identity_aliases(
-        order: dict, candidates: tuple[str, ...]
-    ) -> set[str]:
-        """Collect every nonempty identity alias from unified and raw payloads."""
-        values: set[str] = set()
-        for source in (order, order.get("info", {})):
-            if not isinstance(source, dict):
-                continue
-            for key in candidates:
-                value = source.get(key)
-                if value not in (None, ""):
-                    values.add(str(value))
-        return values
 
     def _get_position_side_for_order(self, order: dict) -> str:
         """Hook: Derive position_side from order data.

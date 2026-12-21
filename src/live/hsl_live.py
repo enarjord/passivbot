@@ -768,7 +768,6 @@ class OrdinaryScopeWave:
         from live.executor import (
             OPEN_ORDER_CONFIRMATION_SURFACES,
             write_confirmation_surfaces,
-            write_reply_reports_fill_or_conflict,
         )
 
         if isinstance(result, list) and len(result) == 1:
@@ -776,7 +775,6 @@ class OrdinaryScopeWave:
         if (
             not isinstance(result, dict)
             or result.get("symbol") not in (None, order["symbol"])
-            or write_reply_reports_fill_or_conflict(result)
             or write_confirmation_surfaces(bot, order, self.action, result=result)
             != OPEN_ORDER_CONFIRMATION_SURFACES
         ):
@@ -808,7 +806,7 @@ class OrdinaryScopeWave:
         # Without explicit zero-fill proof, only a post-only create proves that
         # it rested. Its exact-identity fill proof still applies after the wave.
         return clean and (
-            reconciler._open_row_zero_fill(bot, result) is True
+            reconciler.order_zero_fill(result) is True
             or bot._create_order_is_post_only(order)
         )
 
