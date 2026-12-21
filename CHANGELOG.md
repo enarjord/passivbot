@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Start a due fill confirmation as soon as position settling and the previous read allow it, avoiding an extra polling interval before the bot can act on a changed position.
+
 - Keep the remaining quantity of a partially filled live limit order when the strategy still wants it and current risk limits permit it. This includes trailing orders whose own fills would otherwise reset the signal. Only the exact resting entry can continue through its own [entry cooldown](docs/adaptive_entry_cooldown.md#partially-filled-limit-orders).
 
 - Keep bounded live EMA tail projections available when only older, optional bootstrap history is missing, including on fresh Hyperliquid caches. Check each span independently so truncated WEEX history cannot supply a long EMA and valid shorter spans remain available.
