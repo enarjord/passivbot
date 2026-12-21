@@ -895,3 +895,32 @@ def test_open_echo_cannot_hide_raw_status(raw_status):
     row = dict(_ROW, status="open", filled=0, remaining=1, amount=1,
                info={"orderStatus": raw_status})
     assert not bot._ws_order_update_is_self_echo([row])
+
+
+@pytest.mark.parametrize("last_increment", [None, "0"])
+@pytest.mark.parametrize("executed", ["0", "0.25", "1"])
+def test_bitget_classic_cancel_echo_checks_cumulative_volume(executed, last_increment):
+    import ccxt.pro as ccxt_pro
+    from exchanges.bitget import BitgetBot
+
+    bot = _WriteBot()
+    bot.exchange = "bitget"
+    bot.recent_order_cancellations = [dict(_ROW, execution_timestamp=executor._utc_ms())]
+    market = dict(
+        id="BTCUSDT", symbol=_ROW["symbol"], swap=True, type="swap",
+        contract=True, linear=True, contractSize=1,
+    )
+    raw = dict(
+        instId=market["id"], orderId=_ROW["id"], clientOid=_ROW["custom_id"],
+        side="buy", tradeSide="open", posMode="hedge_mode", posSide="long",
+        size="1", accBaseVolume=executed, price="100",
+        orderType="limit", status="cancelled",
+    )
+    if last_increment is not None:
+        raw["baseVolume"] = last_increment
+    parsed = ccxt_pro.bitget().parse_ws_order(raw, market)
+    update = BitgetBot.__new__(BitgetBot)._normalize_order_update(parsed)
+    if last_increment is not None:
+        assert update["filled"] == 0  # Last increment can be zero after an earlier fill.
+    assert bot._ws_order_update_is_self_echo([update]) is (executed == "0")
+    assert bot._cancel_result_requires_full_authoritative_confirmation(update) is (executed != "0")

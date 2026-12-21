@@ -7,7 +7,8 @@ from operator import eq
 
 
 FILL_FIELDS = (
-    "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
+    # Bitget Classic stream baseVolume is only the latest execution.
+    "filled", "cumExecQty", "accBaseVolume", "accFillSz", "executedQty", "dealSize", "fillSz",
     "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
 )
 _TERMINAL_ZERO_REMAINING = {"expired", "canceled", "cancelled", "failed", "rejected"}
