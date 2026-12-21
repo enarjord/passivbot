@@ -712,7 +712,7 @@ Operational controls use eight groups. Shared strategy and selection policy live
     distance becomes `order_replacement_churn_gate_market_distance_fraction`; a `null` or non-positive
     value becomes `order_replacement_churn_gate_activation_count = 0`. Conflicting authored
     values fail. The pre-v8 `pb_multi` root shape is unsupported.
-- **live.execution.max_n_cancellations_per_batch**: Cancels `n` open orders per execution. Must be greater than `max_n_creations_per_batch` so the bot can make room before posting replacement orders.
+- **live.execution.max_n_cancellations_per_batch**: Cancels up to `n` open orders per execution. Must be greater than `max_n_creations_per_batch` so the bot can make room before posting replacement orders. An entry blocking an uncovered close takes priority over unrelated reprices. When repricing the only resting strategy close without reducing coverage or spending loss headroom, the bot cancels a conflicting entry first. It checks the exchange and plans again before replacing the close.
 - **live.execution.max_n_creations_per_batch**: Creates `n` new orders per execution. Must be lower than `max_n_cancellations_per_batch`.
 - **live.recovery.max_n_restarts_per_day**: If the bot crashes, restart up to `n` times per day before stopping completely.
 

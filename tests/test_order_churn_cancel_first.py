@@ -1725,3 +1725,101 @@ async def test_missing_flat_quote_allows_held_close_to_reach_submission(
     await executor.execute_order_plan(bot, [], [entry, close])
     assert bot.created == [close]
     assert any(event.get("symbols") == [flat] for event in execution_shell[1])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "withdrawn", "partial", "residual", "oversized", "different_role", "unknown",
+        "multiple_resting", "multiple_planned", "wrong_id", "ambiguous", "flat",
+        "panic", "risk", "loss_unknown", "unconfirmed",
+    ],
+)
+def test_close_cancel_keeps_precedence_without_proven_ordinary_reprice(change):
+    bot, ledger = _hyperliquid_capacity_bot()
+    old = dict(_limit_close("old"), id="old", price=102.0)
+    replacement = dict(_limit_close("new"), price=101.0)
+    entry = _order("entry")
+    creates = [replacement]
+    bot.fetched_open_orders = [old, entry]
+    if change == "withdrawn":
+        creates.clear()
+    elif change == "partial":
+        old["_working_partial"] = True
+    elif change == "residual":
+        replacement["residual_order_ref"] = "old"
+    elif change == "oversized":
+        old["qty"] = 1.1
+    elif change == "different_role":
+        old["pb_order_type"] = "close_trailing_long"
+    elif change == "unknown":
+        old["pb_order_type"] = "unknown"
+    elif change == "multiple_resting":
+        bot.fetched_open_orders.append(dict(old, id="sibling"))
+    elif change == "multiple_planned":
+        creates.append(dict(replacement, price=103.0))
+    elif change == "wrong_id":
+        bot.fetched_open_orders[0] = dict(old, id="other")
+    elif change == "ambiguous":
+        bot.fetched_open_orders.append(dict(entry, side=None))
+    elif change == "flat":
+        bot.positions[old["symbol"]]["long"]["size"] = 0.0
+    elif change == "panic":
+        creates.append(_order("panic", panic=True))
+    elif change == "risk":
+        replacement["execution_priority"] = "risk_critical"
+    elif change == "loss_unknown":
+        bot._loss_gate_enabled = lambda: True
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    if change == "unconfirmed":
+        bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
+    cancels = [entry, old]
+    priority, blockers, reprices = executor._ordinary_close_priorities(bot, cancels, creates, snapshot)
+    assert not priority and not blockers and not reprices
+    assert executor._rank_cancels(bot, cancels, blockers, reprices) == [old, entry]
+
+
+@pytest.mark.parametrize("hedge", [False, True])
+@pytest.mark.parametrize("covered", [False, True])
+def test_close_dependency_uses_exchange_scope_and_preserves_distance_order(hedge, covered):
+    bot, ledger = _hyperliquid_capacity_bot()
+    bot.hedge_mode = hedge
+    old = dict(_limit_close("old"), id="old", price=102.0)
+    opposite = dict(_order("opposite"), position_side="short", side="sell")
+    unrelated = [dict(_order(symbol), symbol=symbol) for symbol in ("Z", "B")]
+    cancels = [*unrelated, opposite]
+    if covered:
+        cancels.insert(0, old)
+    bot.fetched_open_orders = cancels
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    new = dict(_limit_close("new"), price=101.0)
+    priority, blockers, reprices = executor._ordinary_close_priorities(bot, cancels, [new], snapshot)
+    assert priority == ([new] if hedge and not covered else [])
+    ranked = executor._rank_cancels(bot, cancels, blockers, reprices)
+    assert ranked == (cancels if hedge else [opposite, *([old] if covered else []), *unrelated])
+
+
+def test_uncovered_prerequisite_precedes_other_reprices_but_not_unsafe_retirement():
+    bot, ledger = _hyperliquid_capacity_bot()
+    symbol = "AAA/USDT:USDT"
+    bot.positions[symbol] = {"long": {"size": 1.0}}
+    unsafe = dict(_limit_close("retire"), symbol="BBB/USDT:USDT")
+    old = dict(_limit_close("old"), id="old", price=102.0)
+    reprice = _limit_close("new")
+    uncovered = dict(_limit_close("uncovered"), symbol=symbol)
+    dependency = dict(_order("dependency"), symbol=symbol)
+    unrelated = dict(_order("unrelated"), symbol="CCC/USDT:USDT")
+    cancels = [unrelated, old, unsafe, dependency]
+    bot.fetched_open_orders = cancels
+    snapshot = _capture_close_capacity_snapshot(bot, ledger)
+    priority, blockers, reprices = executor._ordinary_close_priorities(
+        bot, cancels, [reprice, uncovered], snapshot
+    )
+    assert not priority
+    assert executor._rank_cancels(bot, cancels, blockers, reprices) == [
+        unsafe, dependency, old, unrelated
+    ]
+    bot.PB_modes = {"long": {unrelated["symbol"]: "tp_only_with_active_entry_cancellation"}}
+    assert executor._rank_cancels(bot, cancels, blockers, reprices) == [
+        unrelated, unsafe, dependency, old
+    ]

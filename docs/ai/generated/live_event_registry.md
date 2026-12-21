@@ -182,6 +182,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `authoritative_confirmation_timeout`
 - `balance_changed`
 - `batch_capacity`
+- `cancel_admission_denied`
 - `cancel_batch_capacity`
 - `candle_disk_flush_completed`
 - `candle_disk_load_completed`
@@ -263,6 +264,7 @@ The code-owned registries live in `src/live/event_bus.py`. Payload and emission 
 - `order_churn_history`
 - `order_churn_market_data_unavailable`
 - `order_write_signer_rejected`
+- `ordinary_cancel_wave_stopped`
 - `ordinary_create_wave_stopped`
 - `pending_exchange_config`
 - `periodic_health_summary`

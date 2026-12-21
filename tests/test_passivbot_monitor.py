@@ -653,6 +653,8 @@ def test_order_wave_summary_emits_live_event(caplog):
         [{"symbol": "BTC/USDT:USDT", "qty": 1, "price": 100.0}],
         [{"symbol": "ETH/USDT:USDT", "qty": 2, "price": 200.0}],
     )
+    wave["cancel_selected"] = 1
+    wave["cancel_sent"] = 1
     wave["cancel_posted"] = 1
     wave["create_posted"] = 1
     wave["cancel_ms"] = 11
@@ -667,6 +669,8 @@ def test_order_wave_summary_emits_live_event(caplog):
     assert event.cycle_id == "cy_9"
     assert event.order_wave_id == "ow_1"
     assert event.status == "succeeded"
+    assert event.data["cancel_selected"] == 1
+    assert event.data["cancel_sent"] == 1
     assert event.data["cancel_posted"] == 1
     assert event.data["create_posted"] == 1
     assert set(event.data["symbols"]) == {"BTC/USDT:USDT", "ETH/USDT:USDT"}
