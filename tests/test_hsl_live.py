@@ -2358,6 +2358,7 @@ async def test_shutdown_during_ready_protection_prevents_further_service(
     async def prepared():
         return [], [], object(), wave
 
+    instance.schedule_sources = lambda symbols: calls.append(("sources", symbols))
     instance.acquire_quotes = acquire
     bot.calc_protective_panic_orders_to_cancel_and_create = reconcile
     bot.execute_order_plan_to_exchange = execute
@@ -2370,12 +2371,11 @@ async def test_shutdown_during_ready_protection_prevents_further_service(
     result = await instance.cycle()
     assert not result["ordinary_executed"] and not result["updated"]
     assert "write" not in calls and "refresh" not in calls
-    assert (
-        calls
-        == {"before": [], "quotes": ["quotes"], "reconcile": ["quotes", "reconcile"]}[
-            stage
-        ]
-    )
+    assert calls == {
+        "before": [],
+        "quotes": ["quotes"],
+        "reconcile": ["quotes", ("sources", {SYMBOL}), "reconcile"],
+    }[stage]
     assert instance._ordinary is None
 
 
