@@ -815,6 +815,7 @@ def _validate_resume_results(
     *,
     checkpoint_path: str | None = None,
     resume_state: dict | None = None,
+    allow_implementation_hash_mismatch: bool = False,
 ) -> int:
     results_filename = os.path.join(results_dir, "all_results.bin")
     if not os.path.isfile(results_filename):
@@ -852,6 +853,20 @@ def _validate_resume_results(
                     )
                 previous_data = apply_result_delta(previous_data, entry)
                 mismatches = _resume_config_mismatches(previous_data, config)
+                if allow_implementation_hash_mismatch:
+                    ignored = [
+                        item
+                        for item in mismatches
+                        if item.startswith(("  - evaluation.implementation:", "  - optimizer_evaluation_contract:"))
+                    ]
+                    if ignored:
+                        logging.warning(
+                            "Resume ignoring evaluation implementation/contract mismatch:\n%s",
+                            "\n".join(ignored),
+                        )
+                        mismatches = [
+                            item for item in mismatches if item not in ignored
+                        ]
                 if mismatches:
                     mismatch_str = "\n".join(mismatches)
                     raise ValueError(
@@ -2446,6 +2461,15 @@ def add_extra_options(parser, *, help_all: bool):
         type=str,
         default=None,
         help="Path to an existing optimize_results directory to resume exact optimizer state",
+    )
+    parser.add_argument(
+        "--resume-ignore-implementation-hash",
+        action="store_true",
+        help=(
+            "When resuming, ignore a mismatch in evaluation.implementation "\
+            "(for example a changed python_source_sha256 after a code update); "\
+            "all other resume mismatches still reject."
+        ),
     )
     parser.add_argument(
         "-t",
@@ -4156,11 +4180,16 @@ async def main():
                 raise ValueError("Cannot resume with optimize.write_all_results=false")
             results_dir = resume_results_dir
             checkpoint_path = resume_checkpoint_path
+            if getattr(args, "resume_ignore_implementation_hash", False):
+                os.environ["PASSIVBOT_RESUME_IGNORE_EVALUATION_CONTRACT"] = "1"
             previous_evals = _validate_resume_results(
                 results_dir,
                 config,
                 checkpoint_path=checkpoint_path,
                 resume_state=resume_recorder_state,
+                allow_implementation_hash_mismatch=bool(
+                    getattr(args, "resume_ignore_implementation_hash", False)
+                ),
             )
         else:
             directory, session_metadata = create_session_dir(

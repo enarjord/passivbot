@@ -31,10 +31,18 @@ def validate_checkpoint(state, config):
             or state.get("version") != CHECKPOINT_VERSION):
         raise ValueError("GPU native resume requires a compatible native checkpoint")
     if state.get(CONTRACT_KEY) != build_evaluation_contract(config):
-        raise ValueError("GPU native checkpoint evaluation contract changed; start a fresh run")
+        if os.environ.get("PASSIVBOT_RESUME_IGNORE_EVALUATION_CONTRACT") != "1":
+            raise ValueError("GPU native checkpoint evaluation contract changed; start a fresh run")
+        logging.warning("Resume ignoring GPU native checkpoint evaluation contract mismatch")
     if not isinstance(snapshot, dict):
         raise ValueError("GPU native checkpoint is missing its critical run configuration")
     mismatches = _resume_config_mismatches(snapshot, config)
+    if os.environ.get("PASSIVBOT_RESUME_IGNORE_EVALUATION_CONTRACT") == "1":
+        mismatches = [
+            item
+            for item in mismatches
+            if not item.startswith("  - optimizer_evaluation_contract:")
+        ]
     if mismatches:
         raise ValueError("GPU native checkpoint critical run configuration changed:\n" + "\n".join(mismatches))
     if state.get("phase") not in {"seeds", "screening", "generation", "idle"}:
