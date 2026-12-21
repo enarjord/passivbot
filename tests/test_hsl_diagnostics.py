@@ -786,7 +786,7 @@ async def test_failed_refresh_then_recovery_reports_expired_prior_wave(
     bot._maybe_log_health_summary = lambda: None
     bot._maybe_log_trailing_status = lambda: None
     bot.live_value = lambda key: 0.05
-    owner.schedule_history = owner.schedule_sources = lambda: None
+    owner.schedule_history = owner.schedule_sources = lambda *_: None
     owner._ordinary_plan = ordinary
     await owner.run()
     assert len(calls) == 2
@@ -971,7 +971,7 @@ async def test_ready_ordinary_plan_is_admitted_before_slow_reporting(
     bot._maybe_log_trailing_status = lambda: None
     bot.live_value = lambda key: 0.05
     bot.execute_order_plan_to_exchange = execute
-    owner.schedule_history = owner.schedule_sources = lambda: None
+    owner.schedule_history = owner.schedule_sources = lambda *_: None
     owner._ordinary_plan = ordinary
     await owner.run()
     assert admitted == [True]

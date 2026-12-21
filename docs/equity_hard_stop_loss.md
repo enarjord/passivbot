@@ -105,6 +105,12 @@ Forward CPU/GPU simulation keeps constant retained risk state per scope and proc
 facts once. Fills, budget changes and diagnostics do not rescan historical candles. Live
 startup/repair can reconstruct bounded history through the same Rust core.
 
+Live HSL checks local candles for newly held symbols and symbols that appear in the
+retained fill history. An empty startup pass leaves the first remote refresh due.
+If a read is already running, the next protective pass after it finishes picks up
+new symbols. HSL schedules remote refreshes at most once per minute. Trading continues
+during acquisition, so an early decision can still change as history arrives.
+
 Live targets five slow spans and at least every active policy's configured cooldown, within
 `live.startup.risk_bootstrap_max_lookback_minutes` (maximum 90 days). An enabled cooldown exceeding
 that cap fails live capability validation. Coverage, unknown prefix, shortened targets, ambiguous fills, missing historical

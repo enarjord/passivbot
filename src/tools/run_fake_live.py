@@ -837,8 +837,7 @@ async def _settle_fake_startup_inputs(bot, summaries, snapshot_dir):
     from live.hsl_live import owner
 
     instance = owner(bot)
-    # Skipping the initial trading cycle does not permit acquisitions started
-    # during bot preparation to straddle the first scenario-clock advance.
+    # Finish already-started reads without advancing scenario time or trading.
     for _ in range(8):
         tasks = _fake_input_tasks(bot, instance)
         _raise_fake_input_failures(bot, instance, tasks)
@@ -853,6 +852,23 @@ async def _settle_fake_startup_inputs(bot, summaries, snapshot_dir):
         dict(input_acquisition_pending=any(not task.done() for task in tasks)),
         summaries, snapshot_dir,
     )
+
+
+async def _start_fake_bot(bot, snapshot_dir):
+    # The first usable warmup capture can retain an unknown fill interval
+    # when market initialization's fill read loses a wall-clock race.
+    init_markets = bot.init_markets
+
+    async def init_and_settle(*args, **kwargs):
+        result = await init_markets(*args, **kwargs)
+        await _settle_fake_startup_inputs(bot, [], snapshot_dir)
+        return result
+
+    bot.init_markets = init_and_settle
+    try:
+        await bot.start_bot()
+    finally:
+        bot.init_markets = init_markets
 
 
 async def _run_fake_bot(
@@ -1232,9 +1248,9 @@ async def _run_fake_case(
         _prime_fake_fill_cache(bot, bot.cca)
         _prime_fake_candles(bot, bot.cca)
         _install_runtime_overrides(bot, scenario)
-        await bot.start_bot()
-        bot.debug_mode = False
         snapshot_dir = (output_dir / "snapshots") if snapshot_each_step else None
+        await _start_fake_bot(bot, snapshot_dir)
+        bot.debug_mode = False
         if snapshot_dir is not None:
             snapshot_dir.mkdir(parents=True, exist_ok=True)
         step_summaries = await _run_fake_bot(
