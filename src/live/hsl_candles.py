@@ -109,8 +109,13 @@ class CandleSourceReader:
             return _RESOLUTIONS
         return tuple(pair for pair in _RESOLUTIONS if pair[0] in advertised)
 
-    def has_batch_capacity(self):
-        return self.pending_reads + len(self.resolutions()) <= self.max_pending_reads
+    def can_overlap_batches(self):
+        # Even between symbols a sweep needs room for its next set of
+        # resolutions. A timed-out read can still own one of those slots.
+        return (
+            2 * len(self.resolutions()) <= self.max_pending_reads
+            and not any(task.cancelling() and not task.done() for task in self._pending.values())
+        )
 
     def _finished(self, key, task):
         if self._pending.get(key) is task:

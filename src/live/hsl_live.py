@@ -2431,8 +2431,17 @@ class Owner:
         for symbol in symbols:
             # Avoid repeatedly starting a partial batch while another
             # acquisition or cancellation-resistant read occupies the slots.
-            if overlapping and not self._reader.has_batch_capacity():
+            if overlapping and not self._reader.can_overlap_batches():
                 return
+            if (
+                remote and self._source_cache_task is not None
+                and not self._source_cache_task.done()
+                and not self._reader.can_overlap_batches()
+            ):
+                # A timeout during overlap can leave too few slots for
+                # the next remote symbol. Only the background sweep joins
+                # the already running cache batch. New additions yield above.
+                await self._source_cache_task
             source = await self._reader.acquire(
                 symbol,
                 start=start,
