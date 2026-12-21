@@ -1,7 +1,6 @@
 # AI Documentation Router
 
-Read `../../AGENTS.md` and `principles.md` first. Then load only the documents required by the
-current task.
+Read `../../AGENTS.md` and `principles.md` first, then only relevant contracts.
 
 ## Canonical Contracts
 
@@ -33,12 +32,11 @@ current task.
 | Planning, running, monitoring, or qualifying an optimization campaign | `runbooks/optimization_campaign.md` |
 | Core backtest/optimizer metric definitions, clocks and statuses | `features/backtest_metrics.md` |
 | Version selection, release trigger, release preparation, or publication | `runbooks/release.md` |
-| Autonomous PR review | `runbooks/pr_review.md` |
+| PR review and multi-agent coordination | `runbooks/pr_review.md` |
 | Crash discovery and stress-suite generation | `runbooks/crash_discovery.md` |
 | Structured live events | `features/live_events.md`, `features/live_events/<family>.md`, `generated/live_event_registry.md` |
 | Monitor persistence, recovery, rotation, retention | `features/monitor_persistence.md` |
 | Feature-specific change, or a subsystem without a contract | `features/README.md` and the relevant feature contract or guide |
 | Historical incident rationale | relevant file under `case_studies/` |
 
-Document classes, authoring rules, and checks are in
-[documentation validation](validation.md#documentation-classes).
+See [documentation classes, authoring rules and checks](validation.md#documentation-classes).

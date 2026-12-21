@@ -50,7 +50,8 @@ Drafts require an explicit request. Merge requires current-head review and CI.
 
 Evidence-backed replies in assigned PR review threads (findings, fixes, validation, disagreement)
 are authorized unless the user restricts public writes; private disclosures, unrelated messages,
-and merging are not. Follow `docs/ai/runbooks/pr_review.md` for adjudication.
+and merging are not. Follow the [review runbook](docs/ai/runbooks/pr_review.md) for every PR review and adjudication.
+Read [multi-agent review](docs/ai/runbooks/pr_review.md#multi-agent-review) before assigning reviewers.
 
 Describe net user-facing changes from the target branch in `CHANGELOG.md`: add new entries at the
 top of `Unreleased`, and extend an existing entry instead of adding a second one for the same
