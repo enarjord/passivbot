@@ -50,7 +50,7 @@ import sys
 import time
 import zlib
 import atexit
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -2082,7 +2082,7 @@ class CandlestickManager:
             )
         except Exception:
             self._remote_fetch_min_interval_ms = 0.0
-        self._remote_fetch_last_started_ms: int = 0
+        self._remote_fetch_last_started: float | None = None
 
         # Persistent HTTP session for archive fetches (created lazily)
         self._http_session: Optional["aiohttp.ClientSession"] = None
@@ -6951,32 +6951,34 @@ class CandlestickManager:
             await self._sleep_interruptible(wait_time, stage="rate_limit_backoff")
 
     async def _apply_remote_fetch_spacing(self, *, symbol: str, tf: str) -> None:
-        """Pace ccxt OHLCV calls from this manager to avoid local request bursts."""
-        self._raise_if_shutdown_requested("remote_fetch_spacing")
-        interval_ms = float(getattr(self, "_remote_fetch_min_interval_ms", 0.0) or 0.0)
+        """Check backoff after every queue wait and space starts, not completions."""
+        interval_ms = self._remote_fetch_min_interval_ms
         if interval_ms <= 0.0:
+            await self._apply_rate_limit_backoff()
             return
-        # Waiting for another request's spacing token consumes this caller's
-        # budget too. Expiry cancels this waiter, never the lock holder.
         async with asyncio.timeout(self._remote_fetch_time_remaining()):
             async with self._remote_fetch_spacing_lock:
                 self._raise_if_shutdown_requested("remote_fetch_spacing")
-                now_ms = _utc_now_ms()
-                last_started_ms = int(getattr(self, "_remote_fetch_last_started_ms", 0) or 0)
-                wait_ms = int(last_started_ms + interval_ms - now_ms)
-                if wait_ms > 0:
-                    self._log(
-                        "debug",
-                        "remote_fetch_spacing_wait",
-                        symbol=symbol,
-                        tf=tf,
-                        wait_ms=wait_ms,
-                        interval_ms=int(interval_ms),
-                    )
-                    with ema_timing.measure("remote_spacing_sleep", requested_ms=wait_ms):
-                        await self._sleep_interruptible(wait_ms / 1000.0, stage="remote_fetch_spacing")
-                    now_ms = _utc_now_ms()
-                self._remote_fetch_last_started_ms = int(now_ms)
+                last = self._remote_fetch_last_started
+                if last is not None:
+                    next_start = last + interval_ms / 1000.0
+                    while (delay := next_start - time.monotonic()) > 0.0:
+                        wait_ms = math.ceil(delay * 1000.0)
+                        self._log(
+                            "debug",
+                            "remote_fetch_spacing_wait",
+                            symbol=symbol,
+                            tf=tf,
+                            wait_ms=wait_ms,
+                            interval_ms=int(interval_ms),
+                        )
+                        with ema_timing.measure("remote_spacing_sleep", requested_ms=wait_ms):
+                            await self._sleep_interruptible(delay, stage="remote_fetch_spacing")
+                # A peer may have received a 429 while we were waiting. Keep
+                # the lock until the pause ends so waiters cannot burst on release.
+                await self._apply_rate_limit_backoff()
+                self._remote_fetch_time_remaining()
+                self._remote_fetch_last_started = time.monotonic()
 
     async def _set_global_rate_limit(self, backoff_seconds: float = 5.0) -> None:
         """Set a global rate limit backoff that affects all concurrent requests."""
@@ -7094,60 +7096,50 @@ class CandlestickManager:
                 if "bybit" in exid:
                     params.setdefault("category", "linear")
 
-                await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
-                remaining_budget = self._remote_fetch_time_remaining()
-                t0 = time.monotonic()
-                self._emit_remote_fetch(
-                    {
-                        "kind": "ccxt_fetch_ohlcv",
-                        "stage": "start",
-                        "exchange": str(self._ex_id),
-                        "symbol": symbol,
-                        "tf": tf_norm,
-                        "since_ts": int(since_ms),
-                        "limit": int(request_limit),
-                        "attempt": int(attempt + 1),
-                        "params": dict(params),
-                    }
-                )
-                start_emitted = True
-                self._log(
-                    "debug",
-                    "ccxt_fetch_ohlcv",
-                    symbol=symbol,
-                    tf=tf_norm,
-                    since_ts=int(since_ms),
-                    limit=request_limit,
-                    attempt=attempt + 1,
-                    param_keys=_bounded_remote_fetch_param_keys(params),
-                )
-                remaining_budget = self._remote_fetch_time_remaining()
-                request_timeout = asyncio.timeout(remaining_budget)
-                async with request_timeout:
-                    if getattr(self, "_net_sem", None) is not None:
-                        async with self._net_sem:  # type: ignore[attr-defined]
-                            # Re-check rate limit after acquiring semaphore.
-                            # Tasks may have been queued before a 429 set the
-                            # global backoff; honour it now instead of firing
-                            # immediately after the semaphore unblocks.
-                            await self._apply_rate_limit_backoff()
-                            entered_exchange_fetch = True
-                            res = await ex.fetch_ohlcv(
-                                symbol,
-                                timeframe=tf_norm,
-                                since=since_ms,
-                                limit=request_limit,
-                                params=params,
-                            )
-                    else:
-                        entered_exchange_fetch = True
-                        res = await ex.fetch_ohlcv(
-                            symbol,
-                            timeframe=tf_norm,
-                            since=since_ms,
-                            limit=request_limit,
-                            params=params,
-                        )
+                # Slot contention and spacing share the acquisition deadline.
+                # A waiter must not spend its spacing interval in the slot queue.
+                request_timeout = asyncio.timeout(self._remote_fetch_time_remaining())
+                async with request_timeout, self._net_sem or nullcontext():
+                    await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
+                    self._remote_fetch_time_remaining()
+                    t0 = time.monotonic()
+                    self._emit_remote_fetch(
+                        {
+                            "kind": "ccxt_fetch_ohlcv",
+                            "stage": "start",
+                            "exchange": str(self._ex_id),
+                            "symbol": symbol,
+                            "tf": tf_norm,
+                            "since_ts": int(since_ms),
+                            "limit": int(request_limit),
+                            "attempt": int(attempt + 1),
+                            "params": dict(params),
+                        }
+                    )
+                    start_emitted = True
+                    self._log(
+                        "debug",
+                        "ccxt_fetch_ohlcv",
+                        symbol=symbol,
+                        tf=tf_norm,
+                        since_ts=int(since_ms),
+                        limit=request_limit,
+                        attempt=attempt + 1,
+                        param_keys=_bounded_remote_fetch_param_keys(params),
+                    )
+                    self._remote_fetch_time_remaining()
+                    # Synchronous start observers may take time. Anchor the
+                    # next interval at transport entry, with no intervening await.
+                    if self._remote_fetch_min_interval_ms > 0.0:
+                        self._remote_fetch_last_started = time.monotonic()
+                    entered_exchange_fetch = True
+                    res = await ex.fetch_ohlcv(
+                        symbol,
+                        timeframe=tf_norm,
+                        since=since_ms,
+                        limit=request_limit,
+                        params=params,
+                    )
                 first_ts = None
                 last_ts = None
                 if res:
