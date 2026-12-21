@@ -107,8 +107,9 @@ startup/repair can reconstruct bounded history through the same Rust core.
 
 Live HSL checks local candles for newly held symbols and symbols that appear in the
 retained fill history. An empty startup pass leaves the first remote refresh due.
-If a read is already running, the next protective pass after it finishes picks up
-new symbols. HSL schedules remote refreshes at most once per minute. Trading continues
+New symbols can use local history while a remote refresh of other symbols is still
+running. Local checks prioritize held symbols, then flat symbols with the most recent
+fills. HSL schedules remote refreshes at most once per minute. Trading continues
 during acquisition, so an early decision can still change as history arrives.
 
 Live targets five slow spans and at least every active policy's configured cooldown, within

@@ -119,13 +119,19 @@ planner's market-snapshot surface. A protective wave stamps its cohort when it h
 retired-order work, under the same input validation and write admission rules.
 Schedule candle reads from the protective capture's held positions and in-window
 canonical fills, including cached fills before a successful remote receipt. Order-only
-and approved flat symbols do not expand this cohort. Freeze the request before
-protective writes. While a read is running, leave it intact. On the next idle
-protective capture, prune departed symbols and read new members from local cache
-before any due remote refresh. Publish each symbol independently. Empty or failed
-reads count as attempts until the next routine refresh. Only scheduling a nonempty
-remote cohort advances the 60-second deadline. Acquisition never gates protection
-or certifies that a reconstructed cooldown is complete.
+and approved flat symbols do not expand this cohort. Freeze each request before
+protective writes. One owner shares a bounded reader across local and remote work.
+For new symbols, check held positions first and then flat symbols by most recent
+in-window fill across both sides, breaking ties by symbol. This ordering is only an
+acquisition hint. Rust determines gross flattening and cooldown qualification.
+
+A remote sweep follows its initial local batch. While that sweep runs, a protective
+capture can start one cache-only batch for newly relevant symbols. Further additions
+coalesce at the next capture after that cache batch finishes. Keep the remote cohort
+fixed and prune departed symbols when both tasks are idle. Publish each symbol's
+resolutions together. Empty or failed reads count as attempts until the next routine
+refresh. Only scheduling a nonempty remote cohort advances the 60-second deadline.
+Acquisition never gates protection or certifies that a reconstructed cooldown is complete.
 
 With HSL enabled, one owned background task prepares the ordinary symbol universe,
 remote candle data, EMA inputs and quotes. It can join an account refresh already in flight
