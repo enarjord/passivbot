@@ -117,8 +117,16 @@ or safety proof; losing the initializer declares a new bounded bootstrap.
 Passive per-symbol HSL quote reads update the owner's factual quote cache without stamping the
 planner's market-snapshot surface. A protective wave stamps its cohort when it has panic or
 retired-order work, under the same input validation and write admission rules.
-Freeze each candle acquisition's requested symbol cohort when scheduling it. Later
-position or fill refreshes cannot remove a source from that in-flight request.
+Schedule candle reads from the protective capture's held positions and in-window
+canonical fills, including cached fills before a successful remote receipt. Order-only
+and approved flat symbols do not expand this cohort. Freeze the request before
+protective writes. While a read is running, leave it intact. On the next idle
+protective capture, prune departed symbols and read new members from local cache
+before any due remote refresh. Publish each symbol independently. Empty or failed
+reads count as attempts until the next routine refresh. Only scheduling a nonempty
+remote cohort advances the 60-second deadline. Acquisition never gates protection
+or certifies that a reconstructed cooldown is complete.
+
 With HSL enabled, one owned background task prepares the ordinary symbol universe,
 remote candle data, EMA inputs and quotes. It can join an account refresh already in flight
 before giving the current owned fill task up to two seconds. Early trailing work only preloads

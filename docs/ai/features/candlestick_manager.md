@@ -614,8 +614,9 @@ diagnostic; it never supplies a trading decision.
 Invalid producer shapes, programming errors and cancellation propagate. Acquisition
 wrappers are cancelled and awaited; underlying cancellation-resistant reads remain
 tracked within the fixed capacity until completion. Late exceptions are consumed;
-unexpected late programming failures are raised on the next acquisition instead of
-silently hidden. No source projection is written into factual caches. The caller owns
+unexpected late programming failures surface on the next owner input poll or
+acquisition, even when the symbol has left the cohort. No source projection is
+written into factual caches. The caller owns
 background scheduling and coherent current-state capture; this staged reader alone
 does not activate hsl trading.
 
