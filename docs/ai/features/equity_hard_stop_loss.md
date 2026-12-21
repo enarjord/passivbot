@@ -208,6 +208,10 @@ fill history is confirmed, covered, and idle, waking immediately back to the 5-s
 (while respecting explicit retry-after deadlines) when fill confirmation, coverage recovery,
 position/fill settling, trailing anchor confirmation, a missing acknowledged entry, unresolved
 write/close recovery, or a failed fill refresh requires prompt polling.
+A due poll blocked by position settling or an in-flight read stays due for the next eligible
+pass. If a slow read already satisfied the confirmation, resume normal polling. A newer
+position revision or overlap request still needs its own read. Respect exchange retry
+deadlines and keep strict history coverage checks on the fast cadence during repair backoff.
 It can join an account refresh already in flight before native calculation and
 reacquires canonical quotes after the wait. If another refresh starts during quote
 renewal or the final local candle read, the background task can join it once and
