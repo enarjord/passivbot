@@ -7750,7 +7750,7 @@ class Passivbot:
         return await executor.execute_orders_parent(self, orders)
 
     async def execute_cancellations_parent(self, orders: [dict]) -> [dict]:
-        """Submit a batch of cancellations, prioritising reduce-only orders."""
+        """Submit ranked cancellations within the active wave and batch limits."""
         return await executor.execute_cancellations_parent(self, orders)
 
     def log_order_action(

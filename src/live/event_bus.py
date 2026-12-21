@@ -372,6 +372,8 @@ class ReasonCodes:
     ENTRY_ORDER_MISSING = "entry_order_missing"
     PREPARED_INPUTS_EXPIRED = "prepared_inputs_expired"
     EXCHANGE_MARGIN_RETRY = "exchange_margin_retry"
+    CANCEL_ADMISSION_DENIED = "cancel_admission_denied"
+    ORDINARY_CANCEL_WAVE_STOPPED = "ordinary_cancel_wave_stopped"
     CANCEL_BATCH_CAPACITY = "cancel_batch_capacity"
     BATCH_CAPACITY = "batch_capacity"
     LENGTH_MISMATCH = "length_mismatch"

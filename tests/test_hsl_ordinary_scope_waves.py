@@ -692,3 +692,174 @@ async def test_scope_wave_permits_sub_tolerance_raw_balance_jitter_for_independe
 
     bot._ensure_freshness_ledger().stamp("balance", now_ms=NOW)
     assert create_wave.permits(bot, independent_entry, "create") is False
+
+
+async def _native_reprice_plan(bot, symbols, ask):
+    import passivbot_rust as pbr
+    from live import reconciler
+    from test_orchestrator_json_api import compute, make_input, make_symbol
+
+    prices = dict.fromkeys(symbols, 100.0)
+    inputs = make_input(balance=1000.0, symbols=[
+        make_symbol(
+            i, bid=100.0, ask=ask,
+            long_pos_size=bot.positions[symbol]["long"]["size"],
+            long_pos_price=bot.positions[symbol]["long"]["price"],
+            long_mode="normal", long_bp={"n_positions": 5},
+        ) for i, symbol in enumerate(symbols)
+    ])
+    inputs["global"]["global_bot_params"]["long"]["n_positions"] = 5
+    rows = reconciler.validate_rust_orchestrator_output(
+        compute(pbr, inputs), dict(enumerate(symbols)), inputs
+    )
+    tuples = {symbol: [] for symbol in symbols}
+    for row in rows:
+        role = row["order_type"]
+        tuples[symbols[row["symbol_idx"]]].append((
+            row["qty"], row["price"], role, pbr.order_type_snake_to_id(role),
+            row["execution_type"], row["execution_priority"],
+        ))
+    ideals, _ = reconciler.to_executable_orders(bot, tuples, prices)
+    return await reconciler.calc_orders_to_cancel_and_create_from_ideal(
+        bot, ideals, sort_prices=prices, apply_mode_filters=False,
+        collect_fresh_entry_eligibility=False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", [1, 5])
+@pytest.mark.parametrize("covered", [True, False])
+async def test_close_dependency_across_confirmed_plans(scope_bot, execution_shell, capacity, covered):
+    """Only one cancel gets through per plan, even when five scopes fit."""
+    import passivbot_rust as pbr
+    from test_order_churn_cancel_first import _capture_close_capacity_snapshot
+
+    bot, owner, events = scope_bot
+    bot.tif = "good_till_cancelled"
+    bot._order_churn_gate_enabled_for_connector = True
+    bot._account_invalidation_generation = 0
+    bot._create_failure_guard = CreateFailureGuard()
+    deferred = []
+    bot._emit_execution_cancel_filter_event = lambda **event: deferred.append(event)
+    bot._build_order_params = lambda order: {"clientOrderId": order["custom_id"]}
+    bot.format_custom_id_single = lambda kind: f"pb-0x{kind:04x}-new"
+    for method in (
+        "_snapshot_actual_orders", "_reconcile_symbol_orders", "_annotate_order_deltas",
+        "_apply_order_match_tolerance", "_sort_orders_at_market_prices", "_finalize_reduce_only_orders",
+    ):
+        setattr(bot, method, getattr(Passivbot, method).__get__(bot))
+    live_value = bot.live_value
+    settings = {"max_n_cancellations_per_batch": capacity, "order_match_tolerance_fraction": 0.0002}
+    bot.live_value = lambda key: settings[key] if key in settings else live_value(key)
+    symbols = [SYMBOL, OTHER, "CCC/USDT:USDT", "DDD/USDT:USDT", "EEE/USDT:USDT"]
+    bot.positions = {}
+    bot.open_orders = {}
+    for i, symbol in enumerate(symbols):
+        owner.quotes[symbol] = MarketSnapshot(symbol, 100.0, 101.0, 100.0, NOW, "fixture")
+        bot.positions[symbol] = {
+            "long": {"size": 0.0 if i else 1.0, "price": 0.0 if i else 100.0},
+            "short": {"size": 0.0, "price": 0.0},
+        }
+        kind = "entry_initial_normal_long" if i else "entry_grid_normal_long"
+        bot.open_orders[symbol] = [dict(
+            _order("entry"), id=f"entry-{i}", symbol=symbol, price=100.0 - i if i else 90.0,
+            clientOrderId=f"pb-0x{pbr.order_type_snake_to_id(kind):04x}-entry{i}",
+        )]
+    if covered:
+        bot.open_orders[SYMBOL].append(dict(
+            _order("close"), id="old", symbol=SYMBOL, side="sell", reduce_only=True,
+            price=100.5, clientOrderId=f"pb-0x{pbr.order_type_snake_to_id('close_grid_long'):04x}-old",
+        ))
+
+    sent = []
+
+    async def fetch(url, method):
+        name, symbol = url.split("|", 1)
+        sent.append(name)
+        # Another account observation invalidates the plan before the next write.
+        bot._account_invalidation_generation += 1
+        return dict(id=name, symbol=symbol, filled=0, status="canceled" if method == "DELETE" else "open")
+
+    async def cancel_order(order_id, symbol):
+        return await bot.cca.fetch(f"{order_id}|{symbol}", method="DELETE")
+
+    async def create_order(*, symbol, side, price, **_):
+        assert (symbol, side, price) == (SYMBOL, "sell", 102.0)
+        return await bot.cca.fetch(f"new|{symbol}", method="POST")
+
+    bot.cca = SimpleNamespace(fetch=fetch, create_order=create_order, cancel_order=cancel_order)
+    expected = ["entry-0"] + (["old"] if covered else []) + ["new"]
+    for index, name in enumerate(expected):
+        wave = execution_shell[0]
+        wave.update(cancel_sent=0, cancel_selected=0, cancel_deferrals={})
+        # Refresh the exchange view and compute a fresh native plan each time.
+        bot.fetched_open_orders = [o.copy() for rows in bot.open_orders.values() for o in rows]
+        ledger = bot._ensure_freshness_ledger()
+        snapshot = _capture_close_capacity_snapshot(bot, ledger)
+        for surface, state in ledger.surfaces.items():
+            ledger.stamp(surface, state.signature, now_ms=NOW)
+        cancels, creates = await _native_reprice_plan(
+            bot, symbols, ask=102.0 if name == "new" else 101.0
+        )
+        assert len(cancels) == 5 + int(covered) - index
+        if not index:
+            assert cancels[-1]["id"] == "entry-0"
+        observation = hsl_live.Wave(
+            NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+            hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(),
+            bot._account_invalidation_generation,
+        )
+        owner.capture = lambda **_: observation
+        owner.bind(observation, cancels, creates, ordinary=True)
+        assert await owner._service_ordinary(
+            (cancels, creates, snapshot, observation), {"ordinary_execute": 0}, now=NOW
+        ) is None
+        assert sent == expected[:index + 1]
+        if name != "new":
+            assert bot.cancelled == sent
+            assert bot.created == []
+            assert wave["cancel_selected"] == capacity
+            if len(cancels) > capacity:
+                assert deferred[-1]["data"]["requested_count"] == len(cancels)
+                assert deferred[-1]["data"]["selected_count"] == capacity
+                assert deferred[-1]["data"]["submitted_count"] == capacity
+            assert wave["cancel_sent"] == wave["cancel_posted"] == 1
+            assert wave["cancel_deferrals"] == (
+                {"cancel_admission_denied": 1, "ordinary_cancel_wave_stopped": 3}
+                if capacity == 5 else {}
+            )
+            assert events[-1]["event_type"] == EventTypes.EXECUTION_CANCEL_FIRST_BARRIER
+            bot.open_orders[SYMBOL] = [o for o in bot.open_orders[SYMBOL] if o["id"] != name]
+    assert bot.created == ["new"]
+
+
+@pytest.mark.asyncio
+async def test_gtc_close_still_requires_fill_confirmation_at_submission(scope_bot):
+    from test_order_churn_cancel_first import _limit_close
+
+    bot, owner, events = scope_bot
+    bot.tif = "good_till_cancelled"
+    bot._loss_gate_enabled = lambda: True
+    bot.positions = {
+        SYMBOL: {"long": {"size": 1.0, "price": 100.0}, "short": {"size": 0.0, "price": 0.0}}
+    }
+    bot.open_orders = {}
+    close = dict(_limit_close("close"), symbol=SYMBOL, id="close", price=110.0)
+    bot.cca = SimpleNamespace(create_order=lambda **_: pytest.fail("GTC reached transport"))
+    ledger = bot._ensure_freshness_ledger()
+    ledger.begin_epoch()
+    ledger.stamp("fills", now_ms=NOW)
+    observation = hsl_live.Wave(
+        NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+        fill_write_facts=owner._fill_write_facts(),
+    )
+    owner.capture = lambda **_: observation
+    owner.bind(observation, [], [close], ordinary=True)
+    assert owner.admit(close, "create")
+    bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
+    assert not owner.admit(close, "create")
+    assert await bot.execute_orders_parent([close]) == []
+    assert events[-1]["event_type"] == EventTypes.EXECUTION_CREATE_SKIPPED
+    assert events[-1]["data"]["pending_confirmations"] == ["fills"]
+    assert bot.created == []
