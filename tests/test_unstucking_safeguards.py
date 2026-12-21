@@ -27,12 +27,6 @@ def _empty_orchestrator_output(input_json: str) -> str:
             input_mode = symbol[pside].get("mode")
             position_size = float(symbol[pside]["position"]["size"])
             has_position = position_size != 0.0
-            if has_position and input_mode not in {"panic", "manual"}:
-                close_availability.append({
-                    "symbol_idx": symbol["symbol_idx"], "pside": pside,
-                    "status": "evaluated_none", "degraded_threshold_only": False,
-                    "entries_suppressed": False,
-                })
             selection_effective_mode = (
                 "normal"
                 if input_mode is None
@@ -45,6 +39,16 @@ def _empty_orchestrator_output(input_json: str) -> str:
                 and float(side_params["total_wallet_exposure_limit_ratio"]) > 0.0
                 and int(side_params["n_positions"]) > 0
             )
+            if has_position and input_mode not in {"panic", "manual"}:
+                close_availability.append({
+                    "symbol_idx": symbol["symbol_idx"], "pside": pside,
+                    "status": "evaluated_none", "degraded_threshold_only": False,
+                    "entries_suppressed": False,
+                    "entry_status": (
+                        "evaluated" if global_side_enabled and input_mode != "tp_only"
+                        else "not_requested"
+                    ),
+                })
             effective_mode = selection_effective_mode
             symbol_side_eligible = (
                 bool(symbol.get("tradable", False))

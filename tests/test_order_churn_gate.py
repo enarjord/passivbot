@@ -253,7 +253,9 @@ def _raw_admitted_unstuck_allocation(order: dict) -> dict:
     }
 
 
-def _raw_rust_output(orders=None, *, symbol_states=None, close_allocations=()) -> dict:
+def _raw_rust_output(
+    orders=None, *, symbol_states=None, close_allocations=(), held_entry_status="evaluated"
+) -> dict:
     if orders is None:
         orders = []
     if symbol_states is None:
@@ -278,6 +280,11 @@ def _raw_rust_output(orders=None, *, symbol_states=None, close_allocations=()) -
         "orders": orders,
         "diagnostics": {
             "warnings": [],
+            "close_availability": [] if held_entry_status is None else [{
+                "symbol_idx": 0, "pside": "long", "status": "evaluated_none",
+                "entry_status": held_entry_status, "degraded_threshold_only": False,
+                "entries_suppressed": False,
+            }],
             "symbol_states": symbol_states,
             "loss_gate_blocks": [],
             "close_allocations": list(close_allocations),
@@ -288,7 +295,9 @@ def _raw_rust_output(orders=None, *, symbol_states=None, close_allocations=()) -
 
 
 def _raw_rust_output_for_long_mode(orders, input_mode: str) -> dict:
-    out = _raw_rust_output(orders)
+    out = _raw_rust_output(
+        orders, held_entry_status=None if input_mode in ("manual", "panic") else "evaluated"
+    )
     out["diagnostics"]["symbol_states"][0]["long"].update(
         input_mode=input_mode,
         effective_mode=input_mode,
@@ -1351,7 +1360,7 @@ def _panic_limit_case(
         order_type=f"close_panic_{pside}",
         execution_priority="risk_critical",
     )
-    out = _raw_rust_output([order])
+    out = _raw_rust_output([order], held_entry_status=None if pside == "long" else "evaluated")
     out["diagnostics"]["symbol_states"][0][pside].update(
         input_mode="panic",
         effective_mode="panic",
@@ -1674,7 +1683,7 @@ def test_raw_rust_output_rejects_flat_entry_for_globally_disabled_side(
     ids=["entry", "close"],
 )
 def test_raw_rust_output_zero_capacity_held_side_blocks_entries_but_keeps_closes(order):
-    out = _raw_rust_output([order])
+    out = _raw_rust_output([order], held_entry_status="not_requested")
     out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
     submitted = _raw_rust_input(long_pos_size=1.0, long_total_wallet_exposure_limit_ratio=0.0)
     if order["order_type"].startswith("entry_"):
@@ -1734,7 +1743,7 @@ def test_raw_rust_output_accepts_recursive_flat_grid_entry_batch(strategy_kind):
         ),
     ]
 
-    out = _raw_rust_output(orders)
+    out = _raw_rust_output(orders, held_entry_status=None)
     out["diagnostics"]["forager_selections"] = [_raw_forager_selection()]
 
     assert reconciler.validate_rust_orchestrator_output(
@@ -1746,7 +1755,7 @@ def test_raw_rust_output_accepts_recursive_flat_grid_entry_batch(strategy_kind):
 
 def test_raw_rust_output_accepts_flat_ema_anchor_entry_batch():
     order = _raw_rust_order(order_type="entry_ema_anchor_long")
-    out = _raw_rust_output([order])
+    out = _raw_rust_output([order], held_entry_status=None)
     out["diagnostics"]["forager_selections"] = [_raw_forager_selection()]
 
     assert reconciler.validate_rust_orchestrator_output(
@@ -1945,7 +1954,7 @@ def _two_flat_long_symbol_inputs(*, forced_normal: bool = False):
                 },
             }
         )
-    return orchestrator_input, _raw_rust_output(symbol_states=symbol_states)
+    return orchestrator_input, _raw_rust_output(symbol_states=symbol_states, held_entry_status=None)
 
 
 def test_raw_rust_output_rejects_flat_active_set_above_submitted_position_cap():
@@ -2037,7 +2046,7 @@ def test_raw_rust_output_allows_inactive_forced_normal_when_capacity_is_full():
 
 
 def test_raw_rust_output_allows_one_way_blocked_forced_normal_flat_side():
-    out = _raw_rust_output()
+    out = _raw_rust_output(held_entry_status=None)
     out["diagnostics"]["symbol_states"][0]["long"].update(
         input_mode="normal",
         effective_mode="normal",
@@ -2883,7 +2892,7 @@ def test_raw_rust_output_keeps_held_entry_for_submitted_nontradable_side():
 
 
 def test_raw_rust_output_keeps_active_held_side_when_globally_disabled():
-    out = _raw_rust_output()
+    out = _raw_rust_output(held_entry_status="not_requested")
     out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
     assert reconciler.validate_rust_orchestrator_output(
         out,
@@ -3173,7 +3182,7 @@ def test_raw_rust_output_rejects_loss_gate_block_for_non_gateable_mode(long_mode
 
 
 def test_raw_rust_output_keeps_reducer_loss_gate_block_at_zero_entry_capacity():
-    out = _raw_rust_output()
+    out = _raw_rust_output(held_entry_status="not_requested")
     out["diagnostics"]["symbol_states"][0]["long"]["allow_initial"] = False
     out["diagnostics"]["loss_gate_blocks"] = [_raw_loss_gate_block()]
 
@@ -3376,7 +3385,7 @@ def test_raw_rust_output_rejects_malformed_consumed_diagnostics(diagnostics, err
 
 
 def test_raw_rust_output_accepts_complete_consumed_diagnostics():
-    out = _raw_rust_output()
+    out = _raw_rust_output(held_entry_status=None)
     out["diagnostics"].update(
         {
             "min_effective_cost_blocks": [_raw_min_effective_cost_block()],
@@ -3420,7 +3429,7 @@ def test_raw_rust_output_rejects_flat_active_pair_missing_forager_selection():
 
 def test_raw_rust_output_accepts_forager_selection_losing_one_way_tie_break():
     order = _raw_rust_order(order_type="entry_initial_normal_long")
-    out = _raw_rust_output([order])
+    out = _raw_rust_output([order], held_entry_status=None)
     out["diagnostics"]["symbol_states"][0]["short"].update(
         input_mode=None,
         effective_mode="normal",

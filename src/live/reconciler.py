@@ -1837,6 +1837,7 @@ def _submitted_rust_input_context(
     *,
     active_entry_cooldowns: set[tuple[int, str]] | None = None,
     cooldown_cutoffs: dict[tuple[int, str], int] | None = None,
+    unavailable_cooldowns: set[tuple[int, str]] | None = None,
 ) -> tuple[
     dict[tuple[int, str], object],
     dict[int, tuple[float, float]],
@@ -2138,6 +2139,8 @@ def _submitted_rust_input_context(
             else:
                 entry_cooldown_active[(symbol_idx, pside)] = False
             if cooldown_unavailable:
+                if unavailable_cooldowns is not None:
+                    unavailable_cooldowns.add((symbol_idx, pside))
                 entry_cooldown_active[(symbol_idx, pside)] = True
             elif active_entry_cooldowns is not None and entry_cooldown_active[(symbol_idx, pside)]:
                 active_entry_cooldowns.add((symbol_idx, pside))
@@ -2250,7 +2253,7 @@ _CLOSE_AVAILABILITY_STATUSES = frozenset(
     {"evaluated_with_orders", "evaluated_none", "close_unavailable"}
 )
 _CLOSE_AVAILABILITY_FIELDS = frozenset(
-    {"symbol_idx", "pside", "status", "degraded_threshold_only", "entries_suppressed"}
+    {"symbol_idx", "pside", "status", "entry_status", "degraded_threshold_only", "entries_suppressed"}
 )
 
 
@@ -2260,8 +2263,11 @@ def _validate_rust_close_availability(
     orchestrator_input: dict,
     expected_symbol_idxs: set[int],
     submitted_position_sizes: dict[tuple[int, str], float],
+    side_enabled: dict[str, bool],
+    strategy_warnings: set[tuple[int, str]],
+    unavailable_cooldowns: set[tuple[int, str]],
 ) -> None:
-    """Validate per held side close-branch availability against the batch.
+    """Validate held-side entry and close availability against the batch.
 
     ``close_unavailable`` is a fail-closed planning fact: the batch must carry no
     entry and no ordinary strategy close for that side; only independent risk
@@ -2270,11 +2276,14 @@ def _validate_rust_close_availability(
     """
     if not isinstance(rows, list):
         raise FatalBotException("Rust orchestrator close_availability must be a list")
-    trailing_available: dict[tuple[int, str], bool] = {}
-    for row in orchestrator_input["symbols"]:
-        for pside in ("long", "short"):
-            value = row[pside].get("trailing_available", True)
-            trailing_available[(row["symbol_idx"], pside)] = value is not False
+    held = {
+        (symbol["symbol_idx"], pside): symbol
+        for symbol in orchestrator_input["symbols"]
+        for pside in ("long", "short")
+        if submitted_position_sizes[(symbol["symbol_idx"], pside)] != 0.0
+        and symbol[pside]["mode"] not in {"manual", "panic"}
+    }
+    entry_unavailable = set()
     seen: set[tuple[int, str]] = set()
     unavailable: set[tuple[int, str]] = set()
     for row_idx, row in enumerate(rows):
@@ -2302,34 +2311,46 @@ def _validate_rust_close_availability(
         if pair in seen:
             raise FatalBotException(f"{context} duplicates a position side")
         seen.add(pair)
-        if submitted_position_sizes[pair] == 0.0:
-            raise FatalBotException(f"{context} reports a flat submitted side")
+        if pair not in held:
+            raise FatalBotException(f"{context} reports an unrequested close branch")
+        symbol = held[pair]
+        side = symbol[pside]
+        requested = side_enabled[pside] and side["mode"] != "tp_only"
+        entry = row["entry_status"]
+        if entry not in ("not_requested", "evaluated", "input_unavailable", "rms_unavailable"):
+            raise FatalBotException(f"{context} has invalid entry_status")
+        if (entry != "not_requested") != requested:
+            raise FatalBotException(f"{context} contradicts submitted entry eligibility")
+        if entry in ("input_unavailable", "rms_unavailable"):
+            if pair not in strategy_warnings:
+                raise FatalBotException(f"{context} missing strategy input warning")
+            entry_unavailable.add(pair)
+        if entry == "evaluated" and pair in unavailable_cooldowns:
+            raise FatalBotException(f"{context} evaluated entry with unavailable cooldown")
+        if entry == "rms_unavailable":
+            span = side["bot_params"].get("rms_directionality_ema_span_minutes")
+            if pair not in unavailable_cooldowns or span is None or (
+                span not in symbol.get("rms_directionality_unavailable", {}).get("current", [])
+                and span not in symbol.get("rms_directionality_warmup_spans", [])
+            ):
+                raise FatalBotException(f"{context} contradicts submitted RMS inputs")
         if degraded and (
-            trailing_available[pair]
+            side.get("trailing_available", True)
             or status not in {"evaluated_with_orders", "evaluated_none"}
         ):
             raise FatalBotException(
                 f"{context} reports a degraded close inconsistent with submitted trailing"
             )
-        if suppressed and status != "close_unavailable":
-            raise FatalBotException(
-                f"{context} suppresses entries without an unavailable close branch"
-            )
+        if suppressed != (status == "close_unavailable" and requested):
+            raise FatalBotException(f"{context} has inconsistent entry suppression")
         if status == "close_unavailable":
             unavailable.add(pair)
-    for symbol in orchestrator_input["symbols"]:
-        for pside in ("long", "short"):
-            pair = (symbol["symbol_idx"], pside)
-            side = symbol[pside]
-            if (
-                submitted_position_sizes[pair] != 0.0
-                and side.get("mode") not in {"manual", "panic"}
-                and (symbol.get("allow_missing_strategy_inputs") or not trailing_available[pair])
-                and pair not in seen
-            ):
-                raise FatalBotException("Rust orchestrator missing held-side close_availability")
+    if held.keys() != seen:
+        raise FatalBotException("Rust orchestrator missing held-side close_availability")
     for order_idx, order in enumerate(orders):
         pair = (order["symbol_idx"], order["pside"])
+        if pair in entry_unavailable and order["order_type"].startswith("entry_"):
+            raise FatalBotException(f"Rust orchestrator order {order_idx} has unavailable entry inputs")
         if pair not in unavailable:
             continue
         order_type = str(order["order_type"])
@@ -2692,6 +2713,7 @@ def validate_rust_orchestrator_output(
     expected_symbol_idxs = set(idx_to_symbol)
     partial_orders = _submitted_partial_orders(orchestrator_input, expected_symbol_idxs)
     cooldown_cutoffs = {}
+    unavailable_cooldowns = set()
     (
         submitted_input_modes,
         submitted_order_books,
@@ -2711,6 +2733,7 @@ def validate_rust_orchestrator_output(
     ) = _submitted_rust_input_context(
         orchestrator_input, expected_symbol_idxs,
         active_entry_cooldowns=active_entry_cooldowns, cooldown_cutoffs=cooldown_cutoffs,
+        unavailable_cooldowns=unavailable_cooldowns,
     )
     seen_conversion_identities = {}
     aggregate_close_qty: dict[tuple[int, str], float] = {}
@@ -3032,6 +3055,7 @@ def validate_rust_orchestrator_output(
             "projected_twe_after_allowed_reductions",
         },
     }
+    strategy_warnings = set()
     for warning_idx, warning in enumerate(warnings):
         context = f"warning {warning_idx}"
         if not isinstance(warning, dict) or len(warning) != 1:
@@ -3075,6 +3099,8 @@ def validate_rust_orchestrator_output(
                     raise FatalBotException(f"Rust orchestrator {context} has invalid partial fill warning")
             if variant == "strategy_input_unavailable":
                 scope = details.get("scope")
+                if scope == "strategy_orders":
+                    strategy_warnings.add((symbol_idx, pside))
                 if not isinstance(scope, str) or scope not in {
                     "forager_selection",
                     "one_way_arbitration",
@@ -3746,6 +3772,9 @@ def validate_rust_orchestrator_output(
         orchestrator_input,
         expected_symbol_idxs,
         submitted_position_sizes,
+        submitted_global_side_enablement,
+        strategy_warnings,
+        unavailable_cooldowns,
     )
     return orders
 
