@@ -10483,30 +10483,7 @@ class Passivbot:
             )
         if not isinstance(executed, dict):
             return False
-        if executed.get("_passivbot_cancel_requires_full_authoritative_confirmation"):
-            return True
-        if str(executed.get("status")).lower() in {"filled", "closed", "partially_filled"}:
-            return True
-        # A reported filled quantity is authoritative. Some venues report zero
-        # remaining on a cancelled order, so remaining is used only without it.
-        filled = executed.get("filled")
-        if filled not in (None, ""):
-            try:
-                filled = float(filled)
-            except (ValueError, TypeError):
-                return True
-            return not math.isfinite(filled) or filled != 0
-        remaining, amount = executed.get("remaining"), executed.get("amount")
-        if remaining in (None, "") or amount in (None, ""):
-            return False
-        try:
-            remaining, amount = float(remaining), float(amount)
-        except (ValueError, TypeError):
-            return True
-        if not (math.isfinite(remaining) and math.isfinite(amount)):
-            return True
-        # Below amount reports a fill; above it is an inconsistent pair.
-        return not math.isclose(remaining, amount, rel_tol=1e-9, abs_tol=1e-12)
+        return reconciler.order_zero_fill(executed) is False
 
     def _ambiguous_cancel_success_result(self, order: dict) -> dict:
         result = {
@@ -11191,8 +11168,6 @@ class Passivbot:
             # full account and fill confirmation.
             if self._cancel_result_requires_full_authoritative_confirmation(order):
                 return False
-            if scope_wave is not None and executor.write_reply_reports_fill_or_conflict(order):
-                return False
             status = str(order.get("status") or "").lower()
             if getattr(self, "exchange", None) == "weex" and status in {"pending", "canceling"}:
                 # Provisional rows must share an identity with a recorded write,
@@ -11212,6 +11187,8 @@ class Passivbot:
                 recognized += 1
                 continue
             if status == "open":
+                if executor._write_result_contradicts_action(order, "create"):
+                    return False
                 if scope_wave is not None:
                     if scope_wave.action != "create" or not reconciler.order_matches_inflight_create(
                         self, order
@@ -11235,12 +11212,24 @@ class Passivbot:
                     )
                 ):
                     return False
-                if cancel_wave is not None and (
-                    not cancel_wave.matches_submission(order)
-                    or not self.cca.ordinary_cancel_echo_has_no_fill(order)
+                statuses = executor._write_result_statuses(order)
+                if not entry_confirmation.terminal_cancel(statuses) or any(
+                    "fill" in status for status in statuses
                 ):
                     return False
-                if not self.order_matches_bot_cancellation(order):
+                if cancel_wave is not None:
+                    # Bitunix verifies its own raw zero-fill and submission evidence.
+                    if not (
+                        cancel_wave.matches_submission(order)
+                        and self.cca.ordinary_cancel_echo_has_no_fill(order)
+                        and self.order_matches_bot_cancellation(order)
+                    ):
+                        return False
+                elif order.get("filled") in (None, "") or not (
+                    reconciler.order_matches_local_write_identity(
+                        self, order, "recent_order_cancellations"
+                    )
+                ):
                     return False
                 recognized += 1
                 continue

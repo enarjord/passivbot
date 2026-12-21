@@ -18,6 +18,7 @@ from live.events import run_diagnostic_step
 from live.freshness import ACCOUNT_SURFACES
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.order_churn_gate import connector_supports_order_churn_gate
+from live.order_quantities import FILL_FIELDS
 from pure_funcs import shorten_custom_id
 from utils import utc_ms as _utils_utc_ms
 
@@ -164,28 +165,6 @@ _NOT_RESTING_CREATE_STATUSES = frozenset({"canceled", "cancelled", "expired"})
 _LIVE_ORDER_STATUSES = frozenset(
     {"open", "new", "live", "active", "pending", "pending_new", "untriggered"}
 )
-_WRITE_REPLY_FILL_FIELDS = (
-    "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
-    "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
-)
-
-
-def write_reply_reports_fill_or_conflict(result: dict) -> bool:
-    """A raw cumulative fill can contradict an optimistic unified response."""
-    for source in (result, result.get("info")):
-        if not isinstance(source, dict):
-            continue
-        for key in _WRITE_REPLY_FILL_FIELDS:
-            value = source.get(key)
-            if value in (None, ""):
-                continue
-            try:
-                quantity = Decimal(str(value))
-            except InvalidOperation:
-                return True
-            if not quantity.is_finite() or quantity != 0:
-                return True
-    return False
 
 
 def _write_result_statuses(result) -> set[str]:
@@ -220,7 +199,7 @@ def _write_reply_reports_positive_fill(result) -> bool:
     for source in (result, result.get("info")):
         if not isinstance(source, dict):
             continue
-        for key in _WRITE_REPLY_FILL_FIELDS:
+        for key in FILL_FIELDS:
             value = source.get(key)
             if value in (None, ""):
                 continue
@@ -334,7 +313,7 @@ def write_confirmation_surfaces(
         )
     elif action == "cancel":
         clean = (
-            not order.get("_working_partial")
+            not entry_confirmation.cancel_has_fill_evidence(bot, order)
             and bot.did_cancel_order(result, order)
             and not reconciler.write_reply_conflicts_with_target(order, result)
             and not _write_result_contradicts_action(result, action)
@@ -1142,7 +1121,7 @@ def _definitive_create_response(result: dict) -> bool:
             for key in ("status", "state", "ordStatus", "orderStatus")
         ):
             return False
-        for key in _WRITE_REPLY_FILL_FIELDS:
+        for key in FILL_FIELDS:
             if key not in source:
                 continue
             try:
@@ -2546,7 +2525,6 @@ async def _execute_ordinary_cancels_serially(bot, orders, wave):
         if acknowledged and (
             not bot.cca.ordinary_cancel_acknowledged(order, result)
             or bot._cancel_result_requires_full_authoritative_confirmation(result)
-            or write_reply_reports_fill_or_conflict(result)
         ):
             result = _UnconfirmedCancelResponse()
             if wave.submitted:

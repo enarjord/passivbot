@@ -694,6 +694,79 @@ async def test_scope_wave_permits_sub_tolerance_raw_balance_jitter_for_independe
     assert create_wave.permits(bot, independent_entry, "create") is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["before_ack", "after_ack"])
+@pytest.mark.parametrize("update", ["zero", "partial", "mixed", "unknown", "raw_conflict", "raw_status"])
+async def test_cancel_stream_during_guarded_wave(scope_bot, timing, update):
+    """Parse a private order update and exercise the next transport admission."""
+    import ccxt.pro as ccxt
+    from exchanges.bybit import BybitBot
+
+    bot, owner, _ = scope_bot
+    bot.exchange = "bybit"
+    bot.recent_order_cancellations = []
+    bot.add_to_recent_order_cancellations = Passivbot.add_to_recent_order_cancellations.__get__(bot)
+    bot.order_matches_bot_cancellation = Passivbot.order_matches_bot_cancellation.__get__(bot)
+    bot._ws_order_update_is_self_echo = Passivbot._ws_order_update_is_self_echo.__get__(bot)
+    bot._summarize_order_update_batch = Passivbot._summarize_order_update_batch.__get__(bot)
+    bot._mark_account_critical_state_dirty = Passivbot._mark_account_critical_state_dirty.__get__(bot)
+    bot._request_authoritative_confirmation = Passivbot._request_authoritative_confirmation.__get__(bot)
+    orders = [
+        dict(_order(name), symbol=symbol, id=name, custom_id=name)
+        for name, symbol in (("first", SYMBOL), ("second", OTHER))
+    ]
+    bot.open_orders = {row["symbol"]: [row.copy()] for row in orders}
+    wave = hsl_live.Wave(
+        NOW, NOW, (), (), (), hsl_runtime.observe_positions(bot).payload,
+        hsl_runtime.observe_open_orders(bot), bot.get_raw_balance(), 0,
+    )
+    owner.capture = lambda **_: wave
+    owner.bind(wave, orders, [], ordinary=True)
+    raw = dict(
+        orderId="first", orderLinkId="first", symbol="AAAUSDT", orderType="Limit",
+        qty="1", price="100", side="Buy", orderStatus="Cancelled", positionIdx=1,
+        cumExecQty="0.25" if update == "partial" else "0", leavesQty="0",
+    )
+    if update == "unknown":
+        del raw["cumExecQty"]
+    market = dict(symbol=SYMBOL, type="swap", contract=True, linear=True, contractSize=1)
+    parsed = ccxt.bybit().parse_order(raw, market)
+    if update == "raw_conflict":
+        parsed["info"]["cumExecQty"] = "0.5"
+    if update == "raw_status":
+        parsed["info"]["orderStatus"] = "New"
+    echo = BybitBot.__new__(BybitBot)._normalize_order_update(parsed)
+    batch = [echo]
+    if update == "mixed":
+        batch.append(dict(echo, id="foreign"))
+    sent = []
+
+    async def fetch(url, method):
+        sent.append(url)
+        if url == "first" and timing == "before_ack":
+            Passivbot.handle_order_update(bot, batch)
+        return {"id": url, "status": "canceled", "filled": 0}
+
+    async def cancel_order(order_id, symbol):
+        if order_id == "second" and timing == "after_ack":
+            Passivbot.handle_order_update(bot, batch)
+        return await bot.cca.fetch(order_id, method="DELETE")
+
+    bot.cca = SimpleNamespace(fetch=fetch, cancel_order=cancel_order)
+    snapshot = SimpleNamespace(account_invalidation_generation=0)
+    await owner._service_ordinary((orders, [], snapshot, wave), {"ordinary_execute": 0}, now=NOW)
+    if update == "zero":
+        assert sent == ["first", "second"]
+        assert set(bot._authoritative_pending_confirmations) == {"open_orders"}
+        assert len(bot._write_fill_proofs) == 2
+        assert owner._account_facts_mismatch_reason(wave) is None
+    else:
+        assert sent == ["first"]
+        assert set(bot._authoritative_pending_confirmations) == FULL
+        assert owner._account_facts_mismatch_reason(wave) == "account_facts_changed"
+        assert bot._account_dirty_last_log_key[:2] == ("order_ws", "order_ws_cancel_hint")
+
+
 async def _native_reprice_plan(bot, symbols, ask):
     import passivbot_rust as pbr
     from live import reconciler

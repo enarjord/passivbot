@@ -2876,6 +2876,7 @@ def test_handle_order_update_suppresses_recent_self_echoes(caplog, monkeypatch):
     bot.recent_order_cancellations = [
         {
             "symbol": "ETH/USDC:USDC",
+            "id": "cancel-target",
             "side": "sell",
             "position_side": "long",
             "price": 2500.0,
@@ -2894,11 +2895,13 @@ def test_handle_order_update_suppresses_recent_self_echoes(caplog, monkeypatch):
         },
         {
             "symbol": "ETH/USDC:USDC",
+            "id": "cancel-target",
             "side": "sell",
             "position_side": "long",
             "price": 2500.0,
             "qty": 0.01,
             "status": "canceled",
+            "filled": 0,
         },
     ]
 

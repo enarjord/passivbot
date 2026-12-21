@@ -137,10 +137,17 @@ ones, still count toward the same-scope barrier. Ordering grants no permission t
 an order, create a replacement or reuse a previous plan. Dedicated protection retains
 its own precedence.
 
-An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
-not fresh fills. A reported filled quantity is authoritative; without one, remaining different
-from amount is fill evidence. These outcomes require balance, positions, open orders and fills:
-- unacknowledged, raised or fill-bearing outcomes
+An acknowledged limit create or a clean cancel with no fill evidence normally requires
+only fresh open orders. Check cumulative execution against raw fill fields and remaining quantity.
+A last fill increment may be smaller than the cumulative fill. A terminal cancellation can
+retire all leaves without execution. Accept zero leaves as consistent with zero execution
+only with an explicit zero filled quantity. Without a reported total, a difference between
+amount and remaining requires full confirmation. Missing quantities alone prove nothing.
+
+The following outcomes require balance, positions, open orders and fills.
+
+- unacknowledged, raised or fill-bearing outcomes, including cancellation of a known partial
+- invalid or contradictory quantity evidence
 - replies that carry an ID but report a failed, filled, or contradictory state or symbol/identity
 - market, panic and risk-critical creates
 - creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
