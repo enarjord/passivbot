@@ -80,12 +80,12 @@ pub(crate) fn invariant_action(
     params: &crate::types::BotParams,
     exposure: Option<f64>,
     now_ms: u64,
-    last_ms: u64,
+    last_ms: Option<u64>,
     single: bool,
 ) -> Result<Option<AddAction>, String> {
     let bound = |score| {
         effective_duration(params, exposure, Some(score))
-            .map(|minutes| CooldownDecision::Minutes(minutes).action(now_ms, Some(last_ms), single))
+            .map(|minutes| CooldownDecision::Minutes(minutes).action(now_ms, last_ms, single))
     };
     let lower = bound(0.0)?;
     Ok((lower == bound(1.0)?).then_some(lower))
@@ -116,20 +116,26 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(invariant_action(&bp, None, 101, 100, true).unwrap(), None);
         assert_eq!(
-            invariant_action(&bp, None, 102, 100, true).unwrap(),
+            invariant_action(&bp, None, 101, Some(100), true).unwrap(),
+            None
+        );
+        assert_eq!(
+            invariant_action(&bp, None, 102, Some(100), true).unwrap(),
             Some(Single)
         );
-        assert_eq!(invariant_action(&bp, None, 102, 100, false).unwrap(), None);
+        assert_eq!(
+            invariant_action(&bp, None, 102, Some(100), false).unwrap(),
+            None
+        );
         bp.entry_cooldown_weights_minutes.exposure_ratio = 2.0;
         // Real ratio > 1 reaches the clamp at both endpoints.
-        let gate = |now, last| invariant_action(&bp, Some(3.0), now, last, false).unwrap();
+        let gate = |now, last| invariant_action(&bp, Some(3.0), now, Some(last), false).unwrap();
         assert_eq!(gate(300099, 100), Some(Blocked));
         assert_eq!(gate(300100, 100), Some(Single));
         assert_eq!(gate(u64::MAX - 1, u64::MAX - 2), Some(Blocked));
         assert_eq!(gate(u64::MAX, u64::MAX - 2), Some(Single));
-        assert!(invariant_action(&bp, None, 101, 100, false).is_err());
+        assert!(invariant_action(&bp, None, 101, Some(100), false).is_err());
     }
 
     #[test]

@@ -558,6 +558,10 @@ mod core {
         pub trailing_available: bool,
         #[serde(default)]
         pub last_increase_fill_timestamp_ms: Option<u64>,
+        /// Start of confirmed fill coverage through the decision, independent of
+        /// whether an increase was found. Missing coverage proves nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cooldown_history_start_ms: Option<u64>,
         /// Per-symbol/per-pside params after applying coin_overrides.
         pub bot_params: BotParams,
         #[serde(default)]
@@ -3313,9 +3317,26 @@ mod core {
         let unavailable = OrchestratorError::RmsDirectionalityUnavailable {
             symbol_idx: symbol.symbol_idx,
         };
-        let Some(last_ms) = side.last_increase_fill_timestamp_ms else {
-            return Err(unavailable);
-        };
+        match side.last_increase_fill_timestamp_ms {
+            Some(last) if last > 0 && last <= input.timestamp_ms => {}
+            None => {
+                // A restart loses the position-delta guard. An empty, confirmed
+                // lookback proves expiry without inventing a last fill.
+                let Some(start) = side.cooldown_history_start_ms else {
+                    return Err(unavailable);
+                };
+                let Some(ceiling) = bp.entry_cooldown_max_duration_minutes else {
+                    return Err(unavailable);
+                };
+                if start > input.timestamp_ms
+                    || crate::entry_cooldown::EntryCooldown::new(ceiling)
+                        .is_active(input.timestamp_ms, Some(start))
+                {
+                    return Err(unavailable);
+                }
+            }
+            _ => return Err(unavailable),
+        }
         // A partial reference can have an independent fill clock.
         if !symbol
             .rms_directionality_unavailable
@@ -3326,8 +3347,6 @@ mod core {
             || !input.global.side_activation.for_side(pside.to_pside_int())
             || !is_pside_enabled(&input.global.global_bot_params, pside)
             || !should_generate_entries(effective_mode(side.mode, true), true, false)
-            || last_ms == 0
-            || last_ms > input.timestamp_ms
             || input
                 .partial_fills
                 .iter()
@@ -3351,13 +3370,19 @@ mod core {
                 )?)
             }
         };
-        crate::entry_cooldown::invariant_action(bp, exposure, input.timestamp_ms, last_ms, single)
-            .map_err(|_| OrchestratorError::NonFiniteInput {
-                symbol_idx: Some(symbol.symbol_idx),
-                field: "entry_cooldown",
-            })?
-            .map(CooldownDecision::Invariant)
-            .ok_or(unavailable)
+        crate::entry_cooldown::invariant_action(
+            bp,
+            exposure,
+            input.timestamp_ms,
+            side.last_increase_fill_timestamp_ms,
+            single,
+        )
+        .map_err(|_| OrchestratorError::NonFiniteInput {
+            symbol_idx: Some(symbol.symbol_idx),
+            field: "entry_cooldown",
+        })?
+        .map(CooldownDecision::Invariant)
+        .ok_or(unavailable)
     }
 
     fn effective_cooldown(
@@ -5864,6 +5889,7 @@ mod core {
                     strategy_params: None,
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
+                    cooldown_history_start_ms: None,
                     runtime_budget: None,
                 },
                 short: SymbolSideInput {
@@ -5876,6 +5902,7 @@ mod core {
                     strategy_params: None,
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
+                    cooldown_history_start_ms: None,
                     runtime_budget: None,
                 },
             }

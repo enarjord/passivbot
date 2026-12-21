@@ -113,8 +113,10 @@ If the current RMS score is unavailable, Passivbot checks whether every possible
 score gives the same decision for an open position. For example, with a delay
 between zero and ten minutes, EMA Anchor can add after ten minutes. A grid can
 still need RMS then, because zero delay may allow several orders while a positive
-delay allows only one. This check requires a known last increase and no partial
-order reference on that side. It never substitutes a score or changes Forager
+delay allows only one. This check excludes partial orders on that side. It requires
+a known last increase or confirmed fill history showing no increase throughout
+the maximum cooldown. That history can prove expiry after restart without a saved
+timer. The check never substitutes a score or changes Forager
 ranking, warmup, fill-history requirements or close handling.
 
 ## Partially filled limit orders

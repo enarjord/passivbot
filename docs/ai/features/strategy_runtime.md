@@ -712,8 +712,12 @@ The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 
 When live marks the current span unavailable, Rust can still evaluate a held add
-if the side has a positive last-increase timestamp no later than the decision,
-no partial-fill group and no warmup for that span. With factual exposure fixed,
+with no partial-fill group and no warmup for that span. Require a positive
+last-increase timestamp no later than the decision, or no increase found over
+confirmed fill coverage through the decision spanning the full cooldown ceiling.
+Live supplies the verified window start in `cooldown_history_start_ms`. An
+expired position-delta guard may disappear on restart without changing this
+decision. Missing coverage cannot prove expiry. With factual exposure fixed,
 evaluate the ordinary duration at adverse scores zero and one. Nonnegative weights,
 clamps, rounding up to milliseconds and saturating deadline addition preserve
 monotonicity. The action can only narrow from full ladder to one add to blocked.

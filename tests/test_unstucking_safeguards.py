@@ -321,6 +321,9 @@ def _make_mock_pbr():
 
 @pytest.fixture(autouse=True)
 def mock_pbr(monkeypatch):
+    # Load the real module first so teardown restores native bindings for later tests.
+    import passivbot
+
     stub_module = _make_mock_pbr()
     stub_module.get_core_metric_catalog = native_pbr.get_core_metric_catalog
     stub_module.get_strategy_spec = native_pbr.get_strategy_spec
@@ -361,8 +364,6 @@ def mock_pbr(monkeypatch):
         exceptions=types.SimpleNamespace(LockException=_DummyLockException),
     )
     monkeypatch.setitem(sys.modules, "portalocker", portalocker_stub)
-
-    import passivbot
 
     monkeypatch.setattr(passivbot, "pbr", stub_module, raising=False)
 
@@ -771,7 +772,8 @@ def test_entry_cooldown_anchor_merge_prefers_available_or_newer_timestamp():
 
 
 @pytest.mark.asyncio
-async def test_live_orchestrator_passes_merged_entry_cooldown_delta_anchor(monkeypatch):
+@pytest.mark.parametrize("covered", [False, True])
+async def test_live_orchestrator_passes_merged_entry_cooldown_delta_anchor(monkeypatch, covered):
     from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
 
     cfg = _dummy_config()
@@ -828,11 +830,15 @@ async def test_live_orchestrator_passes_merged_entry_cooldown_delta_anchor(monke
     )
     monkeypatch.setattr(pbr, "compute_ideal_orders_json", fake_compute)
     _stamp_staged_account_and_candles(bot)
+    if covered:
+        bot._pnls_manager = _DummyPnlsManager([])
+        bot._pnls_manager.get_coverage_status = lambda **kw: {"ready": True}
 
     await bot.calc_ideal_orders_orchestrator()
 
     rust_symbol = captured["input"]["symbols"][0]
     assert rust_symbol["long"]["last_increase_fill_timestamp_ms"] == 121_000
+    assert rust_symbol["long"]["cooldown_history_start_ms"] == (2_000 if covered else None)
     assert rust_symbol["allow_missing_strategy_inputs"] is True
     assert bot._live_event_pipeline.flush(timeout=2.0) is True
     rust_events = [

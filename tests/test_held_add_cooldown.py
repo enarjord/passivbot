@@ -268,3 +268,70 @@ def test_elapsed_clock_does_not_authorize_an_initial_entry(side):
     inputs["symbols"][0][side]["position"] = {"size": 0.0, "price": 0.0}
     assert not adds(plan(inputs))
     assert adds(plan(inputs, 0.0))
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_restart_after_increase_leaves_confirmed_lookback(side):
+    from test_unstucking_safeguards import (
+        _dummy_config, _make_dummy_bot, _set_basic_state, _DummyFillEvent, _DummyPnlsManager,
+    )
+
+    inputs = held(side, age=32 * 60_000)
+    row = inputs["symbols"][0][side]
+    now = inputs["timestamp_ms"]
+
+    def capture(warm):
+        bot = _make_dummy_bot(_dummy_config())
+        symbol = _set_basic_state(bot)
+        bot._bp_defaults.update(row["bot_params"])
+        bot._pnls_manager = _DummyPnlsManager([
+            _DummyFillEvent(symbol, side, FILL, side="buy" if side == "long" else "sell")
+        ])
+        bot._pnls_manager.get_coverage_status = lambda **kw: {"ready": True}
+        bot._fills_confirmed_for_risk = lambda: True
+        modes = {"long": {}, "short": {}}
+        positions = bot.positions[symbol]
+        positions[side]["size"] = 0.0
+        if warm:
+            bot._update_entry_cooldown_position_delta_guard([symbol], now_ms=FILL - 1)
+        positions[side]["size"] = row["position"]["size"]
+        if warm:
+            bot._update_entry_cooldown_position_delta_guard([symbol], now_ms=FILL + 500)
+        coverage = bot._restrict_uncovered_entry_cooldowns([symbol], modes, now)
+        fills = bot._get_last_increase_fill_timestamps([symbol], now_ms=now)
+        delta = bot._update_entry_cooldown_position_delta_guard([symbol], now_ms=now)
+        assert fills[symbol][side] is None
+        row["last_increase_fill_timestamp_ms"] = bot._merge_entry_cooldown_anchors(
+            fills, delta
+        )[symbol][side]
+        row["cooldown_history_start_ms"] = coverage[symbol, side]
+        assert row["cooldown_history_start_ms"] == now - 31 * 60_000
+        return plan(inputs)
+
+    warm = capture(True)
+    assert row["last_increase_fill_timestamp_ms"] == FILL + 500
+    cold = capture(False)
+    assert row["last_increase_fill_timestamp_ms"] is None
+    assert warm == cold == plan(inputs, -1.0) == plan(inputs, 1.0)
+    assert len(adds(cold)) == 1
+
+    # Exactly a full ceiling is sufficient. A shorter or absent proof is not.
+    row["cooldown_history_start_ms"] = now - 30 * 60_000
+    assert plan(inputs) == cold
+    for start in (now - 30 * 60_000 + 1, now + 1, None):
+        row["cooldown_history_start_ms"] = start
+        deferred(plan(inputs))
+        with pytest.raises(FatalBotException, match="cooldown"):
+            reconciler.validate_rust_orchestrator_output(cold, SYMBOLS, inputs)
+
+
+def test_confirmed_lookback_does_not_override_staging_or_recent_anchor():
+    inputs = held("long", strategy="trailing_martingale", age=32 * 60_000)
+    row = inputs["symbols"][0]["long"]
+    row["cooldown_history_start_ms"] = FILL
+    row["last_increase_fill_timestamp_ms"] = None
+    deferred(plan(inputs))
+    row["bot_params"]["entry_cooldown_min_duration_minutes"] = 1.0
+    assert len(adds(plan(inputs))) == 1
+    row["last_increase_fill_timestamp_ms"] = inputs["timestamp_ms"] - 1
+    assert not adds(plan(inputs))
