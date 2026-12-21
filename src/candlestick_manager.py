@@ -13940,6 +13940,7 @@ class CandlestickManager:
         allow_remote_fetch: bool = True,
         allow_provisional_internal_gaps: Optional[bool] = None,
         held_hour_rollups: Optional[Dict[str, Tuple[int, int]]] = None,
+        allow_local_hour_preview: bool = False,
     ) -> Dict[str, Dict[float, float]]:
         """Compute multiple metrics and spans from one completed-candle load.
 
@@ -13949,6 +13950,7 @@ class CandlestickManager:
         candle window once per span is pure duplicate work. Supplying
         held_hour_rollups opts a held hourly log-range read into a bounded
         minute preview and records consumed (hour open, age) in milliseconds.
+        A local recovery read must opt in separately from cache-only selection.
         """
         normalized = self._normalize_spans_by_metric(spans_by_metric)
         if not normalized:
@@ -13959,7 +13961,6 @@ class CandlestickManager:
             allow_provisional_internal_gaps = True
         now = self._now_ms()
         tf_key = str(period_ms)
-        cache = self._ema_cache.setdefault(symbol, {})
         out: Dict[str, Dict[float, float]] = {
             metric_key: {} for metric_key in normalized
         }
@@ -13997,7 +13998,7 @@ class CandlestickManager:
         # Always try native data first, even on repeated reads of the same hour.
         preview_age = None
         if (
-            held_hour_rollups is not None and allow_remote_fetch
+            held_hour_rollups is not None and (allow_remote_fetch or allow_local_hour_preview)
             and period_ms == 60 * ONE_MIN_MS and set(normalized) == {"log_range"}
             and raw.size and int(raw["ts"][-1]) == end_ts - period_ms
         ):

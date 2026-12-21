@@ -282,7 +282,9 @@ async def test_held_hour_preview_matches_native_without_committing(cm, monkeypat
     preview = await get(held_hour_rollups=observed)
     assert math.isfinite(preview)
     assert observed == {"COIN": (4 * hour, 20_000)}
-    assert not cm._ema_cache["COIN"]
+    assert "COIN" not in cm._ema_cache
+    assert "COIN" not in cm._ema_inputs
+    assert not cm._ema_bias_state
     assert preview == await get(held_hour_rollups={})
     native = np.append(native, rows([1], period=hour, start=4 * hour))
     native["h"][-1] = 9

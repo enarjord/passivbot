@@ -29,6 +29,8 @@ toward the candle acquisition budget.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.
+If the hourly request times out, the bot checks local history once without extending
+the request budget. A missing longer span leaves covered shorter spans available.
 The next read checks for the native candle again. Look for `held_hour_rollups` in
 `ema.fallback_used` events. Missing or synthetic minutes cannot supply this preview.
 
