@@ -5,6 +5,13 @@ Venue-specific contract. Shared exchange rules, validation, and broker attributi
 in [the error contract](../../error_contract.md).
 
 
+## Classic order updates
+
+For Classic WebSocket cancellations, check cumulative `accBaseVolume` even when
+CCXT reports zero filled and zero remaining. The latest `baseVolume` increment
+can be zero after an earlier execution. A positive cumulative execution rules
+out treating the cancellation as a fill-free local echo.
+
 ## Bitget hedge-mode refresh
 
 Problem:

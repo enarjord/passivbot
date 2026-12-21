@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Avoid interrupting independent live cancellations when the exchange confirms an exact [zero-fill cancellation](docs/live.md#cancellation-updates) with zero remaining quantity. Conflicting execution evidence still triggers a full account and fill refresh.
+
 - Start a due fill confirmation as soon as position settling and the previous read allow it, avoiding an extra polling interval before the bot can act on a changed position.
 
 - Avoid replaying and rewriting unchanged Bybit fills when only the trade history page cursor changes.
