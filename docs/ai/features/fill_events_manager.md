@@ -249,6 +249,8 @@ logs, runtime windows, and immutable manifests.
    endpoint's seven-day maximum. Every window is cursor-paginated to exhaustion
    before moving to the next older window; sparse pages do not determine window
    boundaries.
+   Read CCXT's `info.nextPageCursor` for pagination and omit only that page
+   metadata from the stored execution. Other raw changes still require replay.
    Executions remain separate through persistence and risk capture. When refresh splits
    a cached Bybit aggregate, each execution inherits its first-ingestion provenance. For a saturated
    timestamp without a usable cursor, defer coverage. KuCoin pages trades and
