@@ -5017,9 +5017,6 @@ def test_monitor_close_deadline_blocks_worker_dispatch_during_manifest_checkpoin
 def test_monitor_retention_inventory_closes_scandir_iterator_when_open_races_with_abort(
     tmp_path, monkeypatch
 ):
-    import gc
-    import warnings
-
     publisher = _make_publisher(
         tmp_path,
         event_rotation_mib=0.004,
@@ -5028,28 +5025,32 @@ def test_monitor_retention_inventory_closes_scandir_iterator_when_open_races_wit
         compress_rotated_segments=True,
     )
     entries_seen = {"count": 0}
-    scandir_calls = {"count": 0}
+    opened = []
     original_scandir = monitor_publisher_module.os.scandir
 
     def aborting_scandir(directory):
-        scandir_calls["count"] += 1
         iterator = original_scandir(directory)
+        opened.append(iterator)
         publisher._compression_abort.set()
         return iterator
 
     monkeypatch.setattr(monitor_publisher_module.os, "scandir", aborting_scandir)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ResourceWarning)
+    try:
         publisher._retention_inventory(
             check_abort=True,
             on_entry=lambda: entries_seen.__setitem__("count", entries_seen["count"] + 1),
         )
-        gc.collect()
-
-    assert scandir_calls["count"] == 1
-    assert entries_seen["count"] == 0
-    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
-    publisher.close(timeout=1.0)
+        (iterator,) = opened
+        assert entries_seen["count"] == 0
+        # The root contains the publisher's event directory. Holding the iterator
+        # prevents finalization from hiding a missing close on the abort path.
+        assert publisher.events_dir.is_dir()
+        with pytest.raises(StopIteration):
+            next(iterator)
+    finally:
+        for iterator in opened:
+            iterator.close()
+        publisher.close(timeout=1.0)
 
 
 def test_monitor_close_positive_timeout_enforces_deadline_in_active_gzip_and_retention_during_manifest_checkpoint(
