@@ -117,8 +117,16 @@ or safety proof; losing the initializer declares a new bounded bootstrap.
 Passive per-symbol HSL quote reads update the owner's factual quote cache without stamping the
 planner's market-snapshot surface. A protective wave stamps its cohort when it has panic or
 retired-order work, under the same input validation and write admission rules.
-Freeze each candle acquisition's requested symbol cohort when scheduling it. Later
-position or fill refreshes cannot remove a source from that in-flight request.
+Schedule candle reads from the protective capture's held positions and in-window
+canonical fills, including cached fills before a successful remote receipt. Order-only
+and approved flat symbols do not expand this cohort. Freeze the request before
+protective writes. While a read is running, leave it intact. On the next idle
+protective capture, prune departed symbols and read new members from local cache
+before any due remote refresh. Publish each symbol independently. Empty or failed
+reads count as attempts until the next routine refresh. Only scheduling a nonempty
+remote cohort advances the 60-second deadline. Acquisition never gates protection
+or certifies that a reconstructed cooldown is complete.
+
 With HSL enabled, one owned background task prepares the ordinary symbol universe,
 remote candle data, EMA inputs and quotes. It can join an account refresh already in flight
 before giving the current owned fill task up to two seconds. Early trailing work only preloads
@@ -200,6 +208,10 @@ fill history is confirmed, covered, and idle, waking immediately back to the 5-s
 (while respecting explicit retry-after deadlines) when fill confirmation, coverage recovery,
 position/fill settling, trailing anchor confirmation, a missing acknowledged entry, unresolved
 write/close recovery, or a failed fill refresh requires prompt polling.
+A due poll blocked by position settling or an in-flight read stays due for the next eligible
+pass. If a slow read already satisfied the confirmation, resume normal polling. A newer
+position revision or overlap request still needs its own read. Respect exchange retry
+deadlines and keep strict history coverage checks on the fast cadence during repair backoff.
 It can join an account refresh already in flight before native calculation and
 reacquires canonical quotes after the wait. If another refresh starts during quote
 renewal or the final local candle read, the background task can join it once and
@@ -209,6 +221,11 @@ refresh running. The serialized owner can recheck a ready plan once after the sc
 refresh and protection if account age alone blocked it. The plan retains its original
 snapshot and acquisition times. Admission requires exact account facts, valid clocks,
 no pending confirmations and current consumed receipts.
+
+The offline fake runner settles reads started during market initialization before candle
+warmup so their completion order cannot change the first warmup capture. It uses the same
+bounded startup drain as a skipped initial trading cycle. Failed reads retain their error
+contract and unresolved acquisition stops replay. This adds no live wait or fill requirement.
 
 The offline fake runner drains unmet account confirmations, owner-required fill readiness and
 ordinary execution changes before advancing a bar. After a typed create/cancel connector deferral

@@ -5,7 +5,7 @@ from fractions import Fraction
 import math
 from time import monotonic
 
-from live import realized_close_admission, reconciler
+from live import order_quantities, realized_close_admission, reconciler
 from live.event_bus import EventTags, EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
 from live.freshness import FreshnessLedger
@@ -65,7 +65,6 @@ def _fill_evidence(bot, row):
 
     return (
         bot._cancel_result_requires_full_authoritative_confirmation(row)
-        or executor.write_reply_reports_fill_or_conflict(row)
         or executor._write_result_contradicts_action(row, "create")
     )
 
@@ -89,7 +88,7 @@ def prepare(bot, order):
     )
 
 
-def _terminal_cancel(statuses):
+def terminal_cancel(statuses):
     from live import executor
 
     # CCXT retains raw venue statuses alongside its unified status. Neither
@@ -117,11 +116,7 @@ def _record_executed_qty(entry, row, *, status):
     if type(qty) not in (float, int) or not 0 < qty <= entry.qty:
         return None
     filled = Fraction(str(qty))
-    if realized_close_admission._row_raw_fill_contradicts_filled(
-        row, filled
-    ) or realized_close_admission._row_remaining_contradicts_filled(
-        row, filled, status=status
-    ):
+    if order_quantities.contradicts_filled(row, filled, status=status):
         return None
     entry.max_reported_fill = max(entry.max_reported_fill, qty)
     return qty
@@ -158,7 +153,7 @@ def acknowledge(bot, order, result, entry):
     ):
         return
     statuses = executor._write_result_statuses(result)
-    terminal = _terminal_cancel(statuses) or _lighter_terminal_execution(result, statuses)
+    terminal = terminal_cancel(statuses) or _lighter_terminal_execution(result, statuses)
     if executor.create_reply_reports_failure(result) or not bot.did_create_order(result):
         if not terminal or not executor._write_reply_reports_positive_fill(result):
             return
@@ -192,7 +187,7 @@ def cancellation(bot, order, result):
     ):
         return
     statuses = executor._write_result_statuses(result)
-    terminal = _terminal_cancel(statuses)
+    terminal = terminal_cancel(statuses)
     if not terminal and statuses - {"ok", "success"}:
         # A pending cancellation can still execute on the matching engine.
         return
@@ -209,19 +204,22 @@ def cancellation(bot, order, result):
         # A book read already in flight cannot prove this cancellation.
         entry.ledger = bot._ensure_freshness_ledger()
         entry.epoch = entry.ledger.epoch
-        clean_zero = realized_close_admission._cancel_reply_has_clean_zero_fill(bot, result)
-        if terminal and clean_zero and not entry.fill_evidence and not any(
+        # A stale zero cannot erase partial execution on the targeted resting order.
+        if reconciler.cancel_target_has_fill_evidence(order):
+            entry.fill_evidence = True
+        zero = reconciler.order_zero_fill(result)
+        if terminal and zero is True and not entry.fill_evidence and not any(
             "fill" in status for status in statuses
         ):
             entry.clear_cancellation()
             entry.terminal_qty = 0.0
         elif (
             (
-                (clean_zero and not entry.fill_evidence)
+                (zero is True and not entry.fill_evidence)
                 or result.get("_passivbot_cancel_confirmed_absent")
-                or reconciler._open_row_zero_fill(bot, result) is None
+                or zero is None
             )
-            and not executor.write_reply_reports_fill_or_conflict(result)
+            and order_quantities.zero_fill(result) is not False
             and not any("fill" in status for status in statuses)
         ):
             # The connector has already verified the targeted cancel. Some
@@ -251,6 +249,16 @@ def cancellation(bot, order, result):
             # It cannot establish how much of the order was canceled.
             if qty is not None and qty >= entry.max_reported_fill:
                 entry.terminal_qty = qty
+
+
+def cancel_has_fill_evidence(bot, order):
+    """A later zero cannot supersede execution already observed for this entry."""
+    return reconciler.cancel_target_has_fill_evidence(order) or any(
+        entry.fill_evidence
+        and entry.symbol == order.get("symbol")
+        and reconciler._row_has_identity(entry.identity, order)
+        for entry in _entries(bot).values()
+    )
 
 
 def waiting(bot):
@@ -451,13 +459,7 @@ def reconcile(bot):
             entry.fill_evidence |= row_evidence
             # A lagging zero is conclusive only about this snapshot. It cannot
             # erase an earlier execution or invalidate its cancellation.
-            zero = not row_evidence and reconciler._open_row_zero_fill(bot, row) is True
-            if zero and realized_close_admission._row_remaining_contradicts_filled(
-                row, Fraction(0), status="open"
-            ):
-                # Contradictory amounts also rule out the post-only exception.
-                entry.fill_evidence = True
-                zero = False
+            zero = not row_evidence and reconciler.order_zero_fill(row) is True
             if zero and not entry.fill_evidence:
                 entry.resting_filled = 0.0
             elif (qty := _record_executed_qty(entry, row, status="open")) is not None:

@@ -401,6 +401,7 @@ def capture(
     observation_clock_offset_ms=0,
     account_clock_projector=None,
     fact_clock_projector=None,
+    on_source_symbols=None,
 ):
     """Copy a current account cohort and canonical history into immutable requests.
 
@@ -519,6 +520,11 @@ def capture(
         for side, position in sides.items()
         if position["size"] != 0
     )
+    # Freeze the protective read cohort from this projection, including
+    # cached fills before the first successful remote observation. Order-only
+    # and approved flat pairs need permission, but no historical candle I/O.
+    if on_source_symbols is not None:
+        on_source_symbols({symbol for symbol, _ in relevant})
     # Exchange orders are current scope evidence even after selection/history
     # loses a now-flat pair. Capture it so current Rust permission can retire a
     # resting panic without waiting for ordinary planning.

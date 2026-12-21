@@ -1486,6 +1486,14 @@ async def test_contradictory_cancel_reply_defers_terminal_qty_to_lookup_and_unbl
     bot.open_orders = {"A": [stripped]}
     (attempt,) = admission._attempts(bot).values()
 
+    # The target can already carry partial execution even if a stale reply reports zero.
+    admission.cancel_result(
+        bot, dict(stripped, _working_partial=True),
+        response={"id": "u-1", "symbol": "A", "status": "canceled", "filled": 0},
+    )
+    assert attempt.terminal_fill_qty is None
+    assert confirmations == []
+
     # Contradictory cancel replies (raw cumExecQty or unified remaining != 0/amount)
     # must NOT record terminal_fill_qty = 0 so lookup recovery stays available.
     contradictory_raw = {

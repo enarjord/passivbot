@@ -18,6 +18,13 @@ Exchange-specific setup is available for [Lighter](exchanges/lighter.md),
 [Hyperliquid](hyperliquid_guide.md), including [stock perpetuals](stock_perps.md).
 For HSL-enabled deployments, follow the [HSL live checklist](hsl_live_validation.md).
 
+## Candle request pacing
+
+Concurrent candle reads share the bot's exchange-specific pacing and rate-limit
+backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses,
+but queued requests still wait for the next permitted start. Queue time counts
+toward the candle acquisition budget.
+
 ## Hourly strategy inputs
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
@@ -111,6 +118,14 @@ If you see this stop condition, first check for:
 - another Passivbot process on the same machine (`tmux`, `screen`, background shell, `systemd`, etc.)
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
+
+## Cancellation updates
+
+An exchange can report zero remaining quantity when it cancels an unfilled order.
+If the private order stream also reports zero filled and the update matches the bot’s
+cancellation, the bot can continue independent writes while it waits for the next
+open-order snapshot to confirm removal. A partial fill, conflicting quantities or
+uncertain identity still trigger a full account and fill refresh.
 
 ## Missing entry orders
 

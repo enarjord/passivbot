@@ -41,6 +41,7 @@ from threading import Lock
 from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypedDict
 
 import passivbot_rust as pbr
+from live.partial_fills import fill_order_id
 from ccxt.base.errors import OrderNotFound, RateLimitExceeded
 from bitget_fill_history import BITGET_UTA_RETENTION_MS, bitget_fill_pages
 from bitget_normalization import (
@@ -2000,7 +2001,7 @@ def compute_realized_pnls_from_trades(
 
 
 def _coalesce_events(events: List[Dict[str, object]]) -> List[Dict[str, object]]:
-    """Group events sharing timestamp/symbol/pb_type/side/position."""
+    """Group only executions of the same order sharing time, type and side."""
     groups = []
     previous_key = None
 
@@ -2017,6 +2018,7 @@ def _coalesce_events(events: List[Dict[str, object]]) -> List[Dict[str, object]]
             ev.get("pb_order_type"),
             ev.get("side"),
             ev.get("position_side"),
+            ev.get("order_id"),
         )
         if key != previous_key:
             previous_key = key
@@ -2378,6 +2380,8 @@ class FillEvent:
     fee_notional: float = 0.0
     fee_ratio: float = 0.0
     provenance: Dict[str, object] = field(default_factory=dict)
+    # Missing on legacy rows, null when supplied evidence contradicted itself.
+    order_id: str | None = ""
 
     @property
     def key(self) -> str:
@@ -2396,6 +2400,7 @@ class FillEvent:
         values, provenance = state
         if type(values[_FILL_RAW_INDEX]) is _CompactFillRaw:
             raise TypeError("fill event state must contain expanded raw evidence")
+        object.__setattr__(self, "order_id", "")  # Pickles predating order attribution.
         for name, value in zip(_fill_event_field_names, values):
             object.__setattr__(self, name, value)
         _fill_provenance_slot.__set__(self, provenance)
@@ -2435,6 +2440,8 @@ class FillEvent:
             "c_mult": self.c_mult,
             "raw": raw if raw is not None else [],
         }
+        if self.order_id != "":
+            payload["order_id"] = self.order_id
         provenance = _stored_fill_provenance(self)
         if provenance:
             if for_replay:
@@ -2518,6 +2525,7 @@ class FillEvent:
             pb_order_type=sys.intern(str(data["pb_order_type"])),
             position_side=sys.intern(position_side),
             client_order_id=str(data["client_order_id"]),
+            order_id=fill_order_id(data) or (None if data.get("order_id", "") != "" else ""),
             psize=_fill_float(data.get("psize", 0.0)),
             pprice=_fill_float(data.get("pprice", 0.0)),
             c_mult=_payload_contract_multiplier(data),
@@ -5834,6 +5842,7 @@ class FillEventsManager:
             pb_order_type=str(best_event.pb_order_type),
             position_side=str(best_event.position_side).lower(),
             client_order_id=str(best_event.client_order_id),
+            order_id=fill_order_id({"raw": raw_payload}) or "",
             psize=float(best_event.psize),
             pprice=float(best_event.pprice),
             c_mult=float(best_event.c_mult),
@@ -6491,8 +6500,28 @@ class FillEventsManager:
                     {},
                 )
                 if existing_events:
+                    # A sparse repeat of the very same execution must not
+                    # erase a previously observed venue order ID. Never copy
+                    # attribution across regrouped trades or instruments.
+                    order_id = event.order_id
+                    if (
+                        prev is not None
+                        and not replaced_ids
+                        and prev.source_ids == event.source_ids
+                        and prev.timestamp == event.timestamp
+                        and prev.symbol == event.symbol
+                        and prev.position_side == event.position_side
+                        and prev.side == event.side
+                        and prev.qty == event.qty
+                        and prev.price == event.price
+                    ):
+                        if order_id == "" and not raw.get("raw"):
+                            order_id = prev.order_id
+                        elif prev.order_id != "" and order_id != prev.order_id:
+                            order_id = None
                     event = replace(
-                        event, raw=_stored_fill_raw(event), provenance=preserved_provenance
+                        event, raw=_stored_fill_raw(event), provenance=preserved_provenance,
+                        order_id=order_id,
                     )
                 elif self._fill_provenance:
                     first_ingested = dict(self._fill_provenance)
@@ -7332,6 +7361,10 @@ class FillEventsManager:
             mark_refreshed=end_ms is None,
         )
 
+    def iter_symbol_fills_newest_first(self, symbol: str) -> Iterable[FillEvent]:
+        """Read a suffix lazily from one published, chronological ledger."""
+        return (event for event in reversed(self._events) if event.symbol == symbol)
+
     def get_events(
         self,
         start_ms: Optional[int] = None,
@@ -7971,6 +8004,12 @@ class BybitFetcher(BaseFetcher):
         fee = trade.get("fees") or trade.get("fee")
         symbol = trade.get("symbol") or info.get("symbol")
 
+        # CCXT attaches a page cursor to one execution. Pagination has already
+        # consumed it, and changing page boundaries must leave fill evidence intact.
+        raw_trade = dict(trade)
+        if "nextPageCursor" in info:
+            raw_trade["info"] = {k: v for k, v in info.items() if k != "nextPageCursor"}
+
         return {
             "id": trade_id,
             "source_ids": [trade_id],
@@ -7988,7 +8027,7 @@ class BybitFetcher(BaseFetcher):
             "position_side": position_side,
             "client_order_id": client_order_id or "",
             "closed_size": closed_size,  # For PnL computation
-            "raw": [{"source": "fetch_my_trades", "data": dict(trade)}],
+            "raw": [{"source": "fetch_my_trades", "data": raw_trade}],
         }
 
     @staticmethod

@@ -132,7 +132,10 @@ exclude exception text and repr, raw request URLs, and request-parameter values.
 
 `remote_call.started`, `remote_call.succeeded`, `remote_call.failed`, and
 `remote_call.throttled` preserve start/result correlation after this redaction, including concurrent
-archive calls keyed by URL hash. Local caller-budget expiry on CCXT OHLCV fetches emits
+archive calls keyed by URL hash. For CCXT OHLCV, the start event and request elapsed time
+begin after waiting for a concurrency slot, spacing and backoff. A queued read that expires
+or is cancelled before admission emits no request events. Local caller-budget expiry after
+the start event emits
 `stage=budget_expired` (`budget_expired=True`), which maps to `remote_call.throttled`
 (`level=debug`, `status=deferred`) instead of `remote_call.failed` (`level=warning`), while genuine
 exchange or transport timeouts (`not budget_expired`) retain `stage=error` and

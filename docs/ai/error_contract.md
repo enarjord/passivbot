@@ -124,10 +124,30 @@ cancellations may proceed from the same current plan when every priority close w
 submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
 barrier.
 
-An acknowledged limit create or a clean cancel with no fill evidence requires fresh open orders,
-not fresh fills. A reported filled quantity is authoritative; without one, remaining different
-from amount is fill evidence. These outcomes require balance, positions, open orders and fills:
-- unacknowledged, raised or fill-bearing outcomes
+Rank ordinary cancellations before selecting independent scopes and applying capacity.
+Keep priority for close withdrawals, size reductions, partial closes, unproven
+replacements and mode-required entry retirements (panic, active entry cancellation
+and the authorized manual EMA exception). Next clear entries blocking an eligible uncovered
+close. For a confirmed sole resting strategy limit and a single replacement of the
+same role and position side, cancel conflicting entries before the close when neither
+close spends loss headroom and the replacement covers at least the resting quantity.
+A reprice without a conflicting entry shares priority with those entry cancellations.
+Preserve market-distance order within each tier. All planned cancels, including unsent
+ones, still count toward the same-scope barrier. Ordering grants no permission to keep
+an order, create a replacement or reuse a previous plan. Dedicated protection retains
+its own precedence.
+
+An acknowledged limit create or a clean cancel with no fill evidence normally requires
+only fresh open orders. Check cumulative execution against raw fill fields and remaining quantity.
+A last fill increment may be smaller than the cumulative fill. A terminal cancellation can
+retire all leaves without execution. Accept zero leaves as consistent with zero execution
+only with an explicit zero filled quantity. Without a reported total, a difference between
+amount and remaining requires full confirmation. Missing quantities alone prove nothing.
+
+The following outcomes require balance, positions, open orders and fills.
+
+- unacknowledged, raised or fill-bearing outcomes, including cancellation of a known partial
+- invalid or contradictory quantity evidence
 - replies that carry an ID but report a failed, filled, or contradictory state or symbol/identity
 - market, panic and risk-critical creates
 - creates or cancels of closes that can spend realized-loss headroom, and unstuck closes
@@ -547,6 +567,7 @@ violate an explicit ownership or safety policy.
 
 | Input/path | Default | Allowed fallback | Required evidence |
 |---|---|---|---|
+| Optional [working-limit evidence](features/strategy_runtime.md#working-limit-remainders) | No continuation without proof | Use ordinary factual planning on missing history, ambiguous attribution or an unverified basis. New working progress may lead both positions and fills. Bound the affected ordinary write hold to 15 seconds, preserve dedicated protection, and do not renew it for unchanged leaves. A stale bound order invalidates that decision. Malformed Rust bindings are fatal. | `order.partial_fill`, restart, ambiguity, settling and stale-order tests |
 | Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
 | Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
 | Live market quote snapshots | Fail closed (`MarketSnapshotUnavailable`) | Bounded sequential per-symbol ticker fallback on transient primary bulk or symbol-batch failure only when the venue supplies valid native quotes (generic CCXT requires native market ID match and positive finite `bid`, `ask`, and `last` with `bid <= ask`; Binance `bookTicker` uses the venue's native `bid`/`ask` midpoint as `last`, matching its primary bulk policy; venues whose single-ticker responses lack real book quotes, such as WEEX and Lighter, opt out); capped at 20 symbols per failed primary wave and serialized (`asyncio.Lock`) with immediate propagation of exchange-directed backoffs (`RateLimitExceeded`, `DDoSProtection`, `OnMaintenance`, `InvalidNonce`, or positive `Retry-After`) to the bot owner, requiring valid age-eligible local receipts, and recovering per affected symbol when primary fetches return usable quotes | `market.snapshot_fallback` events (`used` / `blocked` / `recovered` with consecutive count, console-throttled on unchanged repeats), `docs/ai/generated/live_event_registry.md`, and regression tests |

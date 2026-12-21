@@ -12645,6 +12645,81 @@ async def test_bybit_saturated_millisecond_requires_continuation(offset, cursor_
 
 
 @pytest.mark.asyncio
+async def test_bybit_page_cursor_is_not_execution_evidence(tmp_path):
+    ts = 1_700_000_000_000
+
+    def trade(cursor=None, maker=True):
+        info = {"orderId": "order", "closedSize": "0", "isMaker": maker}
+        if cursor is not None:
+            info["nextPageCursor"] = cursor
+        return {
+            "id": "execution",
+            "timestamp": ts,
+            "price": 100.0,
+            "side": "buy",
+            "amount": 1.0,
+            "symbol": "BTC/USDT:USDT",
+            "fee": {"cost": 0.01, "currency": "USDT"},
+            "info": info,
+        }
+
+    first = trade("page-2")
+    api = _FakeBybitAPI(
+        [
+            [first], [], [trade()], [trade()], [trade("moved")], [], [trade("")],
+            [trade("", maker=False)],
+        ],
+        [],
+    )
+    manager = FillEventsManager(
+        exchange="bybit", user="test", fetcher=BybitFetcher(api), cache_path=tmp_path
+    )
+
+    async def refresh():
+        return await manager.refresh(start_ms=ts - 1000, end_ms=ts + 1000)
+
+    await refresh()
+    assert api.trade_calls[1]["cursor"] == "page-2"
+    assert first == trade("page-2")
+    [event] = manager.cache.load()
+    assert event.raw[0]["data"] == trade()
+
+    # Simulate a cache written by an older decoder. The first overlap must replace
+    # the stale evidence and establish a new proof before reuse is possible.
+    event.raw[0]["data"]["info"]["nextPageCursor"] = "legacy"
+    manager.cache.save([event])
+    manager = FillEventsManager(
+        exchange="bybit", user="test", fetcher=BybitFetcher(api), cache_path=tmp_path
+    )
+    repair = await refresh()
+    assert repair.changed_overlap_rows == 1
+    assert not repair.replay_reused
+    assert manager.cache.load()[0].raw[0]["data"] == trade()
+
+    await refresh()  # Establish the duplicate-only proof on the repaired tape.
+    for _ in range(2):
+        work = await refresh()
+        assert work.replay_reused
+        assert work.changed_overlap_rows == work.day_replacements == 0
+    assert api.trade_calls[5]["cursor"] == "moved"
+
+    changed = await refresh()
+    assert changed.changed_overlap_rows == 1
+    assert not changed.replay_reused
+    assert manager.cache.load()[0].raw[0]["data"] == trade(maker=False)
+
+
+@pytest.mark.asyncio
+async def test_bybit_repeated_execution_cursor_fails_before_normalization():
+    ts = 1_700_000_000_000
+    page = [{"timestamp": ts, "info": {"nextPageCursor": "again"}}]
+    api = _FakeBybitAPI([page, page], [])
+    with pytest.raises(fem.AuthoritativeSurfaceUnavailable, match="cursor did not progress"):
+        await BybitFetcher(api).fetch(ts - 1000, ts + 1000, {})
+    assert api.trade_calls[1]["cursor"] == "again"
+
+
+@pytest.mark.asyncio
 async def test_bybit_interleaved_fills_survive_refresh_and_cache_reload(tmp_path):
     ts = 1_700_000_000_000
     trades = [

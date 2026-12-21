@@ -8,6 +8,18 @@ reason code. Console summaries abbreviate realized-close admission, batch capaci
 state changes and write confirmation. Gate.io execution events use the venue-prefixed client
 order ID. A fill carries an exchange order ID when its sources identify one order unambiguously.
 
+## Working partial limits
+
+`order.partial_fill` reports changes in the decision for an open limit.
+A `keep` is an identity-bound reservation, `reconcile` returns the order to
+ordinary matching, and `ended` means the previous evidence is no longer
+present. It does not assert completion. `unavailable` gives a scoped proof
+failure. `degraded` reports gaps when trailing calculations use the same
+available finalized candles as ordinary planning. Where proven, include
+the order type, price, latest fill time and original, executed and remaining
+quantities. Correlate transitions with `order_id_hash`. Never emit
+raw IDs or execution payloads. These transitions do not govern trading.
+
 ## Missing entry confirmation
 
 `execution.entry_confirmation` reports a transition for one symbol, position side and venue order
@@ -126,15 +138,19 @@ confirmation, reconciliation, and retry scheduling unchanged.
 - `strategy.close_availability` records a held side entering, changing or leaving degraded close
   handling, including the native branch status, threshold fallback and entry-suppression flags.
   `rust_orchestrator.returned` includes the close-availability row count and up to 12 rows per plan.
-- `strategy.held_entry_availability` records an entry-eligible held side whose Rust entry branch
-  reported `strategy_input_unavailable` (for example missing side-consumed current RMS
-  directionality for an adverse entry cooldown) and planned no entry, excluding sides that did not
-  request entries (such as `tp_only`, `manual`, `panic`, or disabled sides) and close-only
-  `strategy_orders` failures already owned by `strategy.close_availability`. It warns on entry or a
-  changed set of unavailable side-consumed current RMS spans, repeats at most every 15 minutes, and
-  emits info when entries resume, are disabled, remain suppressed by close availability
-  (`close_suppressed`), or the position closes, with the suppressed duration. Observation never
-  changes the plan.
+  Each native row also carries `entry_status` for the same held side. Rust reports
+  `not_requested` for disabled or take-profit-only entries and `evaluated` for a successful
+  evaluation even when cooldown or another gate leaves no entry. Manual and panic sides have
+  no ordinary strategy row. Python validates row coverage, request eligibility, warning scope,
+  RMS input availability and consistency with entry orders before reconciliation.
+- `strategy.held_entry_availability` reports only native `input_unavailable` and
+  `rms_unavailable` entry outcomes. Only the latter identifies the current RMS span consumed
+  by that side's cooldown. A shared `strategy_orders` warning can come from the close branch
+  alone, including a zero-distance deferral. It cannot establish entry suppression.
+  The event warns when suppression begins or the reported RMS spans change. It repeats
+  at most every 15 minutes while unchanged. An info event gives the elapsed duration when
+  entries resume, are disabled, remain suppressed by close availability (`close_suppressed`),
+  or the position closes. Observation never changes the plan.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
   It includes held quantity, total remaining quantity, order count, and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions
@@ -169,7 +185,18 @@ The account-wide replacement-churn policy emits structured, monitor-only summari
   symbol because long and short share one net exchange position. Unrelated scopes may continue in
   the same wave; an unscoped cancellation conservatively defers all ordinary creates. The stable
   `account_cancel_first_barrier` reason-code name is retained for event-consumer compatibility.
-  `execution.cancel_deferred` reports cancellation batch truncation.
+  `execution.cancel_deferred` reports cancellation batch truncation. Its `selected_count`
+  is also available under the v9.0.0 name `submitted_count`. Both count selections
+  before transport admission.
+
+`order_wave.completed` separates planned cancellations (`planned_cancel`), selected
+requests (`cancel_selected`), orders admitted to transport (`cancel_sent`) and
+acknowledged results (`cancel_posted`). `cancel_deferrals` counts selected requests
+withheld at admission (`cancel_admission_denied`) and unsent siblings of a stopped
+wave (`ordinary_cancel_wave_stopped`). A connector call alone does not establish
+submission. For pre-submission state changes, `execution.create_skipped` includes
+available `pending_confirmations` at reporting time. This is context and does not
+identify which check denied the write.
 
 These events are diagnostic projections only. The causal history, rolling counter, and
 cancel-first state are updated directly in the planner and executor, and sink failure cannot alter

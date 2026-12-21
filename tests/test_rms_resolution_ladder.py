@@ -20,7 +20,7 @@ from candlestick_manager import (
     ohlcv_xm_to_1m,
     synthesize_1m_from_higher_tf,
 )
-from live import held_entry_availability, rms_directionality
+from live import held_entry_availability, reconciler, rms_directionality
 from live.event_bus import (
     ConsoleSummarySink,
     EventTypes,
@@ -404,31 +404,17 @@ def test_degraded_inputs_report_transitions_with_bounded_reminder(monkeypatch):
     )
 
 
-def _orchestrator(sizes, warned, entries=()):
-    symbols = [
-        {
-            "symbol_idx": idx,
-            "rms_directionality_unavailable": {"current": [SPAN], "forager": []},
-            "long": {"position": {"size": sizes.get((idx, "long"), 0.0)}},
-            "short": {"position": {"size": sizes.get((idx, "short"), 0.0)}},
-        }
-        for idx in range(2)
-    ]
-    out = {
-        "orders": [
-            {"symbol_idx": idx, "pside": pside, "order_type": f"entry_grid_normal_{pside}"}
-            for idx, pside in entries
-        ],
-        "diagnostics": {
-            "warnings": [
-                {"strategy_input_unavailable": {
-                    "symbol_idx": idx, "pside": pside, "scope": "strategy_orders",
-                }}
-                for idx, pside in warned
-            ],
-        },
+def _held_plan(status, span=SPAN):
+    symbol = {
+        "symbol_idx": 0,
+        "long": {"position": {"size": float(status is not None)},
+                 "bot_params": {"rms_directionality_ema_span_minutes": span}},
+        "short": {"position": {"size": 0.0}},
     }
-    return out, {"symbols": symbols}
+    rows = [] if status is None else [
+        {"symbol_idx": 0, "pside": "long", "entry_status": status, "entries_suppressed": False}
+    ]
+    return {"diagnostics": {"close_availability": rows}}, {"symbols": [symbol]}
 
 
 def test_held_entry_suppression_is_reported_on_transition():
@@ -436,10 +422,8 @@ def test_held_entry_suppression_is_reported_on_transition():
     bot = SimpleNamespace(_emit_live_event=lambda event_type, **kwargs: events.append(
         LiveEvent(event_type, **kwargs)
     ))
-    names = {0: "AAA/USDT:USDT", 1: "BBB/USDT:USDT"}
-    held = {(0, "long"): 1.0, (1, "short"): -1.0}
-    # Flat sides and sides that still planned an entry are not suppressed held entries.
-    out, inp = _orchestrator(held, [(0, "long"), (1, "long"), (1, "short")], entries=[(1, "short")])
+    names = {0: "AAA/USDT:USDT"}
+    out, inp = _held_plan("rms_unavailable")
     assert held_entry_availability.observe(bot, out, inp, names, now=0.0) == {
         ("AAA/USDT:USDT", "long")
     }
@@ -447,15 +431,18 @@ def test_held_entry_suppression_is_reported_on_transition():
     held_entry_availability.observe(
         bot, out, inp, names, now=held_entry_availability.REMINDER_SECONDS
     )
-    out, inp = _orchestrator(held, [])
+    out, inp = _held_plan("rms_unavailable", span=75.5)
+    held_entry_availability.observe(bot, out, inp, names, now=1000.0)
+    out, inp = _held_plan("evaluated")
     held_entry_availability.observe(bot, out, inp, names, now=1200.0)
-    out, inp = _orchestrator(held, [(0, "long")])
+    out, inp = _held_plan("rms_unavailable")
     held_entry_availability.observe(bot, out, inp, names, now=1300.0)
-    out, inp = _orchestrator({}, [])
+    out, inp = _held_plan(None)
     held_entry_availability.observe(bot, out, inp, names, now=1400.0)
     assert [(e.level, e.data["status"], e.data["transition"]) for e in events] == [
         ("warning", "suppressed", "entered"),
         ("warning", "suppressed", "reminder"),
+        ("warning", "suppressed", "changed"),
         ("info", "resumed", "recovered"),
         ("warning", "suppressed", "entered"),
         ("info", "cleared", "position_closed"),
@@ -463,7 +450,8 @@ def test_held_entry_suppression_is_reported_on_transition():
     assert all(e.event_type == EventTypes.HELD_ENTRY_AVAILABILITY for e in events)
     assert events[0].symbol == "AAA/USDT:USDT" and events[0].pside == "long"
     assert events[0].data["rms_current_unavailable_spans"] == [SPAN]
-    assert events[2].data["suppressed_seconds"] == 1200.0
+    assert events[2].data["rms_current_unavailable_spans"] == [75.5]
+    assert events[3].data["suppressed_seconds"] == 1200.0
     assert format_held_entry_availability_console(
         events[0].symbol, events[0].pside, events[0].data
     ) == (
@@ -471,7 +459,7 @@ def test_held_entry_suppression_is_reported_on_transition():
         "(RMS directionality unavailable)"
     )
     assert format_held_entry_availability_console(
-        events[2].symbol, events[2].pside, events[2].data
+        events[3].symbol, events[3].pside, events[3].data
     ) == "[entry] AAA/USDT:USDT long held entries resumed after suppression for 20m"
 
 
@@ -985,6 +973,54 @@ def test_degraded_inputs_distinguishes_unavailable_and_dropped_from_recovery(mon
     assert "tracking cleared" in dropped_line
 
 
+@pytest.mark.parametrize(
+    "leg,log_range,last_fill,orders",
+    [
+        ("close", 0.0, 100_000, []),
+        ("close", 0.01, 100_000, []),
+        ("close", 0.0, None, ["entry_grid_normal_long"]),
+        ("entry", 0.0, None, ["close_grid_long"]),
+        ("entry", 0.0, 100_000, ["close_grid_long"]),
+    ],
+)
+def test_held_entry_attribution_with_flat_range_and_cooldown(leg, log_range, last_fill, orders):
+    import passivbot_rust as pbr
+    from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
+
+    bp = {"risk_entry_cooldown_minutes": 1.0}
+    symbol = make_symbol(
+        0, bid=100.0, ask=100.0, long_pos_size=1.0, long_pos_price=100.0,
+        long_mode="normal", long_bp=bp,
+        long_strategy={leg: {"retracement_log_range_1m_slope": 1.0}},
+    )
+    symbol["emas"]["m1"]["log_range"] = [[60.0, log_range]]
+    symbol["long"]["last_increase_fill_timestamp_ms"] = last_fill
+    inp = make_input(balance=1000.0, global_bp=bot_params_pair(long_overrides=bp), symbols=[symbol])
+    inp["timestamp_ms"] = 120_000
+    out = compute(pbr, inp)
+    names = {0: SYMBOL}
+    reconciler.validate_rust_orchestrator_output(out, names, inp)
+    assert [o["order_type"] for o in out["orders"]] == orders
+    warning = {"strategy_input_unavailable": {
+        "symbol_idx": 0, "pside": "long", "scope": "strategy_orders",
+    }}
+    assert out["diagnostics"]["warnings"] == ([warning] if log_range == 0.0 else [])
+    row, = out["diagnostics"]["close_availability"]
+    assert row["entry_status"] == ("input_unavailable" if leg == "entry" else "evaluated")
+    assert not row["entries_suppressed"]
+    if leg == "close":
+        assert row["status"] == "evaluated_none"
+    events = []
+    bot = SimpleNamespace(_emit_live_event=lambda kind, **kw: events.append(LiveEvent(kind, **kw)))
+    held_entry_availability.observe(bot, out, inp, names, now=0.0)
+    if leg == "entry":
+        event, = events
+        assert event.data["transition"] == "entered"
+        assert event.data["rms_current_unavailable_spans"] == []
+    else:
+        assert events == []
+
+
 def test_held_entry_availability_ignores_tp_only_and_close_only_warnings():
     import passivbot_rust as pbr
     from test_orchestrator_json_api import bot_params_pair, compute, make_input, make_symbol
@@ -1034,21 +1070,11 @@ def test_held_entry_availability_ignores_tp_only_and_close_only_warnings():
 
     # Suppressing on a held normal side then switching to tp_only clears with
     # transition="entries_disabled" rather than claiming entries resumed.
-    out_suppressed, inp_suppressed = _orchestrator({(0, "long"): 1.0}, [(0, "long")])
+    out_suppressed, inp_suppressed = _held_plan("rms_unavailable")
     assert held_entry_availability.observe(
         bot, out_suppressed, inp_suppressed, names, now=20.0
     ) == {("AAA/USDT:USDT", "long")}
-    inp_tp = {
-        "symbols": [
-            {
-                **inp_suppressed["symbols"][0],
-                "long": {"position": {"size": 1.0}, "mode": "tp_only"},
-            }
-        ]
-    }
-    assert held_entry_availability.observe(
-        bot, out_suppressed, inp_tp, names, now=80.0
-    ) == frozenset()
+    assert held_entry_availability.observe(bot, out, inp, names, now=80.0) == frozenset()
     assert [(e.data["status"], e.data["transition"]) for e in events] == [
         ("suppressed", "entered"),
         ("cleared", "entries_disabled"),
@@ -1387,121 +1413,61 @@ def test_held_entry_availability_real_rust_side_attribution_and_close_gating():
         "rms_directionality_ema_span_minutes": 50.0,
     }
 
-    # (a) Held long with close-only EMA failure and NO adverse RMS cooldown on
-    #     long must stay quiet even when the short side has a missing current
-    #     RMS span in symbol["rms_directionality_unavailable"]["current"].
-    events_a = []
-    bot_a = SimpleNamespace(
-        _emit_live_event=lambda event_type, **kwargs: events_a.append(
-            LiveEvent(event_type, **kwargs)
-        )
-    )
+    events = []
+    bot = SimpleNamespace(_emit_live_event=lambda kind, **kw: events.append(LiveEvent(kind, **kw)))
     close_bp = {"close_log_range_1m_slope": 0.5}
-    sym_a = make_symbol(
-        0,
-        bid=100.0,
-        ask=100.0,
-        long_pos_size=1.0,
-        long_pos_price=100.0,
-        long_mode="normal",
-        long_bp=close_bp,
-        short_bp=adverse_bp,
+    symbol = make_symbol(
+        0, bid=100.0, ask=100.0, long_pos_size=1.0, long_pos_price=100.0,
+        long_mode="normal", long_bp=close_bp, short_bp=adverse_bp,
     )
-    sym_a["allow_missing_strategy_inputs"] = True
-    sym_a["emas"]["m1"]["log_range"] = []
-    sym_a["rms_directionality_unavailable"] = {"current": [50.0], "forager": []}
-    inp_a = make_input(
+    symbol["allow_missing_strategy_inputs"] = True
+    symbol["emas"]["m1"]["log_range"] = []
+    symbol["rms_directionality_unavailable"] = {"current": [50.0], "forager": []}
+    inp = make_input(
         balance=1000.0,
         global_bp=bot_params_pair(long_overrides=close_bp, short_overrides=adverse_bp),
-        symbols=[sym_a],
+        symbols=[symbol],
     )
-    out_a = compute(pbr, inp_a)
-    assert any(
-        w.get("strategy_input_unavailable")
-        == {"symbol_idx": 0, "pside": "long", "scope": "strategy_orders"}
-        for w in out_a["diagnostics"]["warnings"]
-    )
-    assert any(
-        r["pside"] == "long" and r["status"] == "close_unavailable" and r["entries_suppressed"]
-        for r in out_a["diagnostics"]["close_availability"]
-    )
-    assert held_entry_availability.observe(bot_a, out_a, inp_a, names, now=0.0) == frozenset()
-    assert events_a == []
 
-    # (b) Real-Rust transition: held long has both missing long RMS span (50.0)
-    #     and close-branch unavailability (entries_suppressed=True). Clearing
-    #     RMS while native close gating STILL suppresses entries (and 0 entry
-    #     orders exist) must NOT emit status="resumed"; it emits cleared with
-    #     transition="close_suppressed".
-    events_b = []
-    bot_b = SimpleNamespace(
-        _emit_live_event=lambda event_type, **kwargs: events_b.append(
-            LiveEvent(event_type, **kwargs)
-        )
-    )
-    long_both_bp = {**close_bp, **adverse_bp}
-    sym_b1 = make_symbol(
-        0,
-        bid=100.0,
-        ask=100.0,
-        long_pos_size=1.0,
-        long_pos_price=100.0,
-        long_mode="normal",
-        long_bp=long_both_bp,
-    )
-    sym_b1["allow_missing_strategy_inputs"] = True
-    sym_b1["emas"]["m1"]["log_range"] = []
-    sym_b1["rms_directionality_unavailable"] = {"current": [50.0], "forager": []}
-    inp_b1 = make_input(
-        balance=1000.0,
-        global_bp=bot_params_pair(long_overrides=long_both_bp),
-        symbols=[sym_b1],
-    )
-    out_b1 = compute(pbr, inp_b1)
-    assert not any(
-        o["pside"] == "long" and o["order_type"].startswith("entry_") for o in out_b1["orders"]
-    )
-    assert held_entry_availability.observe(bot_b, out_b1, inp_b1, names, now=0.0) == {
-        ("AAA/USDT:USDT", "long")
-    }
-    assert events_b[-1].data["status"] == "suppressed"
-    assert events_b[-1].data["rms_current_unavailable_spans"] == [50.0]
+    def observe(now, entry_status):
+        out = compute(pbr, inp)
+        reconciler.validate_rust_orchestrator_output(out, names, inp)
+        row, = out["diagnostics"]["close_availability"]
+        assert row["entry_status"] == entry_status
+        assert row["status"] == "close_unavailable" and row["entries_suppressed"]
+        assert not any(o["pside"] == "long" and o["order_type"].startswith("entry_")
+                       for o in out["orders"])
+        assert any(w.get("strategy_input_unavailable") == {
+            "symbol_idx": 0, "pside": "long", "scope": "strategy_orders",
+        } for w in out["diagnostics"]["warnings"])
+        return held_entry_availability.observe(bot, out, inp, names, now=now)
 
-    # Plan 2: restore long RMS directionality, keep close EMA missing.
-    sym_b2 = make_symbol(
-        0,
-        bid=100.0,
-        ask=100.0,
-        long_pos_size=1.0,
-        long_pos_price=100.0,
-        long_mode="normal",
-        long_bp=long_both_bp,
-    )
-    sym_b2["allow_missing_strategy_inputs"] = True
-    sym_b2["emas"]["m1"]["log_range"] = []
-    sym_b2["emas"]["m1"]["signed_rms_directionality"] = [[50.0, 0.25]]
-    sym_b2["rms_directionality_unavailable"] = {"current": [], "forager": []}
-    inp_b2 = make_input(
-        balance=1000.0,
-        global_bp=bot_params_pair(long_overrides=long_both_bp),
-        symbols=[sym_b2],
-    )
-    out_b2 = compute(pbr, inp_b2)
-    assert any(
-        r["pside"] == "long" and r["status"] == "close_unavailable" and r["entries_suppressed"]
-        for r in out_b2["diagnostics"]["close_availability"]
-    )
-    assert not any(
-        o["pside"] == "long" and o["order_type"].startswith("entry_") for o in out_b2["orders"]
-    )
-    assert held_entry_availability.observe(bot_b, out_b2, inp_b2, names, now=60.0) == frozenset()
-    assert [(e.level, e.data["status"], e.data["transition"]) for e in events_b] == [
+    # Initially only short consumes the unavailable span. A coin override then
+    # enables it on long, without changing global policy or close availability.
+    assert observe(0.0, "evaluated") == frozenset()
+    assert events == []
+    symbol["long"]["bot_params"].update(adverse_bp)
+    assert observe(10.0, "rms_unavailable") == {(names[0], "long")}
+    assert events[-1].data["rms_current_unavailable_spans"] == [50.0]
+
+    # The supplied observation restores RMS while the close EMA remains missing.
+    symbol["emas"]["m1"]["signed_rms_directionality"] = [[50.0, 0.25]]
+    symbol["rms_directionality_unavailable"]["current"] = []
+    assert observe(60.0, "evaluated") == frozenset()
+    assert [(e.level, e.data["status"], e.data["transition"]) for e in events] == [
         ("warning", "suppressed", "entered"),
         ("info", "cleared", "close_suppressed"),
     ]
     assert "close availability still suppresses entries" in format_held_entry_availability_console(
-        events_b[-1].symbol, events_b[-1].pside, events_b[-1].data
+        events[-1].symbol, events[-1].pside, events[-1].data
     )
+
+    # Missing entry EMA stops evaluation before the unavailable RMS is read.
+    symbol["long"]["strategy_params"]["entry"]["threshold_log_range_1m_slope"] = 1.0
+    symbol["emas"]["m1"]["signed_rms_directionality"] = []
+    symbol["rms_directionality_unavailable"]["current"] = [50.0]
+    assert observe(70.0, "input_unavailable") == {(names[0], "long")}
+    assert events[-1].data["rms_current_unavailable_spans"] == []
 
 
 @pytest.mark.asyncio

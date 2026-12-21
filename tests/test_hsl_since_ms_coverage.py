@@ -1749,6 +1749,82 @@ async def test_periodic_history_wakes_immediately_from_idle_on_confirmation_or_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("startup", [False, True])
+@pytest.mark.parametrize("new_revision", [False, True])
+async def test_due_fill_confirmation_follows_only_unsettled_revisions(
+    tmp_path, new_revision, startup
+):
+    from live import position_fill_sync
+
+    clock = [100.0]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class GatedFetcher(_StubFetcher):
+        async def fetch(self, *args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await super().fetch(*args, **kwargs)
+
+    fetcher = GatedFetcher(events=[])
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.ensure_loaded()
+    manager.cache.mark_covered_start(NOW_MS - DAY)
+    manager.set_history_scope("window")
+    bot = _make_hsl_bot(manager)
+    bot._ensure_freshness_ledger().begin_epoch()
+    owner = hsl_live.Owner(bot)
+    sync = position_fill_sync.state(bot)
+    sync.clock = owner._schedule_clock = lambda: clock[0]
+    owner._next_history_window = 1000.0
+    if not startup:
+        owner._next_history = 104.0
+    key = (SYMBOL, "long")
+    sync.observe({})
+    sync.observe({key: (1.0, 100.0)})
+
+    def tick(now):
+        clock[0] = now
+        owner._schedule_periodic_history(now)
+
+    for _ in range(20):
+        tick(104.0)
+    assert not entered.is_set()
+    assert owner._last_periodic_history_at == 0.0
+    if startup:
+        clock[0] = 105.0
+        assert owner.schedule_history()  # Direct launch during startup preparation.
+    else:
+        tick(105.0)
+    first = owner._fill_task
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        if new_revision:
+            clock[0] = 106.0
+            sync.observe({key: (2.0, 100.0)})
+        for _ in range(20):
+            tick(110.0)
+        assert owner._fill_task is first
+        assert owner._last_periodic_history_at == (0.0 if startup else 105.0)
+    finally:
+        release.set()
+        assert await first is True
+    assert (key in sync.pending) == new_revision
+
+    tick(111.0)
+    if new_revision:
+        assert owner._fill_task is not first
+        assert await owner._fill_task is True
+        assert not sync.pending
+        assert owner._next_history == 116.0
+        assert len(fetcher.calls) == 2
+    else:
+        assert owner._fill_task is first
+        assert len(fetcher.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_periodic_history_preserves_idle_backoff_while_own_refresh_in_flight(tmp_path):
     schedule_clock = [95.0]
     entered = asyncio.Event()
@@ -1853,7 +1929,10 @@ async def test_confirmation_during_fetch_preserves_next_wide_overlap(
     if already_confirming:
         bot._request_authoritative_confirmation({"fills"})
     fetcher.block = True
-    task = asyncio.create_task(owner._refresh_history({}))
+    clock = [100.0]
+    owner._schedule_clock = lambda: clock[0]
+    owner._schedule_periodic_history(clock[0])
+    task = owner._fill_task
     try:
         await asyncio.wait_for(selected.wait(), timeout=2.0)
         expected = 60 if already_confirming else 10
@@ -1861,6 +1940,9 @@ async def test_confirmation_during_fetch_preserves_next_wide_overlap(
         bot._mark_account_critical_state_dirty(reason="suspected fill")
         fetcher.events.append(_raw_fill("delayed", NOW_MS - 30 * 60_000))
         ledger.begin_epoch()
+        clock[0] = 105.0
+        owner._schedule_periodic_history(clock[0])
+        assert owner._fill_task is task
     finally:
         fetcher.block = False
         release.set()
@@ -1870,7 +1952,11 @@ async def test_confirmation_during_fetch_preserves_next_wide_overlap(
     # Publication reached the target, but this request arrived after row selection.
     assert ledger.surface_epoch("fills") == bot._authoritative_pending_confirmations["fills"] == 2
     assert [ev.id for ev in manager.get_events()] == ["seed"]
-    assert await owner._refresh_history({}) is True
+    clock[0] = 106.0
+    owner._schedule_periodic_history(clock[0])
+    assert owner._fill_task is not task
+    assert owner._next_history == 111.0
+    assert await owner._fill_task is True
     assert fetcher.calls[-1] == (NOW_MS - 60 * 60_000, None)
     assert [ev.id for ev in manager.get_events()] == ["seed", "delayed"]
 

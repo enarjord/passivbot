@@ -7,7 +7,7 @@ import sys
 from copy import deepcopy
 
 from config.access import get_optional_config_value
-from live import event_emitters
+from live import event_emitters, position_fill_sync
 from live.balance_composition import (
     malformed_balance_composition,
     unavailable_balance_composition,
@@ -120,6 +120,7 @@ async def _refresh_protective_authoritative_state(
     _old_positions, fetched_positions_new = bot._apply_positions_snapshot(
         fetched_positions
     )
+    position_fill_sync.observe_open_orders(bot, fetched_open_orders)
     if require_balance:
         bot._commit_balance_snapshot(prepared_balance_snapshot)
         bot._record_authoritative_surface(
@@ -245,6 +246,8 @@ async def refresh_authoritative_state_staged(bot) -> bool:
         fetched_positions_old, fetched_positions_new = bot._apply_positions_snapshot(
             fetched_positions
         )
+    if "open_orders" in plan:
+        position_fill_sync.observe_open_orders(bot, fetched_open_orders)
     if "balance" in plan:
         bot._commit_balance_snapshot(prepared_balance_snapshot)
     if "positions" in plan:

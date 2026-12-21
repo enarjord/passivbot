@@ -224,6 +224,7 @@ class EventTypes:
     EXECUTION_MIN_COST_ATTRIBUTION = "execution.min_cost_attribution"
     ORDER_CLOSE_REPLACEMENT_TIMING = "order.close_replacement_timing"
     ENTRY_INITIAL_ELIGIBILITY = "entry.initial_eligibility"
+    ORDER_PARTIAL_FILL = "order.partial_fill"
     ORDER_CHURN_EVIDENCE = "order.churn_evidence"
     ORDER_CHURN_ADMISSION = "order.churn_admission"
     ORDER_CHURN_ACTIONS_ACCOUNTED = "order.churn_actions_accounted"
@@ -371,6 +372,8 @@ class ReasonCodes:
     ENTRY_ORDER_MISSING = "entry_order_missing"
     PREPARED_INPUTS_EXPIRED = "prepared_inputs_expired"
     EXCHANGE_MARGIN_RETRY = "exchange_margin_retry"
+    CANCEL_ADMISSION_DENIED = "cancel_admission_denied"
+    ORDINARY_CANCEL_WAVE_STOPPED = "ordinary_cancel_wave_stopped"
     CANCEL_BATCH_CAPACITY = "cancel_batch_capacity"
     BATCH_CAPACITY = "batch_capacity"
     LENGTH_MISMATCH = "length_mismatch"
@@ -630,6 +633,7 @@ PHASE1_EVENT_TYPES = {
     EventTypes.EXECUTION_MIN_COST_ATTRIBUTION,
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING,
     EventTypes.ENTRY_INITIAL_ELIGIBILITY,
+    EventTypes.ORDER_PARTIAL_FILL,
     EventTypes.ORDER_CHURN_EVIDENCE,
     EventTypes.ORDER_CHURN_ADMISSION,
     EventTypes.ORDER_CHURN_ACTIONS_ACCOUNTED,
@@ -1513,6 +1517,7 @@ DEFAULT_ROUTES: dict[str, EventRoute] = {
     EventTypes.EXECUTION_MIN_COST_ATTRIBUTION: EventRoute(console=True, text=True),
     EventTypes.ORDER_CLOSE_REPLACEMENT_TIMING: EventRoute(console=False, text=False),
     EventTypes.ENTRY_INITIAL_ELIGIBILITY: EventRoute(console=False, text=False),
+    EventTypes.ORDER_PARTIAL_FILL: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_EVIDENCE: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_ADMISSION: EventRoute(console=False, text=False),
     EventTypes.ORDER_CHURN_ACTIONS_ACCOUNTED: EventRoute(console=False, text=False),

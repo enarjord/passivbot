@@ -1168,3 +1168,28 @@ async def test_inconsistent_resting_zero_is_not_a_post_only_exception(bot, remai
         bot._hsl_fill_capture_interval = (now - 1000, now - 1)
         refresh(bot)
         assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_lagging_cancel_zero_cannot_override_tracked_partial(bot):
+    await create(bot, ENTRY)
+    refresh(bot, dict(ROW, filled=0.4, remaining=0.6, amount=1.0))
+    refresh(bot, ROW)
+    bot.recent_order_cancellations = [dict(ROW, execution_timestamp=executor._utc_ms())]
+    bot.reply = dict(ROW, status="canceled", amount=1.0, remaining=0.0)
+    assert not bot._ws_order_update_is_self_echo([bot.reply])
+    await cancel(bot, ROW)
+    assert set(bot._authoritative_pending_confirmations) == FULL
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)
+
+
+@pytest.mark.asyncio
+async def test_partial_cancel_target_cannot_establish_terminal_zero(bot):
+    await create(bot, ENTRY)
+    refresh(bot, ROW)
+    bot.reply = dict(ROW, status="canceled", remaining=0.0, amount=1.0)
+    await cancel(bot, dict(ROW, _working_partial=True))
+    assert set(bot._authoritative_pending_confirmations) == FULL
+    refresh(bot)
+    assert confirmation.blocked(bot, RETRY)

@@ -18,6 +18,7 @@ from live.events import run_diagnostic_step
 from live.freshness import ACCOUNT_SURFACES
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.order_churn_gate import connector_supports_order_churn_gate
+from live.order_quantities import FILL_FIELDS
 from pure_funcs import shorten_custom_id
 from utils import utc_ms as _utils_utc_ms
 
@@ -33,8 +34,11 @@ class DeferredOrderCreation:
     retry_remaining_seconds: float | None = None
 
 
+@dataclass(frozen=True)
 class DeferredOrderCancellation:
     """A cancellation withheld before exchange submission."""
+
+    reason_code: str = ReasonCodes.CANCEL_ADMISSION_DENIED
 
 
 @dataclass(frozen=True)
@@ -161,28 +165,6 @@ _NOT_RESTING_CREATE_STATUSES = frozenset({"canceled", "cancelled", "expired"})
 _LIVE_ORDER_STATUSES = frozenset(
     {"open", "new", "live", "active", "pending", "pending_new", "untriggered"}
 )
-_WRITE_REPLY_FILL_FIELDS = (
-    "filled", "cumExecQty", "accFillSz", "executedQty", "dealSize", "fillSz",
-    "cumQty", "filledQty", "sizeFilled", "tradeQty", "dealAmount",
-)
-
-
-def write_reply_reports_fill_or_conflict(result: dict) -> bool:
-    """A raw cumulative fill can contradict an optimistic unified response."""
-    for source in (result, result.get("info")):
-        if not isinstance(source, dict):
-            continue
-        for key in _WRITE_REPLY_FILL_FIELDS:
-            value = source.get(key)
-            if value in (None, ""):
-                continue
-            try:
-                quantity = Decimal(str(value))
-            except InvalidOperation:
-                return True
-            if not quantity.is_finite() or quantity != 0:
-                return True
-    return False
 
 
 def _write_result_statuses(result) -> set[str]:
@@ -217,7 +199,7 @@ def _write_reply_reports_positive_fill(result) -> bool:
     for source in (result, result.get("info")):
         if not isinstance(source, dict):
             continue
-        for key in _WRITE_REPLY_FILL_FIELDS:
+        for key in FILL_FIELDS:
             value = source.get(key)
             if value in (None, ""):
                 continue
@@ -301,7 +283,8 @@ def write_confirmation_surfaces(
     escalates to full confirmation (see ``reconciler.local_writes_lack_fill_proof``).
     Fill evidence, failed or contradictory replies, uncertainty, market, panic and
     risk-critical execution, and creates or cancels of loss-spending or unstuck
-    closes require fills directly.
+    closes require fills directly. A working partial also requires all surfaces:
+    its absence cannot tell us whether another fragment raced cancellation.
     """
     if isinstance(result, list) and len(result) == 1:
         # Connectors may return the supported singleton-list reply shape.
@@ -330,7 +313,8 @@ def write_confirmation_surfaces(
         )
     elif action == "cancel":
         clean = (
-            bot.did_cancel_order(result, order)
+            not entry_confirmation.cancel_has_fill_evidence(bot, order)
+            and bot.did_cancel_order(result, order)
             and not reconciler.write_reply_conflicts_with_target(order, result)
             and not _write_result_contradicts_action(result, action)
             and not bot._cancel_result_requires_full_authoritative_confirmation(result)
@@ -431,6 +415,9 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
         }
     else:
         message = "create order skipped because account state changed before exchange submission"
+        pending = getattr(bot, "_authoritative_pending_confirmations", None)
+        if isinstance(pending, dict):
+            data = {"pending_confirmations": sorted(ACCOUNT_SURFACES.intersection(pending))}
     passivbot_cls._emit_execution_create_filter_event(
         bot,
         event_type=EventTypes.EXECUTION_CREATE_SKIPPED,
@@ -490,7 +477,7 @@ def _hyperliquid_close_priority(bot, orders: list[dict], snapshot) -> tuple[dict
         reason = "realized_loss_order_preserved"
         return {"reason": reason}, dict.fromkeys(map(id, orders), reason)
 
-    groups, proof, resting_reasons = _confirmed_uncovered_close_groups(bot, orders, snapshot)
+    groups, proof, coverage = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     if proof["reason"] != "account_snapshot_confirmed":
         return proof, {
             id(order): (
@@ -511,7 +498,7 @@ def _hyperliquid_close_priority(bot, orders: list[dict], snapshot) -> tuple[dict
         if scope is None:
             reason = "close_scope_unavailable"
         elif scope not in groups:
-            reason = resting_reasons[scope]
+            reason = "resting_close_present" if coverage[scope] else "ambiguous_resting_order"
         else:
             position = positions.get(order["symbol"], {}).get(order["position_side"], {})
             size = position.get("size")
@@ -638,7 +625,7 @@ def _apply_creation_batch_capacity(
 def _confirmed_uncovered_close_groups(
     bot, orders: list[dict], snapshot
 ) -> tuple[dict, dict, dict]:
-    """Return uncovered scope groups, account proof, and resting coverage verdicts."""
+    """Return uncovered groups, account proof and resting closes (None if ambiguous)."""
 
     def blocked(reason, *, surface=None):
         proof = {"reason": reason}
@@ -706,11 +693,13 @@ def _confirmed_uncovered_close_groups(
             for possible_pside in ("long", "short", ""):
                 scope = (symbol, possible_pside)
                 if by_scope.pop(scope, None) or scope in coverage:
-                    coverage[scope] = "ambiguous_resting_order"
+                    coverage[scope] = None
         elif side == _CLOSE_SIDES[pside]:
             scope = _cancel_first_scope(bot, order)
             if by_scope.pop(scope, None):
-                coverage[scope] = "resting_close_present"
+                coverage[scope] = [order]
+            elif coverage.get(scope):
+                coverage[scope].append(order)
 
     return by_scope, proof, coverage
 
@@ -722,13 +711,17 @@ def _order_scope_is_held(bot, order: dict) -> bool:
 
 
 def _uncovered_close_candidates(bot, orders: list[dict], snapshot) -> set[int]:
-    """Keep Bitunix recovery restricted to a sole close in hedge mode."""
     if not any(_is_ordinary_limit_close(order) for order in orders):
         return set()
+    groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, snapshot)
+    return _uncovered_ids(bot, groups)
+
+
+def _uncovered_ids(bot, groups) -> set[int]:
+    """Keep Bitunix recovery restricted to a sole close in hedge mode."""
     bitunix = getattr(bot, "exchange", None) == "bitunix"
     if bitunix and not getattr(bot, "hedge_mode", False):
         return set()
-    groups, _, _ = _confirmed_uncovered_close_groups(bot, orders, snapshot)
     return {
         id(order) for closes in groups.values()
         if not bitunix or len(closes) == 1
@@ -746,26 +739,90 @@ def _ordinary_create_recovery_blocks(bot, order) -> bool:
     return callable(pending) and pending()
 
 
-def _close_first_creations(bot, cancels, creates, snapshot):
-    """Identify uncovered closes independent of every planned cancellation."""
-    if not cancels or not creates or bot.debug_mode:
-        return []
-    if any(_order_is_risk_critical(o) or _order_is_panic(o) for o in (*cancels, *creates)):
-        return []
+def _sole_strategy_reprice(bot, old, resting, replacements) -> bool:
+    """Only a one-for-one reprice can yield its slot to a conflicting entry."""
+    if not resting or len(resting) != 1 or len(replacements) != 1:
+        return False
+    new = replacements[0]
+    return (
+        _is_ordinary_limit_close(old) and _is_ordinary_limit_close(new)
+        and not old.get("_working_partial") and "residual_order_ref" not in new
+        and bool(old.get("id"))
+        and old["id"] == reconciler.extract_order_exchange_id(resting[0])
+        and old["position_side"] == new["position_side"]
+        and old["pb_order_type"] == new["pb_order_type"]
+        and realized_close_admission.is_strategy_take_profit(new)
+        and _order_scope_is_held(bot, new) and old["qty"] <= new["qty"]
+        and not write_fill_may_spend_loss_headroom(bot, old, resting=True)
+        and not _close_spends_loss_headroom(bot, new)
+    )
+
+
+def _ordinary_close_priorities(bot, cancels, creates, snapshot):
+    """Find independent closes, blocked uncovered scopes and sole close reprices."""
+    if (
+        not cancels or bot.debug_mode
+        or not any(_is_ordinary_limit_close(order) for order in creates)
+        or any(_order_is_risk_critical(o) or _order_is_panic(o) for o in (*cancels, *creates))
+    ):
+        return [], set(), set()
     scopes = {_cancel_first_scope(bot, order) for order in cancels}
-    loss_gate = getattr(bot, "_loss_gate_enabled", None)
-    if None in scopes or not callable(loss_gate):
-        return []
-    candidates = _uncovered_close_candidates(bot, creates, snapshot)
-    return [
-        order
-        for order in creates
-        if id(order) in candidates
-        and not _close_spends_loss_headroom(bot, order)
-        and _cancel_first_scope(bot, order) not in scopes
-        and not _ordinary_create_recovery_blocks(bot, order)
-        and position_fill_sync.permits(bot, order, "create")
-    ]
+    if None in scopes or not callable(getattr(bot, "_loss_gate_enabled", None)):
+        return [], set(), set()
+
+    groups, _, coverage = _confirmed_uncovered_close_groups(bot, creates, snapshot)
+    candidates = _uncovered_ids(bot, groups)
+    priority = []
+    blockers = set()
+    replacements = defaultdict(list)
+    for order in creates:
+        if not _order_is_reduce_only(order):
+            continue
+        scope = _cancel_first_scope(bot, order)
+        if scope in coverage:
+            replacements[scope].append(order)
+        elif (
+            id(order) in candidates
+            and not _close_spends_loss_headroom(bot, order)
+            and not _ordinary_create_recovery_blocks(bot, order)
+            and position_fill_sync.permits(bot, order, "create")
+        ):
+            if scope in scopes:
+                blockers.add(scope)
+            else:
+                priority.append(order)
+
+    reprices = {
+        scope for order in cancels
+        if (scope := _cancel_first_scope(bot, order)) in coverage
+        and _sole_strategy_reprice(bot, order, coverage[scope], replacements[scope])
+    }
+    return priority, blockers, reprices
+
+
+def _rank_cancels(bot, cancels, blockers, reprices):
+    """Keep reconciliation's market-distance order within each priority tier."""
+    if len(cancels) < 2:
+        return cancels
+    entries = {_cancel_first_scope(bot, o) for o in cancels if not _order_is_reduce_only(o)}
+    modes = getattr(bot, "PB_modes", None) or {}
+
+    def rank(order):
+        scope = _cancel_first_scope(bot, order)
+        if _order_is_reduce_only(order):
+            if scope not in reprices:
+                return 0  # Never demote a withdrawal, reduction or unproven reprice.
+            return 3 if scope in entries else 2
+        mode = modes.get(order.get("position_side"), {}).get(order.get("symbol"))
+        # These entry retirements have already passed the mode filter, including
+        # the narrow manual exception for missing EMA inputs.
+        if mode in {"panic", "manual", "tp_only_with_active_entry_cancellation"}:
+            return 0
+        if scope in blockers:
+            return 1
+        return 2 if scope in reprices else 4
+
+    return sorted(cancels, key=rank)
 
 
 def _apply_order_churn_admission(
@@ -1064,7 +1121,7 @@ def _definitive_create_response(result: dict) -> bool:
             for key in ("status", "state", "ordStatus", "orderStatus")
         ):
             return False
-        for key in _WRITE_REPLY_FILL_FIELDS:
+        for key in FILL_FIELDS:
             if key not in source:
                 continue
             try:
@@ -1207,6 +1264,11 @@ def _observe_close_create_defer(bot, orders, reason):
         )
 
 
+def assert_creatable(order: dict) -> None:
+    if "keep_order_ref" in order:
+        raise FatalBotException("A keep-only partial limit order cannot be submitted")
+
+
 async def execute_order_plan(
     bot,
     to_cancel: list[dict],
@@ -1215,6 +1277,8 @@ async def execute_order_plan(
     configure_creations: bool = True,
 ):
     """Execute a precomputed order plan against the exchange."""
+    for order in to_create:
+        assert_creatable(order)
     passivbot_cls = _pb_attr("Passivbot")
     snapshot = getattr(bot, "_current_planning_snapshot", None)
     planned_creations = to_create
@@ -1246,9 +1310,12 @@ async def execute_order_plan(
             ),
         )
     postponed_cancels = []
-    if configure_creations and hsl_live.active_ordinary_cancel_wave(bot) is None:
-        priority = _close_first_creations(bot, to_cancel, to_create, snapshot)
-        if priority:
+    if configure_creations:
+        priority, blockers, reprices = _ordinary_close_priorities(
+            bot, to_cancel, to_create, snapshot
+        )
+        to_cancel = _rank_cancels(bot, to_cancel, blockers, reprices)
+        if priority and hsl_live.active_ordinary_cancel_wave(bot) is None:
             postponed_cancels, to_cancel = to_cancel, []
             to_create = priority
     close_cancels = [
@@ -1262,7 +1329,10 @@ async def execute_order_plan(
             for order in close_cancels
         )
     )
-    connector_cancel_barrier = connector_supports_order_churn_gate(bot)
+    partial_cancel = any(
+        order.get("_working_partial") for order in (to_cancel or postponed_cancels)
+    )
+    connector_cancel_barrier = connector_supports_order_churn_gate(bot) or partial_cancel
     scope_cancel_wave = (
         hsl_live.bind_ordinary_scope_wave(bot, "cancel", to_cancel, snapshot)
         if may_batch_ordinary and not account_close_barrier
@@ -1387,6 +1457,7 @@ async def execute_order_plan(
                     res is None or (postponed_cancels and len(res) != len(to_cancel))
                     or not configure_creations
                     or account_close_barrier
+                    or partial_cancel
                     or any(
                         write_fill_may_spend_loss_headroom(bot, order, resting=True)
                         for order in to_cancel
@@ -1961,6 +2032,7 @@ async def execute_order_plan(
 
 def record_create_connector_admission(bot, order: dict) -> None:
     """Publish ownership only after the final guarded transport admission."""
+    assert_creatable(order)
     if position_fill_sync.defer_submission(
         lambda: record_create_connector_admission(bot, order)
     ):
@@ -2020,6 +2092,9 @@ def record_cancel_connector_admission(bot, order: dict) -> None:
         ),
         None,
     )
+    wave = context.get("wave")
+    if wave is not None:
+        wave["cancel_sent"] = wave.get("cancel_sent", 0) + 1
     bot.add_to_recent_order_cancellations(order)
     bot.log_order_action(
         order,
@@ -2071,7 +2146,7 @@ async def _execute_scope_wave_serially(bot, orders, wave):
     def deferred():
         return (
             DeferredOrderCreation(ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED)
-            if create else DeferredOrderCancellation()
+            if create else DeferredOrderCancellation(ReasonCodes.ORDINARY_CANCEL_WAVE_STOPPED)
         )
 
     results = []
@@ -2155,6 +2230,8 @@ async def _execute_orders_parent(bot, orders: list[dict]) -> list[dict]:
                 data={"max_n_creations_per_batch": len(selected)},
             )
         orders = selected
+    for order in orders:
+        assert_creatable(order)
     requested_orders = list(orders)
     orders = [order for order in orders if position_fill_sync.permits(bot, order, "create")]
     settling_orders = _orders_removed_by_identity(requested_orders, orders)
@@ -2448,20 +2525,22 @@ async def _execute_ordinary_cancels_serially(bot, orders, wave):
         if acknowledged and (
             not bot.cca.ordinary_cancel_acknowledged(order, result)
             or bot._cancel_result_requires_full_authoritative_confirmation(result)
-            or write_reply_reports_fill_or_conflict(result)
         ):
             result = _UnconfirmedCancelResponse()
             if wave.submitted:
                 wave.confirmations.update(ACCOUNT_SURFACES)
         results.append(result)
         if not acknowledged or isinstance(result, _UnconfirmedCancelResponse):
-            results.extend(DeferredOrderCancellation() for _ in orders[index + 1 :])
+            results.extend(
+                DeferredOrderCancellation(ReasonCodes.ORDINARY_CANCEL_WAVE_STOPPED)
+                for _ in orders[index + 1 :]
+            )
             break
     return results
 
 
 async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
-    """Submit a batch of cancellations, prioritising reduce-only orders."""
+    """Select independent scopes and capacity in plan order."""
     passivbot_cls = _pb_attr("Passivbot")
     max_cancellations = int(bot.live_value("max_n_cancellations_per_batch"))
     orders = [order for order in orders if position_fill_sync.permits(bot, order, "cancel")]
@@ -2472,16 +2551,6 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
     if protective_batch is not None:
         orders.sort(key=_order_is_reduce_only)
     requested_orders = list(orders)
-    if len(orders) > max_cancellations or scope_wave is not None:
-        if protective_batch is None:
-            try:
-                orders.sort(key=lambda order: not _order_is_reduce_only(order))
-            except Exception as exc:
-                logging.error(
-                    "[order] cancellation priority filtering failed; using input order | error_type=%s",
-                    bounded_exception_type(exc),
-                )
-                orders = requested_orders
     if scope_wave is not None:
         orders = scope_wave.independent_orders(orders)
     orders = orders[:max_cancellations]
@@ -2499,7 +2568,8 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                     wave=getattr(bot, "_order_wave_in_progress", None),
                     data={
                         "requested_count": len(requested_orders),
-                        "submitted_count": len(orders),
+                        "selected_count": len(orders),
+                        "submitted_count": len(orders),  # v9.0.0 name for the selection count
                         "max_n_cancellations_per_batch": max_cancellations,
                     },
                 )
@@ -2509,6 +2579,8 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                     bounded_exception_type(exc),
                 )
     wave = getattr(bot, "_order_wave_in_progress", None)
+    if wave is not None:
+        wave["cancel_selected"] = len(orders)
     connector_call_context = {
         "action": "cancel",
         "orders": orders,
@@ -2574,6 +2646,9 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
         return []
     for idx, (ex, order) in enumerate(zip(res, orders)):
         if isinstance(ex, DeferredOrderCancellation):
+            if wave is not None:
+                counts = wave.setdefault("cancel_deferrals", {})
+                counts[ex.reason_code] = counts.get(ex.reason_code, 0) + 1
             continue
         if isinstance(ex, _UnconfirmedCancelResponse):
             bot.execution_scheduled = True
@@ -2694,7 +2769,10 @@ async def execute_cancellations_parent(bot, orders: list[dict]) -> list[dict]:
                 pside=elm.get("position_side"),
             )
         bot._health_orders_cancelled += len(to_return)
-        confirmation_surfaces = {"open_orders"}
+        confirmation_surfaces = (
+            set(ACCOUNT_SURFACES) if any(o.get("_working_partial") for o in orders)
+            else {"open_orders"}
+        )
         ambiguous_symbols = sorted(
             {
                 elm.get("symbol")

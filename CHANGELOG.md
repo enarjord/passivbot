@@ -5,6 +5,24 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix false `strategy.held_entry_availability` warnings when only a close defers on a flat price range and a running cooldown leaves no entry. The warning now follows the actual entry decision and identifies RMS only when it caused the deferral.
+
+- Cancel a conflicting entry before repricing the only resting strategy close when the replacement keeps or increases coverage without spending loss headroom. If the position is already uncovered, clear the entry blocking its close ahead of unrelated reprices. Each replacement still waits for confirmation and a fresh plan.
+
+- Keep concurrent candle requests spaced after a slow response frees a request slot. Queued reads also respect rate-limit backoff that begins while they wait, even without a concurrency cap.
+
+- Avoid interrupting independent live cancellations when the exchange confirms an exact [zero-fill cancellation](docs/live.md#cancellation-updates) with zero remaining quantity. Conflicting execution evidence still triggers a full account and fill refresh.
+
+- Start a due fill confirmation as soon as position settling and the previous read allow it, avoiding an extra polling interval before the bot can act on a changed position.
+
+- Live [Hard Stop Loss](docs/equity_hard_stop_loss.md#live-reconstruction-and-availability) checks local candles for newly held symbols and symbols found in fill history without waiting for the next one-minute remote refresh. An empty startup pass no longer delays the first refresh. The offline fake runner also settles pending startup reads before candle warmup for repeatable HSL traces.
+
+- Avoid replaying and rewriting unchanged Bybit fills when only the trade history page cursor changes.
+
+- Keep the remaining quantity of a partially filled live limit order when the strategy still wants it and current risk limits permit it. This includes trailing orders whose own fills would otherwise reset the signal. Only the exact resting entry can continue through its own [entry cooldown](docs/adaptive_entry_cooldown.md#partially-filled-limit-orders).
+
+- Keep bounded live EMA tail projections available when only older, optional bootstrap history is missing, including on fresh Hyperliquid caches. Check each span independently so truncated WEEX history cannot supply a long EMA and valid shorter spans remain available.
+
 - Defer repeat live entries for up to five minutes when an acknowledged order disappears and position or fill data may still be stale. The hold covers one position side in hedge mode and both directions on the symbol in one-way mode. Closes, cancellations and independent entries remain eligible.
 
 - Give ordinary planning another chance after HSL protection when slow account reads outlast quotes. Discard late recovery plans if their account snapshot expires. [Planning can still stall](docs/troubleshooting.md#ordinary-planning-stalls-during-slow-account-reads) when full preparation takes 3.5 seconds and account reads take 12 seconds or more at the default execution delay. After five minutes of repeated expiry the bot reports an error and keeps running protection.

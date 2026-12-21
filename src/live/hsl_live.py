@@ -261,6 +261,8 @@ def connector_write(action):
         async def submit(bot, order):
             from live import executor
 
+            if action == "create":
+                executor.assert_creatable(order)
             deferred = (
                 executor.DeferredOrderCreation
                 if action == "create"
@@ -766,7 +768,6 @@ class OrdinaryScopeWave:
         from live.executor import (
             OPEN_ORDER_CONFIRMATION_SURFACES,
             write_confirmation_surfaces,
-            write_reply_reports_fill_or_conflict,
         )
 
         if isinstance(result, list) and len(result) == 1:
@@ -774,7 +775,6 @@ class OrdinaryScopeWave:
         if (
             not isinstance(result, dict)
             or result.get("symbol") not in (None, order["symbol"])
-            or write_reply_reports_fill_or_conflict(result)
             or write_confirmation_surfaces(bot, order, self.action, result=result)
             != OPEN_ORDER_CONFIRMATION_SURFACES
         ):
@@ -806,7 +806,7 @@ class OrdinaryScopeWave:
         # Without explicit zero-fill proof, only a post-only create proves that
         # it rested. Its exact-identity fill proof still applies after the wave.
         return clean and (
-            reconciler._open_row_zero_fill(bot, result) is True
+            reconciler.order_zero_fill(result) is True
             or bot._create_order_is_post_only(order)
         )
 
@@ -1115,7 +1115,9 @@ class Owner:
         self._observation_clock_offset = getattr(bot, "_hsl_observation_clock_offset", None)
         self._account_clock_projector = getattr(bot, "_hsl_account_clock_projector", None)
 
-    def capture(self, quotes=None, *, target=None, ordinary_receipts=None):
+    def capture(
+        self, quotes=None, *, target=None, ordinary_receipts=None, on_source_symbols=None
+    ):
         # Factual caches only. The adapter clips every observation again to the
         # current window; neither prior GREEN nor prior RED is an input.
         bot = self.bot
@@ -1136,6 +1138,7 @@ class Owner:
             max_current_age_ms=max_age,
             position_observation=self._position_observation,
             use_observed_fills=True,
+            on_source_symbols=on_source_symbols,
             target=target,
             observation_clock_offset_ms=(
                 0 if self._observation_clock_offset is None
@@ -1891,7 +1894,7 @@ class Owner:
         quotes = await self.acquire_quotes(symbols)
         if self._shutdown_requested():
             return False
-        wave = self.capture(quotes)
+        wave = self.capture(quotes, on_source_symbols=self.schedule_sources)
         try:
             targets, execution_types = {}, {}
             for symbol in sorted(symbols):
@@ -1968,21 +1971,6 @@ class Owner:
             else:
                 deferred_reports.append(wave)
 
-    def history_symbols(self):
-        bot = self.bot
-        if not runtime.enabled(bot) or bot._pnls_manager is None:
-            return set()
-        now = int(bot.get_exchange_time())
-        start = runtime.history_start_ms(bot, now)
-        tape = runtime.capture_fills(
-            bot._pnls_manager.get_events(start_ms=start), bot.c_mults
-        )
-        return {
-            pair.symbol
-            for pair in tape.pairs
-            if any(start <= fill.timestamp <= now for fill in pair.fills)
-        }
-
     async def acquire_quotes(self, symbols):
         import asyncio
         from time import monotonic
@@ -2051,6 +2039,12 @@ class Owner:
             if task is not None and task.done():
                 task.result()
 
+        # A timed-out manager read can fail after its wrapper completes.
+        # Surface that failure even if the last symbol has since gone flat.
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            reader._raise_late_failure()
+
     async def wait_for_ordinary_fill_refresh(self):
         """Give the owned fill refresh a bounded head start before ordinary capture."""
 
@@ -2106,24 +2100,29 @@ class Owner:
             return True
         return bool(ready_fn())
 
-    def schedule_history(self):
+    def schedule_history(self) -> bool:
         import asyncio
 
         task = getattr(self, "_fill_task", None)
         if not position_fill_sync.fetch_ready(self.bot):
-            return
+            return False
         if task is not None:
             if not task.done():
-                return
+                return False
             task.result()  # Unexpected failures remain fatal, including late ones.
         # Ordinary fill consumers keep their own readiness gates. This task only
         # refreshes their canonical manager; it does not stamp synthetic readiness.
         now = self._schedule_clock()
         if now < getattr(self, "_history_retry_after", 0.0):
-            return
+            return False
         if now < getattr(self, "_strict_lookback_retry_at", 0.0):
             if not self._strict_fill_coverage_ready():
-                return
+                # Poll local coverage at the fast cadence until the gap ages out.
+                self._next_history = max(
+                    self._next_history,
+                    min(self._strict_lookback_retry_at, now + _PERIODIC_HISTORY_INTERVAL_SECONDS),
+                )
+                return False
             self._strict_lookback_retry_at = 0.0
         kwargs = {}
         if runtime.enabled(self.bot) and now >= getattr(
@@ -2137,6 +2136,7 @@ class Owner:
             self._next_history_window = now + 900.0
         self._fill_task_is_idle_periodic = False
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
+        return True
 
     def _periodic_history_idle(self, now) -> bool:
         bot = self.bot
@@ -2162,7 +2162,9 @@ class Owner:
             return False
         fill_epoch = ledger.surface_epoch("fills")
         pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
-        if int(pending.get("fills", 0) or 0) > fill_epoch:
+        if int(pending.get("fills", 0) or 0) > fill_epoch or (
+            "fills" in pending and getattr(bot, "_fills_overlap_request", None) is not None
+        ):
             return False
         required_fills = self.required_fill_facts()
         if required_fills is not None and not required_fills[1]:
@@ -2218,25 +2220,14 @@ class Owner:
         idle = self._periodic_history_idle(now)
         if not idle:
             self._wake_idle_periodic_history()
-        if now >= self._next_history:
-            prev_task = getattr(self, "_fill_task", None)
-            self.schedule_history()
-            new_task = getattr(self, "_fill_task", None)
-            started_new_task = new_task is not None and new_task is not prev_task
-            if started_new_task:
-                self._fill_task_is_idle_periodic = idle
-            task_still_running = (
-                new_task is not None and not new_task.done() and not started_new_task
-            )
-            use_idle = idle and not task_still_running
-            interval = (
-                _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS
-                if use_idle
-                else _PERIODIC_HISTORY_INTERVAL_SECONDS
-            )
-            self._last_periodic_history_at = now
-            self._next_history_is_idle = use_idle
-            self._next_history = max(getattr(self, "_next_history", 0.0), now + interval)
+        if now < self._next_history or not self.schedule_history():
+            return
+        self._fill_task_is_idle_periodic = idle
+        self._last_periodic_history_at = now
+        self._next_history_is_idle = idle
+        self._next_history = now + (
+            _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS if idle else _PERIODIC_HISTORY_INTERVAL_SECONDS
+        )
 
     def _can_delay_periodic_history(self, now):
         bot = self.bot
@@ -2305,6 +2296,17 @@ class Owner:
                 getattr(self, "_history_retry_after", 0.0), retry_until
             )
             self._next_history = max(getattr(self, "_next_history", 0.0), retry_until)
+        # A successful read, including startup preparation with a zero deadline,
+        # can itself satisfy the overdue confirmation.
+        # A position change or a new overlap request during the read still needs
+        # the next eligible pass, even if publication advanced the fills epoch.
+        if (
+            ready
+            and self._next_history <= clock_now
+            and not position_fill_sync.state(self.bot).pending
+            and getattr(self.bot, "_fills_overlap_request", None) is None
+        ):
+            self._next_history = clock_now + _PERIODIC_HISTORY_INTERVAL_SECONDS
         if not ready:
             # A failed/incomplete refresh cannot leave an older tape certified
             # for ordinary fill consumers. The canonical successful refresh owns
@@ -2371,7 +2373,7 @@ class Owner:
                         self._strict_lookback_retry_at = 0.0
         return ready
 
-    def schedule_sources(self):
+    def schedule_sources(self, symbols):
         if not runtime.enabled(self.bot):
             return
         import asyncio
@@ -2382,10 +2384,19 @@ class Owner:
             if not task.done():
                 return
             task.result()
-        now = self._schedule_clock()
-        if now < self._next_sources:
+        # Only an idle reader can prune. An in-flight cohort stays frozen;
+        # the next protective capture coalesces all still-relevant additions.
+        for symbol in self.sources.keys() - symbols:
+            del self.sources[symbol]
+        if not symbols:
             return
-        self._next_sources = now + 60.0
+        now = self._schedule_clock()
+        local = sorted(symbols - self.sources.keys())
+        remote = sorted(symbols) if now >= self._next_sources else []
+        if not local and not remote:
+            return
+        if remote:
+            self._next_sources = now + 60.0
         if not hasattr(self, "_reader"):
             from utils import utc_ms
 
@@ -2393,35 +2404,22 @@ class Owner:
                 self.bot.cm, observation_clock=lambda: int(utc_ms()),
                 receipt_observer=getattr(self.bot, "_hsl_candle_receipt_observer", None),
             )
-        bot = self.bot
-        symbols = {
-            symbol
-            for symbol, sides in bot.positions.items()
-            if any(position["size"] != 0 for position in sides.values())
-        }
-        symbols.update(self.history_symbols())
-        # Own the requested cohort before protection can close its last held
-        # position and before the canonical closing fill becomes visible.
-        self._source_task = asyncio.create_task(self._read_sources(tuple(sorted(symbols))))
+        self._source_task = asyncio.create_task(self._read_sources(local, remote))
 
-    async def _read_sources(self, symbols):
-        bot = self.bot
-        self.sources = {
-            symbol: source
-            for symbol, source in self.sources.items()
-            if symbol in symbols
-        }
-        now = int(bot.get_exchange_time())
-        start = runtime.history_start_ms(bot, now)
-        # Publish each factual result as it arrives; no all-symbol barrier.
-        for symbol in sorted(symbols):
-            self.sources[symbol] = await self._reader.acquire(
-                symbol,
-                start=start,
-                end=now,
-                timeout_seconds=15.0,
-                allow_remote_fetch=True,
-            )
+    async def _read_sources(self, local, remote):
+        now = int(self.bot.get_exchange_time())
+        start = runtime.history_start_ms(self.bot, now)
+        # Publish new members' cached facts before any slow remote work. Even
+        # empty or failed reads count as attempts until the periodic refresh.
+        for cohort, fetch in ((local, False), (remote, True)):
+            for symbol in cohort:
+                self.sources[symbol] = await self._reader.acquire(
+                    symbol,
+                    start=start,
+                    end=now,
+                    timeout_seconds=15.0,
+                    allow_remote_fetch=fetch,
+                )
 
     def required_fill_facts(self):
         bot = self.bot
@@ -3221,7 +3219,6 @@ class Owner:
                         self._transient_exchange_error_failures = 0
                         self.remember_position()
                         self.schedule_history()
-                        self.schedule_sources()
                         await self.protect()
                         self.schedule_account_reporting()
                         self._current_io_retry.recover()
@@ -3428,7 +3425,7 @@ class Owner:
                     executor._order_is_risk_critical(order) or executor._order_is_panic(order)
                     for order in creates
                 )
-                and not executor._close_first_creations(bot, cancels, creates, snapshot)
+                and not executor._ordinary_close_priorities(bot, cancels, creates, snapshot)[0]
             ):
                 # Only siblings get the extra time bound. The first cancel keeps
                 # the established timeout even when the transport limiter is busy.
@@ -3659,7 +3656,6 @@ class Owner:
             )
             if not history_after_ordinary:
                 self._schedule_periodic_history(now)
-            self.schedule_sources()
             if (
                 late_calculation
                 and self._ordinary is None

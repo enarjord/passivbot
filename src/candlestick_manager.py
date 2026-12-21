@@ -50,7 +50,7 @@ import sys
 import time
 import zlib
 import atexit
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -2082,7 +2082,7 @@ class CandlestickManager:
             )
         except Exception:
             self._remote_fetch_min_interval_ms = 0.0
-        self._remote_fetch_last_started_ms: int = 0
+        self._remote_fetch_last_started: float | None = None
 
         # Persistent HTTP session for archive fetches (created lazily)
         self._http_session: Optional["aiohttp.ClientSession"] = None
@@ -6951,32 +6951,34 @@ class CandlestickManager:
             await self._sleep_interruptible(wait_time, stage="rate_limit_backoff")
 
     async def _apply_remote_fetch_spacing(self, *, symbol: str, tf: str) -> None:
-        """Pace ccxt OHLCV calls from this manager to avoid local request bursts."""
-        self._raise_if_shutdown_requested("remote_fetch_spacing")
-        interval_ms = float(getattr(self, "_remote_fetch_min_interval_ms", 0.0) or 0.0)
+        """Check backoff after every queue wait and space starts, not completions."""
+        interval_ms = self._remote_fetch_min_interval_ms
         if interval_ms <= 0.0:
+            await self._apply_rate_limit_backoff()
             return
-        # Waiting for another request's spacing token consumes this caller's
-        # budget too. Expiry cancels this waiter, never the lock holder.
         async with asyncio.timeout(self._remote_fetch_time_remaining()):
             async with self._remote_fetch_spacing_lock:
                 self._raise_if_shutdown_requested("remote_fetch_spacing")
-                now_ms = _utc_now_ms()
-                last_started_ms = int(getattr(self, "_remote_fetch_last_started_ms", 0) or 0)
-                wait_ms = int(last_started_ms + interval_ms - now_ms)
-                if wait_ms > 0:
-                    self._log(
-                        "debug",
-                        "remote_fetch_spacing_wait",
-                        symbol=symbol,
-                        tf=tf,
-                        wait_ms=wait_ms,
-                        interval_ms=int(interval_ms),
-                    )
-                    with ema_timing.measure("remote_spacing_sleep", requested_ms=wait_ms):
-                        await self._sleep_interruptible(wait_ms / 1000.0, stage="remote_fetch_spacing")
-                    now_ms = _utc_now_ms()
-                self._remote_fetch_last_started_ms = int(now_ms)
+                last = self._remote_fetch_last_started
+                if last is not None:
+                    next_start = last + interval_ms / 1000.0
+                    while (delay := next_start - time.monotonic()) > 0.0:
+                        wait_ms = math.ceil(delay * 1000.0)
+                        self._log(
+                            "debug",
+                            "remote_fetch_spacing_wait",
+                            symbol=symbol,
+                            tf=tf,
+                            wait_ms=wait_ms,
+                            interval_ms=int(interval_ms),
+                        )
+                        with ema_timing.measure("remote_spacing_sleep", requested_ms=wait_ms):
+                            await self._sleep_interruptible(delay, stage="remote_fetch_spacing")
+                # A peer may have received a 429 while we were waiting. Keep
+                # the lock until the pause ends so waiters cannot burst on release.
+                await self._apply_rate_limit_backoff()
+                self._remote_fetch_time_remaining()
+                self._remote_fetch_last_started = time.monotonic()
 
     async def _set_global_rate_limit(self, backoff_seconds: float = 5.0) -> None:
         """Set a global rate limit backoff that affects all concurrent requests."""
@@ -7094,60 +7096,50 @@ class CandlestickManager:
                 if "bybit" in exid:
                     params.setdefault("category", "linear")
 
-                await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
-                remaining_budget = self._remote_fetch_time_remaining()
-                t0 = time.monotonic()
-                self._emit_remote_fetch(
-                    {
-                        "kind": "ccxt_fetch_ohlcv",
-                        "stage": "start",
-                        "exchange": str(self._ex_id),
-                        "symbol": symbol,
-                        "tf": tf_norm,
-                        "since_ts": int(since_ms),
-                        "limit": int(request_limit),
-                        "attempt": int(attempt + 1),
-                        "params": dict(params),
-                    }
-                )
-                start_emitted = True
-                self._log(
-                    "debug",
-                    "ccxt_fetch_ohlcv",
-                    symbol=symbol,
-                    tf=tf_norm,
-                    since_ts=int(since_ms),
-                    limit=request_limit,
-                    attempt=attempt + 1,
-                    param_keys=_bounded_remote_fetch_param_keys(params),
-                )
-                remaining_budget = self._remote_fetch_time_remaining()
-                request_timeout = asyncio.timeout(remaining_budget)
-                async with request_timeout:
-                    if getattr(self, "_net_sem", None) is not None:
-                        async with self._net_sem:  # type: ignore[attr-defined]
-                            # Re-check rate limit after acquiring semaphore.
-                            # Tasks may have been queued before a 429 set the
-                            # global backoff; honour it now instead of firing
-                            # immediately after the semaphore unblocks.
-                            await self._apply_rate_limit_backoff()
-                            entered_exchange_fetch = True
-                            res = await ex.fetch_ohlcv(
-                                symbol,
-                                timeframe=tf_norm,
-                                since=since_ms,
-                                limit=request_limit,
-                                params=params,
-                            )
-                    else:
-                        entered_exchange_fetch = True
-                        res = await ex.fetch_ohlcv(
-                            symbol,
-                            timeframe=tf_norm,
-                            since=since_ms,
-                            limit=request_limit,
-                            params=params,
-                        )
+                # Slot contention and spacing share the acquisition deadline.
+                # A waiter must not spend its spacing interval in the slot queue.
+                request_timeout = asyncio.timeout(self._remote_fetch_time_remaining())
+                async with request_timeout, self._net_sem or nullcontext():
+                    await self._apply_remote_fetch_spacing(symbol=symbol, tf=tf_norm)
+                    self._remote_fetch_time_remaining()
+                    t0 = time.monotonic()
+                    self._emit_remote_fetch(
+                        {
+                            "kind": "ccxt_fetch_ohlcv",
+                            "stage": "start",
+                            "exchange": str(self._ex_id),
+                            "symbol": symbol,
+                            "tf": tf_norm,
+                            "since_ts": int(since_ms),
+                            "limit": int(request_limit),
+                            "attempt": int(attempt + 1),
+                            "params": dict(params),
+                        }
+                    )
+                    start_emitted = True
+                    self._log(
+                        "debug",
+                        "ccxt_fetch_ohlcv",
+                        symbol=symbol,
+                        tf=tf_norm,
+                        since_ts=int(since_ms),
+                        limit=request_limit,
+                        attempt=attempt + 1,
+                        param_keys=_bounded_remote_fetch_param_keys(params),
+                    )
+                    self._remote_fetch_time_remaining()
+                    # Synchronous start observers may take time. Anchor the
+                    # next interval at transport entry, with no intervening await.
+                    if self._remote_fetch_min_interval_ms > 0.0:
+                        self._remote_fetch_last_started = time.monotonic()
+                    entered_exchange_fetch = True
+                    res = await ex.fetch_ohlcv(
+                        symbol,
+                        timeframe=tf_norm,
+                        since=since_ms,
+                        limit=request_limit,
+                        params=params,
+                    )
                 first_ts = None
                 last_ts = None
                 if res:
@@ -11287,7 +11279,6 @@ class CandlestickManager:
         *,
         synthesized_ts: Optional[set[int]] = None,
         index: Optional[dict] = None,
-        window_candles: Optional[int] = None,
     ) -> bool:
         """Return True if unverified synthesized minutes in [start_ts, end_ts] exceed 5%."""
         window_mask = (timestamps >= int(start_ts)) & (timestamps <= int(end_ts))
@@ -11297,11 +11288,7 @@ class CandlestickManager:
         )
         if unverified_mask is None:
             return False
-        total_candles = (
-            int(window_candles)
-            if window_candles is not None
-            else max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
-        )
+        total_candles = max(1, int((int(end_ts) - int(start_ts)) // ONE_MIN_MS) + 1)
         return int(np.count_nonzero(unverified_mask)) > self._max_unverified_gap_minutes(
             total_candles
         )
@@ -11627,6 +11614,9 @@ class CandlestickManager:
             max_age_ms=None,
             timeframe=timeframe,
             allow_remote_fetch=False,
+            # Only this projection may fill the tail, even if a minute rolled
+            # over since the caller captured latest_expected.
+            fill_trailing_gaps=False,
             allow_provisional_internal_gaps=True,
         )
         # get_candles may legitimately record bounded internal synthetic gaps.
@@ -11660,33 +11650,6 @@ class CandlestickManager:
                 f"authoritative tail anchor missing last_cached_ts={last_cached} "
                 f"newest_ts={newest_ts}"
             )
-        # The deterministic fake-live harness intentionally permits sparse
-        # scenario timelines. Those rows are authoritative test inputs rather
-        # than incomplete exchange history.
-        #
-        # Unknown-gap metadata wholly after last_cached describes the exact
-        # bounded open tail this method is responsible for projecting. It must
-        # not turn a permitted provisional tail into an "internal gap" failure.
-        # Gaps at or before the authoritative anchor remain strict, except when
-        # every named timestamp is already covered by a real row and the gap
-        # metadata is merely stale.
-        if str(self.exchange_name or "").lower() != "fake":
-            for gap_start, gap_end in self._unverified_candle_gap_ranges(
-                symbol,
-                start_ts,
-                min(last_cached, latest_expected),
-            ):
-                mask = (arr["ts"] >= int(gap_start)) & (arr["ts"] <= int(gap_end))
-                if not self._candle_range_has_full_coverage(
-                    arr[mask],
-                    int(gap_start),
-                    int(gap_end),
-                    ONE_MIN_MS,
-                ):
-                    raise RuntimeError(
-                        f"open-tail projection unavailable for {symbol}: "
-                        "unverified internal candle gap"
-                    )
         if newest_ts < latest_expected:
             prev_close = float(arr[-1]["c"])
             rows = []
@@ -11705,52 +11668,46 @@ class CandlestickManager:
             self._synthetic_timestamps[symbol] = before_synthetic
 
         out: Dict[str, Dict[float, float]] = {}
-        pre_tail_end = int(min(last_cached, latest_expected))
-        arr_ts = np.asarray(arr["ts"], dtype=np.int64)
-        proj_index = (
-            self._ensure_symbol_index(symbol)
-            if period_ms == ONE_MIN_MS and str(self.exchange_name or "").lower() != "fake"
-            else None
-        )
+        # Appended tail rows cover the permitted delay. Only internal rows
+        # synthesized by get_candles count against the ordinary gap budget.
+        # All windows end together, so a hole in the shortest affects every
+        # span. Preserve the projection error only for that shared failure.
+        windows = {math.ceil(span) for spans in normalized.values() for span in spans}
+        shortest = min(windows)
+        index = self._ensure_symbol_index(symbol) if self.exchange_name != "fake" else None
+        covered = {
+            width: self._ema_window_has_required_coverage(
+                arr,
+                latest_expected - period_ms * (width - 1),
+                latest_expected,
+                symbol=symbol,
+                timeframe=timeframe,
+                index=index,
+                synthesized_ts=synthesized_ts,
+                raise_on_uncovered_gap=width == shortest,
+            )
+            for width in windows
+        }
         for metric_key, spans in normalized.items():
             series = self._ema_metric_series(metric_key, arr)
             metric_out: Dict[float, float] = {}
             for span in spans:
-                span_candles = max(1, int(math.ceil(2.0 * span)))
-                tail = series[-span_candles:] if series.shape[0] > span_candles else series
-                if tail.shape[0] == 0:
+                if not covered[math.ceil(span)]:
                     metric_out[span] = float("nan")
-                else:
-                    req_window_candles = max(1, int(math.ceil(span)))
-                    req_start = int(latest_expected - period_ms * (req_window_candles - 1))
-                    if (
-                        period_ms == ONE_MIN_MS
-                        and str(self.exchange_name or "").lower() != "fake"
-                        and self._exceeds_unverified_internal_gap_budget(
-                            symbol,
-                            arr_ts,
-                            req_start,
-                            pre_tail_end,
-                            synthesized_ts=synthesized_ts,
-                            index=proj_index,
-                            window_candles=req_window_candles,
-                        )
-                    ):
-                        metric_out[span] = float("nan")
-                        continue
-                    metric_arr = arr[-span_candles:]
-                    key = (metric_key, float(span), str(period_ms))
-                    metric_out[span] = self._ema_from_completed_window(
-                        symbol,
-                        key,
-                        metric_arr,
-                        span,
-                        latest_expected,
-                        self._now_ms(),
-                        values=tail,
-                        commit=False,
-                        synthesized_ts=synthesized_ts,
-                    )
+                    continue
+                span_candles = math.ceil(2.0 * span)
+                key = (metric_key, float(span), str(period_ms))
+                metric_out[span] = self._ema_from_completed_window(
+                    symbol,
+                    key,
+                    arr[-span_candles:],
+                    span,
+                    latest_expected,
+                    self._now_ms(),
+                    values=series[-span_candles:],
+                    commit=False,
+                    synthesized_ts=synthesized_ts,
+                )
             out[metric_key] = metric_out
         if shard_files_signature is not None:
             projection_cache[cache_key] = {
@@ -11935,6 +11892,7 @@ class CandlestickManager:
         tf: Optional[str] = None,
         index: Optional[dict] = None,
         synthesized_ts: Optional[set[int]] = None,
+        raise_on_uncovered_gap: bool = False,
     ) -> bool:
         # WEEX's recent endpoint silently tail-anchors a 1,000-row response.
         # Requiring the whole window prevents a truncated warmup from looking
@@ -11964,6 +11922,11 @@ class CandlestickManager:
                     int(gap_end),
                     ONE_MIN_MS,
                 ):
+                    if raise_on_uncovered_gap:
+                        raise RuntimeError(
+                            f"open-tail projection unavailable for {symbol}: "
+                            "unverified internal candle gap"
+                        )
                     return False
             # Enforce bounded total unverified missing fraction across the
             # required window so many small gaps cannot accumulate into an

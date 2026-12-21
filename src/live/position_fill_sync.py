@@ -249,6 +249,8 @@ class Pending:
     changed: float
     revision: int
     expired_reported: bool = False
+    order_only: bool = False
+    awaiting_position: bool = False
 
 
 class PositionFillSync:
@@ -257,24 +259,52 @@ class PositionFillSync:
         self.positions = None
         self.pending = {}
         self.revision = 0
+        self.partial_leaves = None
+        self.deferred_leaves = {}
+
+    def _changed(self, key, now, *, order_only):
+        self.revision += 1
+        old = self.pending.get(key)
+        self.pending[key] = Pending(
+            old.first if old else now,
+            now,
+            self.revision,
+            old.expired_reported if old else False,
+            order_only=order_only and (old is None or old.order_only),
+            awaiting_position=order_only,
+        )
+
+    def defer_partial(self, identity, leaves):
+        # A stale prefix or unavailable history must not repeatedly restart
+        # settling for an unchanged order, even after a successful tail read.
+        if self.deferred_leaves.get(identity) == leaves:
+            return
+        self.deferred_leaves[identity] = leaves
+        self._changed(identity[:2], self.clock(), order_only=True)
+
+    def observe_partials(self, current):
+        # Seed startup without delaying a coherent restart. The planner also
+        # calls defer_partial on an uncorroborated first observation.
+        if self.partial_leaves is not None:
+            for identity, leaves in current.items():
+                if self.partial_leaves.get(identity) != leaves:
+                    self.defer_partial(identity, leaves)
+        self.partial_leaves = current
+        for identity in self.deferred_leaves.keys() - current.keys():
+            del self.deferred_leaves[identity]
 
     def observe(self, positions):
         now = self.clock()
         positions = dict(positions)
+        for pending in self.pending.values():
+            pending.awaiting_position = False
         if self.positions is not None:
             for key in self.positions.keys() | positions.keys():
                 if self.positions.get(key, (0.0, 0.0)) == positions.get(
                     key, (0.0, 0.0)
                 ):
                     continue
-                self.revision += 1
-                old = self.pending.get(key)
-                self.pending[key] = Pending(
-                    old.first if old else now,
-                    now,
-                    self.revision,
-                    old.expired_reported if old else False,
-                )
+                self._changed(key, now, order_only=False)
         self.positions = positions
 
     def expired(self, key):
@@ -298,7 +328,7 @@ class PositionFillSync:
         # A shared account endpoint may also fetch unrelated scopes. Only receipts
         # whose capture starts after a scope's settling time can release it.
         return not self.pending or any(
-            self.expired(key) or self.clock() - p.changed >= SETTLE_SECONDS
+            p.order_only or self.expired(key) or self.clock() - p.changed >= SETTLE_SECONDS
             for key, p in self.pending.items()
         )
 
@@ -307,7 +337,7 @@ class PositionFillSync:
         return {
             key: p.revision
             for key, p in self.pending.items()
-            if self.expired(key) or now - p.changed >= SETTLE_SECONDS
+            if self.expired(key) or (not p.awaiting_position and now - p.changed >= SETTLE_SECONDS)
         }
 
     def finish_fetch(self, receipt):
@@ -327,6 +357,35 @@ def observe(bot, positions):
     state(bot).observe(positions)
 
 
+def observe_open_orders(bot, orders):
+    """Notice open-order progress even when concurrent positions and fills lag."""
+    from live.partial_fills import physical_partial_leaves
+
+    exchange = getattr(bot, "exchange", None)
+    if not exchange:
+        return
+    gate = state(bot)
+    current = {}
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        symbol, pside, ref = order.get("symbol"), order.get("position_side"), order.get("id")
+        if not isinstance(symbol, str) or pside not in ("long", "short") or ref is None:
+            continue
+        leaves = physical_partial_leaves(order, exchange)
+        identity = symbol, pside, str(ref)
+        if leaves is not None:
+            current[identity] = leaves
+            if gate.partial_leaves is None and order.get("amount") is None:
+                # A sparse first snapshot may never reach strategy proof.
+                gate.defer_partial(identity, leaves)
+        elif gate.partial_leaves and identity in gate.partial_leaves:
+            # The order still exists. Do not treat missing progress fields
+            # as a disappearance followed by a new execution on every refresh.
+            current[identity] = gate.partial_leaves[identity]
+    gate.observe_partials(current)
+
+
 def fetch_ready(bot):
     return state(bot).fetch_ready()
 
@@ -342,6 +401,8 @@ def permits(bot, order, action=None):
         return True
     key = (order.get("symbol"), order.get("position_side", order.get("pside")))
     # Aggregate HSL decisions consume every contributing position on that scope.
+    # An order leading its position affects only that symbol and position side
+    # until an actual position change establishes the aggregate dependency.
     keys = {key}
     config = bot.config
     policy = config["bot"]["portfolio"]["risk"]["hsl"]
@@ -349,7 +410,7 @@ def permits(bot, order, action=None):
     if not isinstance(mode, str) or mode not in {"coin", "position_side", "portfolio"}:
         raise ValueError("invalid HSL scope in bot.portfolio.risk.hsl.scope")
     if mode == "portfolio" and policy["enabled"]:
-        keys.update(gate.pending)
+        keys.update(k for k, p in gate.pending.items() if not p.order_only)
     elif mode == "position_side" and config["bot"][key[1]]["risk"]["hsl"]["enabled"]:
-        keys.update(k for k in gate.pending if k[1] == key[1])
+        keys.update(k for k, p in gate.pending.items() if not p.order_only and k[1] == key[1])
     return not any(gate.blocked(k) for k in keys)
