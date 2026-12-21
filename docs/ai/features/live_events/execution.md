@@ -185,7 +185,18 @@ The account-wide replacement-churn policy emits structured, monitor-only summari
   symbol because long and short share one net exchange position. Unrelated scopes may continue in
   the same wave; an unscoped cancellation conservatively defers all ordinary creates. The stable
   `account_cancel_first_barrier` reason-code name is retained for event-consumer compatibility.
-  `execution.cancel_deferred` reports cancellation batch truncation.
+  `execution.cancel_deferred` reports cancellation batch truncation. Its `selected_count`
+  is also available under the v9.0.0 name `submitted_count`. Both count selections
+  before transport admission.
+
+`order_wave.completed` separates planned cancellations (`planned_cancel`), selected
+requests (`cancel_selected`), orders admitted to transport (`cancel_sent`) and
+acknowledged results (`cancel_posted`). `cancel_deferrals` counts selected requests
+withheld at admission (`cancel_admission_denied`) and unsent siblings of a stopped
+wave (`ordinary_cancel_wave_stopped`). A connector call alone does not establish
+submission. For pre-submission state changes, `execution.create_skipped` includes
+available `pending_confirmations` at reporting time. This is context and does not
+identify which check denied the write.
 
 These events are diagnostic projections only. The causal history, rolling counter, and
 cancel-first state are updated directly in the planner and executor, and sink failure cannot alter
