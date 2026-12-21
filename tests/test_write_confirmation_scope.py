@@ -800,3 +800,127 @@ async def test_stripped_client_id_tracked_unstuck_cancel_requests_full_confirmat
     (attempt,) = bot._create_failure_guard.realized_close_attempts.values()
     assert attempt.terminal_fill_qty == Fraction(0)
     assert attempt.confirmation is not None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"filled": None, "remaining": None},
+        {"filled": None, "remaining": 0},
+        {"filled": True},
+        {"filled": "nan"},
+        {"remaining": "bad"},
+        {"remaining": 0.75},
+        {"remaining": 1.5},
+        {"info": {"cumExecQty": "0.2"}},
+        {"info": {"fillSz": "0.2"}},
+        {"info": {"filled": {"totalSz": "0.1"}}},
+        {"info": {"cumExecQty": "bad"}},
+        {"info": {"orderStatus": "PartiallyFilledCanceled"}},
+        {"info": {"orderStatus": "New"}},
+        {"info": {"state": "canceling"}},
+        {"info": {"status": "closed"}},
+        {"id": "other"},
+        {"custom_id": "other"},
+        {"info": {"orderId": "other"}},
+        {"info": {"orderLinkId": "other"}},
+        {"id": None, "custom_id": None},
+    ],
+)
+def test_uncertain_cancel_is_not_a_local_echo(changes):
+    bot = _WriteBot()
+    bot.recent_order_cancellations = [dict(_ROW, execution_timestamp=executor._utc_ms())]
+    row = dict(_ROW, status="canceled", amount=1, filled=0, remaining=1)
+    assert not bot._ws_order_update_is_self_echo([{**row, **changes}])
+
+
+@pytest.mark.parametrize("prior", [{"_working_partial": True}, {"filled": 0.2}])
+def test_cancel_echo_cannot_erase_prior_execution(prior):
+    bot = _WriteBot()
+    target = dict(_ROW, **prior)
+    bot.recent_order_cancellations = [dict(target, execution_timestamp=executor._utc_ms())]
+    zero = dict(_ROW, status="canceled", amount=1, filled=0, remaining=0)
+    assert not bot._ws_order_update_is_self_echo([zero])
+    assert executor.write_confirmation_surfaces(bot, target, "cancel", result=zero) == FULL
+
+
+@pytest.mark.parametrize("action", ["create", "cancel"])
+@pytest.mark.parametrize("changes", [
+    {"info": {"cumExecQty": "0.1"}},
+    {"info": {"fillSz": "0.1"}},
+    {"info": {"filled": {"totalSz": "1"}}},
+    {"remaining": 0.9},
+    {"remaining": -1},
+    {"amount": True},
+])
+def test_inconsistent_zero_needs_all_surfaces(action, changes):
+    reply = dict(_ROW, status="open" if action == "create" else "canceled",
+                 amount=1, filled=0, remaining=1)
+    assert executor.write_confirmation_surfaces(
+        _WriteBot(), _ROW, action, result={**reply, **changes}
+    ) == FULL
+
+
+@pytest.mark.parametrize("info", [
+    {"amount": 1, "remaining": 0.4},
+    {"remaining": 0.4},
+    {"leavesQty": "0.5", "cumExecQty": "0"},
+    {"filled": 0.3},
+    {"filled": "NaN"},
+])
+def test_raw_quantity_conflict_survives_normalization(info):
+    from exchanges.ccxt_bot import CCXTBot
+
+    row = dict(_ROW, status="canceled", filled=0, remaining=1, amount=1, info=info)
+    normalized = CCXTBot.__new__(CCXTBot)._normalize_order_update(row)
+    assert normalized["_pb_order_update_requires_authoritative_refresh"] is True
+
+
+def test_incremental_fill_does_not_replace_cumulative_execution():
+    from fractions import Fraction
+    from live.order_quantities import contradicts_filled
+
+    row = dict(filled=0.5, remaining=0, amount=1, info={"fillSz": "0.1", "accFillSz": "0.5"})
+    assert not contradicts_filled(row, Fraction("0.5"), status="canceled")
+    row["info"]["fillSz"] = "0.6"
+    assert contradicts_filled(row, Fraction("0.5"), status="canceled")
+    row["info"] = {"accFillSz": "0.1"}
+    assert contradicts_filled(row, Fraction("0.5"), status="canceled")
+
+
+@pytest.mark.parametrize("raw_status", ["PartiallyFilled", "Filled", "Cancelled", "Rejected"])
+def test_open_echo_cannot_hide_raw_status(raw_status):
+    bot = _WriteBot()
+    bot.recent_order_executions = [dict(_ROW, execution_timestamp=executor._utc_ms())]
+    row = dict(_ROW, status="open", filled=0, remaining=1, amount=1,
+               info={"orderStatus": raw_status})
+    assert not bot._ws_order_update_is_self_echo([row])
+
+
+@pytest.mark.parametrize("last_increment", [None, "0"])
+@pytest.mark.parametrize("executed", ["0", "0.25", "1"])
+def test_bitget_classic_cancel_echo_checks_cumulative_volume(executed, last_increment):
+    import ccxt.pro as ccxt_pro
+    from exchanges.bitget import BitgetBot
+
+    bot = _WriteBot()
+    bot.exchange = "bitget"
+    bot.recent_order_cancellations = [dict(_ROW, execution_timestamp=executor._utc_ms())]
+    market = dict(
+        id="BTCUSDT", symbol=_ROW["symbol"], swap=True, type="swap",
+        contract=True, linear=True, contractSize=1,
+    )
+    raw = dict(
+        instId=market["id"], orderId=_ROW["id"], clientOid=_ROW["custom_id"],
+        side="buy", tradeSide="open", posMode="hedge_mode", posSide="long",
+        size="1", accBaseVolume=executed, price="100",
+        orderType="limit", status="cancelled",
+    )
+    if last_increment is not None:
+        raw["baseVolume"] = last_increment
+    parsed = ccxt_pro.bitget().parse_ws_order(raw, market)
+    update = BitgetBot.__new__(BitgetBot)._normalize_order_update(parsed)
+    if last_increment is not None:
+        assert update["filled"] == 0  # Last increment can be zero after an earlier fill.
+    assert bot._ws_order_update_is_self_echo([update]) is (executed == "0")
+    assert bot._cancel_result_requires_full_authoritative_confirmation(update) is (executed != "0")

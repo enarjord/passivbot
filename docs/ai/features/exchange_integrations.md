@@ -95,9 +95,15 @@ surface unavailable.
 
 ## Private Order Websocket Normalization
 
-Order rows proving fill progress (`filled > 0` or `remaining < amount`) request an authoritative
-account refresh even when their status remains open and they match a recent local creation.
-A creation acknowledgement may be a self-echo; fill progress invalidates the account-wide plan.
+Apply the [shared quantity checks](../error_contract.md#live-action-readiness) to stream
+updates and write replies. Execution or contradictory quantities invalidate the account plan
+even if the order matches a recent local creation. A terminal CCXT cancellation echo needs
+explicit zero execution, consistent cancellation statuses, matching terms and a shared
+venue or canonical client ID with no conflicting alias. A known partial cannot qualify.
+A matching echo before or after the REST acknowledgment does not discharge the write's
+open-order proof. A mixed batch containing an untrusted update requires full confirmation.
+Bitunix retains its [native cancel wave checks](exchanges/bitunix.md).
+
 A self-echo can precede the create reply. From transport admission until the reply is classified,
 and for an acknowledged create until its batch records it, a fill-free row that exactly matches the
 submitted symbol, side, position side, price and quantity is the bot's own echo. A client ID that
@@ -235,6 +241,8 @@ early return, including Hyperliquid unified-account support.
 ## Key Code And Tests
 
 - `src/exchanges/`
+- `src/live/order_quantities.py`
+- `tests/test_hsl_ordinary_scope_waves.py`
 - `src/fill_events_manager.py`
 - `tests/exchanges/`
 - `tests/ccxt_upgrade/`

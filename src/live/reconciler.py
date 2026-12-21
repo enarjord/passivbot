@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from decimal import Decimal
 from typing import Iterable, Optional
 
-from live import event_emitters
+from live import event_emitters, order_quantities
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import ReasonCodes
 from live.events import run_diagnostic_step
@@ -392,14 +392,26 @@ def order_matches_local_write_identity(
     bot, order: dict, attribute: str, max_age_ms=180_000
 ) -> bool:
     """Return True when a recent local write shares this update's identity and shape."""
+    from live import entry_confirmation
+
     cutoff = _utc_ms() - max_age_ms
     recent = getattr(bot, attribute, None) or ()
-    return any(
-        isinstance(row, dict)
-        and int(row.get("execution_timestamp", 0) or 0) > cutoff
-        and local_write_echo_matches(order, row, require_identity=True)
-        for row in list(recent)[-256:]
-    )
+    cancel = attribute == "recent_order_cancellations"
+    if cancel:
+        ids, clients = order_identity_aliases(order)
+        if len(ids) > 1 or len(clients) > 1:
+            return False
+    matched = False
+    for row in list(recent)[-256:]:
+        if (
+            isinstance(row, dict)
+            and int(row.get("execution_timestamp", 0) or 0) > cutoff
+            and local_write_echo_matches(order, row, require_identity=True)
+        ):
+            if cancel and entry_confirmation.cancel_has_fill_evidence(bot, row):
+                return False
+            matched = True
+    return matched
 
 
 def local_order_open_orders_confirmed(bot, max_age_ms=15_000) -> bool:
@@ -530,15 +542,18 @@ def record_write_fill_proof(bot, order: dict, action: str, result) -> None:
     )
 
 
-def _open_row_zero_fill(bot, row: dict) -> bool | None:
-    """Return True for proven zero fill, False for fill evidence, None when unreported."""
-    if bot._cancel_result_requires_full_authoritative_confirmation(row):
+def order_zero_fill(row: dict) -> bool | None:
+    """A connector override or executed status defeats even a numeric zero."""
+    if row.get("_passivbot_cancel_requires_full_authoritative_confirmation"):
         return False
-    if row.get("filled") not in (None, ""):
-        return True
-    if row.get("remaining") not in (None, "") and row.get("amount") not in (None, ""):
-        return True
-    return None
+    if str(row.get("status")).strip().lower() in {"filled", "closed", "partially_filled"}:
+        return False
+    return order_quantities.zero_fill(row)
+
+
+def cancel_target_has_fill_evidence(order: dict) -> bool:
+    """Plans can retain a partial marker without the original exchange quantities."""
+    return bool(order.get("_working_partial")) or order_zero_fill(order) is False
 
 
 def local_writes_lack_fill_proof(bot) -> bool:
@@ -581,7 +596,7 @@ def local_writes_lack_fill_proof(bot) -> bool:
                 or not obligation["symbol"]
             )
             continue
-        proofs = [_open_row_zero_fill(bot, row) for row in matches]
+        proofs = [order_zero_fill(row) for row in matches]
         proven = bool(proofs) and all(
             proof is True
             or (proof is None and bot._create_order_is_post_only(obligation["order"]))
@@ -603,46 +618,47 @@ def order_was_recently_updated(bot, order, max_age_ms=15_000) -> float:
     return 0.0
 
 
+_CLIENT_ID_FIELDS = (
+    "custom_id",
+    "customId",
+    "client_order_id",
+    "clientOrderId",
+    "client_oid",
+    "clientOid",
+    "order_link_id",
+    "orderLinkId",
+    "clOrdId",
+    "cloid",
+    "text",
+)
+_EXCHANGE_ID_FIELDS = ("id", "order_id", "orderId", "orderID", "ordId")
+
+
+def _identity_values(order, fields):
+    if isinstance(order, dict):
+        for source in (order, order.get("info")):
+            if isinstance(source, dict):
+                for key in fields:
+                    value = source.get(key)
+                    if value not in (None, ""):
+                        yield str(value)
+
+
 def extract_order_custom_id(order: dict) -> str:
     """Return the first normalized client/custom order id from unified or raw fields."""
-    if not isinstance(order, dict):
-        return ""
-    candidates = (
-        "custom_id",
-        "customId",
-        "client_order_id",
-        "clientOrderId",
-        "client_oid",
-        "clientOid",
-        "order_link_id",
-        "orderLinkId",
-        "clOrdId",
-        "cloid",
-        "text",
-    )
-    for source in (order, order.get("info", {})):
-        if not isinstance(source, dict):
-            continue
-        for key in candidates:
-            value = source.get(key)
-            if value not in (None, ""):
-                return str(value)
-    return ""
+    return next(_identity_values(order, _CLIENT_ID_FIELDS), "")
 
 
 def extract_order_exchange_id(order: dict) -> str:
     """Return the exchange-assigned order id from unified or raw fields."""
-    if not isinstance(order, dict):
-        return ""
-    candidates = ("id", "order_id", "orderId", "orderID", "ordId")
-    for source in (order, order.get("info", {})):
-        if not isinstance(source, dict):
-            continue
-        for key in candidates:
-            value = source.get(key)
-            if value not in (None, ""):
-                return str(value)
-    return ""
+    return next(_identity_values(order, _EXCHANGE_ID_FIELDS), "")
+
+
+def order_identity_aliases(order):
+    """Collect every reported identity, including aliases hidden by unified fields."""
+    return set(_identity_values(order, _EXCHANGE_ID_FIELDS)), {
+        canonical_passivbot_custom_id(value) for value in _identity_values(order, _CLIENT_ID_FIELDS)
+    }
 
 
 def ema_entry_cancellation_order_key(
