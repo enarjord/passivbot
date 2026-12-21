@@ -3428,7 +3428,7 @@ class Owner:
                     executor._order_is_risk_critical(order) or executor._order_is_panic(order)
                     for order in creates
                 )
-                and not executor._close_first_creations(bot, cancels, creates, snapshot)
+                and not executor._ordinary_close_priorities(bot, cancels, creates, snapshot)[0]
             ):
                 # Only siblings get the extra time bound. The first cancel keeps
                 # the established timeout even when the transport limiter is busy.

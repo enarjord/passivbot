@@ -124,6 +124,19 @@ cancellations may proceed from the same current plan when every priority close w
 submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
 barrier.
 
+Rank ordinary cancellations before selecting independent scopes and applying capacity.
+Keep priority for close withdrawals, size reductions, partial closes, unproven
+replacements and mode-required entry retirements (panic, active entry cancellation
+and the authorized manual EMA exception). Next clear entries blocking an eligible uncovered
+close. For a confirmed sole resting strategy limit and a single replacement of the
+same role and position side, cancel conflicting entries before the close when neither
+close spends loss headroom and the replacement covers at least the resting quantity.
+A reprice without a conflicting entry shares priority with those entry cancellations.
+Preserve market-distance order within each tier. All planned cancels, including unsent
+ones, still count toward the same-scope barrier. Ordering grants no permission to keep
+an order, create a replacement or reuse a previous plan. Dedicated protection retains
+its own precedence.
+
 An acknowledged limit create or a clean cancel with no fill evidence normally requires
 only fresh open orders. Check cumulative execution against raw fill fields and remaining quantity.
 A last fill increment may be smaller than the cumulative fill. A terminal cancellation can

@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Cancel a conflicting entry before repricing the only resting strategy close when the replacement keeps or increases coverage without spending loss headroom. If the position is already uncovered, clear the entry blocking its close ahead of unrelated reprices. Each replacement still waits for confirmation and a fresh plan.
+
 - Avoid interrupting independent live cancellations when the exchange confirms an exact [zero-fill cancellation](docs/live.md#cancellation-updates) with zero remaining quantity. Conflicting execution evidence still triggers a full account and fill refresh.
 
 - Avoid replaying and rewriting unchanged Bybit fills when only the trade history page cursor changes.
