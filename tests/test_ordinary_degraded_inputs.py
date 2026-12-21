@@ -248,7 +248,8 @@ def test_cooldown_coverage_uses_each_symbol_side_horizon(monkeypatch):
         "ready": start_ms >= now - 5 * 60_000, "reason": "window"
     }
     modes = {side: dict.fromkeys(("A", "B"), "normal") for side in ("long", "short")}
-    bot._restrict_uncovered_entry_cooldowns(["A", "B"], modes, now)
+    coverage = bot._restrict_uncovered_entry_cooldowns(["A", "B"], modes, now)
+    assert coverage == {("B", "long"): now - 3 * 60_000}
     assert modes == {
         "long": {"A": "tp_only", "B": "normal"},
         "short": {"A": "normal", "B": "normal"},

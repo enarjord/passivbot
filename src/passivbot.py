@@ -12840,6 +12840,8 @@ class Passivbot:
         return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
+        """Return the confirmed lookbacks so Rust can distinguish no increase from no history."""
+        coverage = {}
         readiness = {}
         blocked = []
         reasons = {}
@@ -12855,11 +12857,13 @@ class Passivbot:
                 )
                 if not minutes:
                     continue
-                if minutes not in readiness:
-                    start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
-                reason = readiness[minutes]
-                if reason is not None:
+                start = max(0, now_ms - minutes * 60_000)
+                if start not in readiness:
+                    readiness[start] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[start]
+                if reason is None:
+                    coverage[(symbol, side)] = start
+                else:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
@@ -12875,6 +12879,7 @@ class Passivbot:
             )
         else:
             self._clear_fill_risk_degradation("entry_cooldown")
+        return coverage
 
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
@@ -18785,7 +18790,9 @@ class Passivbot:
         auto_unstuck_configured = self._auto_unstuck_configured_live()
         auto_unstuck_allowed = realized_memory is not None and auto_unstuck_configured
         now_ms = int(self.get_exchange_time())
-        self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
+        cooldown_coverage = self._restrict_uncovered_entry_cooldowns(
+            symbols, mode_overrides, now_ms
+        )
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
             symbols, now_ms=now_ms
         )
@@ -18904,6 +18911,7 @@ class Passivbot:
                     },
                     "trailing": trailing,
                     "trailing_available": trailing_available,
+                    "cooldown_history_start_ms": cooldown_coverage.get((symbol, pside)),
                     "last_increase_fill_timestamp_ms": last_increase_fill_timestamps.get(
                         symbol, {}
                     ).get(

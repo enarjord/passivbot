@@ -711,6 +711,24 @@ sustained bridged degradation, sustained unavailability, and full recoveries fro
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 
+When live marks the current span unavailable, Rust can still evaluate a held add
+with no partial-fill group and no warmup for that span. Require a positive
+last-increase timestamp no later than the decision, or no increase found over
+confirmed fill coverage through the decision spanning the full cooldown ceiling.
+Live supplies the verified window start in `cooldown_history_start_ms`. An
+expired position-delta guard may disappear on restart without changing this
+decision. A recent position increase observed after its fill can still delay a
+running process until the effective cooldown from that observation expires,
+as with a complete score. Restart reconstructs timing from fills. Missing
+coverage cannot prove expiry. With factual exposure fixed,
+evaluate the ordinary duration at adverse scores zero and one. Nonnegative weights,
+clamps, rounding up to milliseconds and saturating deadline addition preserve
+monotonicity. The action can only narrow from full ladder to one add to blocked.
+EMA Anchor and sequential retracement staging already limit adds to one.
+Use the common action only when both endpoints agree. Otherwise retain scoped
+`rms_unavailable`. Neither bound supplies an observation, a duration for a partial
+reference or a ranking score. Recompute from the current input on every decision.
+
 Cooldown uses nonnegative additive weights for existing exposure ratio (without a
 unit cap) and adverse signed RMS. Apply floor/ceiling once after composition.
 A validated policy whose base/floor already reaches its ceiling is constant and
