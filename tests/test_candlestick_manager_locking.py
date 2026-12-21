@@ -681,6 +681,197 @@ async def test_live_timeout_preserves_successful_pages_for_restart(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_live_warmup_spaces_transport_starts_after_a_busy_slot(tmp_path, monkeypatch):
+    import passivbot as pb
+    from config.schema import get_expanded_config_prototype
+
+    symbols = ["A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT"]
+    monkeypatch.setattr(
+        pb, "compute_live_warmup_windows",
+        lambda *args, **kwargs: (dict.fromkeys(symbols, 12), {}, {}),
+    )
+    starts = []
+    events = []
+
+    class Exchange:
+        id = "bybit"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            starts.append(time.monotonic())
+            if len(starts) == 1:
+                # The two queued requests could both spend their spacing delay here.
+                await asyncio.sleep(0.15)
+            return [[since + i * 60_000, 1, 2, 1, 1, 1] for i in range(100)]
+
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "bybit"
+    bot.config = get_expanded_config_prototype()
+    bot.approved_coins_minus_ignored_coins = {"long": set(symbols), "short": set()}
+    bot.get_current_n_positions = bot.get_max_n_positions = lambda pside: 0
+    bot.stop_signal_received = False
+    with CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        max_concurrent_requests=1, remote_fetch_min_interval_ms=40,
+        remote_fetch_callback=events.append,
+    ) as cm:
+        bot.cm = cm
+        await bot.warmup_candles_staggered(
+            symbols_override=symbols, skip_jitter=True, context="trading-ready warmup"
+        )
+
+    assert len(starts) == 3
+    assert starts[2] - starts[1] >= 0.039
+    assert [e["stage"] for e in events if e["kind"] == "ccxt_fetch_ohlcv"] == [
+        "start", "ok", "start", "ok", "start", "ok",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [None, 2])
+async def test_queued_requests_observe_new_and_extended_backoff(tmp_path, monkeypatch, cap):
+    from types import SimpleNamespace
+    from ccxt.base.errors import RateLimitExceeded
+
+    clock = [10.0]
+    monkeypatch.setattr(
+        "candlestick_manager.time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    )
+    starts = []
+    spacing = asyncio.Event()
+
+    class Exchange:
+        id = "bybit"
+
+        async def fetch_ohlcv(self, symbol, **kwargs):
+            starts.append((symbol, clock[0], cm.is_rate_limited()))
+            if symbol == "A":
+                await spacing.wait()
+                raise RateLimitExceeded("429")
+            return []
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        max_concurrent_requests=cap, remote_fetch_min_interval_ms=40,
+    )
+
+    async def sleep(seconds, *, stage):
+        if stage == "remote_fetch_spacing":
+            # A receives a 429 while B waits for its turn.
+            spacing.set()
+            await asyncio.sleep(0)
+        elif stage == "rate_limit_backoff" and cm._rate_limit_count == 1:
+            await cm._set_global_rate_limit(7.0)
+        clock[0] += seconds
+
+    monkeypatch.setattr(cm, "_sleep_interruptible", sleep)
+    async with asyncio.timeout(2):
+        results = await asyncio.gather(
+            *(cm._ccxt_fetch_ohlcv_once(s, 60_000, 1, retry=False) for s in "ABC"),
+            return_exceptions=True,
+        )
+    assert isinstance(results[0], OhlcvFetchError)
+    assert results[1:] == [[], []]
+    assert len(starts) == 3
+    assert not any(limited for _, _, limited in starts)
+    assert cm._rate_limit_count == 2
+    assert starts[1][1] >= 17.0
+    assert starts[2][1] - starts[1][1] == pytest.approx(0.04)
+
+
+@pytest.mark.asyncio
+async def test_queued_budget_and_cancellation_do_not_claim_a_start(tmp_path):
+    events = []
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Exchange:
+        id = "fixture"
+
+        async def fetch_ohlcv(self, symbol, **kwargs):
+            entered.set()
+            await release.wait()
+            return []
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        max_concurrent_requests=1, remote_fetch_callback=events.append,
+    )
+    holder = asyncio.create_task(cm._ccxt_fetch_ohlcv_once("A", 60_000, 1))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        with cm.remote_fetch_budget(0.02), pytest.raises(TimeoutError):
+            await cm._ccxt_fetch_ohlcv_once("B", 60_000, 1)
+        waiter = asyncio.create_task(cm._ccxt_fetch_ohlcv_once("C", 60_000, 1))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert not holder.done()
+    finally:
+        release.set()
+        await holder
+    await asyncio.wait_for(cm._ccxt_fetch_ohlcv_once("D", 60_000, 1), timeout=1)
+    assert [(e["symbol"], e["stage"]) for e in events] == [
+        ("A", "start"), ("A", "ok"), ("D", "start"), ("D", "ok"),
+    ]
+    assert not cm._rest_failure_deadlines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", [None, 2])
+async def test_zero_spacing_allows_overlapping_requests(tmp_path, cap):
+    started = set()
+    both = asyncio.Event()
+
+    class Exchange:
+        id = "fixture"
+
+        async def fetch_ohlcv(self, symbol, **kwargs):
+            started.add(symbol)
+            if len(started) == 2:
+                both.set()
+            await both.wait()
+            return []
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        max_concurrent_requests=cap, remote_fetch_min_interval_ms=0,
+    )
+    async with asyncio.timeout(1):
+        await asyncio.gather(*(cm._ccxt_fetch_ohlcv_once(s, 60_000, 1) for s in "AB"))
+    assert started == {"A", "B"}
+
+
+@pytest.mark.asyncio
+async def test_spacing_starts_after_synchronous_start_observer(tmp_path, monkeypatch):
+    clock = [10.0]
+    starts = []
+    monkeypatch.setattr("candlestick_manager.time.monotonic", lambda: clock[0])
+
+    class Exchange:
+        id = "fixture"
+
+        async def fetch_ohlcv(self, symbol, **kwargs):
+            starts.append(clock[0])
+            return []
+
+    def observe(event):
+        if event["stage"] == "start" and event["symbol"] == "A":
+            clock[0] += 1.0
+
+    async def sleep(seconds, *, stage):
+        clock[0] += seconds
+
+    cm = CandlestickManager(
+        exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False,
+        remote_fetch_min_interval_ms=40, remote_fetch_callback=observe,
+    )
+    monkeypatch.setattr(cm, "_sleep_interruptible", sleep)
+    for symbol in "AB":
+        await cm._ccxt_fetch_ohlcv_once(symbol, 60_000, 1)
+    assert starts == pytest.approx([11.0, 11.04])
+
+
+@pytest.mark.asyncio
 async def test_budget_timeout_emits_terminal_remote_fetch_diagnostic_without_retry(tmp_path):
     exchange = FakeExchange()
     exchange._sleep = 10.0

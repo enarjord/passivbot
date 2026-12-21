@@ -18,6 +18,13 @@ Exchange-specific setup is available for [Lighter](exchanges/lighter.md),
 [Hyperliquid](hyperliquid_guide.md), including [stock perpetuals](stock_perps.md).
 For HSL-enabled deployments, follow the [HSL live checklist](hsl_live_validation.md).
 
+## Candle request pacing
+
+Concurrent candle reads share the bot's exchange-specific pacing and rate-limit
+backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses,
+but queued requests still wait for the next permitted start. Queue time counts
+toward the candle acquisition budget.
+
 ## Hourly strategy inputs
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
