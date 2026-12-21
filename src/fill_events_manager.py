@@ -8004,6 +8004,12 @@ class BybitFetcher(BaseFetcher):
         fee = trade.get("fees") or trade.get("fee")
         symbol = trade.get("symbol") or info.get("symbol")
 
+        # CCXT attaches a page cursor to one execution. Pagination has already
+        # consumed it, and changing page boundaries must leave fill evidence intact.
+        raw_trade = dict(trade)
+        if "nextPageCursor" in info:
+            raw_trade["info"] = {k: v for k, v in info.items() if k != "nextPageCursor"}
+
         return {
             "id": trade_id,
             "source_ids": [trade_id],
@@ -8021,7 +8027,7 @@ class BybitFetcher(BaseFetcher):
             "position_side": position_side,
             "client_order_id": client_order_id or "",
             "closed_size": closed_size,  # For PnL computation
-            "raw": [{"source": "fetch_my_trades", "data": dict(trade)}],
+            "raw": [{"source": "fetch_my_trades", "data": raw_trade}],
         }
 
     @staticmethod
