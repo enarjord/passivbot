@@ -2304,12 +2304,13 @@ class Owner:
                 getattr(self, "_history_retry_after", 0.0), retry_until
             )
             self._next_history = max(getattr(self, "_next_history", 0.0), retry_until)
-        # A slow successful read can itself satisfy the overdue confirmation.
+        # A successful read, including startup preparation with a zero deadline,
+        # can itself satisfy the overdue confirmation.
         # A position change or a new overlap request during the read still needs
         # the next eligible pass, even if publication advanced the fills epoch.
         if (
             ready
-            and 0.0 < self._next_history <= clock_now
+            and self._next_history <= clock_now
             and not position_fill_sync.state(self.bot).pending
             and getattr(self.bot, "_fills_overlap_request", None) is None
         ):

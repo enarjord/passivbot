@@ -1749,8 +1749,11 @@ async def test_periodic_history_wakes_immediately_from_idle_on_confirmation_or_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("startup", [False, True])
 @pytest.mark.parametrize("new_revision", [False, True])
-async def test_due_fill_confirmation_follows_only_unsettled_revisions(tmp_path, new_revision):
+async def test_due_fill_confirmation_follows_only_unsettled_revisions(
+    tmp_path, new_revision, startup
+):
     from live import position_fill_sync
 
     clock = [100.0]
@@ -1775,7 +1778,8 @@ async def test_due_fill_confirmation_follows_only_unsettled_revisions(tmp_path, 
     sync = position_fill_sync.state(bot)
     sync.clock = owner._schedule_clock = lambda: clock[0]
     owner._next_history_window = 1000.0
-    owner._next_history = 104.0
+    if not startup:
+        owner._next_history = 104.0
     key = (SYMBOL, "long")
     sync.observe({})
     sync.observe({key: (1.0, 100.0)})
@@ -1788,7 +1792,11 @@ async def test_due_fill_confirmation_follows_only_unsettled_revisions(tmp_path, 
         tick(104.0)
     assert not entered.is_set()
     assert owner._last_periodic_history_at == 0.0
-    tick(105.0)
+    if startup:
+        clock[0] = 105.0
+        assert owner.schedule_history()  # Direct launch during startup preparation.
+    else:
+        tick(105.0)
     first = owner._fill_task
     try:
         await asyncio.wait_for(entered.wait(), timeout=2.0)
@@ -1798,7 +1806,7 @@ async def test_due_fill_confirmation_follows_only_unsettled_revisions(tmp_path, 
         for _ in range(20):
             tick(110.0)
         assert owner._fill_task is first
-        assert owner._last_periodic_history_at == 105.0
+        assert owner._last_periodic_history_at == (0.0 if startup else 105.0)
     finally:
         release.set()
         assert await first is True
