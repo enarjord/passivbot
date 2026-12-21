@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Above 4,096 candidates, growth proceeds in steps of 2,048 with one intermediate trial after an unsuccessful full growth probe.
+
 - Fix false `strategy.held_entry_availability` warnings when only a close defers on a flat price range and a running cooldown leaves no entry. The warning now follows the actual entry decision and identifies RMS only when it caused the deferral.
 
 - Cancel a conflicting entry before repricing the only resting strategy close when the replacement keeps or increases coverage without spending loss headroom. If the position is already uncovered, clear the entry blocking its close ahead of unrelated reprices. Each replacement still waits for confirmation and a fresh plan.

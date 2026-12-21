@@ -742,3 +742,61 @@ def test_rejected_full_width_growth_can_probe_an_interior_width(probe_inner_grow
     if probe_inner_growth:
         evidence(policy, seconds=1)
         assert policy.width("a", 16) == policy.accepted_cohort_width == 6
+
+
+def cuda_growth_policy(initial=1024, ceiling=8192, **kwargs):
+    """Use the expandable CUDA max policy without requiring a device."""
+    policy = ExecutionBatchTuner(initial=initial, expandable_producer=True, **kwargs)
+    policy.cuda_max_growth = True
+    policy.constrain("a", ceiling)
+    assert policy.width("a", ceiling) == initial
+    return policy
+
+
+def warm_width(policy, rate, *, count=None, cold=False):
+    """Finish a replay at a controlled candidate rate."""
+    width = policy.width("a", 8192)
+    count = width if count is None else count
+    policy.observe("a", count, count / rate, backlog=0, closing=False, cold=cold)
+    return policy.width("a", 8192)
+
+
+def test_cuda_max_growth_probes_one_midpoint_before_reversing():
+    """Startup, cooldown and rollback keep unaccepted widths out of checkpoints."""
+    policy = cuda_growth_policy()
+    assert warm_width(policy, 100, cold=True) == 1024
+    assert warm_width(policy, 100) == 2048
+    for width, rate, target in [(2048, 150, 4096), (4096, 200, 6144), (6144, 220, 8192)]:
+        assert warm_width(policy, rate) == width
+        assert warm_width(policy, rate) == width
+        assert warm_width(policy, rate) == target
+        assert policy.accepted_cohort_width == width
+    assert warm_width(policy, 221) == 6144  # Below the three percent gain.
+    assert [warm_width(policy, 220) for _ in range(4)] == [6144] * 3 + [7168]
+    assert policy.accepted_cohort_width == 6144
+    assert warm_width(policy, 190) == 6144
+    assert [warm_width(policy, 220) for _ in range(4)] == [6144] * 3 + [3072]
+
+
+def test_cuda_max_growth_accepts_midpoint_and_respects_non_power_of_two_ceiling():
+    """Use the actual bounded trial width to compute the midpoint."""
+    policy = cuda_growth_policy(4224, 6000)
+    assert warm_width(policy, 200) == 6000
+    assert warm_width(policy, 150) == 4224
+    assert [warm_width(policy, 200) for _ in range(4)][-1] == 5112
+    assert warm_width(policy, 220) == policy.accepted_cohort_width == 5112
+
+
+def test_cuda_max_short_and_mixed_windows_still_need_smoothed_evidence():
+    """Reject a single fast dispatch or a full dispatch following a partial."""
+    policy = cuda_growth_policy()
+    assert warm_width(policy, 1024) == 1024
+    assert warm_width(policy, 100, count=512) == 1024
+    assert warm_width(policy, 200) == 1024
+    assert len(policy.controllers["a"].samples) == 3
+
+
+def test_cuda_max_growth_still_checks_headroom():
+    """A warm full replay alone cannot override memory pressure."""
+    policy = cuda_growth_policy(4096, headroom=lambda: False)
+    assert warm_width(policy, 200) <= 4096

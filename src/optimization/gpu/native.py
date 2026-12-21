@@ -302,6 +302,7 @@ class NativeBacktestService:
             self._batch_size = min(self._batch_size, ceiling)
             self._executor.batch_size = self._batch_size
             if self._batch_tuner is not None:
+                self._batch_tuner.cuda_max_growth = self._max_cohort_width is not None
                 self._batch_tuner.initial = cold_start_candidate_width(
                     self._tuning_mode, device, cohort_width=self._max_cohort_width,
                 )

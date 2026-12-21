@@ -399,7 +399,12 @@ uses an explicit width as its initial target up to the device ceiling and still
 applies its memory policy. A positive
 `max_dispatch_candidate_bars` also constrains dispatched work. Automatic width changes
 require warm replay evidence that the change affected the actual number of dispatched
-candidates.
+candidates. In CUDA `"max"` with automatic batches and expandable cohorts, one
+full warm replay of at least three seconds can qualify on its own. A larger batch
+must improve measured replay throughput by at least 3%. Growth doubles below 4,096
+and adds 2,048 thereafter, within memory and preparation limits. For example, if
+8,192 underperforms after 6,144, the optimizer can try 7,168 after cooldown.
+Shorter evidence windows can be more sensitive to transient load.
 
 `"off"` fixes the batch width, request accumulation and temporal history-chunk
 policy, with a width ceiling of 64 when `batch_size` is automatic. CPU consumption

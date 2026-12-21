@@ -33,6 +33,7 @@ class ExecutionBatchTuner:
         self._expandable_producer = expandable_producer
         self._max_throughput = max_throughput or expandable_producer
         self.probe_inner_growth = False
+        self.cuda_max_growth = False
         self._host_preparation = host_preparation
         # The device owner publishes trial demand separately from the baseline
         # that the optimizer can use to restart with fresh observations.
@@ -125,7 +126,7 @@ class ExecutionBatchTuner:
 
     def _growth_limit(self, dataset_id, controller):
         full_width = (controller.last_comparison_count == controller.width
-                      and controller.last_comparison_frequency >= 2)
+                      and (controller.last_comparison_frequency >= 2 or controller.single_full_window))
         limit = controller.ceiling if self._expandable_producer and full_width else self._demand[dataset_id]
         if self._host_preparation is None:
             return limit
@@ -162,6 +163,7 @@ class ExecutionBatchTuner:
                 growth_min_rate_ratio=1.03 if self._expandable_producer else 1.0,
                 require_repeatable_width=self._max_throughput,
                 probe_inner_growth=self.probe_inner_growth,
+                cuda_max_growth=self.cuda_max_growth,
                 growth_limit=lambda: self._growth_limit(dataset_id, controller),
                 can_grow=lambda: self.headroom(),
                 can_trial=lambda: self._allow_trial,
