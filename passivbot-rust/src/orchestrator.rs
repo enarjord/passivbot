@@ -194,6 +194,16 @@ mod core {
         },
     }
 
+    /// Entry evaluation before close availability, cooldown and portfolio gates.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum EntryBranchStatus {
+        NotRequested,
+        Evaluated,
+        InputUnavailable,
+        RmsUnavailable,
+    }
+
     /// Outcome of one held position side's ordinary strategy close branch.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -209,6 +219,7 @@ mod core {
         pub symbol_idx: usize,
         pub pside: PositionSide,
         pub status: CloseAvailabilityStatus,
+        pub entry_status: EntryBranchStatus,
         /// Trailing extrema were unavailable, so the close branch used the
         /// passive threshold-only fallback anchored to the authoritative entry price.
         pub degraded_threshold_only: bool,
@@ -3693,7 +3704,10 @@ mod core {
         wants_closes: bool,
         allow_initial: bool,
         diagnostics: &mut OrchestratorDiagnostics,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, CloseBranchOutcome), OrchestratorError> {
+    ) -> Result<
+        (Vec<IdealOrder>, Vec<IdealOrder>, EntryBranchStatus, CloseBranchOutcome),
+        OrchestratorError,
+    > {
         let side = symbol_side_input(symbol, pside);
         let rms_warming = crate::entry_cooldown::uses_adverse_rms(&side.bot_params)
             && (symbol
@@ -3734,6 +3748,11 @@ mod core {
         };
         let mut entries = Vec::new();
         let mut closes = Vec::new();
+        let mut entry_status = if wants_entries {
+            EntryBranchStatus::Evaluated
+        } else {
+            EntryBranchStatus::NotRequested
+        };
         let mut close_outcome = if wants_closes {
             CloseBranchOutcome::Evaluated
         } else {
@@ -3781,6 +3800,14 @@ mod core {
                     closes.extend(generated_closes);
                 }
                 Err(err) => {
+                    if request_entries {
+                        entry_status = match err {
+                            OrchestratorError::RmsDirectionalityUnavailable { .. } => {
+                                EntryBranchStatus::RmsUnavailable
+                            }
+                            _ => EntryBranchStatus::InputUnavailable,
+                        };
+                    }
                     let missing_trailing = matches!(err, OrchestratorError::MissingTrailing { .. });
                     let missing_input = missing_trailing
                         || matches!(err, OrchestratorError::MissingEma { .. });
@@ -3824,7 +3851,7 @@ mod core {
                 }
             }
         }
-        Ok((entries, closes, close_outcome))
+        Ok((entries, closes, entry_status, close_outcome))
     }
 
     /// Apply the close-branch availability contract to one held side's
@@ -3837,7 +3864,7 @@ mod core {
         pside: PositionSide,
         runtime_budget: RuntimeBudgetState,
         outcome: CloseBranchOutcome,
-        wants_entries: bool,
+        entry_status: EntryBranchStatus,
         entries: &mut Vec<IdealOrder>,
         closes: &mut Vec<IdealOrder>,
         collect_live_diagnostics: bool,
@@ -3870,7 +3897,8 @@ mod core {
                 pside,
                 status,
                 degraded_threshold_only: outcome == CloseBranchOutcome::DegradedThresholdOnly,
-                entries_suppressed: unavailable && wants_entries,
+                entry_status,
+                entries_suppressed: unavailable && entry_status != EntryBranchStatus::NotRequested,
             });
     }
 
@@ -4752,7 +4780,7 @@ mod core {
                         enabled_long && should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_outcome) =
+                        let (generated_entries, generated_closes, entry_status, close_outcome) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -4771,7 +4799,7 @@ mod core {
                             PositionSide::Long,
                             workspace.runtime_budget_long[s.symbol_idx],
                             close_outcome,
-                            wants_entries,
+                            entry_status,
                             &mut entries,
                             &mut closes,
                             collect_live_diagnostics,
@@ -4848,7 +4876,7 @@ mod core {
                         enabled_short && should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_outcome) =
+                        let (generated_entries, generated_closes, entry_status, close_outcome) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -4867,7 +4895,7 @@ mod core {
                             PositionSide::Short,
                             workspace.runtime_budget_short[s.symbol_idx],
                             close_outcome,
-                            wants_entries,
+                            entry_status,
                             &mut entries,
                             &mut closes,
                             collect_live_diagnostics,
@@ -6001,6 +6029,10 @@ mod core {
             };
             let flat = compute_ideal_orders(&input).unwrap();
             assert!(flat.diagnostics.warnings.contains(&warning));
+            assert_eq!(
+                close_row(&flat, 0, PositionSide::Long).entry_status,
+                EntryBranchStatus::InputUnavailable
+            );
             assert!(flat
                 .orders
                 .iter()
@@ -6026,6 +6058,10 @@ mod core {
             input.symbols[0].emas.m1.log_range = vec![(10.0, 0.0)];
             let close_deferred = compute_ideal_orders(&input).unwrap();
             assert!(close_deferred.diagnostics.warnings.contains(&warning));
+            assert_eq!(
+                close_row(&close_deferred, 0, PositionSide::Long).entry_status,
+                EntryBranchStatus::Evaluated
+            );
             assert!(close_deferred
                 .orders
                 .iter()

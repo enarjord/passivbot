@@ -50,6 +50,12 @@ Unknown gaps and stale tails are never turned into zero returns to make RMS fade
 An unavailable enabled input defers the affected entry/ranking consumer while
 independent closes and protective actions continue. Invalid prices are errors.
 
+For an open position, `strategy.held_entry_availability` warns when Rust cannot
+evaluate the next entry because a required input is unavailable. The warning
+identifies the side's RMS span when that input caused the deferral. A running
+cooldown can leave no entry even when a separate close warning appears. That
+combination alone does not trigger an entry warning.
+
 ## Additive minutes
 
 Under `bot.<side>.entry_cooldown`:

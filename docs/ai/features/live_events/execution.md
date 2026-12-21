@@ -138,15 +138,19 @@ confirmation, reconciliation, and retry scheduling unchanged.
 - `strategy.close_availability` records a held side entering, changing or leaving degraded close
   handling, including the native branch status, threshold fallback and entry-suppression flags.
   `rust_orchestrator.returned` includes the close-availability row count and up to 12 rows per plan.
-- `strategy.held_entry_availability` records an entry-eligible held side whose Rust entry branch
-  reported `strategy_input_unavailable` (for example missing side-consumed current RMS
-  directionality for an adverse entry cooldown) and planned no entry, excluding sides that did not
-  request entries (such as `tp_only`, `manual`, `panic`, or disabled sides) and close-only
-  `strategy_orders` failures already owned by `strategy.close_availability`. It warns on entry or a
-  changed set of unavailable side-consumed current RMS spans, repeats at most every 15 minutes, and
-  emits info when entries resume, are disabled, remain suppressed by close availability
-  (`close_suppressed`), or the position closes, with the suppressed duration. Observation never
-  changes the plan.
+  Each native row also carries `entry_status` for the same held side. Rust reports
+  `not_requested` for disabled or take-profit-only entries and `evaluated` for a successful
+  evaluation even when cooldown or another gate leaves no entry. Manual and panic sides have
+  no ordinary strategy row. Python validates row coverage, request eligibility, warning scope,
+  RMS input availability and consistency with entry orders before reconciliation.
+- `strategy.held_entry_availability` reports only native `input_unavailable` and
+  `rms_unavailable` entry outcomes. Only the latter identifies the current RMS span consumed
+  by that side's cooldown. A shared `strategy_orders` warning can come from the close branch
+  alone, including a zero-distance deferral. It cannot establish entry suppression.
+  The event warns when suppression begins or the reported RMS spans change. It repeats
+  at most every 15 minutes while unchanged. An info event gives the elapsed duration when
+  entries resume, are disabled, remain suppressed by close availability (`close_suppressed`),
+  or the position closes. Observation never changes the plan.
 - `order.resting_close_preserved` reports a changed preservation decision per symbol and side.
   It includes held quantity, total remaining quantity, order count, and up to 12 resting orders
   with exchange ID, remaining quantity and limit price. Both transitions and preservation decisions

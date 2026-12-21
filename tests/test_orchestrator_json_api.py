@@ -5655,6 +5655,54 @@ def test_held_close_watchdog_resets_when_native_loss_gate_blocks_the_only_close(
     assert fields["data"]["stalled_seconds"] == 601
 
 
+@pytest.mark.parametrize(
+    "entry_status,expected",
+    [
+        (None, "invalid fields"),
+        (True, "invalid entry_status"),
+        ("not_requested", "entry eligibility"),
+        ("rms_unavailable", "submitted RMS inputs"),
+        ("input_unavailable", "unavailable entry inputs"),
+    ],
+)
+def test_reject_contradictory_held_entry_diagnostics(entry_status, expected):
+    import passivbot_rust as pbr
+
+    symbol = make_symbol(
+        0, bid=100.0, ask=100.0, long_pos_size=1.0, long_pos_price=100.0,
+        long_strategy={"close": {"retracement_log_range_1m_slope": 1.0}},
+    )
+    symbol["emas"]["m1"]["log_range"] = [[60.0, 0.0]]
+    inp = make_input(balance=1000.0, symbols=[symbol])
+    out = compute(pbr, inp)
+    row, = out["diagnostics"]["close_availability"]
+    if entry_status is None:
+        del row["entry_status"]
+    else:
+        row["entry_status"] = entry_status
+    with pytest.raises(FatalBotException, match=expected):
+        reconciler.validate_rust_orchestrator_output(out, {0: "BTC"}, inp)
+
+
+def test_held_entry_deferral_requires_coverage_and_matching_warning():
+    import passivbot_rust as pbr
+
+    symbol = make_symbol(
+        0, bid=100.0, ask=100.0, long_pos_size=1.0, long_pos_price=100.0,
+        long_strategy={"entry": {"retracement_log_range_1m_slope": 1.0}},
+    )
+    symbol["emas"]["m1"]["log_range"] = [[60.0, 0.0]]
+    inp = make_input(balance=1000.0, symbols=[symbol])
+    out = compute(pbr, inp)
+    row = out["diagnostics"]["close_availability"].pop()
+    with pytest.raises(FatalBotException, match="missing held-side close_availability"):
+        reconciler.validate_rust_orchestrator_output(out, {0: "BTC"}, inp)
+    out["diagnostics"]["close_availability"].append(row)
+    out["diagnostics"]["warnings"][0]["strategy_input_unavailable"]["scope"] = "unstuck"
+    with pytest.raises(FatalBotException, match="missing strategy input warning"):
+        reconciler.validate_rust_orchestrator_output(out, {0: "BTC"}, inp)
+
+
 def test_missing_availability_cannot_cancel_held_side_closes():
     import passivbot_rust as pbr
 
