@@ -702,8 +702,15 @@ returns to the regular retry policy. Cache-only reads and older gaps retain thei
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
 loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep
-after preparing each symbol, but yields to other tasks without delay. The candle manager enforces the configured process-local spacing at
-actual CCXT OHLCV requests, so cache-only preparation incurs no artificial per-symbol pause.
+after preparing each symbol, but yields to other tasks without delay. Cache-only preparation
+incurs no artificial per-symbol pause.
+
+Concurrent reads, including startup warmup, share one manager's CCXT OHLCV pacing.
+Acquire any configured request slot before spacing starts on the monotonic clock.
+Recheck global backoff after queue and spacing waits, even without a concurrency cap.
+Keep paced starts separated when a backoff ends. Only the request slot is held during
+transport, so responses can overlap. Zero spacing still honors backoff and the slot limit.
+Waiting consumes the caller's existing remote budget.
 See [EMA preparation timings](live_events/market_data.md#ema-preparation-timings) for structured attribution.
 
 An optional one-minute log-range EMA read for a cache-only symbol can serve forager
@@ -935,6 +942,8 @@ risk-history/refold contracts or the existing exposure RMS model.
 9. Hostile live health and trailing failures retain bounded exception classification without
    exception values while preserving fallback values, affected symbol/position-side unavailability,
    trailing deferral, readiness results, and unaffected consumers.
+10. Check actual CCXT starts during concurrent warmup, slot contention, new and extended
+    rate-limit backoff, queued timeout and cancellation, and zero-spacing overlap.
 
 ## Key Code
 
