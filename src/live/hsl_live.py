@@ -2100,24 +2100,29 @@ class Owner:
             return True
         return bool(ready_fn())
 
-    def schedule_history(self):
+    def schedule_history(self) -> bool:
         import asyncio
 
         task = getattr(self, "_fill_task", None)
         if not position_fill_sync.fetch_ready(self.bot):
-            return
+            return False
         if task is not None:
             if not task.done():
-                return
+                return False
             task.result()  # Unexpected failures remain fatal, including late ones.
         # Ordinary fill consumers keep their own readiness gates. This task only
         # refreshes their canonical manager; it does not stamp synthetic readiness.
         now = self._schedule_clock()
         if now < getattr(self, "_history_retry_after", 0.0):
-            return
+            return False
         if now < getattr(self, "_strict_lookback_retry_at", 0.0):
             if not self._strict_fill_coverage_ready():
-                return
+                # Poll local coverage at the fast cadence until the gap ages out.
+                self._next_history = max(
+                    self._next_history,
+                    min(self._strict_lookback_retry_at, now + _PERIODIC_HISTORY_INTERVAL_SECONDS),
+                )
+                return False
             self._strict_lookback_retry_at = 0.0
         kwargs = {}
         if runtime.enabled(self.bot) and now >= getattr(
@@ -2131,6 +2136,7 @@ class Owner:
             self._next_history_window = now + 900.0
         self._fill_task_is_idle_periodic = False
         self._fill_task = asyncio.create_task(self._refresh_history(kwargs))
+        return True
 
     def _periodic_history_idle(self, now) -> bool:
         bot = self.bot
@@ -2156,7 +2162,9 @@ class Owner:
             return False
         fill_epoch = ledger.surface_epoch("fills")
         pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
-        if int(pending.get("fills", 0) or 0) > fill_epoch:
+        if int(pending.get("fills", 0) or 0) > fill_epoch or (
+            "fills" in pending and getattr(bot, "_fills_overlap_request", None) is not None
+        ):
             return False
         required_fills = self.required_fill_facts()
         if required_fills is not None and not required_fills[1]:
@@ -2212,25 +2220,14 @@ class Owner:
         idle = self._periodic_history_idle(now)
         if not idle:
             self._wake_idle_periodic_history()
-        if now >= self._next_history:
-            prev_task = getattr(self, "_fill_task", None)
-            self.schedule_history()
-            new_task = getattr(self, "_fill_task", None)
-            started_new_task = new_task is not None and new_task is not prev_task
-            if started_new_task:
-                self._fill_task_is_idle_periodic = idle
-            task_still_running = (
-                new_task is not None and not new_task.done() and not started_new_task
-            )
-            use_idle = idle and not task_still_running
-            interval = (
-                _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS
-                if use_idle
-                else _PERIODIC_HISTORY_INTERVAL_SECONDS
-            )
-            self._last_periodic_history_at = now
-            self._next_history_is_idle = use_idle
-            self._next_history = max(getattr(self, "_next_history", 0.0), now + interval)
+        if now < self._next_history or not self.schedule_history():
+            return
+        self._fill_task_is_idle_periodic = idle
+        self._last_periodic_history_at = now
+        self._next_history_is_idle = idle
+        self._next_history = now + (
+            _IDLE_PERIODIC_HISTORY_INTERVAL_SECONDS if idle else _PERIODIC_HISTORY_INTERVAL_SECONDS
+        )
 
     def _can_delay_periodic_history(self, now):
         bot = self.bot
@@ -2299,6 +2296,17 @@ class Owner:
                 getattr(self, "_history_retry_after", 0.0), retry_until
             )
             self._next_history = max(getattr(self, "_next_history", 0.0), retry_until)
+        # A successful read, including startup preparation with a zero deadline,
+        # can itself satisfy the overdue confirmation.
+        # A position change or a new overlap request during the read still needs
+        # the next eligible pass, even if publication advanced the fills epoch.
+        if (
+            ready
+            and self._next_history <= clock_now
+            and not position_fill_sync.state(self.bot).pending
+            and getattr(self.bot, "_fills_overlap_request", None) is None
+        ):
+            self._next_history = clock_now + _PERIODIC_HISTORY_INTERVAL_SECONDS
         if not ready:
             # A failed/incomplete refresh cannot leave an older tape certified
             # for ordinary fill consumers. The canonical successful refresh owns
