@@ -119,6 +119,14 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Cancellation updates
+
+An exchange can report zero remaining quantity when it cancels an unfilled order.
+If the private order stream also reports zero filled and the update matches the bot’s
+cancellation, the bot can continue independent writes while it waits for the next
+open-order snapshot to confirm removal. A partial fill, conflicting quantities or
+uncertain identity still trigger a full account and fill refresh.
+
 ## Missing entry orders
 
 An exchange can acknowledge an entry and then omit it from open orders before its fill and

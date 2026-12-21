@@ -2,8 +2,8 @@
 
 import asyncio
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from functools import partial
 import json
 import logging
 import math
@@ -23,7 +23,7 @@ from ccxt.base.errors import (
 import passivbot_rust as native
 
 from fill_events_manager import _read_fill_raw
-from live import event_emitters, reconciler
+from live import event_emitters, order_quantities, reconciler
 from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
 from live.freshness import ACCOUNT_SURFACES, FreshnessLedger
@@ -823,130 +823,6 @@ def _prune_settled_attempts(bot, attempts, ledger):
             del attempts[key]
 
 
-_TERMINAL_ZERO_REMAINING_STATUSES = frozenset(
-    {"expired", "canceled", "cancelled", "failed", "rejected"}
-)
-_INCREMENTAL_FILL_FIELDS = frozenset({"fillSz"})
-
-
-def _same_evidence_qty(
-    observed: Fraction,
-    expected: Fraction,
-    *,
-    bot=None,
-    allocation=None,
-    attempt=None,
-) -> bool:
-    if attempt is None:
-        return observed == expected
-    return _same_fill_qty(allocation, attempt, observed, expected, bot=bot)
-
-
-def _row_raw_fill_contradicts_filled(
-    row: dict,
-    filled: Fraction,
-    *,
-    bot=None,
-    allocation=None,
-    attempt=None,
-) -> bool:
-    from live import executor
-
-    for source in (row, row.get("info")):
-        if not isinstance(source, dict):
-            continue
-        for key in executor._WRITE_REPLY_FILL_FIELDS:
-            value = source.get(key)
-            if value in (None, ""):
-                continue
-            if source is not row and key == "filled" and isinstance(value, dict):
-                if filled == 0:
-                    return True
-                value = value.get("totalSz")
-                if value in (None, ""):
-                    return True
-            if isinstance(value, bool):
-                return True
-            try:
-                quantity = Decimal(str(value))
-            except InvalidOperation:
-                return True
-            if not quantity.is_finite() or quantity < 0:
-                return True
-            raw_qty = Fraction(quantity)
-            if key in _INCREMENTAL_FILL_FIELDS:
-                if filled == 0:
-                    if raw_qty != 0:
-                        return True
-                elif raw_qty > filled and not _same_evidence_qty(
-                    raw_qty, filled, bot=bot, allocation=allocation, attempt=attempt
-                ):
-                    return True
-            elif not _same_evidence_qty(
-                raw_qty, filled, bot=bot, allocation=allocation, attempt=attempt
-            ):
-                return True
-    return False
-
-
-def _row_remaining_contradicts_filled(
-    row: dict,
-    filled: Fraction,
-    *,
-    status: str,
-    bot=None,
-    allocation=None,
-    attempt=None,
-) -> bool:
-    remaining, amount = row.get("remaining"), row.get("amount")
-    if remaining in (None, "") or amount in (None, ""):
-        return False
-    if isinstance(remaining, bool) or isinstance(amount, bool):
-        return True
-    try:
-        rem_dec = Decimal(str(remaining))
-        amt_dec = Decimal(str(amount))
-    except InvalidOperation:
-        return True
-    if (
-        not (rem_dec.is_finite() and amt_dec.is_finite())
-        or amt_dec <= 0
-        or rem_dec < 0
-        or rem_dec > amt_dec
-    ):
-        return True
-    amt_frac = Fraction(amt_dec)
-    derived_filled = amt_frac - Fraction(rem_dec)
-    if _same_evidence_qty(
-        derived_filled, filled, bot=bot, allocation=allocation, attempt=attempt
-    ):
-        return False
-    # Canceled/expired/rejected rows may report remaining == 0 (e.g. Bybit leavesQty=0).
-    if rem_dec == 0 and status in _TERMINAL_ZERO_REMAINING_STATUSES:
-        return not (
-            filled <= amt_frac
-            or _same_evidence_qty(
-                amt_frac, filled, bot=bot, allocation=allocation, attempt=attempt
-            )
-        )
-    return True
-
-
-def _row_remaining_contradicts_zero_fill(row: dict) -> bool:
-    status = str(row.get("status") or "").strip().lower() or "canceled"
-    return _row_remaining_contradicts_filled(row, Fraction(0), status=status)
-
-
-def _cancel_reply_has_clean_zero_fill(bot, response: dict) -> bool:
-    from live import executor
-
-    return (
-        reconciler._open_row_zero_fill(bot, response) is True
-        and not executor.write_reply_reports_fill_or_conflict(response)
-        and not _row_remaining_contradicts_zero_fill(response)
-    )
-
-
 def _terminal_quantity(bot, attempt, row):
     if not _matches_attempt(attempt, row):
         return None
@@ -970,10 +846,8 @@ def _terminal_quantity(bot, attempt, row):
     if not (0 <= filled <= attempt.qty):
         return None
     allocation = getattr(bot, "_realized_close_allocation", None)
-    if _row_raw_fill_contradicts_filled(
-        row, filled, bot=bot, allocation=allocation, attempt=attempt
-    ) or _row_remaining_contradicts_filled(
-        row, filled, status=status, bot=bot, allocation=allocation, attempt=attempt
+    if order_quantities.contradicts_filled(
+        row, filled, status=status, same=partial(_same_fill_qty, allocation, attempt, bot=bot)
     ):
         return None
     return filled
@@ -1498,7 +1372,10 @@ def cancel_result(bot, order, *, response=None, request_confirmation=True):
     reply_client_id = reconciler.canonical_passivbot_custom_id(
         reconciler.extract_order_custom_id(response)
     )
-    has_clean_zero_fill = _cancel_reply_has_clean_zero_fill(bot, response)
+    has_clean_zero_fill = (
+        reconciler.order_zero_fill(response) is True
+        and not reconciler.cancel_target_has_fill_evidence(order)
+    )
     for attempt in matches:
         if reply_client_id and reply_client_id != attempt.client_id:
             continue
