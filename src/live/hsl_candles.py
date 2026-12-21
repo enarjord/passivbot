@@ -27,6 +27,9 @@ class Sources:
     tapes: tuple[CandleTape, ...]
     failures: tuple[Failure, ...]
     pending_reads: int
+    # Resolutions for which no cache read could start. An empty response
+    # from a manager that actually ran is a different observation.
+    cache_busy_minutes: tuple[int, ...] = ()
 
     def payload(self):
         return [row for tape in self.tapes for row in tape.payload()]
@@ -52,6 +55,9 @@ _IO_ERRORS = (TimeoutError, OSError, OhlcvFetchError, ExchangeError)
 
 class CandleReadBusy(TimeoutError):
     """An earlier resistant read owns this source or the reader's bounded capacity."""
+
+
+_RESOLUTIONS = (("1m", 1), ("5m", 5), ("15m", 15), ("1h", 60))
 
 
 class CandleSourceReader:
@@ -96,6 +102,15 @@ class CandleSourceReader:
     @property
     def pending_reads(self):
         return sum(not task.done() for task in self._pending.values())
+
+    def resolutions(self):
+        advertised = getattr(self.manager.exchange, "timeframes", None)
+        if not isinstance(advertised, dict) or not advertised:
+            return _RESOLUTIONS
+        return tuple(pair for pair in _RESOLUTIONS if pair[0] in advertised)
+
+    def has_batch_capacity(self):
+        return self.pending_reads + len(self.resolutions()) <= self.max_pending_reads
 
     def _finished(self, key, task):
         if self._pending.get(key) is task:
@@ -187,14 +202,7 @@ async def _acquire_sources(
         or timeout_seconds <= 0
     ):
         raise ValueError("invalid HSL candle acquisition bounds")
-    manager = reader.manager
-    advertised = getattr(manager.exchange, "timeframes", None)
-    supported = set(advertised) if isinstance(advertised, dict) and advertised else None
-    ladder = [
-        (tf, minutes)
-        for tf, minutes in [("1m", 1), ("5m", 5), ("15m", 15), ("1h", 60)]
-        if supported is None or tf in supported
-    ]
+    cache_busy = []
 
     async def one(timeframe, minutes):
         failures = []
@@ -223,10 +231,14 @@ async def _acquire_sources(
                 )
             )
             if not allow_remote_fetch:
+                if isinstance(exc, CandleReadBusy):
+                    cache_busy.append(minutes)
                 return None, failures
             try:
                 rows = await read(False)
             except _IO_ERRORS as exc:
+                if isinstance(exc, CandleReadBusy):
+                    cache_busy.append(minutes)
                 failures.append(
                     Failure(timeframe, "cache", bounded_exception_type(exc))
                 )
@@ -240,7 +252,7 @@ async def _acquire_sources(
             reader.receipt_observer(tape)
         return tape, failures
 
-    tasks = [asyncio.create_task(one(tf, minutes)) for tf, minutes in ladder]
+    tasks = [asyncio.create_task(one(tf, minutes)) for tf, minutes in reader.resolutions()]
     try:
         results = await asyncio.gather(*tasks)
     except BaseException:
@@ -254,4 +266,5 @@ async def _acquire_sources(
         tuple(tape for tape, _ in results if tape is not None),
         tuple(failure for _, failures in results for failure in failures),
         reader.pending_reads,
+        tuple(sorted(cache_busy)),
     )

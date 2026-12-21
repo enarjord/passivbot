@@ -129,7 +129,10 @@ A remote sweep follows its initial local batch. While that sweep runs, a protect
 capture can start one cache-only batch for newly relevant symbols. Further additions
 coalesce at the next capture after that cache batch finishes. Keep the remote cohort
 fixed and prune departed symbols when both tasks are idle. Publish each symbol's
-resolutions together. Empty or failed reads count as attempts until the next routine
+resolutions together. A concurrent local batch that cannot acquire reader slots
+remains eligible on a later capture. A refresh whose cache fallback cannot start
+because the reader is busy retains the previous tapes for those resolutions with
+their original clocks. Empty or failed manager reads count as attempts until the next routine
 refresh. Only scheduling a nonempty remote cohort advances the 60-second deadline.
 Acquisition never gates protection or certifies that a reconstructed cooldown is complete.
 

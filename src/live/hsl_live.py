@@ -2414,26 +2414,47 @@ class Owner:
                 receipt_observer=getattr(self.bot, "_hsl_candle_receipt_observer", None),
             )
         if local:
-            self._source_cache_task = asyncio.create_task(self._read_sources(local, remote=False))
+            self._source_cache_task = asyncio.create_task(
+                self._read_sources(local, remote=False, overlapping=refreshing)
+            )
         if refresh:
             self._next_sources = now + 60.0
             self._source_task = asyncio.create_task(
                 self._read_sources(sorted(symbols), remote=True, after=self._source_cache_task)
             )
 
-    async def _read_sources(self, symbols, *, remote, after=None):
+    async def _read_sources(self, symbols, *, remote, after=None, overlapping=False):
         if after is not None:
             await after
         now = int(self.bot.get_exchange_time())
         start = runtime.history_start_ms(self.bot, now)
         for symbol in symbols:
-            self.sources[symbol] = await self._reader.acquire(
+            # Avoid repeatedly starting a partial batch while another
+            # acquisition or cancellation-resistant read occupies the slots.
+            if overlapping and not self._reader.has_batch_capacity():
+                return
+            source = await self._reader.acquire(
                 symbol,
                 start=start,
                 end=now,
                 timeout_seconds=15.0,
                 allow_remote_fetch=remote,
             )
+            if source.cache_busy_minutes:
+                if overlapping:
+                    # No local attempt for the denied resolutions. Leave this
+                    # symbol eligible on the next capture, including after the
+                    # sweep. Never wait here or consume the remote deadline.
+                    return
+                if remote and symbol in self.sources:
+                    # Contention must not erase a usable receipt when even
+                    # the fallback could not start. Keep its original clock.
+                    retained = tuple(
+                        tape for tape in self.sources[symbol].tapes
+                        if tape.candles and tape.candles[0].minutes in source.cache_busy_minutes
+                    )
+                    source = replace(source, tapes=source.tapes + retained)
+            self.sources[symbol] = source
 
     def required_fill_facts(self):
         bot = self.bot

@@ -1953,7 +1953,7 @@ async def test_stalled_startup_acquires_late_cached_history_before_remote_receip
         nonlocal passes
         passes += 1
         if passes == 2:
-            assert not hasattr(instance, "_source_task")
+            assert instance._source_task is instance._source_cache_task is None
             assert instance._next_sources == 0.0
             events.append(event(timestamp=NOW - 500, c_mult=1.0))
         elif passes == 3:
@@ -1990,34 +1990,31 @@ async def test_source_retry_does_not_replace_resistant_task_or_hide_late_failure
     import asyncio
     from types import SimpleNamespace
 
-    instance = hsl_live.Owner(
-        SimpleNamespace(
-            cm=object(),
-            positions={},
-            _pnls_manager=None,
-            config={
-                "live": {},
-                "bot": {"portfolio": {"risk": {'hsl': {'scope': 'portfolio', 'enabled': True}}}},
-            },
-        )
-    )
+    from live.hsl_candles import Sources
+    from test_hsl_runtime import bot, NOW
+
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    instance = hsl_live.Owner(value)
     entered, release = asyncio.Event(), asyncio.Event()
     reads = []
 
-    async def read_sources(local, remote):
-        assert local == remote == ["test"]
-        reads.append(True)
+    async def acquire(symbol, *, allow_remote_fetch, **kwargs):
+        assert symbol == "test"
+        reads.append(allow_remote_fetch)
+        if not allow_remote_fetch:
+            return Sources((), (), 0)
         entered.set()
         await release.wait()
         raise ValueError("malformed producer")
 
-    instance._read_sources = read_sources
-    instance.schedule_sources({"test"})
+    instance._reader = SimpleNamespace(acquire=acquire)
+    instance.schedule_sources(["test"])
     original = instance._source_task
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 1)
     instance._next_sources = 0.0
-    instance.schedule_sources({"test"})
-    assert instance._source_task is original and reads == [True]
+    instance.schedule_sources(["test"])
+    assert instance._source_task is original and reads == [False, True]
     release.set()
     await asyncio.wait((original,))
     # Even before the next retry deadline, a completed programming failure must
@@ -2374,7 +2371,7 @@ async def test_shutdown_during_ready_protection_prevents_further_service(
     assert calls == {
         "before": [],
         "quotes": ["quotes"],
-        "reconcile": ["quotes", ("sources", {SYMBOL}), "reconcile"],
+        "reconcile": ["quotes", ("sources", [SYMBOL]), "reconcile"],
     }[stage]
     assert instance._ordinary is None
 
@@ -2658,7 +2655,7 @@ async def test_disabled_hsl_owner_keeps_ordinary_fill_refresh_without_hsl_window
 
     value.update_pnls = update_pnls
     owner.schedule_sources({"test"})
-    assert not hasattr(owner, "_source_task")
+    assert owner._source_task is owner._source_cache_task is None
     owner.schedule_history()
     assert await owner._fill_task
     assert calls == [{"source": "hsl"}]

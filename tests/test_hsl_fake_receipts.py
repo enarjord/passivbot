@@ -627,7 +627,7 @@ async def test_late_sources_coalesce_without_replacing_current_receipts_or_pacin
             await release.wait()
         return Sources((), (), 0)
 
-    instance._reader = SimpleNamespace(acquire=acquire)
+    instance._reader = SimpleNamespace(acquire=acquire, has_batch_capacity=lambda: True)
     instance.schedule_sources(["A", "B"])
     task = instance._source_task
     await asyncio.wait_for(started.wait(), 1)
@@ -822,3 +822,65 @@ async def test_cache_failure_is_owned_while_remote_refresh_is_blocked():
         owner.cancel_inputs()
         await asyncio.gather(*tasks, return_exceptions=True)
     assert not owner.pending_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap_first", [False, True])
+async def test_resistant_remote_reads_cannot_consume_local_attempt_or_erase_cached_tapes(
+    overlap_first,
+):
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    owner = Owner(value)
+    owner._schedule_clock = lambda: 0.0
+    release, started, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def read(symbol, *, allow_remote_fetch, **kwargs):
+        calls.append((symbol, allow_remote_fetch))
+        if symbol == "A" and allow_remote_fetch:
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+        if (symbol == "B" and allow_remote_fetch) or (symbol == "C" and overlap_first):
+            second.set()
+            await release.wait()
+        return [dict(ts=NOW - 3_600_000, o=1, h=1, l=1, c=1)]
+
+    class Reader(CandleSourceReader):
+        async def acquire(self, symbol, **kwargs):
+            if symbol == "A" and kwargs["allow_remote_fetch"]:
+                kwargs["timeout_seconds"] = 0.05
+            return await super().acquire(symbol, **kwargs)
+
+    manager = SimpleNamespace(exchange=None, get_candles=read)
+    reader = owner._reader = Reader(manager, observation_clock=lambda: NOW)
+    cohort = ["A"] if overlap_first else ["A", "B"]
+    owner.schedule_sources(cohort)
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        original = owner.sources["A"].tapes
+        assert len(original) == 4
+        if not overlap_first:
+            await asyncio.wait_for(second.wait(), 1)
+        owner.schedule_sources([*cohort, "C"])
+        if overlap_first:
+            await asyncio.wait_for(second.wait(), 1)
+            await asyncio.wait_for(owner._source_task, 1)
+            assert all(a is b for a, b in zip(original, owner.sources["A"].tapes, strict=True))
+            assert owner.sources["A"].failures
+        else:
+            await asyncio.wait_for(owner._source_cache_task, 1)
+            assert "C" not in owner.sources
+        assert reader.pending_reads == 8
+    finally:
+        release.set()
+        await asyncio.gather(*owner.pending_tasks())
+    owner.schedule_sources([*cohort, "C"])
+    await owner._source_cache_task
+    assert len(owner.sources["C"].tapes) == 4
+    assert calls.count(("C", False)) == 4
+    assert ("C", True) not in calls
+    assert reader.pending_reads == 0
