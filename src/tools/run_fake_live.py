@@ -29,6 +29,7 @@ from config.runtime_compile import compile_runtime_config
 from exchanges.fake import FakeCCXTClient, load_fake_scenario
 from fill_events_manager import FillEvent, FillEventCache
 from live.event_bus import LiveEvent, LiveEventContext, LiveEventPipeline
+from live.hsl_live import history_tasks
 from live.state_refresh import AuthoritativeSurfaceUnavailable
 from logging_setup import configure_logging
 import passivbot as passivbot_mod
@@ -798,8 +799,7 @@ def _fake_quote_input_tasks(bot, instance):
 def _fake_input_tasks(bot, instance):
     reader = getattr(instance, "_reader", None)
     return list(dict.fromkeys(task for task in (
-        getattr(instance, "_fill_task", None),
-        getattr(instance, "_source_task", None),
+        *history_tasks(instance),
         *_fake_quote_input_tasks(bot, instance),
         *getattr(reader, "_pending", {}).values(),
     ) if task is not None))
@@ -810,9 +810,7 @@ def _raise_fake_input_failures(bot, instance, tasks):
     from ccxt.base.errors import NetworkError
 
     quote_tasks = set(instance._quote_tasks.values()) | instance._discard_quote_tasks
-    direct = quote_tasks | {
-        getattr(instance, "_fill_task", None), getattr(instance, "_source_task", None)
-    }
+    direct = quote_tasks.union(history_tasks(instance))
     for task in tasks:
         if not task.done() or task not in direct or (task.cancelled() and task in quote_tasks):
             continue

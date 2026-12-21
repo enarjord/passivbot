@@ -557,7 +557,7 @@ async def test_real_owner_accepts_green_ordinary_plan_after_slow_preparation(
         await bot.refresh_protective_authoritative_state(require_balance=True)
         if handoff == "expired_account":
             # Isolate account receipt expiry from independent fill/candle renewals.
-            for refresh in (instance._fill_task, instance._source_task):
+            for refresh in hsl_live.history_tasks(instance):
                 if refresh is not None:
                     await asyncio.wait_for(refresh, 5.0)
             instance._next_history = instance._next_sources = float("inf")
@@ -601,7 +601,7 @@ async def test_real_owner_accepts_green_ordinary_plan_after_slow_preparation(
                 assert create_count() == creates_before
                 # Let the real background refresh publish before preparation
                 # consumes the cohort it will need at the connector boundary.
-                for refresh in (instance._fill_task, instance._source_task):
+                for refresh in hsl_live.history_tasks(instance):
                     if refresh is not None:
                         await asyncio.wait_for(refresh, 5.0)
                 await finish_preparation()

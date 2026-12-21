@@ -514,17 +514,28 @@ def capture(
         for p in tape.pairs
         if any(start <= f.timestamp <= now_ms for f in p.fills)
     }
-    relevant.update(
+    held = {
         (symbol, side)
         for symbol, sides in bot.positions.items()
         for side, position in sides.items()
         if position["size"] != 0
-    )
-    # Freeze the protective read cohort from this projection, including
-    # cached fills before the first successful remote observation. Order-only
-    # and approved flat pairs need permission, but no historical candle I/O.
+    }
+    # Keep held symbols first. For flat history, recency orders cache work
+    # only. Rust still determines gross flattening and cooldown qualification.
     if on_source_symbols is not None:
-        on_source_symbols({symbol for symbol, _ in relevant})
+        active = {symbol for symbol, _ in held}
+        latest = {symbol: 0 for symbol, _ in relevant if symbol not in active}
+        for key in relevant:
+            symbol, _ = key
+            if symbol in active or symbol in candle_sources:
+                continue
+            # Only first-time local reads need a priority. Skip rescanning
+            # already acquired symbols on each protective pass.
+            for fill in by_pair[key].fills:
+                if latest[symbol] < fill.timestamp <= now_ms and fill.timestamp >= start:
+                    latest[symbol] = fill.timestamp
+        on_source_symbols(sorted(active) + sorted(latest, key=lambda s: (-latest[s], s)))
+    relevant.update(held)
     # Exchange orders are current scope evidence even after selection/history
     # loses a now-flat pair. Capture it so current Rust permission can retire a
     # resting panic without waiting for ordinary planning.

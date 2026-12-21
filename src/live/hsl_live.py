@@ -179,6 +179,14 @@ def owner(bot):
     return instance
 
 
+def history_tasks(instance):
+    """Owned history wrappers shared by live supervision and offline settlement."""
+    return tuple(
+        task for name in ("_fill_task", "_source_cache_task", "_source_task")
+        if (task := getattr(instance, name, None)) is not None
+    )
+
+
 def active_protective_batch(bot):
     return getattr(getattr(bot, "_hsl_live", None), "_protective_batch", None)
 
@@ -1095,6 +1103,8 @@ class Owner:
         self._ordinary_prep_transient_exchange_error_failures = 0
         self._last_transient_exchange_error = None
         self.sources = {}
+        self._source_cache_task = None
+        self._source_task = None
         self.quotes = {}
         self._waves = {}
         self._protective_batch = None
@@ -2034,9 +2044,8 @@ class Owner:
         }
 
     def poll_inputs(self):
-        for name in ("_fill_task", "_source_task"):
-            task = getattr(self, name, None)
-            if task is not None and task.done():
+        for task in history_tasks(self):
+            if task.done():
                 task.result()
 
         # A timed-out manager read can fail after its wrapper completes.
@@ -2379,24 +2388,24 @@ class Owner:
         import asyncio
         from live.hsl_candles import CandleSourceReader
 
-        task = getattr(self, "_source_task", None)
-        if task is not None:
-            if not task.done():
-                return
-            task.result()
-        # Only an idle reader can prune. An in-flight cohort stays frozen;
-        # the next protective capture coalesces all still-relevant additions.
-        for symbol in self.sources.keys() - symbols:
-            del self.sources[symbol]
+        for task in (self._source_cache_task, self._source_task):
+            if task is not None and task.done():
+                task.result()
+        if self._source_cache_task is not None and not self._source_cache_task.done():
+            return
+        refreshing = self._source_task is not None and not self._source_task.done()
+        # A remote cohort owns its symbols until it finishes. Its first
+        # cache pass already published them, so additions are disjoint.
+        if not refreshing:
+            for symbol in self.sources.keys() - set(symbols):
+                del self.sources[symbol]
         if not symbols:
             return
         now = self._schedule_clock()
-        local = sorted(symbols - self.sources.keys())
-        remote = sorted(symbols) if now >= self._next_sources else []
-        if not local and not remote:
+        local = [symbol for symbol in symbols if symbol not in self.sources]
+        refresh = not refreshing and now >= self._next_sources
+        if not local and not refresh:
             return
-        if remote:
-            self._next_sources = now + 60.0
         if not hasattr(self, "_reader"):
             from utils import utc_ms
 
@@ -2404,22 +2413,57 @@ class Owner:
                 self.bot.cm, observation_clock=lambda: int(utc_ms()),
                 receipt_observer=getattr(self.bot, "_hsl_candle_receipt_observer", None),
             )
-        self._source_task = asyncio.create_task(self._read_sources(local, remote))
+        if local:
+            self._source_cache_task = asyncio.create_task(
+                self._read_sources(local, remote=False, overlapping=refreshing)
+            )
+        if refresh:
+            self._next_sources = now + 60.0
+            self._source_task = asyncio.create_task(
+                self._read_sources(sorted(symbols), remote=True, after=self._source_cache_task)
+            )
 
-    async def _read_sources(self, local, remote):
+    async def _read_sources(self, symbols, *, remote, after=None, overlapping=False):
+        if after is not None:
+            await after
         now = int(self.bot.get_exchange_time())
         start = runtime.history_start_ms(self.bot, now)
-        # Publish new members' cached facts before any slow remote work. Even
-        # empty or failed reads count as attempts until the periodic refresh.
-        for cohort, fetch in ((local, False), (remote, True)):
-            for symbol in cohort:
-                self.sources[symbol] = await self._reader.acquire(
-                    symbol,
-                    start=start,
-                    end=now,
-                    timeout_seconds=15.0,
-                    allow_remote_fetch=fetch,
-                )
+        for symbol in symbols:
+            # Avoid repeatedly starting a partial batch while another
+            # acquisition or cancellation-resistant read occupies the slots.
+            if overlapping and not self._reader.can_overlap_batches():
+                return
+            if (
+                remote and self._source_cache_task is not None
+                and not self._source_cache_task.done()
+                and not self._reader.can_overlap_batches()
+            ):
+                # A timeout during overlap can leave too few slots for
+                # the next remote symbol. Only the background sweep joins
+                # the already running cache batch. New additions yield above.
+                await self._source_cache_task
+            source = await self._reader.acquire(
+                symbol,
+                start=start,
+                end=now,
+                timeout_seconds=15.0,
+                allow_remote_fetch=remote,
+            )
+            if source.cache_busy_minutes:
+                if overlapping:
+                    # No local attempt for the denied resolutions. Leave this
+                    # symbol eligible on the next capture, including after the
+                    # sweep. Never wait here or consume the remote deadline.
+                    return
+                if remote and symbol in self.sources:
+                    # Contention must not erase a usable receipt when even
+                    # the fallback could not start. Keep its original clock.
+                    retained = tuple(
+                        tape for tape in self.sources[symbol].tapes
+                        if tape.candles and tape.candles[0].minutes in source.cache_busy_minutes
+                    )
+                    source = replace(source, tapes=source.tapes + retained)
+            self.sources[symbol] = source
 
     def required_fill_facts(self):
         bot = self.bot
@@ -3137,17 +3181,16 @@ class Owner:
                 publish_protective_account_report(self.bot)
             )
 
-    def pending_tasks(self):
-        tasks = []
-        for task in (
+    def _owned_tasks(self):
+        return (
             self._ordinary,
             self._account_report,
-            getattr(self, "_fill_task", None),
-            getattr(self, "_source_task", None),
+            *history_tasks(self),
             *self._quote_tasks.values(),
-        ):
-            if task is not None and not task.done():
-                tasks.append(task)
+        )
+
+    def pending_tasks(self):
+        tasks = [task for task in self._owned_tasks() if task is not None and not task.done()]
         reader = getattr(self, "_reader", None)
         if reader is not None and hasattr(reader, "pending_tasks"):
             tasks.extend(reader.pending_tasks())
@@ -3155,13 +3198,7 @@ class Owner:
 
     def cancel_inputs(self):
         self._ordinary_quote_retry = None
-        for task in (
-            self._ordinary,
-            self._account_report,
-            getattr(self, "_fill_task", None),
-            getattr(self, "_source_task", None),
-            *self._quote_tasks.values(),
-        ):
+        for task in self._owned_tasks():
             if task is not None:
                 task.cancel()
                 task.add_done_callback(_retrieve_on_shutdown)
