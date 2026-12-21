@@ -711,6 +711,17 @@ sustained bridged degradation, sustained unavailability, and full recoveries fro
 The Python output validator evaluates the submitted cooldown inputs through the
 same pure Rust policy, rather than trusting a producer-echoed duration.
 
+When live marks the current span unavailable, Rust can still evaluate a held add
+if the side has a positive last-increase timestamp no later than the decision,
+no partial-fill group and no warmup for that span. With factual exposure fixed,
+evaluate the ordinary duration at adverse scores zero and one. Nonnegative weights,
+clamps, rounding up to milliseconds and saturating deadline addition preserve
+monotonicity. The action can only narrow from full ladder to one add to blocked.
+EMA Anchor and sequential retracement staging already limit adds to one.
+Use the common action only when both endpoints agree. Otherwise retain scoped
+`rms_unavailable`. Neither bound supplies an observation, a duration for a partial
+reference or a ranking score. Recompute from the current input on every decision.
+
 Cooldown uses nonnegative additive weights for existing exposure ratio (without a
 unit cap) and adverse signed RMS. Apply floor/ceiling once after composition.
 A validated policy whose base/floor already reaches its ceiling is constant and

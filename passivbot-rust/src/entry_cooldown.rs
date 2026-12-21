@@ -29,10 +29,66 @@ impl EntryCooldown {
         now_ms < last_fill_ms.saturating_add(delay_ms)
     }
 
-    pub(crate) fn allows_full_entry_ladder(self, entry_retracement_enabled: bool) -> bool {
+    pub(crate) fn allows_full_entry_ladder(self, single_add_only: bool) -> bool {
         let minutes = self.duration_minutes();
-        !entry_retracement_enabled && minutes.is_finite() && minutes == 0.0
+        !single_add_only && minutes.is_finite() && minutes == 0.0
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AddAction {
+    Blocked,
+    Single,
+    Ladder,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum CooldownDecision {
+    Minutes(f64),
+    Invariant(AddAction),
+}
+
+impl CooldownDecision {
+    pub(crate) fn action(self, now_ms: u64, last_ms: Option<u64>, single: bool) -> AddAction {
+        let timing = match self {
+            Self::Minutes(minutes) => EntryCooldown::new(minutes),
+            Self::Invariant(action) => return action,
+        };
+        if timing.is_active(now_ms, last_ms) {
+            AddAction::Blocked
+        } else if timing.allows_full_entry_ladder(single) {
+            AddAction::Ladder
+        } else {
+            AddAction::Single
+        }
+    }
+
+    pub(crate) fn minutes(self) -> Option<f64> {
+        match self {
+            Self::Minutes(value) => Some(value),
+            Self::Invariant(_) => None,
+        }
+    }
+}
+
+/// Nonnegative weights, clamps, millisecond ceiling and saturating addition
+/// preserve order. As adversity increases, a ladder can only narrow to one
+/// add and then none. Equal endpoint actions therefore cover the full interval.
+pub(crate) fn invariant_action(
+    params: &crate::types::BotParams,
+    exposure: Option<f64>,
+    now_ms: u64,
+    last_ms: u64,
+    single: bool,
+) -> Result<Option<AddAction>, String> {
+    let bound = |score| {
+        effective_duration(params, exposure, Some(score))
+            .map(|minutes| CooldownDecision::Minutes(minutes).action(now_ms, Some(last_ms), single))
+    };
+    let lower = bound(0.0)?;
+    Ok((lower == bound(1.0)?).then_some(lower))
 }
 
 #[cfg(test)]
@@ -47,6 +103,33 @@ mod tests {
         assert!(!policy.is_active(100, None));
         assert!(EntryCooldown::new(f64::MAX).is_active(u64::MAX - 1, Some(100)));
         assert!(!EntryCooldown::new(f64::MAX).is_active(u64::MAX, Some(100)));
+    }
+
+    #[test]
+    fn endpoint_actions_include_staging_and_saturating_expiry() {
+        use AddAction::*;
+        let mut bp = crate::types::BotParams {
+            entry_cooldown_max_duration_minutes: Some(5.0),
+            entry_cooldown_weights_minutes: CooldownWeights {
+                exposure_ratio: 0.0,
+                adverse_directionality: 0.000025, // 1.5 ms, rounds up to 2
+            },
+            ..Default::default()
+        };
+        assert_eq!(invariant_action(&bp, None, 101, 100, true).unwrap(), None);
+        assert_eq!(
+            invariant_action(&bp, None, 102, 100, true).unwrap(),
+            Some(Single)
+        );
+        assert_eq!(invariant_action(&bp, None, 102, 100, false).unwrap(), None);
+        bp.entry_cooldown_weights_minutes.exposure_ratio = 2.0;
+        // Real ratio > 1 reaches the clamp at both endpoints.
+        let gate = |now, last| invariant_action(&bp, Some(3.0), now, last, false).unwrap();
+        assert_eq!(gate(300099, 100), Some(Blocked));
+        assert_eq!(gate(300100, 100), Some(Single));
+        assert_eq!(gate(u64::MAX - 1, u64::MAX - 2), Some(Blocked));
+        assert_eq!(gate(u64::MAX, u64::MAX - 2), Some(Single));
+        assert!(invariant_action(&bp, None, 101, 100, false).is_err());
     }
 
     #[test]
@@ -148,8 +231,14 @@ pub(crate) fn effective_duration(
     Ok(minutes)
 }
 
+/// Return exact minutes or null per side. With include_invariant_actions, a
+/// proven action replaces null when current RMS is explicitly unavailable.
 #[pyo3::prelude::pyfunction]
-pub fn entry_cooldown_durations_json(raw: &str) -> pyo3::PyResult<String> {
-    crate::orchestrator::entry_cooldown_durations_json(raw)
+#[pyo3(signature = (raw, *, include_invariant_actions=false))]
+pub fn entry_cooldown_durations_json(
+    raw: &str,
+    include_invariant_actions: bool,
+) -> pyo3::PyResult<String> {
+    crate::orchestrator::entry_cooldown_durations_json(raw, include_invariant_actions)
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }

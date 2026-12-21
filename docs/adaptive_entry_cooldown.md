@@ -45,7 +45,8 @@ ready candidates are not ranked as a smaller substitute universe.
 
 Live ranking may carry the latest complete, contiguous RMS observation within the
 same per-symbol age allowance used by other Forager ranking metrics. Debug logs
-identify the source, span and age. Cooldown requires the current completed window.
+identify the source, span and age. When cooldown needs a score, it requires the
+current completed window.
 Unknown gaps and stale tails are never turned into zero returns to make RMS fade.
 An unavailable enabled input defers the affected entry/ranking consumer while
 independent closes and protective actions continue. Invalid prices are errors.
@@ -108,6 +109,14 @@ Positive effective duration stages at most one add. At zero effective duration,
 the existing strategy's simultaneous-ladder/retracement rules apply. Each execution that
 adds to the position updates the actual cooldown immediately.
 
+If the current RMS score is unavailable, Passivbot checks whether every possible
+score gives the same decision for an open position. For example, with a delay
+between zero and ten minutes, EMA Anchor can add after ten minutes. A grid can
+still need RMS then, because zero delay may allow several orders while a positive
+delay allows only one. This check requires a known last increase and no partial
+order reference on that side. It never substitutes a score or changes Forager
+ranking, warmup, fill-history requirements or close handling.
+
 ## Partially filled limit orders
 
 Suppose an entry for 10 fills 9. The original 1 may stay on the book during
@@ -167,7 +176,7 @@ default requirement. Entry-ineligible sides neither
 restrict the candle interval nor extend RMS trade activation.
 Live cooldown fill-history coverage includes globally enabled sides' approved symbols
 and held positions. A removed or ignored held coin can still DCA under graceful stop,
-so its effective cooldown horizon and adverse RMS input remain required. Held policies
+so live still requests its cooldown history and adverse RMS input. Held policies
 are retained conservatively even before per-cycle modes are resolved on restart;
 Rust decides whether a position may add entries. An explicit resolved universe uses
 these symbols' effective policies; inheriting symbols and unresolved or `all` universes

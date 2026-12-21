@@ -1884,12 +1884,14 @@ def _submitted_rust_input_context(
             for s in symbols
             for side in ("long", "short")
         )
-        durations = None
+        cooldowns = None
         if adaptive:
             import passivbot_rust
 
-            durations = json.loads(
-                passivbot_rust.entry_cooldown_durations_json(json.dumps(orchestrator_input))
+            cooldowns = json.loads(
+                passivbot_rust.entry_cooldown_durations_json(
+                    json.dumps(orchestrator_input), include_invariant_actions=True
+                )
             )
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise FatalBotException("Rust orchestrator has invalid submitted entry cooldown inputs") from exc
@@ -1900,7 +1902,7 @@ def _submitted_rust_input_context(
     symbol_side_eligibility: dict[tuple[int, str], bool] = {}
     exchange_constraints: dict[int, tuple[float, float, float, float, float]] = {}
     entry_cooldown_active: dict[tuple[int, str], bool] = {}
-    entry_cooldown_positive: dict[tuple[int, str], bool] = {}
+    entry_cooldown_single: dict[tuple[int, str], bool] = {}
     entry_sequential_staging: dict[tuple[int, str], bool] = {}
     close_retracement_enabled: dict[tuple[int, str], bool] = {}
     hsl_execution_policy: dict[tuple[int, str], tuple[bool, str]] = {}
@@ -2095,20 +2097,28 @@ def _submitted_rust_input_context(
                 hsl_enabled,
                 panic_close_order_type,
             )
-            cooldown_minutes = _validated_rust_finite_number(
+            base_minutes = _validated_rust_finite_number(
                 bot_params.get("risk_entry_cooldown_minutes", 0.0),
                 f"symbol input {input_idx} has invalid {pside} risk_entry_cooldown_minutes",
             )
-            cooldown_unavailable = (
-                durations is not None and durations[f"{symbol_idx}:{pside}"] is None
+            # An invariant action carries no duration or partial-fill cutoff.
+            decision = (
+                cooldowns[f"{symbol_idx}:{pside}"] if cooldowns is not None else base_minutes
             )
-            if durations is not None and not cooldown_unavailable:
-                cooldown_minutes = durations[f"{symbol_idx}:{pside}"]
-            if cooldown_minutes < 0.0:
+            cooldown_unavailable = decision is None
+            if isinstance(decision, str):
+                if decision not in ("blocked", "single", "ladder"):
+                    raise FatalBotException("Invalid native entry cooldown action")
+                cooldown_minutes = None
+            else:
+                cooldown_minutes = decision
+            if cooldown_minutes is not None and cooldown_minutes < 0.0:
                 raise FatalBotException(
                     f"Rust orchestrator symbol input {input_idx} has invalid {pside} risk_entry_cooldown_minutes"
                 )
-            entry_cooldown_positive[(symbol_idx, pside)] = cooldown_minutes > 0.0
+            entry_cooldown_single[(symbol_idx, pside)] = decision == "single" or (
+                cooldown_minutes is not None and cooldown_minutes > 0.0
+            )
             entry_sequential_staging[(symbol_idx, pside)] = "grid"
             close_retracement_enabled[(symbol_idx, pside)] = "grid"
             strategy_params = side_input.get("strategy_params")
@@ -2137,14 +2147,18 @@ def _submitted_rust_input_context(
                     last_fill_timestamp_ms,
                     f"symbol input {input_idx} has invalid {pside} last_increase_fill_timestamp_ms",
                 )
-            if cooldown_minutes > 0.0 and last_fill_timestamp_ms is not None:
+            if (
+                cooldown_minutes is not None
+                and cooldown_minutes > 0.0
+                and last_fill_timestamp_ms is not None
+            ):
                 delay_float = cooldown_minutes * 60_000.0
                 delay_ms = (
                     (1 << 64) - 1
                     if not math.isfinite(delay_float)
                     else min(math.ceil(delay_float), (1 << 64) - 1)
                 )
-                if cooldown_cutoffs is not None and not cooldown_unavailable:
+                if cooldown_cutoffs is not None:
                     cooldown_cutoffs[(symbol_idx, pside)] = timestamp_ms - delay_ms
                 cooldown_until_ms = min(
                     last_fill_timestamp_ms + delay_ms, (1 << 64) - 1
@@ -2153,7 +2167,7 @@ def _submitted_rust_input_context(
                     timestamp_ms < cooldown_until_ms
                 )
             else:
-                entry_cooldown_active[(symbol_idx, pside)] = False
+                entry_cooldown_active[(symbol_idx, pside)] = decision == "blocked"
             if cooldown_unavailable:
                 if unavailable_cooldowns is not None:
                     unavailable_cooldowns.add((symbol_idx, pside))
@@ -2217,7 +2231,7 @@ def _submitted_rust_input_context(
         reducer_family_enablement,
         exchange_constraints,
         entry_cooldown_active,
-        entry_cooldown_positive,
+        entry_cooldown_single,
         entry_sequential_staging,
         close_retracement_enabled,
         hsl_execution_policy,
@@ -2742,7 +2756,7 @@ def validate_rust_orchestrator_output(
         submitted_reducer_family_enablement,
         submitted_exchange_constraints,
         submitted_entry_cooldown_active,
-        submitted_entry_cooldown_positive,
+        submitted_entry_cooldown_single,
         submitted_entry_sequential_staging,
         submitted_close_retracement_enabled,
         submitted_hsl_execution_policy,
@@ -2850,10 +2864,11 @@ def validate_rust_orchestrator_output(
         )
         if order_type.startswith("entry_"):
             entry_order_count[pair] = entry_order_count.get(pair, 0) + 1
-            if submitted_entry_cooldown_positive[pair] and entry_order_count[pair] > 1:
+            if submitted_entry_cooldown_single[pair] and entry_order_count[pair] > 1:
                 raise FatalBotException(
                     f"Rust orchestrator {pside} entry batch for symbol_idx {symbol_idx} "
-                    "contains more than one entry with positive submitted cooldown"
+                    "contains more than one entry with positive submitted cooldown "
+                    "or a proven single-add limit"
                 )
             if (
                 order_type == f"entry_initial_normal_{pside}"
