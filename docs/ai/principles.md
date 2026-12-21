@@ -1,7 +1,5 @@
 # Passivbot Engineering Principles
 
-Canonical repository-wide invariants; task documents link here instead of restating them.
-
 ## Architecture
 
 - Rust is the source of truth for order logic, strategies, risk, unstuck, backtesting, and derived
@@ -67,26 +65,33 @@ Config section ownership and default resolution follow
 - Required trading inputs must never be replaced with fabricated neutral values.
 - Exchange fetch methods propagate failures to caller policy rather than silently downgrading them.
 - Any allowed fallback must be bounded, observable, and tested.
-- Use `error_contract.md` for the precise meanings of propagate, unavailable, defer, fail closed,
-  degraded, and fatal.
+- Use the [failure vocabulary](error_contract.md#failure-vocabulary).
 
 ## Readable Output
 
-Publish diagnostic telemetry in the centralized event stream. Derive console diagnostics from
-that stream and keep them bounded and actionable. Follow the
-[event-stream-first logging policy](logging_policy.md#event-stream-first).
+Publish diagnostic telemetry in the [central event stream](logging_policy.md#event-stream-first).
+Derive bounded, actionable console diagnostics from it.
 Use streamlined JSON for human-authored or human-edited configs and normal JSON for tool outputs.
 
 ## Scope, Testing, And Compatibility
 
-- Keep changes aligned with the requested task; avoid speculative abstractions and unrelated cleanup.
-- When fixing bugs, prefer deleting code, then simplifying architecture to eliminate bug classes,
-  then general cross-venue fixes, over narrow venue patches.
-- Add targeted tests for changed behavior, edge cases, and regressions.
-- Compatibility code is for supported released-version boundaries, not intermediate development
-  iterations, unless the user explicitly requests it or a documented compatibility contract exists.
+- Avoid speculative abstractions and unrelated cleanup.
+- Test changed behavior, edge cases and regressions.
+- Limit compatibility code to supported release boundaries. Cover intermediate development
+  versions only by explicit user request or documented contract.
+
+## Fix Preference Order
+
+Choose the first safe, in-scope option that solves the problem.
+
+1. **Code deletion** removes unnecessary behavior or checks.
+2. **Architectural simplification** reduces code or duplication through reuse, refactoring
+   or centralized ownership.
+3. **Architectural redesign** changes responsibilities or interfaces without simplifying them.
+4. **General patch** fixes the shared path across affected venues or callers.
+5. **Narrow targeted patch** fixes one venue, caller or special case.
 
 ## Release Hygiene
 
-Use the advisory [release review triggers](runbooks/release.md). Release actions require explicit
-approval. Raise them at handoff during active incident response or live-safety work.
+[Release review triggers](runbooks/release.md) are advisory. During incidents or live-safety
+work, raise them at handoff. Release actions require explicit approval.

@@ -86,10 +86,11 @@ blocker. Respect read-only assignments and refresh refs at sign-off.
 
 ### Architecture and Behavioral Equivalence
 
-- For a fix, identify the decision owner and classify the proposed approach using the
-  [fix preference order](../principles.md#scope-testing-and-compatibility). Explain the tradeoffs
-  of higher-ranked alternatives or recommend one that safely simplifies the fix. Apply the
-  [architectural proposal check](#architectural-proposal-check) to trading-critical changes.
+- Each reviewer must identify the decision owner and classify each proposed fix, including
+  their own recommendations, using the [fix preference order](../principles.md#fix-preference-order).
+  Explain why higher-ranked options do not fit or recommend one that does. Judge simplification
+  by the logic or duplication removed across callers. A smaller diff alone proves little.
+  Apply the [architectural proposal check](#architectural-proposal-check) to trading-critical changes.
 - For an alternate path, name its canonical counterpart and compare the actual checks on both
   paths. State what must agree and which differences the contract permits. Check availability
   as well as output values, including recovery when authoritative data arrives.
@@ -113,7 +114,7 @@ finding:
 
 1. Reply in the original review thread before moving on. State the decision, cite the exact code
    and governing contract, explain the regression or authority violation the recommendation would
-   introduce, and identify the narrowest contract-preserving alternative when one exists.
+   introduce, and identify the preferred contract-preserving alternative when one exists.
 2. Explicitly ask the reviewer to reconsider or provide counter-evidence. A private agent note or
    local classification is not a substitute for this visible exchange.
 3. Leave the thread unresolved while the reviewer has an opportunity to respond. Do not resolve it
@@ -142,18 +143,32 @@ Before recommending a trading-critical fix or fallback:
 6. Distinguish bounded schema/cross-field validation from replaying the trading engine. Do not
    recommend duplicating Rust strategy, sizing, realized-loss, or exposure calculations in Python
    merely to detect a hypothetical internally consistent Rust decision.
-7. Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk against
-   [Liveness Versus Input Perfection](../error_contract.md#liveness-versus-input-perfection).
-   Verify its scope matches the contract (symbol and order class unless a documented
-   account-critical surface is missing or a documented gate protects shared account-level safety
-   or accounting state), that waits for recoverable readiness or confirmation carry both a finite
-   bound and a defined outcome on expiry (while documented persistent invalid-state holds and
-   durable write-proof obligations persist through observable recovery and escalation until
-   trustworthy reconciliation resolves them), and that withholding orders is genuinely safer than
-   acting on slightly imperfect live inputs.
-8. Evaluate the fix direction in preference order: deleting unnecessary code, simplifying
-   architecture to remove a class of bugs, adding a general cross-venue fix or hardening, and only
-   then a narrow venue-specific patch.
+7. Apply the [live order liveness assessment](#live-order-liveness) to any change that can
+   delay or suppress an exchange action.
+
+### Live Order Liveness
+
+For every new or stricter gate, wait or deferral, including checks suggested during review,
+each reviewer must report these tradeoffs even on a clean review. Apply
+[Liveness Versus Input Perfection](../error_contract.md#liveness-versus-input-perfection).
+
+- **Affected orders.** Trace direct and indirect effects through planning, reconciliation and
+  submission. Which symbols, sides, creates or cancels can stall? Check protection, ordinary
+  closes, DCA and initial entries separately. Can one symbol invalidate a shared batch?
+- **Worst outcomes.** Compare the worst credible harm from acting on approximate facts with
+  the harm from withholding action. What evidence makes waiting safer? Can deleting the gate
+  or reusing a bounded, observable fallback preserve the contract?
+- **Recovery.** Assume the input never arrives. State the end-to-end delay and what happens
+  at expiry. Can retries, new observations or restarts renew the wait? A timeout on each
+  request alone does not bound the time without an order.
+
+Keep restrictions local to the affected symbol and order class unless a documented
+account-critical surface is missing or a documented gate protects shared account-level safety
+or accounting state. Recoverable waits must carry both a finite bound and a defined outcome
+on expiry. Documented persistent invalid-state holds and durable write-proof obligations
+persist through observable recovery and escalation until trustworthy reconciliation resolves
+them. Cite the applicable exception. Incomplete historical data alone does not establish one.
+Keep mandatory current facts and atomic Rust validation intact.
 
 ## Reviewing an Updated Head
 

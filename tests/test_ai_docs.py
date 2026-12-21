@@ -47,6 +47,7 @@ def test_multi_agent_review_routes_and_responsibilities():
     agents = (AI_DOCS_DIR.parents[1] / "AGENTS.md").read_text(encoding="utf-8")
     router = (AI_DOCS_DIR / "README.md").read_text(encoding="utf-8")
     runbook = (AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8")
+    assert "(docs/ai/runbooks/pr_review.md) for every PR review" in agents
     assert "(docs/ai/runbooks/pr_review.md#multi-agent-review)" in agents
     assert "multi-agent coordination | `runbooks/pr_review.md`" in router
 
@@ -95,10 +96,6 @@ def test_trading_contract_boundaries_remain_explicit():
     assert "A Rust ideal-order result is atomic current intent" in principles
     assert "not identical raw-data availability" in principles
     assert "Preserve trading liveness over input perfection" in principles
-    assert (
-        "prefer deleting code, then simplifying architecture to eliminate bug classes, "
-        "then general cross-venue fixes, over narrow venue patches" in principles
-    )
     assert "An absent ideal authorizes cancellation only within such a batch" in architecture
     assert "A malformed Rust ideal-order batch is fatal before reconciliation" in error_contract
     assert "## Liveness Versus Input Perfection" in error_contract
@@ -120,12 +117,46 @@ def test_trading_contract_boundaries_remain_explicit():
         "persist through observable recovery and escalation until trustworthy "
         "reconciliation resolves them" in error_contract
     )
-    pr_review = " ".join((AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8").split())
-    assert (
-        "Audit any new readiness gate, confirmation wait, or deferral for indefinite stall risk "
-        "against [Liveness Versus Input Perfection](../error_contract.md#liveness-versus-input-perfection)"
-        in pr_review
-    )
+
+
+def test_fix_preference_order_and_review_routing():
+    principles = (AI_DOCS_DIR / "principles.md").read_text(encoding="utf-8")
+    order = principles.partition("## Fix Preference Order\n")[2].partition("\n## ")[0]
+    assert [line.split("**", 2)[:2] for line in order.splitlines() if "**" in line] == [
+        ["1. ", "Code deletion"],
+        ["2. ", "Architectural simplification"],
+        ["3. ", "Architectural redesign"],
+        ["4. ", "General patch"],
+        ["5. ", "Narrow targeted patch"],
+    ]
+    assert "reuse, refactoring or centralized ownership" in " ".join(order.split())
+    for path in ("validation.md", "decisions.md", "runbooks/pr_review.md"):
+        assert "principles.md#fix-preference-order)" in (AI_DOCS_DIR / path).read_text(encoding="utf-8")
+    validation = (AI_DOCS_DIR / "validation.md").read_text(encoding="utf-8")
+    assert "(runbooks/pr_review.md#live-order-liveness)" in validation
+    runbook = (AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8")
+    review = " ".join(runbook.split())
+    assert "classify each proposed fix, including their own recommendations" in review
+    assert "Explain why higher-ranked options do not fit" in review
+
+
+def test_liveness_review_covers_new_and_stricter_checks():
+    runbook = (AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8")
+    section = runbook.partition("### Live Order Liveness\n")[2].partition("\n## ")[0]
+    pr_review = " ".join(section.split())
+    for requirement in (
+        "new or stricter gate, wait or deferral, including checks suggested during review",
+        "each reviewer must report these tradeoffs even on a clean review",
+        "(../error_contract.md#liveness-versus-input-perfection)",
+        "direct and indirect effects",
+        "protection, ordinary closes, DCA and initial entries separately",
+        "harm from acting on approximate facts with the harm from withholding action",
+        "deleting the gate",
+        "Assume the input never arrives",
+        "end-to-end delay",
+        "retries, new observations or restarts renew the wait",
+    ):
+        assert requirement in pr_review
     assert (
         "unless a documented account-critical surface is missing or a documented gate "
         "protects shared account-level safety or accounting state" in pr_review
@@ -134,11 +165,6 @@ def test_trading_contract_boundaries_remain_explicit():
     assert (
         "persist through observable recovery and escalation until trustworthy "
         "reconciliation resolves them" in pr_review
-    )
-    assert (
-        "Evaluate the fix direction in preference order: deleting unnecessary code, "
-        "simplifying architecture to remove a class of bugs, adding a general cross-venue "
-        "fix or hardening, and only then a narrow venue-specific patch" in pr_review
     )
 
 

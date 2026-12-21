@@ -1,7 +1,6 @@
 # AI Documentation Router
 
-Read `../../AGENTS.md` and `principles.md` first. Then load only the documents required by the
-current task.
+Read `../../AGENTS.md` and `principles.md` first, then only relevant contracts.
 
 ## Canonical Contracts
 
@@ -40,5 +39,4 @@ current task.
 | Feature-specific change, or a subsystem without a contract | `features/README.md` and the relevant feature contract or guide |
 | Historical incident rationale | relevant file under `case_studies/` |
 
-Document classes, authoring rules, and checks are in
-[documentation validation](validation.md#documentation-classes).
+See [documentation classes, authoring rules and checks](validation.md#documentation-classes).

@@ -51,7 +51,9 @@ account mutations are involved.
 - Distinguish regressions introduced by the change from failures reproduced on the target branch.
 - Prefer findings about correctness, trading safety, security, operations, and maintainability over
   style-only commentary.
-- Findings include exact locations, evidence, impact, and the narrowest credible fix.
+- Include exact locations, evidence and impact. Apply the [fix preference order](principles.md#fix-preference-order)
+  to proposed fixes, including your own. For live gates, report the
+  [liveness assessment](runbooks/pr_review.md#live-order-liveness) even on a clean review.
 
 ## Documentation Classes
 
