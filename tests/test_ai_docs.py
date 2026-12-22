@@ -136,6 +136,11 @@ def test_fix_preference_order_and_review_routing():
     assert "(runbooks/pr_review.md#live-order-liveness)" in validation
     runbook = (AI_DOCS_DIR / "runbooks" / "pr_review.md").read_text(encoding="utf-8")
     review = " ".join(runbook.split())
+    agents = (AI_DOCS_DIR.parents[1] / "AGENTS.md").read_text(encoding="utf-8")
+    assert "[standard treatment](docs/ai/runbooks/pr_review.md#standard-treatment)" in agents
+    standard = runbook.partition("## Standard Treatment\n")[2].partition("\n## ")[0]
+    assert "(../principles.md#fix-preference-order)" in standard
+    assert "every PR and proposed fix" in " ".join(standard.split())
     assert "classify each proposed fix, including their own recommendations" in review
     assert "Explain why higher-ranked options do not fit" in review
 
