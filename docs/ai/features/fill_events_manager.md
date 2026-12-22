@@ -184,6 +184,13 @@ serialization, and replay can read the stored raw evidence without changing the 
 Public `event.raw` access materializes and retains a mutable plain list on that event.
 Its in-place changes are visible to later replay proof checks.
 
+Cache load and refresh share accounting reconstruction. A matching ID only locates a
+candidate for compressed storage reuse. After normalization and alias checks across raw
+evidence and fees, the SHA-256 digest of the encoded raw tree must match before reusing
+the immutable bytes. This never authorizes skipping accounting or a confirmation read.
+Position replay rounds only the annotated size to 12 decimal places. Subsequent fills
+and the returned final state use the unrounded size.
+
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
 the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
 normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
