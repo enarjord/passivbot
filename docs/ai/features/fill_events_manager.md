@@ -25,9 +25,9 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    Constructing a current event preserves the manager's fee decision. Replay rechecks retained
    amounts for fallback and rate estimates under the active policy and persists corrections.
    Unresolved historical estimates retain their original amount and quality, including a
-   converted sanity replacement when replay lacks a fresh ticker. This also applies when
-   the venue repeats the same execution and fee evidence without a fresh conversion.
-   Changes to the evidence still go through normal correction handling. Same-currency offsetting
+   converted sanity replacement when replay lacks a fresh ticker. An exact repeat of the
+   execution and fee evidence without a fresh ticker preserves the previous conversion
+   or its sanity replacement. Changed evidence still triggers correction. Same-currency offsetting
    fees need no ticker when their net amount is zero.
    Coalescing preserves missing or malformed fee amounts for fallback resolution.
    A zero non-quote fee needs no ticker and records `fee_conversion_source=zero_amount`.

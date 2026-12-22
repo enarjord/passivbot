@@ -6557,13 +6557,12 @@ class FillEventsManager:
                         pprice=event.pprice if "pprice" in raw else prev.pprice,
                     )
                     # A repeated execution can lack a fresh conversion price.
-                    # Compare using the prior replacement only for duplicate
+                    # Compare using the prior decision only for duplicate
                     # detection. Any change in execution or fee evidence still
                     # publishes the newly resolved event.
                     if (
                         raw.get("fee_unresolved_non_quote")
                         and event.fees
-                        and prev.fee_quality == FEE_QUALITY_SANITY_REPLACED
                         and prev.fee_conversion_source == "ticker"
                     ):
                         candidate = replace(

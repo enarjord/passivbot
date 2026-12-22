@@ -119,6 +119,26 @@ async def test_sanity_replacement_survives_publication_and_restart(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cost", [0.0001, -0.0001])
+async def test_exact_repeat_without_ticker_preserves_converted_fee(tmp_path, clock, cost):
+    api = TickerApi(clock)
+    api.price = 500.0
+    row = dict(fill({"currency": "BNB", "cost": cost}, clock.ms), price=100.0)
+    await manager(tmp_path, api, [row]).refresh()
+
+    api.failed = True
+    fills = manager(tmp_path, api, [row], fallback_fee_fraction=0.0003)
+    assert (await fills.refresh()).duplicate_rows == 1
+    for event in (fills.get_events()[0], fills.cache.load()[0]):
+        assert event.fee_paid == pytest.approx(-cost * api.price)
+        assert event.fee_quality == fem.FEE_QUALITY_CONVERTED
+
+    fills.fetcher.rows = [dict(row, fees={"currency": "BNB", "cost": 0.0})]
+    assert (await fills.refresh()).changed_overlap_rows == 1
+    assert fills.cache.load()[0].fee_paid == 0.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("repeat_raw", [False, True])
 async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, clock, repeat_raw):
     api = TickerApi(clock)
