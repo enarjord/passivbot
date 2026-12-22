@@ -1115,6 +1115,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         position: pos_long,
                         trailing: trailing_long,
                         trailing_available: true,
+                        cooldown_history_start_ms: None,
                         last_increase_fill_timestamp_ms: self.last_increase_fill_timestamp_long
                             [idx],
                         bot_params: self.hsl_order_params(LONG, idx),
@@ -1128,6 +1129,7 @@ impl<'a, const ORGANILLO: bool> BacktestEngine<'a, ORGANILLO> {
                         position: pos_short,
                         trailing: trailing_short,
                         trailing_available: true,
+                        cooldown_history_start_ms: None,
                         last_increase_fill_timestamp_ms: self.last_increase_fill_timestamp_short
                             [idx],
                         bot_params: self.hsl_order_params(SHORT, idx),

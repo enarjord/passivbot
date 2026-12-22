@@ -58,14 +58,16 @@ def contradicts_filled(row: dict, filled: Fraction, *, status: str, same=eq) -> 
                 return True
 
         # Retain native evidence even if CCXT supplied a different unified pair.
-        for key in ("amount", "remaining", "leavesQty"):
+        use_qty = source is not row and row.get("_pb_native_amount_is_qty") is True
+        amount_key = "qty" if use_qty else "amount"
+        for key in (amount_key, "remaining", "leavesQty"):
             value = source.get(key)
             if value in (None, ""):
                 continue
             qty = _quantity(value)
             if qty is None:
                 return True
-            if key == "amount":
+            if key == amount_key:
                 if not qty or amount not in (None, qty):
                     return True
                 amount = qty

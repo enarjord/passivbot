@@ -334,7 +334,8 @@ def _quote_currency_from_symbol(symbol: object) -> str:
 
 
 def _payload_quote_notional(payload: Dict[str, object]) -> float:
-    quote_value = _raw_quote_value(payload)
+    raw_rows = _normalize_raw_field(payload.get("raw"))
+    quote_value = _raw_quote_value(raw_rows)
     if quote_value > 0.0:
         return quote_value
     for key in ("cost", "value", "notional", "quoteQty", "quote_qty", "execValue"):
@@ -347,7 +348,7 @@ def _payload_quote_notional(payload: Dict[str, object]) -> float:
     try:
         qty_abs = abs(float(payload.get("qty") or payload.get("amount") or 0.0))
         price = float(payload.get("price") or payload.get("fillPx") or 0.0)
-        c_mult = _payload_contract_multiplier(payload)
+        c_mult = _payload_contract_multiplier(payload, raw_rows)
     except Exception:
         return 0.0
     if qty_abs <= 0.0 or price <= 0.0 or c_mult <= 0.0:
@@ -385,6 +386,13 @@ def _rate_estimated_fee_paid(payload: Dict[str, object], rate: float) -> float:
     return fee_abs if rate < 0.0 else -fee_abs
 
 
+def _fee_is_estimate(payload: Dict[str, object]) -> bool:
+    return (
+        payload.get("fee_source") in (FEE_SOURCE_FALLBACK_PCT, FEE_SOURCE_ESTIMATED_RATE)
+        or payload.get("fee_quality") == FEE_QUALITY_SANITY_REPLACED
+    )
+
+
 def _normalize_fee_paid_from_payload(
     payload: Dict[str, object],
     *,
@@ -418,42 +426,17 @@ def _normalize_fee_paid_from_payload(
     fallback_reason = FEE_FALLBACK_REASON_NONE
 
     payload_fee_source = str(payload.get("fee_source") or "")
-    payload_fee_quality = str(payload.get("fee_quality") or "")
-    if payload_fee_source in (FEE_SOURCE_FALLBACK_PCT, FEE_SOURCE_ESTIMATED_RATE) and entries:
-        # Current-contract caches can contain an estimate chosen before explicit
-        # zero amounts were recognized. Upgrade only newly resolved evidence;
-        # preserve an unresolved historical fallback and its original policy.
-        candidate = dict(payload)
-        for key in ("fee_paid", "fee_source", "fee_quality", "pnl_contract"):
-            candidate.pop(key, None)
-        resolved_paid, resolved_meta = _normalize_fee_paid_from_payload(
-            candidate,
-            fallback_fee_fraction=fallback_fee_fraction,
-            max_abs_fee_fraction=max_abs_fee_fraction,
-            quote_currency=quote,
-            conversion_rates=conversion_rates,
-        )
-        if resolved_meta["fee_source"] in (
-            FEE_SOURCE_REPORTED_QUOTE, FEE_SOURCE_REPORTED_CONVERTED
-        ):
-            return resolved_paid, resolved_meta
-    recheck_existing_fee = payload_fee_quality == FEE_QUALITY_SANITY_REPLACED and bool(entries)
     trusted_fee_paid = (
         "fee_paid" in payload
-        and not recheck_existing_fee
         and (
             (payload_fee_source and payload_fee_source != FEE_SOURCE_NONE)
             or str(payload.get("pnl_contract") or "") == PNL_CONTRACT_CURRENT
             or (not entries and float(payload.get("fee_paid") or 0.0) != 0.0)
         )
     )
-    if trusted_fee_paid:
-        fee_paid = float(payload.get("fee_paid") or 0.0)
-        fee_source = str(payload.get("fee_source") or FEE_SOURCE_EXISTING)
-        fee_quality = str(payload.get("fee_quality") or FEE_QUALITY_EXACT)
-        fee_currency = str(payload.get("fee_currency") or quote or "").upper()
-        conversion_source = str(payload.get("fee_conversion_source") or "none")
-    elif entries:
+    # Revisit estimates only when the retained amounts can be resolved.
+    # An outlier is resolved evidence too, and must pass the same sanity check.
+    if entries and (not trusted_fee_paid or _fee_is_estimate(payload)):
         converted_total = 0.0
         saw_quote = False
         saw_converted = False
@@ -488,6 +471,14 @@ def _normalize_fee_paid_from_payload(
                 fee_quality = FEE_QUALITY_EXACT
                 conversion_source = "same_currency"
 
+    if fee_source == FEE_SOURCE_NONE and trusted_fee_paid:
+        fee_paid = float(payload.get("fee_paid") or 0.0)
+        fee_source = str(payload.get("fee_source") or FEE_SOURCE_EXISTING)
+        fee_quality = str(payload.get("fee_quality") or FEE_QUALITY_EXACT)
+        fee_currency = str(payload.get("fee_currency") or quote or "").upper()
+        conversion_source = str(payload.get("fee_conversion_source") or "none")
+        unresolved_non_quote = False
+
     if fee_source == FEE_SOURCE_NONE:
         rate = _fee_rate_from_entries(entries)
         if rate is not None and abs(rate) <= max(float(max_abs_fee_fraction), 0.0):
@@ -510,7 +501,6 @@ def _normalize_fee_paid_from_payload(
                 fallback_reason = FEE_FALLBACK_REASON_RATE_OUT_OF_BOUNDS
 
     fee_ratio = fee_paid / notional if notional > 0.0 else 0.0
-    sanity_replaced = False
     sanity_max = max(float(max_abs_fee_fraction), 0.0)
     if notional > 0.0 and sanity_max > 0.0 and abs(fee_ratio) > sanity_max:
         original_fee_paid = fee_paid
@@ -519,9 +509,10 @@ def _normalize_fee_paid_from_payload(
         original_fee_quality = fee_quality
         fee_paid = _fallback_fee_paid(payload, fallback_fee_fraction)
         fee_ratio = fee_paid / notional if notional > 0.0 else 0.0
-        sanity_replaced = True
         fee_source = FEE_SOURCE_FALLBACK_PCT
         fee_quality = FEE_QUALITY_SANITY_REPLACED
+
+    if fee_quality == FEE_QUALITY_SANITY_REPLACED:
         fallback_reason = FEE_FALLBACK_REASON_SANITY_REPLACED
 
     meta = {
@@ -531,11 +522,11 @@ def _normalize_fee_paid_from_payload(
         "fee_conversion_source": conversion_source,
         "fee_notional": notional,
         "fee_ratio": fee_ratio,
-        "fee_sanity_replaced": sanity_replaced,
+        "fee_sanity_replaced": fee_quality == FEE_QUALITY_SANITY_REPLACED,
         "fee_unresolved_non_quote": unresolved_non_quote,
         "fee_fallback_reason": fallback_reason,
     }
-    if sanity_replaced:
+    if original_fee_paid is not None:
         meta.update(
             {
                 "fee_original_paid": original_fee_paid,
@@ -630,9 +621,9 @@ def _is_synthetic_pnl_source(source: object) -> bool:
     return str(source or "").lower().startswith("synthetic_")
 
 
-def _raw_quote_value(payload: Dict[str, object]) -> float:
+def _raw_quote_value(raw_rows: list[dict[str, object]]) -> float:
     total = 0.0
-    for raw in _normalize_raw_field(payload.get("raw")):
+    for raw in raw_rows:
         if raw.get("source") == "fetch_my_trades" and raw.get("piece") in ("open", "close"):
             # The raw Hyperliquid execution is shared by both legs. Use the
             # canonical component's quantity and price for its own notional.
@@ -666,11 +657,14 @@ def _raw_quote_value(payload: Dict[str, object]) -> float:
     return total
 
 
-def _payload_contract_multiplier(payload: Dict[str, object]) -> float:
+def _payload_contract_multiplier(
+    payload: Dict[str, object], raw_rows: list[dict[str, object]] | None = None
+) -> float:
     # Bitget UTA linear execQty is already in base units. Its rounded execValue
     # is fee/notional evidence, not a contract-size measurement. Apply this on
     # cache reads too, overriding multipliers previously inferred from that value.
-    raw_rows = _normalize_raw_field(payload.get("raw"))
+    if raw_rows is None:
+        raw_rows = _normalize_raw_field(payload.get("raw"))
     if raw_rows and all(
         raw.get("source") == "uta_fills"
         and isinstance(raw.get("data"), dict)
@@ -690,23 +684,22 @@ def _payload_contract_multiplier(payload: Dict[str, object]) -> float:
     denominator = qty_abs * price
     if denominator <= 0.0:
         return explicit if explicit > 0.0 else 1.0
-    quote_value = _raw_quote_value(payload)
-    if quote_value > 0.0:
-        inferred = quote_value / denominator
-        if inferred > 0.0 and (
-            explicit <= 0.0 or _should_override_explicit_c_mult_from_raw(payload)
-        ):
+    if explicit <= 0.0 or _should_override_explicit_c_mult_from_raw(payload, raw_rows):
+        inferred = _raw_quote_value(raw_rows) / denominator
+        if inferred > 0.0:
             return inferred
     return explicit if explicit > 0.0 else 1.0
 
 
-def _should_override_explicit_c_mult_from_raw(payload: Dict[str, object]) -> bool:
+def _should_override_explicit_c_mult_from_raw(
+    payload: dict[str, object], raw_rows: list[dict[str, object]]
+) -> bool:
     """Repair stale multipliers inferred from the first child of a Bybit grouped fill."""
     if "+" not in str(payload.get("id") or ""):
         return False
     bybit_trade_rows = 0
-    for raw in _normalize_raw_field(payload.get("raw")):
-        if not isinstance(raw, dict) or raw.get("source") != "fetch_my_trades":
+    for raw in raw_rows:
+        if raw.get("source") != "fetch_my_trades":
             continue
         data = raw.get("data")
         if not isinstance(data, dict):
@@ -837,14 +830,7 @@ def compute_psize_pprice(
     initial_state: Optional[Dict[Tuple[str, str], Tuple[float, float]]] = None,
 ) -> Dict[Tuple[str, str], Tuple[float, float]]:
     """
-    Compute psize/pprice for each fill event using two-phase algorithm.
-
-    Phase 1: Forward iteration to compute final position state, storing
-             the state before each fill for use in phase 2.
-    Phase 2: Backward iteration to annotate each event with the "after" state.
-
-    This approach is cleaner than multi-pass reconciliation because working
-    backwards from a known final state is deterministic - no reconciliation needed.
+    Annotate each fill with the position after it, carrying full precision between fills.
 
     Args:
         events: List of fill event dicts (must have: symbol, position_side, side, qty, price)
@@ -854,30 +840,16 @@ def compute_psize_pprice(
     Returns:
         Final position state after all fills: {(symbol, pside): (size, price)}
     """
-    if not events:
-        return {}
-
-    # Group events by (symbol, position_side)
     grouped: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
     for ev in events:
-        key = (
-            str(ev.get("symbol") or ""),
-            _fill_position_side(ev),
-        )
-        grouped[key].append(ev)
+        grouped[str(ev.get("symbol") or ""), _fill_position_side(ev)].append(ev)
 
     final_state: Dict[Tuple[str, str], Tuple[float, float]] = {}
 
     for key, evs in grouped.items():
         evs.sort(key=lambda x: x.get("timestamp", 0))
 
-        # Phase 1: Forward to compute final state, storing before-state for each fill
-        psize = initial_state.get(key, (0.0, 0.0))[0] if initial_state else 0.0
-        pprice = initial_state.get(key, (0.0, 0.0))[1] if initial_state else 0.0
-
-        # Store (before_psize, before_pprice, after_psize, after_pprice) for each fill
-        states: List[Tuple[float, float, float, float]] = []
-
+        psize, pprice = initial_state.get(key, (0.0, 0.0)) if initial_state else (0.0, 0.0)
         for ev in evs:
             qty_signed = float(ev.get("qty") or ev.get("amount") or 0.0) * float(
                 ev.get("c_mult", 1.0) or 1.0
@@ -885,10 +857,6 @@ def compute_psize_pprice(
             price = float(ev.get("price") or 0.0)
             add_amt, reduce_amt = _compute_add_reduce(key[1], qty_signed)
 
-            before_psize = psize
-            before_pprice = pprice
-
-            # Update position
             if add_amt > 0:
                 if psize <= 0:
                     pprice = price
@@ -901,15 +869,10 @@ def compute_psize_pprice(
                     psize = 0.0
                     pprice = 0.0
 
-            states.append((before_psize, before_pprice, psize, pprice))
+            ev["psize"] = round(psize, 12)
+            ev["pprice"] = pprice
 
         final_state[key] = (psize, pprice)
-
-        # Phase 2: Annotate each event with its after-state
-        # The states list already contains the after-state for each fill
-        for ev, (_, _, after_psize, after_pprice) in zip(evs, states):
-            ev["psize"] = round(after_psize, 12)
-            ev["pprice"] = after_pprice
 
     return final_state
 
@@ -1633,19 +1596,36 @@ def _hyperliquid_coalesced_reconciliation_failure(
     if parent_qty is None or any(qty is None for qty in child_qtys):
         return "signed_qty"
 
+    estimated_parent = _fee_is_estimate(event)
+    parent_entries, child_entries = [], []
     for component in (event, *children):
         entries = _fee_entries(component.get("fees")) + _fee_entries(component.get("fee"))
-        # The general extractor is deliberately provisional for ingestion; an
-        # aggregate proof instead requires every reported component to be known.
-        if any(not _fee_entry_has_reported_amount(entry) for entry in entries):
+        if not entries and (estimated_parent or not _fee_entry_has_reported_amount(component)):
             return "accounting"
-        if not entries and not _fee_entry_has_reported_amount(component):
+        if component is event:
+            parent_entries = entries
+        else:
+            child_entries.extend(entries)
+
+    # An estimate cannot prove the reported fee sum. Both sides must resolve
+    # without a ticker. A zero net amount in another currency needs no price.
+    quote = _quote_currency_from_symbol(event.get("symbol"))
+    for entries in (parent_entries, child_entries):
+        amounts, unresolved = _reported_fee_amounts_by_currency(entries)
+        if unresolved:
+            return "accounting"
+        if estimated_parent and any(
+            amount != 0.0 and currency not in ("", quote) for currency, amount in amounts.items()
+        ):
             return "accounting"
 
     try:
         parent_pnl = float(event.get("pnl") or 0.0)
         child_pnl = sum(float(child.get("pnl") or 0.0) for child in children)
-        parent_fee = signed_fee_paid_from_payload(event)
+        parent_fee = (
+            signed_fee_paid_from_fees(parent_entries)
+            if estimated_parent else signed_fee_paid_from_payload(event)
+        )
         child_fee = sum(signed_fee_paid_from_payload(child) for child in children)
     except (TypeError, ValueError, OverflowError):
         return "accounting"
@@ -2331,20 +2311,28 @@ class _CompactFillRaw:
 _EMPTY_FILL_RAW = _CompactFillRaw([])
 
 
-def _compact_fill_raw(raw: list, fees: object) -> list | _CompactFillRaw:
+def _compact_fill_raw(
+    raw: list, fees: object, previous: FillEvent | None = None
+) -> list | _CompactFillRaw:
     if not raw:
         return _EMPTY_FILL_RAW
     try:
         seen: set[int] = set()
         # A normalized trade may also supply the event's fee containers.
-        if _encodable_fill_evidence(raw, seen=seen) and _encodable_fill_evidence(
+        if not _encodable_fill_evidence(raw, seen=seen) or not _encodable_fill_evidence(
             fees, seen=seen
         ):
-            return _CompactFillRaw(raw)
+            return raw
+        # An ID only identifies a candidate. Recheck the normalized content
+        # after replay, including scalar types, signed zero and key order.
+        stored = _stored_fill_raw(previous) if previous is not None else None
+        if type(stored) is _CompactFillRaw:
+            if hashlib.sha256(marshal.dumps(raw, 2)).digest() == stored._digest:
+                return stored
+        return _CompactFillRaw(raw)
     except (TypeError, ValueError, OverflowError, RecursionError, zlib.error):
         # Compaction is optional. Retain the original evidence on codec failure.
         return raw
-    return raw
 
 
 @dataclass(frozen=True, slots=True)
@@ -2455,7 +2443,9 @@ class FillEvent:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Dict[str, object]) -> "FillEvent":
+    def from_dict(
+        cls, data: Dict[str, object], *, previous: FillEvent | None = None
+    ) -> FillEvent:
         required = [
             "id",
             "timestamp",
@@ -2471,13 +2461,22 @@ class FillEvent:
         if missing:
             raise ValueError(f"Fill event missing required keys: {missing}")
         position_side = _fill_position_side(data)
-        fee_paid, fee_meta = _normalize_fee_paid_from_payload(
-            data,
-            max_abs_fee_fraction=float("inf"),
-        )
+        # Current records carry the manager's decision. Only the manager can
+        # recheck retained evidence under the configured policy during replay.
+        if (
+            data.get("pnl_contract") == PNL_CONTRACT_CURRENT
+            and "fee_paid" in data
+            and data.get("fee_source") not in (None, "", FEE_SOURCE_NONE)
+        ):
+            fee_paid, fee_meta = _fill_float(data["fee_paid"]), data
+        else:
+            fee_paid, fee_meta = _normalize_fee_paid_from_payload(
+                data, max_abs_fee_fraction=float("inf")
+            )
         pnl_status = sys.intern(str(data.get("pnl_status") or "complete").lower())
         provenance = data.get("provenance")
         fees = data.get("fees")
+        raw = _normalize_raw_field(data.get("raw"))
         return cls(
             id=str(data["id"]),
             source_ids=(
@@ -2528,8 +2527,8 @@ class FillEvent:
             order_id=fill_order_id(data) or (None if data.get("order_id", "") != "" else ""),
             psize=_fill_float(data.get("psize", 0.0)),
             pprice=_fill_float(data.get("pprice", 0.0)),
-            c_mult=_payload_contract_multiplier(data),
-            raw=_compact_fill_raw(_normalize_raw_field(data.get("raw")), fees),
+            c_mult=_payload_contract_multiplier(data, raw),
+            raw=_compact_fill_raw(raw, fees, previous),
             provenance=provenance if isinstance(provenance, dict) else {},
         )
 
@@ -5056,7 +5055,7 @@ class FillEventsManager:
                         f"notional={float(meta.get('fee_notional') or 0.0):.8f}:"
                         f"ratio={float(meta.get('fee_ratio') or 0.0):.8f}"
                     )
-                    if quality == FEE_QUALITY_SANITY_REPLACED:
+                    if "fee_original_paid" in meta:
                         detail += (
                             f":orig_source={meta.get('fee_original_source')}"
                             f":orig_ratio={float(meta.get('fee_original_ratio') or 0.0):.8f}"
@@ -5122,8 +5121,13 @@ class FillEventsManager:
         return events, len(cached) - len(events)
 
     def _replay_fill_payload(
-        self, payload: list[dict[str, object]], *, flat_replay_start_ms: int
-    ) -> None:
+        self,
+        payload: list[dict[str, object]],
+        previous: dict[str, FillEvent],
+        *,
+        flat_replay_start_ms: int,
+        pnl_observations: Sequence[PnlObservation] = (),
+    ) -> tuple[list[FillEvent], set[str]]:
         for raw in payload:
             self._apply_fee_policy(raw)
         ensure_qty_signage(payload)
@@ -5133,11 +5137,19 @@ class FillEventsManager:
             payload, hyperliquid_flat_replay_start_ms=flat_replay_start_ms
         )
 
+        days = set()
+        if any(_payload_pnl_status(row) == "pending" for row in payload):
+            days = self._synthesize_missing_pnls(payload)
+        days.update(self._reconcile_pnl_observations(payload, pnl_observations))
+        events = [FillEvent.from_dict(row, previous=previous.get(row["id"])) for row in payload]
+        return events, days
+
     def _normalize_loaded_fill_tape(
         self, events: list[FillEvent], *, flat_replay_start_ms: int
     ) -> tuple[list[FillEvent], set[str]]:
         # These events are local to the load. Readers only see the last published tape.
-        payload = [ev.to_dict() for ev in events]
+        by_id = {ev.id: ev for ev in events}
+        payload = [ev._to_dict(for_replay=True) for ev in events]
         exchange = self.exchange.lower()
         if exchange == "hyperliquid":
             payload = _expand_hyperliquid_coalesced_events(payload)
@@ -5147,9 +5159,7 @@ class FillEventsManager:
             _restore_cached_bitget_fill_sides(payload)
         elif exchange == "okx":
             _restore_cached_okx_net_position_sides(payload)
-        self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
-        synthesized_days = self._synthesize_missing_pnls(payload)
-        return [FillEvent.from_dict(ev) for ev in payload], synthesized_days
+        return self._replay_fill_payload(payload, by_id, flat_replay_start_ms=flat_replay_start_ms)
 
     async def ensure_loaded(self, *, allow_legacy_contract: bool = False) -> None:
         if self._loaded:
@@ -6281,19 +6291,23 @@ class FillEventsManager:
         # raw and provenance are read without materializing either on the
         # published event.
         payload = [event._to_dict(for_replay=True) for event in events]
-        self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
-        replay_days = (
-            self._synthesize_missing_pnls(payload)
-            if any(ev.pnl_pending for ev in events)
-            else set()
+        events, replay_days = self._replay_fill_payload(
+            payload,
+            updated_map,
+            flat_replay_start_ms=flat_replay_start_ms,
+            pnl_observations=pnl_observations,
         )
-        replay_days.update(self._reconcile_pnl_observations(payload, pnl_observations))
-        events = [FillEvent.from_dict(ev) for ev in payload]
-        if self.exchange.lower() == "hyperliquid":
-            replay_days.update(
-                _day_key(event.timestamp) for event in events
-                if event != updated_map[event.id]
-            )
+        # A policy change can repair a fee even on an empty fetch.
+        hyperliquid = self.exchange.lower() == "hyperliquid"
+        for event in events:
+            previous = updated_map[event.id]
+            if (
+                event.fee_paid != previous.fee_paid
+                or event.fee_quality != previous.fee_quality
+                or event.fee_source != previous.fee_source
+                or (hyperliquid and event != previous)
+            ):
+                replay_days.add(_day_key(event.timestamp))
 
         replay_proven = False
         if not replay_days:
@@ -6490,7 +6504,7 @@ class FillEventsManager:
                     merged["pnl_status"] = prev.pnl_status
                     merged["pnl_source"] = prev.pnl_source
                     merged["pnl_synthetic_reason"] = prev.pnl_synthetic_reason
-                    event = FillEvent.from_dict(merged)
+                    event = FillEvent.from_dict(merged, previous=event)
                 preserved_provenance = next(
                     (
                         _stored_fill_provenance(existing)
@@ -6542,6 +6556,21 @@ class FillEventsManager:
                         psize=event.psize if "psize" in raw else prev.psize,
                         pprice=event.pprice if "pprice" in raw else prev.pprice,
                     )
+                    # A repeated execution can lack a fresh conversion price.
+                    # Compare using the prior decision only for duplicate
+                    # detection. Any change in execution or fee evidence still
+                    # publishes the newly resolved event.
+                    if raw.get("fee_unresolved_non_quote") and event.fees:
+                        candidate = replace(
+                            candidate,
+                            raw=_stored_fill_raw(candidate),
+                            provenance=_stored_fill_provenance(candidate),
+                            fee_paid=prev.fee_paid,
+                            fee_source=prev.fee_source,
+                            fee_quality=prev.fee_quality,
+                            fee_ratio=prev.fee_ratio,
+                            fee_conversion_source=prev.fee_conversion_source,
+                        )
                     if candidate == prev and _same_fill_payload(candidate, prev):
                         duplicate_rows += 1
                         duplicate_days.add(_day_key(prev.timestamp))

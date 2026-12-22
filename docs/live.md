@@ -29,6 +29,8 @@ toward the candle acquisition budget.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.
+If the hourly request times out, the bot checks local history once without extending
+the request budget. A missing longer span leaves covered shorter spans available.
 The next read checks for the native candle again. Look for `held_hour_rollups` in
 `ema.fallback_used` events. Missing or synthetic minutes cannot supply this preview.
 
@@ -142,6 +144,9 @@ targeted cancel can use the reported resting quantity after a fill check started
 latest cancel reply and any later sighting. The bot retains the largest confirmed fill even
 if later order or fill data shows less. If the order disappears and then returns, a
 subsequent disappearance needs a new cancellation or confirmation of a full fill.
+On Bitget UTA futures, the bot checks the resting size (`qty`) and cumulative fills
+(`cumExecQty`). A zero quote amount alone does not delay a replacement.
+
 On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
 A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three consecutive
 order and fill refreshes must agree on the executed quantity. If the position disagrees with a

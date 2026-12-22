@@ -7,6 +7,14 @@ its own version heading. See [release status](docs/releases.md).
 
 - Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Above 4,096 candidates, growth proceeds in steps of 2,048 with one intermediate trial after an unsuccessful full growth probe.
 
+- Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
+
+- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence.
+
+- Fix unnecessary five-minute waits after cancelling unfilled Bitget UTA futures entries. Passivbot now checks the order size and cumulative fills separately from the quote amount before [confirming cancellation](docs/live.md#missing-entry-orders).
+
+- Keep a held entry eligible when current RMS is unavailable and every possible score gives the same cooldown and order-count decision. Entries still defer if the score can change timing or grid staging, timing is unproven, or a partial fill needs evaluation. Confirmed history with no increase throughout the maximum cooldown proves expiry even after restart.
+
 - Fix false `strategy.held_entry_availability` warnings when only a close defers on a flat price range and a running cooldown leaves no entry. The warning now follows the actual entry decision and identifies RMS only when it caused the deferral.
 
 - Cancel a conflicting entry before repricing the only resting strategy close when the replacement keeps or increases coverage without spending loss headroom. If the position is already uncovered, clear the entry blocking its close ahead of unrelated reprices. Each replacement still waits for confirmation and a fresh plan.
@@ -39,7 +47,7 @@ its own version heading. See [release status](docs/releases.md).
 
 - Refresh the long-only EMA Anchor example with updated order sizing, price offsets, Forager weights, entry cooldown and loss gate. The example now uses 37 coins, a 60-day minimum coin age and a 900-day half-life for weighted backtest metrics.
 
-- Keep held hourly log-range EMAs available during a late hour rollover when all 60 completed minutes are observed. The temporary calculation leaves native candle and EMA caches unchanged.
+- Keep held hourly log-range EMAs available during a late hour rollover when all 60 completed minutes are observed, including after an hourly request times out. Covered spans remain available when a longer span lacks history. The temporary calculation leaves native candle and EMA caches unchanged.
 
 - Reduce RAM for large, ordered candle gap histories without changing cache files or retry behavior. Routine live memory events now include available proportional memory, swap and retained row counts without extra console output.
 
@@ -96,7 +104,6 @@ its own version heading. See [release status](docs/releases.md).
 - Report monitor queue overflow from the event worker and let event appends continue during snapshot checkpoint writes. Report stale trading cycles and uncovered held closes, signal relay stream gaps, and suppress immaterial balance updates.
 - Serve unchanged native higher-timeframe candle ranges from memory after checking file metadata, and space out REST retries for missing leading history while continuing to fetch newly finalized candles.
 - Emit bounded per-side permission, effective entry activity, and inactive reasons on `bot.started` before rendering the live startup banner from the same observation, so an enabled side with zero `max_positions` or zero `total_wallet_exposure_limit_ratio` no longer displays as active in `Mode`, `Max positions`, or `TWEL` and its inactive reason is queryable in structured startup history as well as projected to the console.
-- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons.
 - Reduce memory used by cached and replayed fills with slotted records, shared categorical strings, bounded sharing of immutable runtime metadata, and compressed raw evidence expanded on demand.
 - Allow `optimize.scoring` to score the same metric from several bases, such as different suite reducers, named scenarios or a mix of both. Every entry for a repeated metric must set a named `scenario` or a `reducer`. Repeated objectives are keyed `metric.reducer` or `metric@scenario` in result records, optimizer logs and the Pareto tools (`pareto`, `pareto-plot`, compress, analyze, merge, dash and transform), while metrics scored once keep their bare names. `pareto --scenario` collapses such objectives to one per metric and drops `std` objectives, including a `std` reducer inherited from `backtest.reducer`. Limits now target the objective whose basis matches exactly, and each violated limit counts once in the constraint violation, even when it targets several objectives. A `penalize_if: auto` limit follows the goal of the scoring objective on its own basis, resolved with the configured suite reducer, both in the optimizer and in `--filter-starting-configs` seed filtering, and conflicting goals require an explicit direction. Scoring objectives with a named `scenario` require suite optimization and are rejected before replay otherwise, including by the iterative backtester, which now also ranks runs by limit violation before objective values.
 - Reduce memory used by unchanged fill refreshes with a streaming SHA-256 replay proof. Fill histories with unsupported evidence still use exact comparison.

@@ -47,6 +47,7 @@ mod core {
         calc_initial_entry_qty, calc_min_entry_qty, effective_we_excess_allowance_fraction,
         wallet_exposure_limit_ratio_with_allowance_from_base,
     };
+    use crate::entry_cooldown::{AddAction, CooldownDecision};
     use crate::risk::{
         calc_twel_enforcer_actions, unstuck_proposals, GateEntriesPosition, TwelEnforcerInputPosition,
         UnstuckDiagnostic, UnstuckPositionInput, UnstuckProposal,
@@ -557,6 +558,10 @@ mod core {
         pub trailing_available: bool,
         #[serde(default)]
         pub last_increase_fill_timestamp_ms: Option<u64>,
+        /// Start of confirmed fill coverage through the decision, independent of
+        /// whether an increase was found. Missing coverage proves nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cooldown_history_start_ms: Option<u64>,
         /// Per-symbol/per-pside params after applying coin_overrides.
         pub bot_params: BotParams,
         #[serde(default)]
@@ -759,22 +764,9 @@ mod core {
         });
     }
 
-    fn apply_add_order_gates(
-        orders: &mut Vec<IdealOrder>,
-        pside: PositionSide,
-        now_timestamp_ms: u64,
-        last_increase_fill_timestamp_ms: Option<u64>,
-        cooldown_minutes: f64,
-        entry_retracement_enabled: bool,
-    ) {
-        let cooldown = crate::entry_cooldown::EntryCooldown::new(cooldown_minutes);
-        if cooldown.is_active(now_timestamp_ms, last_increase_fill_timestamp_ms) {
-            orders.retain(|order| !order_increases_position(pside, order.qty));
-            return;
-        }
-        if !cooldown.allows_full_entry_ladder(entry_retracement_enabled) {
-            keep_only_first_add_order(orders, pside);
-        }
+    fn single_add_strategy(params: &StrategyParams) -> bool {
+        matches!(params, StrategyParams::EmaAnchor(_))
+            || strategy_requires_sequential_entry_staging(params)
     }
 
     pub fn is_close_order_type(order_type: OrderType) -> bool {
@@ -1351,11 +1343,21 @@ mod core {
         if let Some(params) = cache[symbol_idx].strategy_params {
             return Ok(params);
         }
+        let params = symbol_strategy_params(symbol_idx, strategy_kind, strategy_side, side)?;
+        cache[symbol_idx].strategy_params = Some(params);
+        Ok(params)
+    }
+
+    fn symbol_strategy_params(
+        symbol_idx: usize,
+        strategy_kind: StrategyKind,
+        strategy_side: StrategySide,
+        side: &SymbolSideInput,
+    ) -> Result<StrategyParams, OrchestratorError> {
         if let Some(params) = side.parsed_strategy_params {
-            cache[symbol_idx].strategy_params = Some(params);
             return Ok(params);
         }
-        let params = parse_strategy_params(
+        parse_strategy_params(
             strategy_kind,
             strategy_side,
             side.strategy_params.as_ref(),
@@ -1364,9 +1366,7 @@ mod core {
         .map_err(|details| OrchestratorError::InvalidStrategyParams {
             symbol_idx,
             details,
-        })?;
-        cache[symbol_idx].strategy_params = Some(params);
-        Ok(params)
+        })
     }
 
     fn cached_ema_bands(
@@ -3304,12 +3304,94 @@ mod core {
         Ok(value)
     }
 
-    fn effective_cooldown(
+    fn unavailable_rms_decision(
+        input: &OrchestratorInput,
         symbol: &SymbolInput,
         pside: PositionSide,
-        balance: f64,
+        exposure: Option<f64>,
+        strategy: Option<&StrategyParams>,
+    ) -> Result<CooldownDecision, OrchestratorError> {
+        let side = symbol_side_input(symbol, pside);
+        let bp = &side.bot_params;
+        let span = bp.rms_directionality_ema_span_minutes;
+        let unavailable = OrchestratorError::RmsDirectionalityUnavailable {
+            symbol_idx: symbol.symbol_idx,
+        };
+        match side.last_increase_fill_timestamp_ms {
+            Some(last) if last > 0 && last <= input.timestamp_ms => {}
+            None => {
+                // A restart loses the position-delta guard. An empty, confirmed
+                // lookback proves expiry without inventing a last fill.
+                let Some(start) = side.cooldown_history_start_ms else {
+                    return Err(unavailable);
+                };
+                let Some(ceiling) = bp.entry_cooldown_max_duration_minutes else {
+                    return Err(unavailable);
+                };
+                if start > input.timestamp_ms
+                    || crate::entry_cooldown::EntryCooldown::new(ceiling)
+                        .is_active(input.timestamp_ms, Some(start))
+                {
+                    return Err(unavailable);
+                }
+            }
+            _ => return Err(unavailable),
+        }
+        // A partial reference can have an independent fill clock.
+        if !symbol
+            .rms_directionality_unavailable
+            .current
+            .contains(&span)
+            || symbol.rms_directionality_warmup_spans.contains(&span)
+            || !order_increases_position(pside, side.position.size)
+            || !input.global.side_activation.for_side(pside.to_pside_int())
+            || !is_pside_enabled(&input.global.global_bot_params, pside)
+            || !should_generate_entries(effective_mode(side.mode, true), true, false)
+            || input
+                .partial_fills
+                .iter()
+                .any(|group| group.symbol_idx == symbol.symbol_idx && group.pside == pside)
+        {
+            return Err(unavailable);
+        }
+        // The validator has the submitted input, not the planner's cache.
+        let single = match strategy {
+            Some(params) => single_add_strategy(params),
+            None => {
+                let strategy_side = match pside {
+                    PositionSide::Long => StrategySide::Long,
+                    PositionSide::Short => StrategySide::Short,
+                };
+                single_add_strategy(&symbol_strategy_params(
+                    symbol.symbol_idx,
+                    input.global.strategy_kind,
+                    strategy_side,
+                    side,
+                )?)
+            }
+        };
+        crate::entry_cooldown::invariant_action(
+            bp,
+            exposure,
+            input.timestamp_ms,
+            side.last_increase_fill_timestamp_ms,
+            single,
+        )
+        .map_err(|_| OrchestratorError::NonFiniteInput {
+            symbol_idx: Some(symbol.symbol_idx),
+            field: "entry_cooldown",
+        })?
+        .map(CooldownDecision::Invariant)
+        .ok_or(unavailable)
+    }
+
+    fn effective_cooldown(
+        input: &OrchestratorInput,
+        symbol: &SymbolInput,
+        pside: PositionSide,
         runtime_budget: RuntimeBudgetState,
-    ) -> Result<f64, OrchestratorError> {
+        strategy: Option<&StrategyParams>,
+    ) -> Result<CooldownDecision, OrchestratorError> {
         let side = symbol_side_input(symbol, pside);
         let bp = &side.bot_params;
         crate::entry_cooldown::validate(bp).map_err(|_| OrchestratorError::NonFiniteInput {
@@ -3317,7 +3399,7 @@ mod core {
             field: "entry_cooldown",
         })?;
         if let Some(minutes) = crate::entry_cooldown::constant_duration(bp) {
-            return Ok(minutes);
+            return Ok(CooldownDecision::Minutes(minutes));
         }
         // A held position with no remaining allocation is beyond any finite ratio.
         // Saturate the bounded duration without dividing by zero.
@@ -3325,9 +3407,10 @@ mod core {
             && side.position.size != 0.0
             && runtime_budget.effective_wallet_exposure_limit_ratio == 0.0
         {
-            return Ok(bp
+            let ceiling = bp
                 .entry_cooldown_max_duration_minutes
-                .expect("validated modifier ceiling"));
+                .expect("validated modifier ceiling");
+            return Ok(CooldownDecision::Minutes(ceiling));
         }
         let exposure = if bp.entry_cooldown_weights_minutes.exposure_ratio > 0.0 {
             let limit = runtime_budget.effective_wallet_exposure_limit_ratio;
@@ -3336,7 +3419,7 @@ mod core {
             } else if limit > 0.0 {
                 calc_wallet_exposure(
                     symbol.exchange.c_mult,
-                    balance,
+                    input.balance,
                     side.position.size.abs(),
                     side.position.price,
                 ) / limit
@@ -3350,7 +3433,13 @@ mod core {
             None
         };
         let adverse = if bp.entry_cooldown_weights_minutes.adverse_directionality > 0.0 {
-            let signed = signed_rms_directionality(symbol, bp, false)?;
+            let signed = match signed_rms_directionality(symbol, bp, false) {
+                Ok(value) => value,
+                Err(OrchestratorError::RmsDirectionalityUnavailable { .. }) => {
+                    return unavailable_rms_decision(input, symbol, pside, exposure, strategy);
+                }
+                Err(err) => return Err(err),
+            };
             Some(
                 (if pside == PositionSide::Long {
                     -signed
@@ -3362,27 +3451,34 @@ mod core {
         } else {
             None
         };
-        crate::entry_cooldown::effective_duration(bp, exposure, adverse).map_err(|_| {
-            OrchestratorError::NonFiniteInput {
+        crate::entry_cooldown::effective_duration(bp, exposure, adverse)
+            .map(CooldownDecision::Minutes)
+            .map_err(|_| OrchestratorError::NonFiniteInput {
                 symbol_idx: Some(symbol.symbol_idx),
                 field: "entry_cooldown",
-            }
-        })
+            })
     }
 
-    pub fn entry_cooldown_durations_json(raw: &str) -> Result<String, String> {
+    pub fn entry_cooldown_durations_json(
+        raw: &str,
+        include_invariant_actions: bool,
+    ) -> Result<String, String> {
         let input: OrchestratorInput = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let mut result = std::collections::BTreeMap::new();
         for symbol in &input.symbols {
             for (name, pside) in [("long", PositionSide::Long), ("short", PositionSide::Short)] {
                 let side = symbol_side_input(symbol, pside);
                 let value = match effective_cooldown(
+                    &input,
                     symbol,
                     pside,
-                    input.balance,
                     resolve_runtime_budget(side, side.bot_params.n_positions),
+                    None,
                 ) {
-                    Ok(value) => Some(value),
+                    Ok(value) if include_invariant_actions || value.minutes().is_some() => {
+                        Some(value)
+                    }
+                    Ok(_) => None,
                     Err(
                         OrchestratorError::MissingEma { .. }
                         | OrchestratorError::RmsDirectionalityUnavailable { .. },
@@ -3405,7 +3501,7 @@ mod core {
         wants_closes: bool,
         // Reference branches reuse the factual cooldown and expand without peek hints.
         reference_cooldown: Option<f64>,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, f64), OrchestratorError> {
+    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, CooldownDecision), OrchestratorError> {
         let (strategy_side, side) = match pside {
             PositionSide::Long => (StrategySide::Long, &symbol.long),
             PositionSide::Short => (StrategySide::Short, &symbol.short),
@@ -3516,12 +3612,12 @@ mod core {
                 field,
             });
         }
-        let cooldown_minutes = if let Some(actual) = reference_cooldown {
-            actual
+        let cooldown = if let Some(actual) = reference_cooldown {
+            CooldownDecision::Minutes(actual)
         } else if wants_entries {
-            effective_cooldown(symbol, pside, input.balance, runtime_budget)?
+            effective_cooldown(input, symbol, pside, runtime_budget, Some(&strategy_params))?
         } else {
-            0.0
+            CooldownDecision::Minutes(0.0)
         };
         let generated = generate_strategy_orders(
             strategy_kind_for_symbol_side(&input.global),
@@ -3561,17 +3657,20 @@ mod core {
         );
         let mut entries = Vec::new();
         append_strategy_orders_as_ideal(&mut entries, generated.entries, symbol.symbol_idx, pside);
-        apply_add_order_gates(
-            &mut entries,
-            pside,
+        match cooldown.action(
             input.timestamp_ms,
             side.last_increase_fill_timestamp_ms,
-            cooldown_minutes,
-            strategy_requires_sequential_entry_staging(&strategy_params),
-        );
+            single_add_strategy(&strategy_params),
+        ) {
+            AddAction::Blocked => {
+                entries.retain(|order| !order_increases_position(pside, order.qty))
+            }
+            AddAction::Single => keep_only_first_add_order(&mut entries, pside),
+            AddAction::Ladder => {}
+        }
         let mut closes = Vec::new();
         append_strategy_orders_as_ideal(&mut closes, generated.closes, symbol.symbol_idx, pside);
-        Ok((entries, closes, cooldown_minutes))
+        Ok((entries, closes, cooldown))
     }
 
     /// Live degraded close fallback for a held side whose trailing extrema are
@@ -3772,7 +3871,7 @@ mod core {
                 request_closes,
                 None,
             ) {
-                Ok((mut generated_entries, mut generated_closes, cooldown_minutes)) => {
+                Ok((mut generated_entries, mut generated_closes, cooldown)) => {
                     if !input.partial_fills.is_empty() {
                         for group in input.partial_fills.iter().filter(|group| {
                             group.symbol_idx == symbol.symbol_idx && group.pside == pside
@@ -3791,8 +3890,16 @@ mod core {
                                 &mut generated_closes
                             };
                             partial_fills::select(
-                                input, symbol, cache, runtime_budget, cooldown_minutes,
-                                group, branch, diagnostics,
+                                input,
+                                symbol,
+                                cache,
+                                runtime_budget,
+                                cooldown
+                                    .minutes()
+                                    .expect("partial references require exact timing"),
+                                group,
+                                branch,
+                                diagnostics,
                             )?;
                         }
                     }
@@ -5782,6 +5889,7 @@ mod core {
                     strategy_params: None,
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
+                    cooldown_history_start_ms: None,
                     runtime_budget: None,
                 },
                 short: SymbolSideInput {
@@ -5794,6 +5902,7 @@ mod core {
                     strategy_params: None,
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
+                    cooldown_history_start_ms: None,
                     runtime_budget: None,
                 },
             }

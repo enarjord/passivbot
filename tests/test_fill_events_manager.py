@@ -2374,7 +2374,8 @@ def test_fee_policy_sums_coalesced_raw_bybit_notional_before_sanity_check():
     assert meta["fee_ratio"] == pytest.approx(-0.0002)
 
 
-def test_fee_policy_rechecks_degraded_cached_bybit_fee_from_raw_entries():
+@pytest.mark.asyncio
+async def test_fee_policy_rechecks_degraded_cached_bybit_fee_from_raw_entries(tmp_path):
     cached = {
         "id": "exec-a+exec-b+exec-c",
         "timestamp": 1_778_769_802_245,
@@ -2433,7 +2434,13 @@ def test_fee_policy_rechecks_degraded_cached_bybit_fee_from_raw_entries():
         ],
     }
 
-    event = FillEvent.from_dict(cached)
+    manager = FillEventsManager(
+        exchange="bybit", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
+    )
+    manager.cache.save([FillEvent.from_dict(cached)])
+    await manager.ensure_loaded()
+    [event] = manager.get_events()
+    assert manager.cache.load() == [event]
 
     assert event.fee_paid == pytest.approx(-0.44935346)
     assert event.fee_source == fem.FEE_SOURCE_REPORTED_QUOTE
@@ -12052,6 +12059,73 @@ def test_order_same_timestamp_fills_keeps_distinct_timestamps_untouched():
     order_same_timestamp_fills(events)
 
     assert [ev["id"] for ev in events] == original
+
+
+def _hyperliquid_fee_aggregate(currency, costs):
+    components = []
+    for i, cost in enumerate(costs):
+        event = _hyperliquid_same_millisecond_events()[0]
+        trade = event["raw"][0]["data"]
+        event["id"] = trade["id"] = trade["info"]["tid"] = str(i + 1)
+        event["client_order_id"] = ""
+        trade["info"]["startPosition"] = str(i * event["qty"])
+        event["fees"] = {"currency": currency, "cost": cost}
+        trade["fee"] = dict(event["fees"])
+        components.append(event)
+    aggregate, = fem._coalesce_events(components)
+    return aggregate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("costs,mixed", [
+    ((0.0, 0.0), False), ((1.0, -1.0), False), ((1.0, 1.0), False), ((1.0, -1.0), True),
+])
+async def test_hyperliquid_cached_estimate_requires_resolved_currency_totals(tmp_path, costs, mixed):
+    aggregate = _hyperliquid_fee_aggregate("HYPE", costs)
+    if mixed:
+        # Equal amounts in different currencies cannot cancel each other.
+        aggregate["raw"][0]["data"]["fee"]["currency"] = "USDC"
+    aggregate.update(
+        pnl_contract=fem.PNL_CONTRACT_CURRENT, fee_paid=-0.04,
+        fee_source=fem.FEE_SOURCE_FALLBACK_PCT, fee_quality=fem.FEE_QUALITY_FALLBACK,
+    )
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
+    )
+    manager.cache.save([FillEvent.from_dict(aggregate)])
+    if mixed or sum(costs):
+        with pytest.raises(FillEventCacheContractError, match="reason=accounting"):
+            await manager.ensure_loaded()
+        return
+    await manager.ensure_loaded()
+    assert [ev.id for ev in manager.get_events()] == ["1", "2"]
+    if not any(costs):
+        assert all(ev.fee_paid == 0.0 for ev in manager.get_events())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", [False, True])
+async def test_hyperliquid_aggregate_reconciles_reported_fees_before_sanity_policy(
+    tmp_path, mismatch
+):
+    aggregate = _hyperliquid_fee_aggregate("USDC", [1.0, 1.0])
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
+    )
+    manager._apply_fee_policy(aggregate)
+    assert aggregate["fee_quality"] == fem.FEE_QUALITY_SANITY_REPLACED
+    if mismatch:
+        aggregate["raw"][0]["data"]["fee"]["cost"] = 2.0
+    manager.cache.save([FillEvent.from_dict(aggregate)])
+    if mismatch:
+        with pytest.raises(FillEventCacheContractError, match="reason=fees"):
+            await manager.ensure_loaded()
+        return
+    await manager.ensure_loaded()
+    assert [ev.id for ev in manager.get_events()] == ["1", "2"]
+    for child in manager.cache.load():
+        assert child.fee_quality == fem.FEE_QUALITY_SANITY_REPLACED
+        assert child.fee_paid == pytest.approx(-child.fee_notional * manager.fallback_fee_fraction)
 
 
 @pytest.mark.asyncio

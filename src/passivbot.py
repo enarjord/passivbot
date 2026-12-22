@@ -12840,6 +12840,8 @@ class Passivbot:
         return self._cooldown_history_unavailable_reason(start_ms, now_ms) is None
 
     def _restrict_uncovered_entry_cooldowns(self, symbols, modes, now_ms):
+        """Return the confirmed lookbacks so Rust can distinguish no increase from no history."""
+        coverage = {}
         readiness = {}
         blocked = []
         reasons = {}
@@ -12855,11 +12857,13 @@ class Passivbot:
                 )
                 if not minutes:
                     continue
-                if minutes not in readiness:
-                    start = max(0, now_ms - minutes * 60_000)
-                    readiness[minutes] = self._cooldown_history_unavailable_reason(start, now_ms)
-                reason = readiness[minutes]
-                if reason is not None:
+                start = max(0, now_ms - minutes * 60_000)
+                if start not in readiness:
+                    readiness[start] = self._cooldown_history_unavailable_reason(start, now_ms)
+                reason = readiness[start]
+                if reason is None:
+                    coverage[(symbol, side)] = start
+                else:
                     # Pause new entries only. Resting entries were admitted with
                     # proven history; a transient fill refresh must not cancel them.
                     modes[side][symbol] = "tp_only"
@@ -12875,6 +12879,7 @@ class Passivbot:
             )
         else:
             self._clear_fill_risk_degradation("entry_cooldown")
+        return coverage
 
     def _unavailable_realized_loss_memory(self, now_ms, reason):
         self._report_fill_risk_degradation("realized_loss_memory", reason)
@@ -16245,6 +16250,28 @@ class Passivbot:
                 )
             return out, batched_values is not None and len(primary_spans) == len(spans)
 
+        held_hour_rollups: dict[str, tuple[int, int]] = {}
+        hourly_acquisition_errors = (TimeoutError, OhlcvFetchError, NetworkError)
+
+        async def fetch_held_hour_spans(
+            symbol: str, spans: list[float], *, remote: bool
+        ) -> dict[float, float]:
+            """Keep the same native-first reader for the batch and narrower retries."""
+            Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
+            if remote:
+                self.cm._remote_fetch_time_remaining()
+            values = await self.cm.get_latest_ema_metric_spans(
+                symbol,
+                {"log_range": spans},
+                timeframe="1h",
+                max_age_ms=h1_max_age_by_symbol[symbol],
+                allow_remote_fetch=remote,
+                allow_local_hour_preview=not remote,
+                held_hour_rollups=held_hour_rollups if self.has_position(symbol=symbol) else None,
+                allow_provisional_internal_gaps=True,
+            )
+            return {span: float(values["log_range"][span]) for span in spans}
+
         async def fetch_required_map(
             symbol: str,
             spans: list[float],
@@ -16263,16 +16290,29 @@ class Passivbot:
                 metric_key = "log_range"
                 metric_timeframe = "1h"
             batched_values: Optional[dict[float, float]] = None
-            try:
-                batched_values = await fetch_batched_ema_values(
-                    symbol,
-                    spans,
-                    ema_type,
-                )
-            except Exception:
-                # Retry each span through the primary reader. A failed batch
-                # may only mean its widest window was incomplete.
-                batched_values = None
+            held_hour = (
+                ema_type == "h1_log_range" and symbol in symbols_with_pos_set
+                and symbol not in cache_only_symbols and isinstance(self.cm, CandlestickManager)
+                and self.has_position(symbol=symbol)
+            )
+            retry_missing = False
+            if held_hour:
+                try:
+                    batched_values = await fetch_held_hour_spans(symbol, spans, remote=True)
+                except hourly_acquisition_errors:
+                    # Even at expiry, pages persisted before the failure can supply
+                    # the native hour or the prefix needed by the minute preview.
+                    retry_missing = True
+                    try:
+                        batched_values = await fetch_held_hour_spans(symbol, spans, remote=False)
+                    except hourly_acquisition_errors:
+                        batched_values = None
+            else:
+                try:
+                    batched_values = await fetch_batched_ema_values(symbol, spans, ema_type)
+                except Exception:
+                    # A failed batch may only mean its widest window was incomplete.
+                    batched_values = None
             cached_fallbacks: dict[float, float] = {}
             if metric_key is not None and batched_values is not None:
                 fallback_spans = [
@@ -16294,12 +16334,20 @@ class Passivbot:
                 Passivbot._raise_if_shutdown_requested(self, f"required_ema_{ema_type}")
                 span = float(sp)
                 try:
-                    val = float(
-                        batched_values[span]
-                        if batched_values is not None
-                        else await fn(symbol, span)
-                    )
+                    if retry_missing and (
+                        batched_values is None or math.isnan(batched_values[span])
+                    ):
+                        retry = await fetch_held_hour_spans(symbol, [span], remote=True)
+                        val = retry[span]
+                    else:
+                        val = float(
+                            batched_values[span]
+                            if batched_values is not None
+                            else await fn(symbol, span)
+                        )
                 except Exception as e:
+                    if held_hour and not isinstance(e, hourly_acquisition_errors):
+                        raise
                     reason = f"{type(e).__name__}: {e}"
                 else:
                     if math.isfinite(val):
@@ -16341,7 +16389,9 @@ class Passivbot:
                             symbol, ema_type, [sp for sp, _why in missing]
                         ),
                     )
-                raise MissingRequiredEma(symbol, ema_type, missing, detail)
+                raise MissingRequiredEma(
+                    symbol, ema_type, missing, detail, available=out if held_hour else None
+                )
             return out
 
         class MissingRequiredEma(RuntimeError):
@@ -16351,12 +16401,14 @@ class Passivbot:
                 ema_type: str,
                 missing: list[tuple[float, str]],
                 detail: str,
+                available: dict[float, float] | None = None,
             ):
                 super().__init__(
                     f"[ema] missing required {ema_type} EMA for {symbol}: {detail}"
                 )
                 self.symbol = symbol
                 self.ema_type = ema_type
+                self.available = available or {}
                 self.missing = list(missing)
                 self.detail = detail
 
@@ -16663,8 +16715,6 @@ class Passivbot:
                 )
             )
 
-        held_hour_rollups: dict[str, tuple[int, int]] = {}
-
         async def fetch_batched_ema_values(
             symbol: str,
             spans: list[float],
@@ -16696,12 +16746,6 @@ class Passivbot:
                 timeframe=timeframe,
                 allow_remote_fetch=symbol not in cache_only_symbols,
             )
-            if (
-                timeframe == "1h" and symbol in symbols_with_pos_set
-                and symbol not in cache_only_symbols and isinstance(self.cm, CandlestickManager)
-                and self.has_position(symbol=symbol)
-            ):
-                call_kwargs["held_hour_rollups"] = held_hour_rollups
             values = await method(
                 symbol,
                 {metric_key: [float(span) for span in spans]},
@@ -17012,9 +17056,9 @@ class Passivbot:
                         ema_lr_1h,
                         "h1_log_range",
                     )
-                except Exception as exc:
-                    if not collect_input_unavailability(exc):
-                        raise
+                except MissingRequiredEma as exc:
+                    h1 = exc.available
+                    input_unavailability.append(exc)
                 Passivbot._raise_if_shutdown_requested(self, "orchestrator_ema_bundle")
                 if vol is None:
                     vol, _ = await fetch_map(sym, m1_volume_spans, ema_qv, "m1_volume")
@@ -17373,7 +17417,7 @@ class Passivbot:
                 close_ema_recoveries=close_ema_recoveries,
                 close_ema_fallbacks=close_ema_fallbacks,
                 forager_cached_ema_fallbacks=forager_cached_ema_fallbacks,
-                # A partial set of finite spans can still fail the required map.
+                # Count previews only for hourly values retained in the bundle.
                 held_hour_rollups={
                     sym: observation for sym, observation in held_hour_rollups.items()
                     if h1_log_range_emas.get(sym)
@@ -18746,7 +18790,9 @@ class Passivbot:
         auto_unstuck_configured = self._auto_unstuck_configured_live()
         auto_unstuck_allowed = realized_memory is not None and auto_unstuck_configured
         now_ms = int(self.get_exchange_time())
-        self._restrict_uncovered_entry_cooldowns(symbols, mode_overrides, now_ms)
+        cooldown_coverage = self._restrict_uncovered_entry_cooldowns(
+            symbols, mode_overrides, now_ms
+        )
         fill_increase_timestamps = self._get_last_increase_fill_timestamps(
             symbols, now_ms=now_ms
         )
@@ -18865,6 +18911,7 @@ class Passivbot:
                     },
                     "trailing": trailing,
                     "trailing_available": trailing_available,
+                    "cooldown_history_start_ms": cooldown_coverage.get((symbol, pside)),
                     "last_increase_fill_timestamp_ms": last_increase_fill_timestamps.get(
                         symbol, {}
                     ).get(

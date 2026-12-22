@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -61,14 +62,184 @@ def fill(fees, timestamp, event_id="close"):
     }
 
 
-def manager(tmp_path, api, rows=(), max_age_ms=86_400_000):
+def manager(tmp_path, api, rows=(), max_age_ms=86_400_000, **policy):
     return fem.FillEventsManager(
         exchange="fake",
         user="test",
         fetcher=FillFetcher(api, rows),
         cache_path=tmp_path,
         fee_conversion_max_age_ms=max_age_ms,
+        **policy,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("currency,cost,conversion", [
+    ("USDT", 50.0, "same_currency"), ("BNB", 0.1, "ticker"),
+])
+async def test_sanity_replacement_survives_publication_and_restart(
+    tmp_path, clock, currency, cost, conversion
+):
+    api = TickerApi(clock)
+    api.price = 500.0
+    fees = {"currency": currency, "cost": cost}
+    row = dict(fill(fees, clock.ms), price=100.0)
+    policy = dict(fallback_fee_fraction=0.0007, max_abs_fee_fraction=0.001)
+    fills = manager(tmp_path, api, [row], **policy)
+    day = tmp_path / f"{fem._day_key(clock.ms)}.json"
+
+    def check():
+        assert fills.get_pnl_sum() == pytest.approx(1.93)
+        for saved in (fills.get_events()[0].to_dict(), json.loads(day.read_text())[0],
+                      fills.cache.load()[0].to_dict()):
+            assert saved["fees"] == fees
+            assert saved["fee_paid"] == pytest.approx(-0.07)
+            assert saved["fee_ratio"] == pytest.approx(-0.0007)
+            assert saved["fee_source"] == fem.FEE_SOURCE_FALLBACK_PCT
+            assert saved["fee_quality"] == fem.FEE_QUALITY_SANITY_REPLACED
+            assert saved["fee_conversion_source"] == conversion
+
+    await fills.refresh()
+    check()
+    assert not (await fills.refresh()).replay_reused
+    assert (await fills.refresh()).replay_reused
+    check()
+    fills = manager(tmp_path, api, **policy)
+    await fills.ensure_loaded()
+    check()
+    assert not (await fills.refresh()).replay_reused
+    check()
+    assert api.calls == int(currency == "BNB")
+
+    # A corrected rebate for the same execution supersedes the fallback.
+    fills.fetcher.rows = [dict(row, fees={"currency": "USDT", "cost": -0.03})]
+    assert not (await fills.refresh()).replay_reused
+    assert fills.get_pnl_sum() == pytest.approx(2.03)
+    assert fills.cache.load()[0].fee_quality == fem.FEE_QUALITY_EXACT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cost", [0.0001, -0.0001])
+async def test_exact_repeat_without_ticker_preserves_converted_fee(tmp_path, clock, cost):
+    api = TickerApi(clock)
+    api.price = 500.0
+    row = dict(fill({"currency": "BNB", "cost": cost}, clock.ms), price=100.0)
+    await manager(tmp_path, api, [row]).refresh()
+
+    api.failed = True
+    fills = manager(tmp_path, api, [row], fallback_fee_fraction=0.0003)
+    assert (await fills.refresh()).duplicate_rows == 1
+    for event in (fills.get_events()[0], fills.cache.load()[0]):
+        assert event.fee_paid == pytest.approx(-cost * api.price)
+        assert event.fee_quality == fem.FEE_QUALITY_CONVERTED
+
+    fills.fetcher.rows = [dict(row, fees={"currency": "BNB", "cost": 0.0})]
+    assert (await fills.refresh()).changed_overlap_rows == 1
+    assert fills.cache.load()[0].fee_paid == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initially_unpriced", [False, True])
+async def test_exact_repeat_after_conversion_window_keeps_historical_fee(
+    tmp_path, clock, initially_unpriced
+):
+    api = TickerApi(clock)
+    api.price = 500.0
+    api.failed = initially_unpriced
+    row = dict(fill({"currency": "BNB", "cost": 0.0001}, clock.ms), price=100.0)
+    await manager(tmp_path, api, [row], fallback_fee_fraction=0.0007).refresh()
+
+    # Even a working ticker cannot price an old execution. Changing the
+    # fallback must not rewrite history just because the exchange repeats it.
+    api.failed = False
+    clock.ms += 25 * 60 * 60 * 1000
+    fills = manager(tmp_path, api, [row], fallback_fee_fraction=0.0003)
+    work = await fills.refresh()
+    assert api.calls == 1
+    for event in (fills.get_events()[0], fills.cache.load()[0]):
+        assert event.fee_paid == pytest.approx(-0.07 if initially_unpriced else -0.05)
+        assert event.fee_quality == (
+            fem.FEE_QUALITY_FALLBACK if initially_unpriced else fem.FEE_QUALITY_CONVERTED
+        )
+    assert work.duplicate_rows == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat_raw", [False, True])
+async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, clock, repeat_raw):
+    api = TickerApi(clock)
+    api.price = 500.0
+    row = dict(fill({"currency": "BNB", "cost": 0.1}, clock.ms), price=100.0)
+    fills = manager(tmp_path, api, [row], fallback_fee_fraction=0.0007)
+    await fills.refresh()
+    cached = fills.get_events()[0].to_dict()
+
+    # Without a fresh conversion, replay retains the historical decision.
+    api.failed = True
+    # A venue repeats its own execution without our stored accounting fields.
+    repeat = row if repeat_raw else cached
+    fills = manager(tmp_path, api, [repeat], fallback_fee_fraction=0.0003)
+    await fills.refresh()
+    event = fills.get_events()[0]
+    assert event.fee_paid == pytest.approx(-0.07)
+    assert event.fee_quality == fem.FEE_QUALITY_SANITY_REPLACED
+    assert event.fee_conversion_source == "ticker"
+    meta = fills._apply_fee_policy(event.to_dict())
+    assert meta["fee_sanity_replaced"]
+    assert meta["fee_fallback_reason"] == fem.FEE_FALLBACK_REASON_SANITY_REPLACED
+    assert "fee_original_paid" not in meta
+
+    assert fills.cache.load()[0].fee_paid == pytest.approx(-0.07)
+    if repeat_raw:
+        # Even without a price, changed fee evidence must replace the old row.
+        fills.fetcher.rows = [dict(row, fees={"currency": "BNB", "cost": 0.2})]
+        work = await fills.refresh()
+        assert work.changed_overlap_rows == 1
+        assert fills.cache.load()[0].fees["cost"] == 0.2
+        assert fills.get_events()[0].fee_quality == fem.FEE_QUALITY_FALLBACK
+        fills.fetcher.rows = [row]
+
+    # A fresh quote can reprice the outlier under the new policy.
+    api.failed = False
+    clock.ms += 60_000
+    assert not (await fills.refresh()).replay_reused
+    assert fills.get_events()[0].fee_paid == pytest.approx(-0.03)
+    fills.fetcher.rows = [dict(cached, fees={"currency": "BNB", "cost": 0})]
+    await fills.refresh()
+    recovered = fills.cache.load()[0]
+    assert recovered.fee_paid == 0.0
+    assert recovered.fee_quality == fem.FEE_QUALITY_CONVERTED
+    assert recovered.fee_conversion_source == "zero_amount"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source,quality", [
+    (fem.FEE_SOURCE_FALLBACK_PCT, fem.FEE_QUALITY_FALLBACK),
+    (fem.FEE_SOURCE_ESTIMATED_RATE, fem.FEE_QUALITY_ESTIMATED),
+    (fem.FEE_SOURCE_REPORTED_QUOTE, fem.FEE_QUALITY_EXACT),
+])
+async def test_retained_outlier_rechecked_under_active_policy(tmp_path, clock, source, quality):
+    row = fill({"currency": "USDT", "cost": 0.15}, clock.ms)
+    exact = quality == fem.FEE_QUALITY_EXACT
+    row.update(
+        price=100.0, pnl_contract=fem.PNL_CONTRACT_CURRENT, raw=[],
+        fee_source=source, fee_quality=quality, fee_paid=-0.15 if exact else -0.02,
+        fee_conversion_source="same_currency" if exact else "none",
+    )
+    day = tmp_path / f"{fem._day_key(clock.ms)}.json"
+    day.write_text(json.dumps([row]))
+    fills = manager(tmp_path, TickerApi(clock), fallback_fee_fraction=0.0007)
+    fills.cache.save_metadata({"pnl_contract": fem.PNL_CONTRACT_CURRENT})
+    await fills.ensure_loaded()
+    assert fills.get_events()[0].fee_paid == pytest.approx(-0.07)
+    assert fills.cache.load()[0].fee_quality == fem.FEE_QUALITY_SANITY_REPLACED
+    await fills.refresh()
+    assert (await fills.refresh()).replay_reused
+
+    fills.max_abs_fee_fraction = 0.002
+    assert not (await fills.refresh()).replay_reused
+    assert fills.get_events()[0].fee_paid == pytest.approx(-0.15)
+    assert json.loads(day.read_text())[0]["fee_quality"] == fem.FEE_QUALITY_EXACT
 
 
 @pytest.mark.asyncio
@@ -362,8 +533,7 @@ async def test_loading_current_contract_repairs_old_zero_fee_fallback(tmp_path, 
                                 else fem.FEE_QUALITY_ESTIMATED), pnl_contract=fem.PNL_CONTRACT_CURRENT,
                    raw=[{"source": "fetch_my_trades", "data": {"id": "close"}}])
     cache = fem.FillEventCache(tmp_path)
-    # Write the old representation directly: from_dict now repairs it itself.
-    import json
+    # Write the old representation directly, before manager repair.
     day = fem._day_key(payload["timestamp"])
     (tmp_path / f"{day}.json").write_text(json.dumps([payload]))
     cache.save_metadata({"pnl_contract": fem.PNL_CONTRACT_CURRENT})

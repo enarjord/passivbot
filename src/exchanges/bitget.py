@@ -193,11 +193,27 @@ class BitgetBot(EntryMarginBackoffBot):
             # Bitget requires minimum 5.1 USDT per order
             self.min_costs[symbol] = max(5.1, elm["limits"]["cost"]["min"] or 0.1)
 
-    def _normalize_order_update(self, order: dict) -> dict:
-        """Bitget override: derive side from tradeSide/posSide."""
+    def _mark_order_quantity_units(self, order: dict) -> None:
+        # UTA reports quote amount alongside base qty, even on futures orders.
+        info = order.get("info")
+        if (
+            getattr(self, "is_uta", False)
+            and isinstance(info, dict)
+            and str(info.get("category")).upper() in {
+                "USDT-FUTURES", "USDC-FUTURES", "COIN-FUTURES"
+            }
+            and info.get("qty") not in (None, "")
+        ):
+            order["_pb_native_amount_is_qty"] = True
+
+    def _normalize_order_fields(self, order: dict) -> None:
         order["side"] = self._determine_side(order)
         order["position_side"] = self._get_position_side_for_order(order)
         order["qty"] = order["amount"]
+        self._mark_order_quantity_units(order)
+
+    def _normalize_order_update(self, order: dict) -> dict:
+        self._normalize_order_fields(order)
         if self._ws_order_update_has_fill_progress(order):
             order["_pb_order_update_requires_authoritative_refresh"] = True
         return order
@@ -232,9 +248,7 @@ class BitgetBot(EntryMarginBackoffBot):
     def _normalize_open_orders(self, fetched: list) -> list:
         """Bitget override: derive side from tradeSide/posSide."""
         for elm in fetched:
-            elm["side"] = self._determine_side(elm)
-            elm["position_side"] = self._get_position_side_for_order(elm)
-            elm["qty"] = elm["amount"]
+            self._normalize_order_fields(elm)
             elm["custom_id"] = elm.get("clientOrderId") or ""
             self._record_live_margin_mode_from_payload(elm)
         return sorted(fetched, key=lambda x: x["timestamp"])
