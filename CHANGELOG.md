@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- [Replace confirmed take-profit grids one level at a time](docs/live.md#take-profit-grid-updates) when prices still pair uniquely and the position can fund the replacements. A confirmed unfilled strategy close no longer delays a nearby distinct level as a duplicate.
+
 - Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
 
 - Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence.
