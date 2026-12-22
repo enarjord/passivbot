@@ -53,6 +53,9 @@ are authorized unless the user restricts public writes; private disclosures, unr
 and merging are not. Follow the [review runbook](docs/ai/runbooks/pr_review.md) for every PR review and adjudication.
 Read [multi-agent review](docs/ai/runbooks/pr_review.md#multi-agent-review) before assigning reviewers.
 
+Apply the [fix preference order](docs/ai/principles.md#fix-preference-order) during
+[standard treatment](docs/ai/runbooks/pr_review.md#standard-treatment) of PRs and proposed fixes.
+
 Describe net user-facing changes from the target branch in `CHANGELOG.md`: add new entries at the
 top of `Unreleased`, and extend an existing entry instead of adding a second one for the same
 behavior.

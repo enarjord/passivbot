@@ -7,6 +7,19 @@ Review does not authorize code changes unless the user explicitly asks for imple
 Follow the authority and network boundaries in `AGENTS.md` while gathering evidence and posting
 replies.
 
+## Standard Treatment
+
+When asked for “standard treatment”, apply the [fix preference order](../principles.md#fix-preference-order)
+to every PR and proposed fix, including reviewer suggestions. State which option fits and why
+higher-ranked options would be unsafe, insufficient or out of scope. Recommend a simpler
+solution when it meets the contract. Include this assessment in delegated reviews and in the
+coordinator’s conclusion, even when there are no blocking findings.
+
+Check scope, regressions and validation. For PRs, obtain independent reviews from different
+models when available, adjudicate findings and verify the final reviewed head and CI before
+merge. Keep fixes within the [review loop](#review-loop) limits. Standard treatment alone
+does not authorize edits, publication, merge or deployment.
+
 ## Review Loop
 
 For a one-time review, make one complete pass. For continuous review, use a durable scheduler that
