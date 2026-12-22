@@ -5165,11 +5165,9 @@ class FillEventsManager:
         if any(_payload_pnl_status(row) == "pending" for row in payload):
             days = self._synthesize_missing_pnls(payload)
         days.update(self._reconcile_pnl_observations(payload, pnl_observations))
-        if prefix_size and (
-            len(payload) < prefix_size or any(
-                original is None or original != _replay_row_bytes(row)
-                for original, row in zip(before, payload)
-            )
+        if prefix_size and any(
+            original is None or original != _replay_row_bytes(payload[index])
+            for index, original in enumerate(before)
         ):
             # A change in order, accounting or nested evidence invalidates
             # prefix reuse. Keep the replayed values and rebuild every row.

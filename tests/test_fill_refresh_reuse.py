@@ -885,6 +885,11 @@ async def test_clean_append_proves_next_duplicate_against_full_replay(tmp_path, 
     ]
     opening = Fetcher().events[0]
     close = partial_close(opening)
+    if exchange == "hyperliquid":
+        # Native evidence includes a unit held before the local history.
+        close["raw"][0]["data"].update(
+            side="sell", info={"startPosition": "3", "sz": "0.5", "px": "102", "closedPnl": "1"}
+        )
     for manager in (cached, reference):
         await manager.refresh()
         await manager.refresh()
@@ -917,8 +922,9 @@ async def test_clean_append_proves_next_duplicate_against_full_replay(tmp_path, 
             assert (tmp_path / "cached" / file).read_bytes() == (
                 tmp_path / "reference" / file
             ).read_bytes()
+    remaining = 2.5 if exchange == "hyperliquid" else 1.5
     assert [(ev.id, ev.psize, ev.pprice) for ev in cached.get_events()] == [
-        ("open", 2.0, 100.0), ("partial", 1.5, 100.0)
+        ("open", 2.0, 100.0), ("partial", remaining, 100.0)
     ]
     assert cached.get_pnl_sum() == pytest.approx(cached.get_events()[0].fee_paid + 1.25 - 0.03)
 
