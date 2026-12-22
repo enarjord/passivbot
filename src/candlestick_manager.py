@@ -6109,18 +6109,30 @@ class CandlestickManager:
         raw_missing_candles = sum((e - s) // step_ms + 1 for s, e in missing)
         raw_missing_span_count = len(missing)
         if missing and tf_norm == "1m" and sub.size:
-            index = self._ensure_symbol_index(symbol)
-            masks = self._verified_no_trade_masks(
-                symbol,
-                s_ts,
-                e_ts,
-                sub,
-                index=index,
-                disk_rows=arr,
-                known_gaps=self._get_known_gaps_in_range(symbol, s_ts, e_ts, index=index),
-                include_runtime=False,
-            )
-            missing = self._subtract_minute_spans(missing, sorted(masks))
+            try:
+                index = self._ensure_symbol_index(symbol)
+            except CandleIndexError as exc:
+                # A damaged index cannot explain any gaps. Keep the raw spans
+                # and continue auditing other symbols without repairing the file.
+                self._log(
+                    "warning",
+                    "index_load_failed",
+                    symbol=symbol,
+                    timeframe=tf_norm,
+                    error_type=bounded_exception_type(exc),
+                )
+            else:
+                masks = self._verified_no_trade_masks(
+                    symbol,
+                    s_ts,
+                    e_ts,
+                    sub,
+                    index=index,
+                    disk_rows=arr,
+                    known_gaps=self._get_known_gaps_in_range(symbol, s_ts, e_ts, index=index),
+                    include_runtime=False,
+                )
+                missing = self._subtract_minute_spans(missing, sorted(masks))
 
         missing_candles = sum((e - s) // step_ms + 1 for s, e in missing)
         if missing:

@@ -139,7 +139,9 @@
    rounded down to a bucket boundary. Skip empty windows. Inspect disk rows without merging
    runtime candles. Only explicit 1m `no_trades` proof with a disk predecessor and a later
    disk row through the audited end explains an absence. Unknown gaps remain unresolved even
-   during retry cooldown. This diagnostic leaves raw health and live readiness unchanged.
+   during retry cooldown. If compressed proof is unreadable, log its error type, leave
+   the absences unresolved and continue the audit without rewriting the index.
+   This diagnostic leaves raw health and live readiness unchanged.
    The audit stamps its check timestamp before auditing, deduplicates
    unchanged persistent historical gaps per `(symbol, timeframe)` (see `live_events/market_data.md`),
    and an audit failure is type-only and does not prevent the regular market refresh or normal cycle

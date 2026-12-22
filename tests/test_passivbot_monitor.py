@@ -3122,6 +3122,38 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch, s
 
 
 @pytest.mark.asyncio
+async def test_disk_audit_keeps_gaps_and_continues_after_corrupt_proof(tmp_path, caplog):
+    from pathlib import Path
+
+    import passivbot as pb
+    from candle_index import FORMAT, CandleIndexError
+
+    symbols = ("A/USDT:USDT", "B/USDT:USDT")
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.cm = pb.CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    bot.get_exchange_time = lambda: 4 * pb.ONE_MIN_MS
+    bot._required_candle_windows_by_symbol = lambda _: {
+        s: {"1m": {"candles": 3, "required": True}} for s in symbols
+    }
+    rows = np.array([(m * pb.ONE_MIN_MS, 10, 10, 10, 10, 1) for m in (1, 3)], dtype=pb.CANDLE_DTYPE)
+    for symbol in symbols:
+        bot.cm._persist_batch(symbol, rows)
+    path = Path(bot.cm._index_path(symbols[0]))
+    damaged = json.dumps({"meta": [FORMAT, {"known_gaps": "!!"}]})
+    path.write_text(damaged)
+    bot._emit_candle_coverage_audit_result = MagicMock()
+    with caplog.at_level(logging.WARNING):
+        await bot.audit_required_candle_disk_coverage()
+    reports = [c.kwargs for c in bot._emit_candle_coverage_audit_result.call_args_list]
+    assert [r["symbol"] for r in reports] == list(symbols)
+    assert all(r["report"]["missing_candles"] == 1 for r in reports)
+    assert any("index_load_failed" in line and "error_type=ValueError" in line for line in caplog.messages)
+    assert path.read_text() == damaged
+    with pytest.raises(CandleIndexError):
+        bot.cm._ensure_symbol_index(symbols[0])
+
+
+@pytest.mark.asyncio
 async def test_disk_audit_warns_on_unresolved_only_and_recovers_with_proof(tmp_path):
     import passivbot as pb_mod
     from candlestick_manager import GAP_REASON_AUTO, GAP_REASON_NO_TRADES
