@@ -845,6 +845,11 @@ def _terminal_quantity(bot, attempt, row):
     filled = Fraction(str(filled))
     if not (0 <= filled <= attempt.qty):
         return None
+    # Exact and history lookups bypass the connector's open-order normalization.
+    mark_units = getattr(bot, "_mark_order_quantity_units", None)
+    if mark_units is not None:
+        row = row.copy()
+        mark_units(row)
     allocation = getattr(bot, "_realized_close_allocation", None)
     if order_quantities.contradicts_filled(
         row, filled, status=status, same=partial(_same_fill_qty, allocation, attempt, bot=bot)
