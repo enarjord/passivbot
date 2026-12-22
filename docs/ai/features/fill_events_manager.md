@@ -22,8 +22,10 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    `live.fills.fallback_fee_fraction`. Every fill is sanity-checked by fee/notional ratio
    against `live.fills.max_abs_fee_fraction`; outliers use the fallback percentage.
    Explicit finite zero fees and fully resolved zero-sum fee lists are authoritative amounts.
-   Loading a cached fallback or rate estimate rechecks retained amounts and persists a resolved fee;
-   unresolved historical estimates retain their original policy. Same-currency offsetting
+   Constructing a current event preserves the manager's fee decision. Replay rechecks retained
+   amounts for fallback and rate estimates under the active policy and persists corrections.
+   Unresolved historical estimates retain their original amount and quality, including a
+   converted sanity replacement when replay lacks a fresh ticker. Same-currency offsetting
    fees need no ticker when their net amount is zero.
    Coalescing preserves missing or malformed fee amounts for fallback resolution.
    A zero non-quote fee needs no ticker and records `fee_conversion_source=zero_amount`.
@@ -347,7 +349,8 @@ logs, runtime windows, and immutable manifests.
    clamped out of the recent-fill window and strand a late-arriving component. Expand a legacy
    coalesced row only when its composite ID, canonical `source_ids`, component identities, and
    cohort fields match, position-chain data is finite, and weighted price, signed effective
-   quantity, gross PnL, and signed fees reconcile to the aggregate. An unreconciled aggregate is a
+   quantity, gross PnL, and signed fees reconcile to the aggregate. For a fee estimate, reconcile
+   the retained reported quote amounts before applying fee policy to each component. An unreconciled aggregate is a
    cache-contract failure: quarantine the cache and rebuild the configured lookback before
    accepting individually fetched components.
 

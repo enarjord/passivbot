@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
+
 - Fix unnecessary five-minute waits after cancelling unfilled Bitget UTA futures entries. Passivbot now checks the order size and cumulative fills separately from the quote amount before [confirming cancellation](docs/live.md#missing-entry-orders).
 
 - Keep a held entry eligible when current RMS is unavailable and every possible score gives the same cooldown and order-count decision. Entries still defer if the score can change timing or grid staging, timing is unproven, or a partial fill needs evaluation. Confirmed history with no increase throughout the maximum cooldown proves expiry even after restart.

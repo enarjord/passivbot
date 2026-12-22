@@ -385,6 +385,13 @@ def _rate_estimated_fee_paid(payload: Dict[str, object], rate: float) -> float:
     return fee_abs if rate < 0.0 else -fee_abs
 
 
+def _fee_is_estimate(payload: Dict[str, object]) -> bool:
+    return (
+        payload.get("fee_source") in (FEE_SOURCE_FALLBACK_PCT, FEE_SOURCE_ESTIMATED_RATE)
+        or payload.get("fee_quality") == FEE_QUALITY_SANITY_REPLACED
+    )
+
+
 def _normalize_fee_paid_from_payload(
     payload: Dict[str, object],
     *,
@@ -418,42 +425,17 @@ def _normalize_fee_paid_from_payload(
     fallback_reason = FEE_FALLBACK_REASON_NONE
 
     payload_fee_source = str(payload.get("fee_source") or "")
-    payload_fee_quality = str(payload.get("fee_quality") or "")
-    if payload_fee_source in (FEE_SOURCE_FALLBACK_PCT, FEE_SOURCE_ESTIMATED_RATE) and entries:
-        # Current-contract caches can contain an estimate chosen before explicit
-        # zero amounts were recognized. Upgrade only newly resolved evidence;
-        # preserve an unresolved historical fallback and its original policy.
-        candidate = dict(payload)
-        for key in ("fee_paid", "fee_source", "fee_quality", "pnl_contract"):
-            candidate.pop(key, None)
-        resolved_paid, resolved_meta = _normalize_fee_paid_from_payload(
-            candidate,
-            fallback_fee_fraction=fallback_fee_fraction,
-            max_abs_fee_fraction=max_abs_fee_fraction,
-            quote_currency=quote,
-            conversion_rates=conversion_rates,
-        )
-        if resolved_meta["fee_source"] in (
-            FEE_SOURCE_REPORTED_QUOTE, FEE_SOURCE_REPORTED_CONVERTED
-        ):
-            return resolved_paid, resolved_meta
-    recheck_existing_fee = payload_fee_quality == FEE_QUALITY_SANITY_REPLACED and bool(entries)
     trusted_fee_paid = (
         "fee_paid" in payload
-        and not recheck_existing_fee
         and (
             (payload_fee_source and payload_fee_source != FEE_SOURCE_NONE)
             or str(payload.get("pnl_contract") or "") == PNL_CONTRACT_CURRENT
             or (not entries and float(payload.get("fee_paid") or 0.0) != 0.0)
         )
     )
-    if trusted_fee_paid:
-        fee_paid = float(payload.get("fee_paid") or 0.0)
-        fee_source = str(payload.get("fee_source") or FEE_SOURCE_EXISTING)
-        fee_quality = str(payload.get("fee_quality") or FEE_QUALITY_EXACT)
-        fee_currency = str(payload.get("fee_currency") or quote or "").upper()
-        conversion_source = str(payload.get("fee_conversion_source") or "none")
-    elif entries:
+    # Revisit estimates only when the retained amounts can be resolved.
+    # An outlier is resolved evidence too, and must pass the same sanity check.
+    if entries and (not trusted_fee_paid or _fee_is_estimate(payload)):
         converted_total = 0.0
         saw_quote = False
         saw_converted = False
@@ -488,6 +470,14 @@ def _normalize_fee_paid_from_payload(
                 fee_quality = FEE_QUALITY_EXACT
                 conversion_source = "same_currency"
 
+    if fee_source == FEE_SOURCE_NONE and trusted_fee_paid:
+        fee_paid = float(payload.get("fee_paid") or 0.0)
+        fee_source = str(payload.get("fee_source") or FEE_SOURCE_EXISTING)
+        fee_quality = str(payload.get("fee_quality") or FEE_QUALITY_EXACT)
+        fee_currency = str(payload.get("fee_currency") or quote or "").upper()
+        conversion_source = str(payload.get("fee_conversion_source") or "none")
+        unresolved_non_quote = False
+
     if fee_source == FEE_SOURCE_NONE:
         rate = _fee_rate_from_entries(entries)
         if rate is not None and abs(rate) <= max(float(max_abs_fee_fraction), 0.0):
@@ -510,7 +500,6 @@ def _normalize_fee_paid_from_payload(
                 fallback_reason = FEE_FALLBACK_REASON_RATE_OUT_OF_BOUNDS
 
     fee_ratio = fee_paid / notional if notional > 0.0 else 0.0
-    sanity_replaced = False
     sanity_max = max(float(max_abs_fee_fraction), 0.0)
     if notional > 0.0 and sanity_max > 0.0 and abs(fee_ratio) > sanity_max:
         original_fee_paid = fee_paid
@@ -519,9 +508,10 @@ def _normalize_fee_paid_from_payload(
         original_fee_quality = fee_quality
         fee_paid = _fallback_fee_paid(payload, fallback_fee_fraction)
         fee_ratio = fee_paid / notional if notional > 0.0 else 0.0
-        sanity_replaced = True
         fee_source = FEE_SOURCE_FALLBACK_PCT
         fee_quality = FEE_QUALITY_SANITY_REPLACED
+
+    if fee_quality == FEE_QUALITY_SANITY_REPLACED:
         fallback_reason = FEE_FALLBACK_REASON_SANITY_REPLACED
 
     meta = {
@@ -531,11 +521,11 @@ def _normalize_fee_paid_from_payload(
         "fee_conversion_source": conversion_source,
         "fee_notional": notional,
         "fee_ratio": fee_ratio,
-        "fee_sanity_replaced": sanity_replaced,
+        "fee_sanity_replaced": fee_quality == FEE_QUALITY_SANITY_REPLACED,
         "fee_unresolved_non_quote": unresolved_non_quote,
         "fee_fallback_reason": fallback_reason,
     }
-    if sanity_replaced:
+    if original_fee_paid is not None:
         meta.update(
             {
                 "fee_original_paid": original_fee_paid,
@@ -1633,6 +1623,10 @@ def _hyperliquid_coalesced_reconciliation_failure(
     if parent_qty is None or any(qty is None for qty in child_qtys):
         return "signed_qty"
 
+    # A cached estimate cannot establish or contradict the sum of reported charges.
+    # Reconcile the original quote amounts before applying policy to each child.
+    estimated_parent = _fee_is_estimate(event)
+    quote = _quote_currency_from_symbol(event.get("symbol"))
     for component in (event, *children):
         entries = _fee_entries(component.get("fees")) + _fee_entries(component.get("fee"))
         # The general extractor is deliberately provisional for ingestion; an
@@ -1641,11 +1635,20 @@ def _hyperliquid_coalesced_reconciliation_failure(
             return "accounting"
         if not entries and not _fee_entry_has_reported_amount(component):
             return "accounting"
+        if estimated_parent and (
+            not entries or any(_fee_entry_currency(fee) not in ("", quote) for fee in entries)
+        ):
+            return "accounting"
+        if component is event:
+            parent_entries = entries
 
     try:
         parent_pnl = float(event.get("pnl") or 0.0)
         child_pnl = sum(float(child.get("pnl") or 0.0) for child in children)
-        parent_fee = signed_fee_paid_from_payload(event)
+        parent_fee = (
+            signed_fee_paid_from_fees(parent_entries)
+            if estimated_parent else signed_fee_paid_from_payload(event)
+        )
         child_fee = sum(signed_fee_paid_from_payload(child) for child in children)
     except (TypeError, ValueError, OverflowError):
         return "accounting"
@@ -2471,10 +2474,18 @@ class FillEvent:
         if missing:
             raise ValueError(f"Fill event missing required keys: {missing}")
         position_side = _fill_position_side(data)
-        fee_paid, fee_meta = _normalize_fee_paid_from_payload(
-            data,
-            max_abs_fee_fraction=float("inf"),
-        )
+        # Current records carry the manager's decision. Only the manager can
+        # recheck retained evidence under the configured policy during replay.
+        if (
+            data.get("pnl_contract") == PNL_CONTRACT_CURRENT
+            and "fee_paid" in data
+            and data.get("fee_source") not in (None, "", FEE_SOURCE_NONE)
+        ):
+            fee_paid, fee_meta = _fill_float(data["fee_paid"]), data
+        else:
+            fee_paid, fee_meta = _normalize_fee_paid_from_payload(
+                data, max_abs_fee_fraction=float("inf")
+            )
         pnl_status = sys.intern(str(data.get("pnl_status") or "complete").lower())
         provenance = data.get("provenance")
         fees = data.get("fees")
@@ -5056,7 +5067,7 @@ class FillEventsManager:
                         f"notional={float(meta.get('fee_notional') or 0.0):.8f}:"
                         f"ratio={float(meta.get('fee_ratio') or 0.0):.8f}"
                     )
-                    if quality == FEE_QUALITY_SANITY_REPLACED:
+                    if "fee_original_paid" in meta:
                         detail += (
                             f":orig_source={meta.get('fee_original_source')}"
                             f":orig_ratio={float(meta.get('fee_original_ratio') or 0.0):.8f}"
@@ -6289,11 +6300,17 @@ class FillEventsManager:
         )
         replay_days.update(self._reconcile_pnl_observations(payload, pnl_observations))
         events = [FillEvent.from_dict(ev) for ev in payload]
-        if self.exchange.lower() == "hyperliquid":
-            replay_days.update(
-                _day_key(event.timestamp) for event in events
-                if event != updated_map[event.id]
-            )
+        # A policy change can repair a fee even on an empty fetch.
+        hyperliquid = self.exchange.lower() == "hyperliquid"
+        for event in events:
+            previous = updated_map[event.id]
+            if (
+                event.fee_paid != previous.fee_paid
+                or event.fee_quality != previous.fee_quality
+                or event.fee_source != previous.fee_source
+                or (hyperliquid and event != previous)
+            ):
+                replay_days.add(_day_key(event.timestamp))
 
         replay_proven = False
         if not replay_days:
