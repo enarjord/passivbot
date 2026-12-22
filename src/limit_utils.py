@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 from difflib import get_close_matches
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from config.limits import resolve_limit_basis
+from config.metric_definitions import get_metric_definition
 from config.metrics import KNOWN_METRICS, canonical_metric_name, metric_base_name, metric_stat_key
 
 
 _BOUNDARY_VIOLATION_EPSILON = 1e-12
 _KNOWN_LIMIT_METRICS = KNOWN_METRICS
+
+# A violation is measured relative to its own threshold. A threshold at or near zero is not
+# a usable scale, so each quantity has a smallest scale. Time floors all equal one hour. Zero
+# is an ordinary value of a signed quantity such as CAGR, hence its larger floor.
+_SIGNED_SCALE_FLOOR = 0.1
+_UNIT_SCALE_FLOORS = {"days": 1.0 / 24.0, "hours": 1.0, "count": 1.0, "per_year": 1.0}
+_DEFAULT_SCALE_FLOOR = 0.01
 
 
 ObjectiveBasisTuple = Tuple[str, Optional[str], Optional[str]]
@@ -216,51 +225,64 @@ def _validate_limit_metric(metric: str, raw_entry: Dict[str, Any]) -> None:
     raise ValueError(f"unknown optimizer limit metric {metric!r}{source}.{hint}")
 
 
+def limit_violation_scale(metric: str, bound: float) -> float:
+    """Return the magnitude that counts as one unit of violation of ``bound``."""
+    definition = get_metric_definition(metric)
+    if definition.sign == "signed":
+        floor = _SIGNED_SCALE_FLOOR
+    else:
+        floor = _UNIT_SCALE_FLOORS.get(definition.unit, _DEFAULT_SCALE_FLOOR)
+    return max(abs(bound), floor)
+
+
+def _raw_limit_violation(check: Dict[str, Any], value: float) -> Tuple[float, float]:
+    """Return the distance past the limit in metric units and the scale of the edge it crossed.
+
+    The distance alone decides feasibility: it is zero exactly when the limit is met.
+    """
+    mode = check["mode"]
+    if mode in {"outside_range", "inside_range"}:
+        low, high = check["range"]
+        low_scale, high_scale = check.get("scales", (1.0, 1.0))
+        if mode == "outside_range":
+            # Each edge matches the equivalent one-sided limit.
+            if value < low:
+                return low - value, low_scale
+            if value > high:
+                return value - high, high_scale
+            return 0.0, 1.0
+        if low <= value <= high:
+            return min(value - low, high - value), max(low_scale, high_scale)
+        return 0.0, 1.0
+
+    bound = check["bound"]
+    scale = check.get("scale", 1.0)
+    if mode == "greater_than":
+        return (value - bound if value > bound else 0.0), scale
+    if mode == "greater_than_or_equal":
+        return (max(value - bound, _BOUNDARY_VIOLATION_EPSILON) if value >= bound else 0.0), scale
+    if mode == "less_than":
+        return (bound - value if value < bound else 0.0), scale
+    if mode == "less_than_or_equal":
+        return (max(bound - value, _BOUNDARY_VIOLATION_EPSILON) if value <= bound else 0.0), scale
+    if mode == "equal_to":
+        return (_BOUNDARY_VIOLATION_EPSILON if value == bound else 0.0), scale
+    if mode == "not_equal":
+        return (max(abs(value - bound), _BOUNDARY_VIOLATION_EPSILON) if value != bound else 0.0), scale
+    raise ValueError(f"Unsupported limit mode '{mode}'.")
+
+
 def compute_limit_violation(check: Dict[str, Any], value: Optional[float]) -> float:
-    import math
+    """Return the weighted, unit-free violation of one limit, or zero when it is met."""
     from metrics_schema import MetricAggregationError
     if value is None or isinstance(value, bool) or math.isnan(value):
         raise MetricAggregationError("selected optimizer limit metric unavailable")
-    weight = check.get("penalty_weight", 1.0)
-    mode = check["mode"]
-    if mode == "greater_than":
-        bound = check["bound"]
-        if value > bound:
-            return (value - bound) * weight
-    elif mode == "greater_than_or_equal":
-        bound = check["bound"]
-        if value >= bound:
-            return max(value - bound, _BOUNDARY_VIOLATION_EPSILON) * weight
-    elif mode == "less_than":
-        bound = check["bound"]
-        if value < bound:
-            return (bound - value) * weight
-    elif mode == "less_than_or_equal":
-        bound = check["bound"]
-        if value <= bound:
-            return max(bound - value, _BOUNDARY_VIOLATION_EPSILON) * weight
-    elif mode == "equal_to":
-        bound = check["bound"]
-        if value == bound:
-            return _BOUNDARY_VIOLATION_EPSILON * weight
-    elif mode == "not_equal":
-        bound = check["bound"]
-        if value != bound:
-            return max(abs(value - bound), _BOUNDARY_VIOLATION_EPSILON) * weight
-    elif mode == "outside_range":
-        low, high = check["range"]
-        if value < low:
-            return (low - value) * weight
-        if value > high:
-            return (value - high) * weight
-    elif mode == "inside_range":
-        low, high = check["range"]
-        if low <= value <= high:
-            distance = min(value - low, high - value)
-            return distance * weight
-    else:
-        raise ValueError(f"Unsupported limit mode '{mode}'.")
-    return 0.0
+    distance, scale = _raw_limit_violation(check, value)
+    if distance == 0.0:
+        return 0.0
+    # Scaling must never round a real violation down to a met limit.
+    relative = max(distance / scale, _BOUNDARY_VIOLATION_EPSILON)
+    return relative * check.get("penalty_weight", 1.0)
 
 
 def _limit_objective_indexes(
@@ -310,6 +332,7 @@ def _build_single_bound_check(
         "metric_key": metric_key,
         "mode": mode,
         "bound": numeric_bound,
+        "scale": limit_violation_scale(metric, numeric_bound),
         "penalty_weight": penalty_weight,
         "reducer": basis.reducer,
         "scenario": basis.scenario,
@@ -344,6 +367,7 @@ def _build_range_check(
         "metric_key": metric_key,
         "mode": mode,
         "range": (low, high),
+        "scales": (limit_violation_scale(metric, low), limit_violation_scale(metric, high)),
         "penalty_weight": penalty_weight,
         "reducer": basis.reducer,
         "scenario": basis.scenario,

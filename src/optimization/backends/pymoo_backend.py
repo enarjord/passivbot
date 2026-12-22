@@ -35,6 +35,7 @@ from optimization.backend_shared import (
     log_seed_memory,
     stream_async_results,
 )
+from optimization.bounds import variable_bound_indices
 from optimization.problem import (
     PassivbotProblem,
     PymooAsyncRecordingRunner,
@@ -296,18 +297,19 @@ def _resolve_pymoo_shared(config: dict[str, Any]) -> dict[str, Any]:
     return {name: shared.get(name, default) for name, default in DEFAULT_PYMOO_SHARED.items()}
 
 
-def _resolve_mutation_probability(shared: dict[str, Any], n_params: int) -> float:
+def _resolve_mutation_probability(shared: dict[str, Any]) -> float:
     raw = shared.get("mutation_probability", DEFAULT_PYMOO_SHARED["mutation_probability"])
     if isinstance(raw, str) and raw.strip().lower() == "auto":
-        return 1.0 / max(1, int(n_params))
+        # Match pymoo PM's per-offspring default. Dimension scaling belongs in prob_var.
+        return 0.9
     return max(0.0, min(1.0, float(raw)))
 
 
-def _resolve_mutation_probability_per_variable(shared: dict[str, Any], n_params: int) -> float:
+def _resolve_mutation_probability_per_variable(shared: dict[str, Any], n_variable: int) -> float:
     raw = shared.get("mutation_probability_per_variable", "auto")
     if isinstance(raw, str) and raw.strip().lower() == "auto":
-        # Match pymoo Mutation.get_prob_var, including one-dimensional problems.
-        return min(0.5, 1.0 / max(1, int(n_params)))
+        # Match pymoo Mutation.get_prob_var, but do not let fixed parameters dilute it.
+        return min(0.5, 1.0 / max(1, int(n_variable)))
     return max(0.0, min(1.0, float(raw)))
 
 
@@ -463,8 +465,10 @@ def _build_algorithm(
         eta=float(shared["crossover_distribution_index"]),
     )
     mutation = PM(
-        prob=_resolve_mutation_probability(shared, len(bounds)),
-        prob_var=_resolve_mutation_probability_per_variable(shared, len(bounds)),
+        prob=_resolve_mutation_probability(shared),
+        prob_var=_resolve_mutation_probability_per_variable(
+            shared, len(variable_bound_indices(bounds, sig_digits))
+        ),
         eta=float(shared["mutation_distribution_index"]),
     )
     eliminate_duplicates = bool(shared["eliminate_duplicates"])

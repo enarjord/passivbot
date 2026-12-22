@@ -17,7 +17,7 @@ from optimizer_overrides import optimizer_overrides, unstuck_ema_spans_coupled
 from config.prefilter import PREFILTER_VERSION, prefilter_enabled, resolve_prefilter
 from config.metrics import CORE_METRIC_DEFINITION_VERSION
 
-CONTRACT_VERSION = 14
+CONTRACT_VERSION = 15
 CONTRACT_KEY = "optimizer_evaluation_contract"
 CONTRACT_CACHE_KEY = "_optimizer_evaluation_contract"
 
@@ -128,6 +128,7 @@ def build_evaluation_contract(config: dict) -> dict:
         "volatility_scaling": "additive_bias_corrected_v1",
         "core_metric_definition_version": CORE_METRIC_DEFINITION_VERSION,
         "objective_adapter": "two_over_pi_atan_signed_raw_after_reduction_v1",
+        "limit_violation": "relative_to_threshold_v1",
         "age_admission": "side_initial_entry_v1",
         "side_activation": "explicit_side_initial_and_dca_v1",
         "forager_hysteresis": {"abi": 1, "policy": hysteresis},

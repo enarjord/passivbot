@@ -53,6 +53,10 @@ Optimization requires the full install profile:
 pip install -e ".[full]"
 ```
 
+The full profile requires pymoo 0.6.2 or newer. Rerun the installation command to update older
+environments. With pymoo 0.6.1.5 a checkpoint can lose the random state, causing a resumed
+search to diverge from an uninterrupted run.
+
 ## Session identity and output names
 
 For [rolling median CAGR](metrics.md#rolling-median-cagr), use
@@ -546,17 +550,19 @@ Current meaning of the main pymoo knobs:
   - Higher values keep offspring closer to the parents; lower values explore more aggressively.
   - Default `20` is a standard conservative setting and is usually a good starting point.
 - `optimize.pymoo.shared.mutation_probability`
-  - Per-individual polynomial-mutation probability; `"auto"` means `1 / n_params`.
+  - Per-individual polynomial-mutation probability. `"auto"` uses `0.9`, matching pymoo PM.
   - The offline v8 converter reports any replacement of the retired `mutation_prob_var` key.
     Normal v9 loading accepts only the canonical control.
 - `optimize.pymoo.shared.mutation_probability_per_variable`
-  - Conditional per-variable mutation probability; `"auto"` means `min(0.5, 1 / n_params)`,
-    matching pymoo's historical implicit default.
-  - The probability of selecting a coordinate for mutation is the product of the two gates. To experiment
-    with approximately one coordinate selected for mutation per offspring when `n_params >= 2`,
-    set `mutation_probability: 1.0` and
-    leave this control on `"auto"`. This is a stronger mutation regime, not the default.
-  - `n_params` is the CPU problem's vector length or the GPU problem's active vector length.
+  - Conditional per-variable mutation probability; `"auto"` means `min(0.5, 1 / max(1, n_variable))`.
+  - `n_variable` counts the parameters whose bounds allow more than one value after stepping and
+    significant-digit rounding. Fixed parameters never dilute the mutation rate.
+  - The probability of selecting a coordinate for mutation is the product of the two gates. With both on
+    `"auto"` and `n_variable >= 2`, each offspring has 0.9 variable parameters selected for mutation
+    on average. Bounds and grid rounding may leave a selected parameter unchanged.
+  - Each control accepts an explicit number independently of the other. To reproduce the weaker
+    automatic rate of earlier versions, set both to `1 / n_params`, where `n_params` is the full vector
+    length including fixed parameters (use at most `0.5` for the per-variable control).
 - `optimize.pymoo.shared.mutation_distribution_index`
   - Polynomial-mutation distribution index.
   - Higher values make smaller, more local mutations.
@@ -607,9 +613,9 @@ Practical interpretation for the default shared block:
 - `mutation_distribution_index: 20`
   - conservative mutation; most mutations are relatively local
 - `mutation_probability: "auto"`
-  - select each offspring for mutation with probability `1 / n_params`
+  - select each offspring for mutation with probability 0.9
 - `mutation_probability_per_variable: "auto"`
-  - within selected offspring, mutate each coordinate with probability `min(0.5, 1 / n_params)`
+  - within selected offspring, select each variable parameter with probability `min(0.5, 1 / max(1, n_variable))`
 - `eliminate_duplicates: true`
   - do not spend backtests on duplicate candidates
 
@@ -1101,6 +1107,26 @@ Limit violations produce penalties in optimizer engine space. A candidate satisf
 ranks ahead of a candidate with violations. Every numeric selector accepts lower and upper
 penalties independently or together. Selected unavailable values make the candidate infeasible;
 they cannot pass a limit through an empty or missing value.
+
+Candidates that violate limits are ranked by the sum of their violations. Each violation is the
+distance past the threshold divided by the size of that threshold, so limits in days, fractions
+and ratios carry comparable weight. The table shows three equal contributions.
+
+| Limit | Result | Violation |
+|---|---:|---:|
+| `drawdown_max_fraction_strategy_equity <= 0.4` | 0.6 | 0.5 |
+| `peak_recovery_max_days_strategy_equity <= 60` | 90 | 0.5 |
+| `cagr_fraction_strategy_equity >= 0.5` | 0.25 | 0.5 |
+
+For the same absolute miss, a smaller threshold magnitude gives a larger penalty down to the scale floor. A range
+uses the edge that was crossed. A forbidden band uses the larger absolute edge. For thresholds
+near zero, the minimum scale is 0.1 for quantities that can be negative (CAGR,
+Sharpe, Sortino and short profit contribution), one hour for durations, 1 for counts and yearly
+rates, and 0.01 for everything else. Scaling only orders infeasible candidates. It never changes
+whether a candidate meets a limit.
+
+Saved `constraint_violation` values contain these scaled violations multiplied by 1,000,000. Do
+not compare them with values from runs that used raw metric distances.
 
 ## Performance Metrics
 

@@ -134,7 +134,7 @@ def test_limit_penalty_is_counted_once_across_targeted_objectives():
     assert check["objective_indexes"] == [0]
     flat = {f"{CAGR}_mean": 0.3, f"{CAGR}_min": 0.1, f"{OMEGA}_mean": 2.0}
     fitness, penalty = base.calc_fitness(flat)
-    expected = (0.5 - 0.3) * 1e6
+    expected = (0.5 - 0.3) / 0.5 * 1e6
     assert penalty == pytest.approx(expected)
     assert fitness[0] == pytest.approx(expected)
     assert fitness[1] == to_engine_value(base.scoring_specs[1], 0.1)
@@ -151,7 +151,7 @@ def test_limit_without_exact_basis_targets_every_objective_once():
         f"{OMEGA}_mean": 2.0,
     }
     fitness, penalty = base.calc_fitness(flat)
-    expected = (0.5 - 0.4) * 1e6
+    expected = (0.5 - 0.4) / 0.5 * 1e6
     # One violated check counts once, not once per targeted objective.
     assert penalty == pytest.approx(expected)
     assert fitness[0] == pytest.approx(expected)
@@ -170,8 +170,8 @@ def test_limit_on_unscored_metric_stays_global():
         f"{DRAWDOWN}_mean": 0.5,
     }
     fitness, penalty = base.calc_fitness(flat)
-    assert penalty == pytest.approx(0.3 * 1e6)
-    assert fitness == pytest.approx((0.3 * 1e6,) * 3)
+    assert penalty == pytest.approx(0.3 / 0.2 * 1e6)
+    assert fitness == pytest.approx((0.3 / 0.2 * 1e6,) * 3)
 
 
 def test_expand_limit_checks_prefers_exact_scenario_basis():
@@ -266,7 +266,7 @@ def test_suite_scenario_limit_targets_matching_scenario_objective():
     assert base.limit_checks[0]["objective_indexes"] == [2]
     rows = [scenario("bull", {CAGR: 0.6}), scenario("bear", {CAGR: 0.2})]
     scored = suite.score_scenario_results(rows)
-    expected = (0.7 - 0.6) * 1e6
+    expected = (0.7 - 0.6) / 0.7 * 1e6
     assert scored["constraint_violation"] == pytest.approx(expected)
     assert scored["objectives"][2] == pytest.approx(expected)
     assert scored["objectives"][0] == to_engine_value(base.scoring_specs[0], 0.4)
@@ -361,7 +361,7 @@ def test_iterative_backtester_scores_reducers_and_counts_limit_once():
     )
     flat = flatten_metric_stats(combined["stats"])
     scores, penalty = calc_score_vector(specs, flat, default_scoring_weights(), checks)
-    expected = (0.5 - 0.4) * 1e6
+    expected = (0.5 - 0.4) / 0.5 * 1e6
     assert penalty == pytest.approx(expected)
     assert scores[:2] == pytest.approx((expected, expected))
     no_limit_scores, no_penalty = calc_score_vector(specs, flat, default_scoring_weights(), [])

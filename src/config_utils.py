@@ -1549,7 +1549,10 @@ RESERVED_CLI_ARGS = {
         "type": str,
         "metavar": "VALUE",
         "commands": {"optimize"},
-        "help": "Per-individual mutation probability, or auto for 1 / n_params.",
+        "help": (
+            "Per-individual mutation probability, or auto for 0.9, matching pymoo PM. "
+            "Use mutation_probability_per_variable for the conditional per-variable rate."
+        ),
     },
 }
 

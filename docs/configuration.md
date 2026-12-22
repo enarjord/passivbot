@@ -971,7 +971,7 @@ Use `--suite-config path/to/file.json` to layer additional scenario definitions 
 
 The optimizer applies the chosen lower and upper penalty conditions to raw metric
 values. Both directions may be set for the same quantity. Finite violations add
-penalties; selected unavailable quantities and infinite violations make a candidate
+penalties [relative to their thresholds](optimizing.md#optimization-limits); selected unavailable quantities and infinite violations make a candidate
 explicitly infeasible.
 
 Any current numeric selector can be a limit. Examples include maximum drawdown,
