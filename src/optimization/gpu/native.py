@@ -213,6 +213,10 @@ class NativeBacktestService:
     def accepted_cohort_width(self):
         return self._batch_tuner.accepted_cohort_width if self._batch_tuner is not None else None
 
+    def next_cohort_width(self):
+        """Release deferred probes only when the previous population has drained."""
+        return self._batch_tuner.next_cohort_width() if self._batch_tuner is not None else None
+
     @staticmethod
     def _headroom():
         # Queried on the GPU owner, only before a growth trial. Producer errors
@@ -252,7 +256,7 @@ class NativeBacktestService:
 
     @contextmanager
     def _worker_scope(self):
-        from optimization.gpu.runtime import gpu_device
+        from optimization.gpu.runtime import gpu_device, gpu_vendor
         from optimization.gpu.residency import cuda_residency_scope, metal_residency_scope
 
         device = gpu_device()
@@ -302,7 +306,9 @@ class NativeBacktestService:
             self._batch_size = min(self._batch_size, ceiling)
             self._executor.batch_size = self._batch_size
             if self._batch_tuner is not None:
-                self._batch_tuner.cuda_max_growth = self._max_cohort_width is not None
+                self._batch_tuner.cuda_max_growth = (
+                    self._max_cohort_width is not None and gpu_vendor() == "nvidia"
+                )
                 self._batch_tuner.initial = cold_start_candidate_width(
                     self._tuning_mode, device, cohort_width=self._max_cohort_width,
                 )
@@ -353,6 +359,9 @@ class NativeBacktestService:
                         transport = None
                         if self._max_throughput and self._batch_tuner is not None:
                             transport = (replay.data["stream_tick_inputs"], replay.data["compact_hourly_ranges"])
+                            if self._batch_tuner.cuda_max_growth:
+                                transport += (dataset.exchange, dataset.candle_coins, dataset.coin_indices,
+                                              dataset.metrics, tuple(replay.sides))
                         self._batch_policy.constrain(dataset_id, self._dispatch_ceiling(replay),
                                                      split=split, transport=transport)
 

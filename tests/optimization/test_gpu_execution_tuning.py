@@ -754,15 +754,16 @@ def cuda_growth_policy(initial=1024, ceiling=8192, **kwargs):
 
 
 def warm_width(policy, rate, *, count=None, cold=False):
-    """Finish a replay at a controlled candidate rate."""
+    """Finish a replay and start the next cohort at a controlled candidate rate."""
     width = policy.width("a", 8192)
     count = width if count is None else count
     policy.observe("a", count, count / rate, backlog=0, closing=False, cold=cold)
+    policy.next_cohort_width()
     return policy.width("a", 8192)
 
 
-def test_cuda_max_growth_probes_one_midpoint_before_reversing():
-    """Startup, cooldown and rollback keep unaccepted widths out of checkpoints."""
+def test_cuda_max_growth_refines_until_resolution():
+    """Use the last successful rate without another baseline replay."""
     policy = cuda_growth_policy()
     assert warm_width(policy, 100, cold=True) == 1024
     assert warm_width(policy, 100) == 2048
@@ -771,20 +772,106 @@ def test_cuda_max_growth_probes_one_midpoint_before_reversing():
         assert warm_width(policy, rate) == width
         assert warm_width(policy, rate) == target
         assert policy.accepted_cohort_width == width
-    assert warm_width(policy, 221) == 6144  # Below the three percent gain.
-    assert [warm_width(policy, 220) for _ in range(4)] == [6144] * 3 + [7168]
+    assert warm_width(policy, 221) == 7168  # Below the three percent gain.
     assert policy.accepted_cohort_width == 6144
-    assert warm_width(policy, 190) == 6144
-    assert [warm_width(policy, 220) for _ in range(4)] == [6144] * 3 + [3072]
+    assert warm_width(policy, 190) == 6656
+    assert warm_width(policy, 230) == 6912
+    assert policy.accepted_cohort_width == 6656
+    assert warm_width(policy, 231) == 6656
+    assert [warm_width(policy, 230) for _ in range(6)] == [6656] * 6
 
 
 def test_cuda_max_growth_accepts_midpoint_and_respects_non_power_of_two_ceiling():
     """Use the actual bounded trial width to compute the midpoint."""
     policy = cuda_growth_policy(4224, 6000)
     assert warm_width(policy, 200) == 6000
-    assert warm_width(policy, 150) == 4224
-    assert [warm_width(policy, 200) for _ in range(4)][-1] == 5112
-    assert warm_width(policy, 220) == policy.accepted_cohort_width == 5112
+    assert warm_width(policy, 150) == 5112
+    assert warm_width(policy, 220) == 5556
+    assert policy.accepted_cohort_width == 5112
+    assert warm_width(policy, 210) == 5334
+    assert warm_width(policy, 240) == policy.accepted_cohort_width == 5334
+
+
+@pytest.mark.parametrize("mid_rate, expected", [(95, 2560), (103, 3584)])
+def test_cuda_severe_drop_splits_pending_peers_then_refines(mid_rate, expected):
+    """One bad full replay protects the other five without losing their work."""
+    policy = cuda_growth_policy(2048)
+    datasets = "abcdef"
+    for key in datasets:
+        policy.constrain(key, 8192, transport=(False, False))
+        assert policy.width(key, 8192) == 2048
+        policy.observe(key, 2048, 20.48, backlog=0, closing=False, cold=False)
+    assert policy.next_cohort_width() == 4096
+    policy.observe("a", 4096, 4096 / 40, backlog=0, closing=False, cold=False)
+    for key in datasets[1:]:
+        for _ in range(2):
+            assert policy.width(key, 8192) == 2048
+            policy.observe(key, 2048, 20, backlog=0, closing=False, cold=False)
+    assert policy.accepted_cohort_width == 2048
+    assert policy.next_cohort_width() == 3072
+    for key in datasets:
+        assert policy.width(key, 8192) == 3072
+        policy.observe(key, 3072, 3072 / mid_rate, backlog=0, closing=False, cold=False)
+    assert policy.next_cohort_width() == expected
+    assert policy.accepted_cohort_width == (3072 if expected == 3584 else 2048)
+
+
+@pytest.mark.parametrize("rate, cold, same, protected", [
+    (70, False, True, False), (69, True, True, False),
+    (69, False, False, False), (69, False, True, True),
+])
+def test_cuda_guard_requires_comparable_warm_severe_drop(rate, cold, same, protected):
+    """Reject only a strictly greater than 30 percent loss on the same workload."""
+    policy = cuda_growth_policy(2048)
+    for key in "ab":
+        policy.constrain(key, 8192, transport=(key == "b" and not same, False))
+        policy.width(key, 8192)
+        policy.observe(key, 2048, 20.48, backlog=0, closing=False, cold=False)
+    policy.observe("a", 4096, 4096 / rate, backlog=0, closing=False, cold=cold)
+    assert policy.width("b", 8192) == (2048 if protected else 4096)
+
+
+def test_cuda_guard_skips_late_identical_trial_and_resets_on_capacity_change():
+    """A staggered dataset should not repeat the expensive step next generation."""
+    policy = cuda_growth_policy(2048)
+    assert warm_width(policy, 100) == 4096
+    assert warm_width(policy, 40) == 3072
+    policy.constrain("b", 8192)
+    policy.width("b", 8192)
+    policy.observe("b", 2048, 20.48, backlog=0, closing=False, cold=False)
+    assert policy.next_cohort_width() == 3072
+    policy.constrain("b", 2500)
+    assert policy.width("b", 8192) == policy.accepted_cohort_width == 2048
+
+
+@pytest.mark.parametrize("base, trial, midpoint", [(4224, 6272, 5248), (5376, 7424, 6400)])
+def test_cuda_guard_leaves_unrelated_or_already_accepted_widths_intact(base, trial, midpoint):
+    """Do not transfer an outlier to dissimilar workloads or undo a real gain."""
+    policy = cuda_growth_policy(base)
+    for key, rate in zip("abcd", (100, 100, 100, 40)):
+        policy.constrain(key, 8192)
+        policy.width(key, 8192)
+        policy.observe(key, base, base / rate, backlog=0, closing=False, cold=False)
+    assert policy.next_cohort_width() == trial
+    policy.observe("a", trial, trial / 110, backlog=0, closing=False, cold=False)
+    policy.observe("b", trial, trial / 50, backlog=0, closing=False, cold=False)
+    assert policy.width("c", 8192) == base
+    assert policy.width("d", 8192) == trial
+    assert policy.next_cohort_width() == policy.accepted_cohort_width == trial
+    assert [policy.width(k, 8192) for k in "abcd"] == [trial, midpoint, midpoint, trial]
+
+
+def test_cuda_guard_never_acts_on_partial_or_split_replays():
+    """Wait for evidence at the proposed width before suppressing any peers."""
+    policy = cuda_growth_policy(2048)
+    for key in "ab":
+        policy.constrain(key, 8192)
+        policy.width(key, 8192)
+        policy.observe(key, 2048, 20.48, backlog=0, closing=False, cold=False)
+    policy.constrain("a", 8192, split=True)
+    for count in (4096, 1024):
+        policy.observe("a", count, count / 10, backlog=0, closing=False, cold=False)
+        assert policy.width("b", 8192) == 4096
 
 
 def test_cuda_max_short_and_mixed_windows_still_need_smoothed_evidence():

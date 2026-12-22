@@ -5,9 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Above 4,096 candidates, growth proceeds in steps of 2,048 with one intermediate trial after an unsuccessful full growth probe.
-
 - Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
+
+- Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Growth doubles below 4,096 and adds 2,048 thereafter. The tuner narrows failed growth intervals by bisection and skips repeating severe throughput drops across comparable scenarios.
 
 - Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence.
 

@@ -403,7 +403,11 @@ candidates. In CUDA `"max"` with automatic batches and expandable cohorts, one
 full warm replay of at least three seconds can qualify on its own. A larger batch
 must improve measured replay throughput by at least 3%. Growth doubles below 4,096
 and adds 2,048 thereafter, within memory and preparation limits. For example, if
-8,192 underperforms after 6,144, the optimizer can try 7,168 after cooldown.
+8,192 underperforms after 6,144, the next cohort can try 7,168 directly.
+It then halves the remaining interval until the last accepted and rejected
+widths are at most 256 candidates apart. If a full warm trial loses more than
+30% throughput, comparable scenarios finish the pending work in smaller batches.
+This affects dispatch sizes only. Every candidate still needs all scheduled evaluations.
 Shorter evidence windows can be more sensitive to transient load.
 
 `"off"` fixes the batch width, request accumulation and temporal history-chunk

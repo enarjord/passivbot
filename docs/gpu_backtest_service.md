@@ -516,14 +516,22 @@ in measured replay throughput. The prepared physical ceiling
 still applies. The service probes a smaller width only after a warm batch exceeded the
 proposed width. The existing conservative evidence rule requires a smaller trial to fill
 its width or a larger trial to exceed the previous width. GPU `max` normally requires at least two
-warm completed replays at the trial width. For an expandable CUDA `max` optimizer,
+warm completed replays at the trial width. For an expandable NVIDIA CUDA `max` optimizer,
 a window consisting of a single full-width warm replay lasting at least three seconds
 also qualifies for baseline, growth and trial decisions. Mixed, partial and shorter
 windows still use the standard evidence rules. CUDA growth doubles below 4,096
 candidates and adds 2,048 from 4,096 onward, subject to the existing limits. An underfilled trial rolls back and can retry
 after cooldown. GPU `max` can use a repeatedly observed intermediate width for its next trial.
-Metal `max` and expandable CUDA `max` can also try one midpoint after a fully supplied growth trial fails to improve
-throughput. If that midpoint fails, the next trial probes in the other direction.
+Metal `max` can try one midpoint after a failed full growth trial before reversing direction.
+Expandable CUDA `max` instead bisects the interval between a confirmed width and a
+failed full growth trial. Each midpoint uses the last accepted rate for comparison.
+At a gap of 256 candidates or less the controller keeps the accepted width.
+If a single full warm probe loses more than 30% throughput, the service suppresses
+the same growth step for pending or lagging datasets with matching exchange, coin
+columns, metrics, sides, transport and capacity. The slower baseline must also
+reach at least 70% of the faster one. Each retains its own baseline.
+Remaining work uses the confirmed width until the next population. No pending
+candidate is dropped. A new service starts without these transient bounds.
 Tuning uses completed production work and preserves simulation precision. GPU `max`
 can increase the initial and subsequent evaluation cohorts while preserving the selected
 parent population size. The optimizer checkpoints the pending population and the
