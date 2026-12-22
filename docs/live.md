@@ -121,6 +121,20 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Take-profit grid updates
+
+When the bot redistributes a profitable grid across nearby prices, it can replace
+one level at a time. Each resting level must correspond to exactly one current grid
+price within `order_match_tolerance_fraction`. The bot starts with the largest
+quantity reduction, checks exchange orders again and refills the missing level
+before retiring another. A distinct price tick or quantity lot no longer triggers
+the 15-second duplicate delay against a confirmed, unfilled strategy close.
+
+This can take more refreshes to finish. Other levels can remain available while an
+update waits for confirmation. A fill, changed strategy, ambiguous pairing or risk
+action can change the next plan. A single level can still leave a gap between
+cancellation and replacement.
+
 ## Cancellation updates
 
 An exchange can report zero remaining quantity when it cancels an unfilled order.

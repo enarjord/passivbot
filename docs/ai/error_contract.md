@@ -124,6 +124,26 @@ cancellations may proceed from the same current plan when every priority close w
 submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
 barrier.
 
+Before ranking cancellations, sequence ordinary multi-level `close_grid` replacements
+from the confirmed position and open orders. A pending background fills refresh
+alone must not disable sequencing. Keep fill-dependent admission, priority and
+duplicate checks intact. Require unfilled reduce-only limits on
+the correct side, profitable after fees and rounding, with no projected loss spending.
+Every resting level must map uniquely to a distinct current Rust level within the
+configured price tolerance. Charge tolerance substitutions against held size.
+When all levels are present, retire one changed level, largest reduction first.
+When exactly one is missing and fits beside all resting leaves, submit only that
+level for the grid. Recompute from scratch after each confirmation. Pending close
+writes reserve the slot under their existing recovery windows. Partial bindings,
+withdrawals, ambiguous mappings, unproven coverage, protective reducers and mode
+restrictions retain normal reconciliation. Never synthesize a replacement or
+carry one forward. All submission gates still apply.
+
+For ordinary strategy limit closes, a unique current zero-fill open order matching
+the acknowledged write by identity and terms cannot delay a distinct price tick
+or quantity lot under the recent-create guard. Retain the 15-second guard for
+duplicates and uncertain writes. Independent proof obligations still apply.
+
 Rank ordinary cancellations before selecting independent scopes and applying capacity.
 Keep priority for close withdrawals, size reductions, partial closes, unproven
 replacements and mode-required entry retirements (panic, active entry cancellation
