@@ -144,6 +144,9 @@ targeted cancel can use the reported resting quantity after a fill check started
 latest cancel reply and any later sighting. The bot retains the largest confirmed fill even
 if later order or fill data shows less. If the order disappears and then returns, a
 subsequent disappearance needs a new cancellation or confirmation of a full fill.
+On Bitget UTA futures, the bot checks the resting size (`qty`) and cumulative fills
+(`cumExecQty`). A zero quote amount alone does not delay a replacement.
+
 On Lighter, the bot checks reported partial fills even if the remaining quantity was rejected.
 A Lighter cancel confirms only removal. For an unfilled or partially filled entry, three consecutive
 order and fill refreshes must agree on the executed quantity. If the position disagrees with a

@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix unnecessary five-minute waits after cancelling unfilled Bitget UTA futures entries. Passivbot now checks the order size and cumulative fills separately from the quote amount before [confirming cancellation](docs/live.md#missing-entry-orders).
+
 - Keep a held entry eligible when current RMS is unavailable and every possible score gives the same cooldown and order-count decision. Entries still defer if the score can change timing or grid staging, timing is unproven, or a partial fill needs evaluation. Confirmed history with no increase throughout the maximum cooldown proves expiry even after restart.
 
 - Fix false `strategy.held_entry_availability` warnings when only a close defers on a flat price range and a running cooldown leaves no entry. The warning now follows the actual entry decision and identifies RMS only when it caused the deferral.

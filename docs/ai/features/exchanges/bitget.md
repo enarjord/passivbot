@@ -73,6 +73,17 @@ Handling in Passivbot:
    does not report that tuple, require an authoritative native `reduceOnly` value.
 4. Keep classic Bitget v2/mix `tradeSide`/`reduceOnly` handling separate.
 
+## UTA futures order quantities
+
+For UTA futures [open orders](https://www.bitget.com/legacy-docs/uta/trade/Get-Order-Pending),
+[order updates](https://www.bitget.com/legacy-docs/uta/websocket/private/Order-Channel)
+and [order details](https://www.bitget.com/legacy-docs/uta/trade/Get-Order-Details),
+cross-check CCXT `amount` against native `qty` and `filled` against `cumExecQty`.
+The native `amount` is in quote units and can be zero on a resting order.
+Keep the raw payload intact. Only select the native size field for a recognized
+UTA futures category with a supplied `qty`. Invalid or conflicting base quantities,
+execution or leaves still require reconciliation.
+
 ## UTA insufficient margin on entry
 
 Bitget's UTA [REST code 25203](https://www.bitget.com/docs/uta/error-code/restapi)
