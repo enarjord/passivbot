@@ -195,18 +195,24 @@ the immutable bytes. This never authorizes skipping accounting or a confirmation
 Position replay rounds only the annotated size to 12 decimal places. Subsequent fills
 and the returned final state use the unrounded size.
 
-A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
-the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
-normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
-replay-derived position annotations may be copied from the matching cached row for comparison.
-Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
-path. For encodable fills, the disposable proof retains a 32-byte SHA-256 digest of all fields
-in replay order. It hashes the event count and one length-framed, type-preserving event at a
-time, including source IDs, raw evidence, fees, and provenance (reusing precomputed digests
-for immutable compacted raw and runtime-snapshot payloads so unchanged proof checks do not
-decompress compacted raw payloads). The digest must match before and
-after replay. Evidence outside the supported encoding uses a deep copy and exact recursive
-comparison. NaN prevents proof reuse. The proof is saved only after successful publication.
+An empty or exact-duplicate-only fetch can reuse a proven replay under the same fee policy
+and Hyperliquid replay suffix. Check duplicate rows after normalization, fee enrichment,
+source-ID replacement and provenance handling. Only omitted position annotations may be
+copied from a matching cached row for comparison. An ordinary proof requires identical
+ordered inputs and outputs. The disposable SHA-256 digest covers every field of each
+length-framed event in order, followed by the event count. Immutable compact raw and runtime
+snapshots supply their own digests. Unsupported evidence uses a deep copy and exact recursive
+comparison. NaN prevents proof reuse.
+
+A strictly later append can extend an existing digest proof. Revalidate the old rows and
+replay positions over the entire history. Reuse the normalized prefix only if its ordered
+replay payloads remain byte-identical, including nested evidence. New rows must omit both
+position annotations and retain every other field in order. Extend the proof with the
+actual annotated rows, including both size and price. Pending PnL, PnL observations,
+corrections, source replacements, ignored overlaps and additions to an existing timestamp
+cohort take the ordinary path. The append itself always runs reconstruction and the usual
+day and checkpoint writes. Only a subsequent fresh fetch can report replay reuse.
+
 When `update_pnls` completes an unchanged `replay_reused` refresh with a matching proof digest,
 it may reuse the cached fill-surface signature and skip redundant new/enrichment full-tape scans.
 Duplicate days are verified once using final annotated rows, so a missing or partially published

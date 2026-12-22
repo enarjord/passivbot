@@ -2698,8 +2698,24 @@ def _encodable_fill_scalar(value: object) -> bool:
     return False
 
 
+def _replay_row_bytes(row: dict) -> bytes | None:
+    """Snapshot a validated replay input, including mutable evidence, before annotation."""
+    try:
+        if "provenance" in row:
+            row = {**row, "provenance": _expand_fill_provenance(row["provenance"])}
+        return marshal.dumps(row, 2)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
 def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes | None:
-    digest = hashlib.sha256()
+    return _extend_fill_digest(hashlib.sha256(), tape, count=len(tape), validate=validate)
+
+
+def _extend_fill_digest(
+    digest, tape: list[FillEvent], *, count: int, validate: bool = True
+) -> bytes | None:
+    """Frame the count last so a validated prefix can continue hashing new rows."""
     sha256 = hashlib.sha256
     mdumps = marshal.dumps
     other_fields = _fill_event_other_fields
@@ -2710,7 +2726,6 @@ def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes 
     fill_event_type = FillEvent
     raw_index = _FILL_RAW_INDEX
     try:
-        digest.update(len(tape).to_bytes(8, "big"))
         for event in tape:
             if type(event) is not fill_event_type:
                 return None
@@ -2795,7 +2810,9 @@ def _fill_tape_digest(tape: list[FillEvent], *, validate: bool = True) -> bytes 
             digest.update(encoded)
     except (TypeError, ValueError, OverflowError, RecursionError):
         return None
-    return digest.digest()
+    framed = digest.copy()
+    framed.update(count.to_bytes(8, "big"))
+    return framed.digest()
 
 
 @dataclass(frozen=True)
@@ -5127,8 +5144,15 @@ class FillEventsManager:
         *,
         flat_replay_start_ms: int,
         pnl_observations: Sequence[PnlObservation] = (),
-    ) -> tuple[list[FillEvent], set[str]]:
-        for raw in payload:
+        stable_prefix: Sequence[FillEvent] = (),
+    ) -> tuple[list[FillEvent], set[str], bool]:
+        # A proven prefix has already resolved its fees under this policy.
+        # Still replay positions over every row, including raw overrides and
+        # timestamp cohorts. Never seed the suffix from a rounded annotation.
+        prefix_size = len(stable_prefix)
+        before = [_replay_row_bytes(row) for row in payload[:prefix_size]]
+        fee_rows = payload[prefix_size:] if prefix_size else payload
+        for raw in fee_rows:
             self._apply_fee_policy(raw)
         ensure_qty_signage(payload)
         order_same_timestamp_fills(payload)
@@ -5141,8 +5165,22 @@ class FillEventsManager:
         if any(_payload_pnl_status(row) == "pending" for row in payload):
             days = self._synthesize_missing_pnls(payload)
         days.update(self._reconcile_pnl_observations(payload, pnl_observations))
-        events = [FillEvent.from_dict(row, previous=previous.get(row["id"])) for row in payload]
-        return events, days
+        if prefix_size and (
+            len(payload) < prefix_size or any(
+                original is None or original != _replay_row_bytes(row)
+                for original, row in zip(before, payload)
+            )
+        ):
+            # A change in order, accounting or nested evidence invalidates
+            # prefix reuse. Keep the replayed values and rebuild every row.
+            for row in payload[:prefix_size]:
+                self._apply_fee_policy(row)
+            prefix_size = 0
+        remaining = payload[prefix_size:] if prefix_size else payload
+        events = [FillEvent.from_dict(row, previous=previous.get(row["id"])) for row in remaining]
+        if prefix_size:
+            events = [*stable_prefix, *events]
+        return events, days, bool(prefix_size)
 
     def _normalize_loaded_fill_tape(
         self, events: list[FillEvent], *, flat_replay_start_ms: int
@@ -5159,7 +5197,10 @@ class FillEventsManager:
             _restore_cached_bitget_fill_sides(payload)
         elif exchange == "okx":
             _restore_cached_okx_net_position_sides(payload)
-        return self._replay_fill_payload(payload, by_id, flat_replay_start_ms=flat_replay_start_ms)
+        replayed, days, _ = self._replay_fill_payload(
+            payload, by_id, flat_replay_start_ms=flat_replay_start_ms
+        )
+        return replayed, days
 
     async def ensure_loaded(self, *, allow_legacy_contract: bool = False) -> None:
         if self._loaded:
@@ -6267,6 +6308,7 @@ class FillEventsManager:
         pnl_observations: list[PnlObservation],
         *,
         replay_candidate: bool,
+        append_count: int = 0,
         proof: _FillReplayProof | None,
         flat_replay_start_ms: int,
     ) -> tuple[list[FillEvent], set[str], _FillReplayProof | None, bool]:
@@ -6280,6 +6322,27 @@ class FillEventsManager:
         if not events:
             return events, set(), None, False
 
+        prefix = []
+        prefix_hash = tail_digest = None
+        if (
+            0 < append_count < len(events)
+            and not pnl_observations
+            and proof is not None
+            and proof.digest is not None
+            and proof.fee_policy == fee_policy
+            and proof.flat_replay_start_ms == flat_replay_start_ms
+            and events[-append_count].timestamp > events[-append_count - 1].timestamp
+            and not any(ev.pnl_pending for ev in events)
+        ):
+            # Compare the actual sorted prefix, including any in-place edits.
+            # Continue this same hash after checking the new rows.
+            prefix_hash = hashlib.sha256()
+            history = events[:-append_count]
+            if _extend_fill_digest(prefix_hash, history, count=len(history)) == proof.digest:
+                tail_digest = _fill_tape_digest(events[-append_count:])
+                if tail_digest is not None:
+                    prefix = history
+
         before_digest = before_replay = None
         if replay_candidate:
             before_digest = _fill_tape_digest(events, validate=True)
@@ -6291,11 +6354,12 @@ class FillEventsManager:
         # raw and provenance are read without materializing either on the
         # published event.
         payload = [event._to_dict(for_replay=True) for event in events]
-        events, replay_days = self._replay_fill_payload(
+        events, replay_days, prefix_reused = self._replay_fill_payload(
             payload,
             updated_map,
             flat_replay_start_ms=flat_replay_start_ms,
             pnl_observations=pnl_observations,
+            stable_prefix=prefix,
         )
         # A policy change can repair a fee even on an empty fetch.
         hyperliquid = self.exchange.lower() == "hyperliquid"
@@ -6305,21 +6369,31 @@ class FillEventsManager:
                 event.fee_paid != previous.fee_paid
                 or event.fee_quality != previous.fee_quality
                 or event.fee_source != previous.fee_source
-                or (hyperliquid and event != previous)
+                or (hyperliquid and event is not previous and event != previous)
             ):
                 replay_days.add(_day_key(event.timestamp))
 
-        replay_proven = False
-        if not replay_days:
-            if before_digest is not None:
-                replay_proven = before_digest == _fill_tape_digest(events, validate=True)
-            elif before_replay is not None:
-                replay_proven = _same_fill_tape(events, before_replay)
-        next_proof = (
-            _FillReplayProof(fee_policy, flat_replay_start_ms, before_digest, before_replay)
-            if replay_proven
-            else None
-        )
+        next_proof = None
+        if prefix_reused:
+            # An annotation can itself require a day write. Compare all
+            # other fields in order, then hash the actual annotated rows.
+            appended = events[len(prefix) :]
+            unannotated = [
+                replace(
+                    ev, raw=_stored_fill_raw(ev), provenance=_stored_fill_provenance(ev),
+                    psize=0.0, pprice=0.0,
+                )
+                for ev in appended
+            ]
+            if _fill_tape_digest(unannotated) == tail_digest:
+                digest = _extend_fill_digest(prefix_hash, appended, count=len(events))
+                if digest is not None:
+                    next_proof = _FillReplayProof(fee_policy, flat_replay_start_ms, digest, None)
+        elif not replay_days:
+            if before_digest is not None and before_digest == _fill_tape_digest(events):
+                next_proof = _FillReplayProof(fee_policy, flat_replay_start_ms, before_digest, None)
+            elif before_replay is not None and _same_fill_tape(events, before_replay):
+                next_proof = _FillReplayProof(fee_policy, flat_replay_start_ms, None, before_replay)
         return events, replay_days, next_proof, False
 
     async def refresh(
@@ -6393,6 +6467,7 @@ class FillEventsManager:
                 for source_id in ev.source_ids:
                     source_id_index[str(source_id)].add(ev.id)
         added_ids: set[str] = set()
+        explicit_annotations = False
         all_days_persisted: set[str] = set()
         duplicate_days: set[str] = set()
         received_rows = duplicate_rows = changed_overlap_rows = ignored_overlap_rows = 0
@@ -6412,7 +6487,7 @@ class FillEventsManager:
 
         async def handle_batch(batch: List[Dict[str, object]]) -> None:
             nonlocal received_rows, duplicate_rows, changed_overlap_rows, ignored_overlap_rows
-            nonlocal day_replacements
+            nonlocal day_replacements, explicit_annotations
             received_rows += len(batch)
             ensure_qty_signage(batch)
             days_touched: set[str] = set()
@@ -6591,6 +6666,8 @@ class FillEventsManager:
                         source_id_index[source_id].add(event.id)
                 if prev is None and not replaced_ids:
                     added_ids.add(event.id)
+                    if "psize" in raw or "pprice" in raw:
+                        explicit_annotations = True
                 day = _day_key(event.timestamp)
                 days_touched.add(day)
             if not days_touched:
@@ -6704,6 +6781,13 @@ class FillEventsManager:
                 (not fetched_batches and not fetched_events)
                 or (received_rows > 0 and received_rows == duplicate_rows)
             )
+            clean_append = (
+                not explicit_annotations
+                and not changed_overlap_rows
+                and not ignored_overlap_rows
+                and received_rows == duplicate_rows + len(added_ids)
+                and len(updated_map) == len(self._events) + len(added_ids)
+            )
             bounded_repair = (
                 start_ms is not None and end_ms is not None and degraded_pnl_aux_range is None
             )
@@ -6716,6 +6800,7 @@ class FillEventsManager:
                 updated_map,
                 pnl_observations,
                 replay_candidate=replay_candidate,
+                append_count=len(added_ids) if clean_append else 0,
                 proof=proof,
                 flat_replay_start_ms=flat_replay_start_ms,
             )
@@ -6764,8 +6849,7 @@ class FillEventsManager:
 
         self._events = new_events
         # Publish the proof only after persistence and checkpoint work succeeds.
-        if unchanged or not all_days_persisted:
-            self._empty_refresh_proof = next_proof
+        self._empty_refresh_proof = next_proof
 
         # Consolidated refresh summary log
         # Only log at INFO when there are actually new fills; routine refreshes go to DEBUG

@@ -866,6 +866,180 @@ async def test_duplicate_repairs_durable_raw_evidence_type(tmp_path):
     assert manager.cache.load()[0].raw[0]["reported"] is False
 
 
+def partial_close(opening, **overrides):
+    return {
+        **opening, "id": "partial", "timestamp": opening["timestamp"] + 86_400_000,
+        "side": "sell", "qty": 0.5, "price": 102.0, "pnl": 1.0,
+        "fees": [{"currency": "USDT", "cost": 0.01}],
+        "raw": [{"source": "fetch_my_trades", "data": {"id": "partial", "maker": True}}],
+        **overrides,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exchange", ["bybit", "hyperliquid", "example"])
+async def test_clean_append_proves_next_duplicate_against_full_replay(tmp_path, exchange):
+    cached, reference = [
+        fem.FillEventsManager(exchange=exchange, user="test", fetcher=Fetcher(), cache_path=path)
+        for path in (tmp_path / "cached", tmp_path / "reference")
+    ]
+    opening = Fetcher().events[0]
+    close = partial_close(opening)
+    for manager in (cached, reference):
+        await manager.refresh()
+        await manager.refresh()
+        assert manager._empty_refresh_proof is not None
+
+    for index, batch in enumerate((
+        [opening, close],
+        [close, opening],
+        [{**close, "pnl": 1.25}],
+        [{**close, "pnl": 1.25, "fees": [{"currency": "USDT", "cost": 0.03}]}],
+    )):
+        reference._empty_refresh_proof = None
+        for manager in (cached, reference):
+            manager.fetcher.events = batch
+        work = await cached.refresh()
+        full = await reference.refresh()
+        assert work.replay_reused == (index == 1)
+        assert not full.replay_reused
+        assert replace(work, replay_reused=False) == full
+        if index == 0:
+            assert cached._empty_refresh_proof.digest == fem._fill_tape_digest(cached.get_events())
+        if index == 1:
+            assert work.duplicate_rows == 2 and work.day_replacements == 0
+        assert len(cached.fetcher.calls) == index + 3
+        assert fem._same_fill_tape(cached.get_events(), reference.get_events())
+        assert cached.reconstruct_equity_curve(1000) == reference.reconstruct_equity_curve(1000)
+        assert fem._same_fill_tape(cached.cache.load(), reference.cache.load())
+        for day in (fem._day_key(row["timestamp"]) for row in (opening, close)):
+            file = f"{day}.json"
+            assert (tmp_path / "cached" / file).read_bytes() == (
+                tmp_path / "reference" / file
+            ).read_bytes()
+    assert [(ev.id, ev.psize, ev.pprice) for ev in cached.get_events()] == [
+        ("open", 2.0, 100.0), ("partial", 1.5, 100.0)
+    ]
+    assert cached.get_pnl_sum() == pytest.approx(cached.get_events()[0].fee_paid + 1.25 - 0.03)
+
+
+@pytest.mark.asyncio
+async def test_successive_appends_keep_a_complete_proof_without_rehashing_history(tmp_path, monkeypatch):
+    manager = await ready(tmp_path)
+    opening = Fetcher().events[0]
+    close = partial_close(opening)
+    second = {**close, "id": "second", "timestamp": close["timestamp"] + 1, "raw": []}
+    third = {**second, "id": "third", "timestamp": second["timestamp"] + 1}
+    manager.fetcher.events = [second, close]
+    assert not (await manager.refresh()).replay_reused
+    assert manager._empty_refresh_proof.digest == fem._fill_tape_digest(manager.get_events())
+
+    histories = []
+    extend = fem._extend_fill_digest
+
+    def counted(digest, tape, **kwargs):
+        histories.append([event.id for event in tape])
+        return extend(digest, tape, **kwargs)
+
+    manager.fetcher.events = [third]
+    with monkeypatch.context() as patch:
+        patch.setattr(fem, "_extend_fill_digest", counted)
+        assert not (await manager.refresh()).replay_reused
+    assert [rows for rows in histories if "open" in rows] == [["open", "partial", "second"]]
+    assert manager._empty_refresh_proof.digest == fem._fill_tape_digest(manager.get_events())
+    assert (await manager.refresh()).replay_reused
+    assert [(ev.id, ev.psize) for ev in manager.get_events()] == [
+        ("open", 2.0), ("partial", 1.5), ("second", 1.0), ("third", 0.5)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["late", "equal", "explicit", "policy", "regroup", "prefix"])
+async def test_uncertain_append_cannot_seed_proof(tmp_path, change):
+    manager = await ready(tmp_path)
+    opening = Fetcher().events[0]
+    close = partial_close(opening)
+    if change in ("late", "equal"):
+        close["timestamp"] = opening["timestamp"] - int(change == "late")
+    elif change == "explicit":
+        close["pprice"] = 123.0
+    elif change == "policy":
+        manager.max_abs_fee_fraction = 0.00001
+    elif change == "regroup":
+        close["source_ids"] = ["open", "partial"]
+    else:
+        manager.get_events()[0].raw.append({"fact": True})
+    manager.fetcher.events = [close]
+    assert not (await manager.refresh()).replay_reused
+    assert manager._empty_refresh_proof is None
+    manager.fetcher.events = []
+    assert not (await manager.refresh()).replay_reused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["psize", "pprice", "raw", "fees"])
+async def test_append_proof_includes_annotations_and_nested_evidence(tmp_path, field):
+    manager = await ready(tmp_path)
+    manager.fetcher.events = [partial_close(Fetcher().events[0])]
+    await manager.refresh()
+    assert manager._empty_refresh_proof is not None
+    event = manager._events[-1]
+    if field == "raw":
+        event.raw[0]["data"]["maker"] = 1
+    elif field == "fees":
+        event.fees[0]["cost"] = 0.02
+    else:
+        manager._events[-1] = replace(event, **{field: 99.0})
+    manager.fetcher.events = []
+    assert not (await manager.refresh()).replay_reused
+    assert manager.get_events()[-1].psize == 1.5
+    assert manager.get_events()[-1].pprice == 100.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+async def test_append_rejects_mutation_during_annotation(tmp_path, monkeypatch, index):
+    manager = await ready(tmp_path)
+    manager.fetcher.events = [partial_close(Fetcher().events[0])]
+    annotate = fem.compute_psize_pprice
+
+    def mutate(rows):
+        annotate(rows)
+        rows[index]["raw"].append({"changed": True})
+
+    monkeypatch.setattr(fem, "compute_psize_pprice", mutate)
+    await manager.refresh()
+    assert manager.get_events()[index].raw[-1] == {"changed": True}
+    assert manager._empty_refresh_proof is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_append_proof_waits_for_final_day_publication(tmp_path, monkeypatch, error):
+    manager = await ready(tmp_path)
+    manager.fetcher.events = [partial_close(Fetcher().events[0])]
+    save = manager._save_refresh_days
+
+    async def fail_final(days):
+        if any(row.psize > 0 for rows in days.values() for row in rows):
+            raise error()
+        return await save(days)
+
+    monkeypatch.setattr(manager, "_save_refresh_days", fail_final)
+    with pytest.raises(error):
+        await manager.refresh()
+    assert manager._empty_refresh_proof is None
+    assert [row.id for row in manager.get_events()] == ["open"]
+    monkeypatch.setattr(manager, "_save_refresh_days", save)
+    assert not (await manager.refresh()).replay_reused
+    assert manager.cache.load() == manager.get_events()
+    restarted = fem.FillEventsManager(
+        exchange="example", user="test", fetcher=manager.fetcher, cache_path=tmp_path
+    )
+    assert not (await restarted.refresh()).replay_reused
+    assert restarted.get_events() == manager.get_events()
+
+
 @pytest.mark.asyncio
 async def test_duplicate_only_refresh_can_establish_proof_without_empty_fetch(tmp_path):
     manager = await ready(tmp_path)
