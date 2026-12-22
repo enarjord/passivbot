@@ -3476,6 +3476,22 @@ def test_disk_coverage_requires_disk_boundaries_and_keeps_open_tail(tmp_path):
     assert recovered["missing_candles"] == 0
 
 
+def test_disk_coverage_requires_readable_prior_shard_for_leading_gap(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "SPARSE/USDT:USDT"
+    start, end = 1440 * ONE_MIN_MS, 1442 * ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(1439, 1442))
+    cm._record_verified_gap(symbol, start, end - ONE_MIN_MS, reason=GAP_REASON_NO_TRADES)
+    assert cm.check_disk_coverage(symbol, start, end)["ok"]
+
+    # The index still advertises a predecessor but the price is no longer readable.
+    Path(cm._shard_path(symbol, "1970-01-01")).write_bytes(b"truncated")
+    report = cm.check_disk_coverage(symbol, start, end)
+    assert not report["ok"]
+    assert report["verified_no_trade_missing_candles"] == 0
+    assert report["missing_spans"] == [(start, end - ONE_MIN_MS)]
+
+
 def test_disk_coverage_splits_unresolved_minutes_and_rechecks_late_rows(tmp_path):
     cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
     symbol = "MIXED/USDT:USDT"

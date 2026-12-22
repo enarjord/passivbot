@@ -4870,6 +4870,7 @@ class CandlestickManager:
             prior = int(np.searchsorted(disk_rows["ts"], threshold))
             if prior:
                 best = int(disk_rows["ts"][prior - 1])
+        loaded_prior = best
         if include_runtime and tf_norm == "1m":
             try:
                 cached = self._cache.get(symbol)
@@ -4886,8 +4887,6 @@ class CandlestickManager:
             idx = (
                 self._ensure_symbol_index(symbol, timeframe=tf_norm) if index is None else index
             )
-            # A disk audit requires a loaded row or a surviving shard. The
-            # finalization watermark alone cannot establish a disk predecessor.
             meta_last = idx.get("meta", {}).get("last_final_ts")
             if include_runtime and meta_last is not None:
                 meta_i = int(meta_last)
@@ -4906,6 +4905,13 @@ class CandlestickManager:
                         best = max_i if best is None else max(best, max_i)
         except Exception:
             pass
+        if not include_runtime and best != loaded_prior:
+            # The index locates an earlier shard but cannot prove it is readable.
+            rows = self._load_from_disk(
+                symbol, best, best, timeframe=tf_norm, merge_memory_cache=False
+            )
+            if rows is None or not np.any(rows["ts"] == best):
+                return loaded_prior
         return best
 
     # ----- Known gap helpers -----
