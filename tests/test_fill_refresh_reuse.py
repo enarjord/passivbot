@@ -368,6 +368,104 @@ async def test_refresh_recompacts_raw_and_proof_detects_mutation(tmp_path):
     ]
 
 
+@pytest.mark.asyncio
+async def test_replay_matches_recompression_through_correction_and_restart(tmp_path, monkeypatch):
+    async def exercise(path):
+        fetcher = Fetcher()
+        entry = fetcher.events[0]
+        entry.update(raw=[{"source": "example", "data": {"value": False}}])
+        manager = fem.FillEventsManager(
+            exchange="example", user="test", fetcher=fetcher, cache_path=path
+        )
+        await manager.refresh()
+        original = fem._stored_fill_raw(manager.get_events()[0])
+        close = {
+            **entry, "id": "close", "timestamp": entry["timestamp"] + 1,
+            "side": "sell", "price": 102.0, "pnl_status": "pending",
+            "raw": [{"source": "example", "data": {"value": 2}}],
+        }
+        results = []
+        for batch in (
+            [close], [close], [close],
+            [{**entry, "qty": 3.0, "raw": [{"source": "example", "data": {"value": 0}}]}],
+            [{**close, "pnl": 5.0, "pnl_status": "complete",
+              "fees": [{"cost": 0.02, "currency": "USDT"}]}],
+        ):
+            fetcher.events = batch
+            work = await manager.refresh()
+            events = manager.get_events()
+            persisted = fem._fill_tape_digest(manager.cache.load())
+            results.append((work, fem._fill_tape_digest(events), persisted))
+            if len(results) == 1:
+                retained = fem._stored_fill_raw(events[0]) is original
+        restarted = fem.FillEventsManager(
+            exchange="example", user="test", fetcher=fetcher, cache_path=path
+        )
+        with monkeypatch.context() as patch:
+            loaded = restarted.cache.load()
+            patch.setattr(restarted.cache, "load", lambda **kwargs: loaded)
+            await restarted.ensure_loaded()
+        assert restarted.get_events() == manager.get_events()
+        for cached, replayed in zip(loaded, restarted.get_events(), strict=True):
+            assert (fem._stored_fill_raw(cached) is fem._stored_fill_raw(replayed)) == retained
+        return retained, results, fem._fill_tape_digest(restarted.get_events())
+
+    retained, results, digest = await exercise(tmp_path / "reuse")
+    assert retained
+    assert [work.replay_reused for work, _, _ in results] == [False, False, True, False, False]
+    compact = fem._compact_fill_raw
+    monkeypatch.setattr(
+        fem, "_compact_fill_raw", lambda raw, fees, previous=None: compact(raw, fees)
+    )
+    reused, reference, reference_digest = await exercise(tmp_path / "rebuild")
+    assert not reused
+    assert results == reference
+    assert digest == reference_digest is not None
+
+
+@pytest.mark.asyncio
+async def test_replay_rechecks_expanded_evidence_before_reusing_compact_raw(tmp_path, monkeypatch):
+    fetcher = Fetcher()
+    fetcher.events[0]["raw"] = [{"data": {"cost": 0.01, "flag": True}}]
+    manager = fem.FillEventsManager(
+        exchange="example", user="test", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh()
+    before, = manager.get_events()
+    fetcher.events = []
+    annotate = fem.compute_psize_pprice
+
+    def mutate(rows):
+        annotate(rows)
+        rows[0]["raw"][0]["data"]["flag"] = 1
+
+    monkeypatch.setattr(fem, "compute_psize_pprice", mutate)
+    await manager.refresh()
+    after, = manager.get_events()
+    assert manager._empty_refresh_proof is None
+    assert before.to_dict()["raw"][0]["data"]["flag"] is True
+    assert type(after.to_dict()["raw"][0]["data"]["flag"]) is int
+
+    # Even byte-identical raw data cannot be compacted if fees now alias it.
+    row = after.to_dict()
+    row["fees"] = [row["raw"][0]["data"]]
+    aliased = fem.FillEvent.from_dict(row, previous=after)
+    assert aliased.raw[0]["data"] is aliased.fees[0]
+
+
+def test_position_annotations_round_only_the_output():
+    first = {**Fetcher().events[0], "qty": 1.0 / 3.0}
+    second = {**first, "price": 120.0, "timestamp": first["timestamp"] + 1}
+    key = (first["symbol"], "long")
+    state = fem.compute_psize_pprice([second, first], {key: (1.0, 100.0)})
+    size = 1.0 + first["qty"]
+    final = size + second["qty"]
+    basis = (size * first["pprice"] + second["qty"] * second["price"]) / final
+    assert first["psize"] == round(size, 12) != size
+    assert second["psize"] == round(final, 12)
+    assert state[key] == (final, basis)
+
+
 def test_fill_event_interns_only_categorical_fields():
     payload = {
         **Fetcher().events[0],
