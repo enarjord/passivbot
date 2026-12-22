@@ -358,8 +358,9 @@ logs, runtime windows, and immutable manifests.
    clamped out of the recent-fill window and strand a late-arriving component. Expand a legacy
    coalesced row only when its composite ID, canonical `source_ids`, component identities, and
    cohort fields match, position-chain data is finite, and weighted price, signed effective
-   quantity, gross PnL, and signed fees reconcile to the aggregate. For a fee estimate, reconcile
-   the retained reported quote amounts before applying fee policy to each component. An unreconciled aggregate is a
+   quantity, gross PnL, and signed fees reconcile to the aggregate. For an estimated parent,
+   reconcile the reported charges before applying policy to individual fills. Each non-quote
+   currency must net to zero on both sides of that comparison. An unreconciled aggregate is a
    cache-contract failure: quarantine the cache and rebuild the configured lookback before
    accepting individually fetched components.
 

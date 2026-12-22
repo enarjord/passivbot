@@ -1596,24 +1596,28 @@ def _hyperliquid_coalesced_reconciliation_failure(
     if parent_qty is None or any(qty is None for qty in child_qtys):
         return "signed_qty"
 
-    # A cached estimate cannot establish or contradict the sum of reported charges.
-    # Reconcile the original quote amounts before applying policy to each child.
     estimated_parent = _fee_is_estimate(event)
-    quote = _quote_currency_from_symbol(event.get("symbol"))
+    parent_entries, child_entries = [], []
     for component in (event, *children):
         entries = _fee_entries(component.get("fees")) + _fee_entries(component.get("fee"))
-        # The general extractor is deliberately provisional for ingestion; an
-        # aggregate proof instead requires every reported component to be known.
-        if any(not _fee_entry_has_reported_amount(entry) for entry in entries):
-            return "accounting"
-        if not entries and not _fee_entry_has_reported_amount(component):
-            return "accounting"
-        if estimated_parent and (
-            not entries or any(_fee_entry_currency(fee) not in ("", quote) for fee in entries)
-        ):
+        if not entries and (estimated_parent or not _fee_entry_has_reported_amount(component)):
             return "accounting"
         if component is event:
             parent_entries = entries
+        else:
+            child_entries.extend(entries)
+
+    # An estimate cannot prove the reported fee sum. Both sides must resolve
+    # without a ticker. A zero net amount in another currency needs no price.
+    quote = _quote_currency_from_symbol(event.get("symbol"))
+    for entries in (parent_entries, child_entries):
+        amounts, unresolved = _reported_fee_amounts_by_currency(entries)
+        if unresolved:
+            return "accounting"
+        if estimated_parent and any(
+            amount != 0.0 and currency not in ("", quote) for currency, amount in amounts.items()
+        ):
+            return "accounting"
 
     try:
         parent_pnl = float(event.get("pnl") or 0.0)

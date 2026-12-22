@@ -12061,21 +12061,54 @@ def test_order_same_timestamp_fills_keeps_distinct_timestamps_untouched():
     assert [ev["id"] for ev in events] == original
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mismatch", [False, True])
-async def test_hyperliquid_aggregate_reconciles_reported_fees_before_sanity_policy(
-    tmp_path, mismatch
-):
+def _hyperliquid_fee_aggregate(currency, costs):
     components = []
-    for i in range(2):
+    for i, cost in enumerate(costs):
         event = _hyperliquid_same_millisecond_events()[0]
         trade = event["raw"][0]["data"]
         event["id"] = trade["id"] = trade["info"]["tid"] = str(i + 1)
         event["client_order_id"] = ""
         trade["info"]["startPosition"] = str(i * event["qty"])
-        event["fees"]["cost"] = trade["fee"]["cost"] = 1.0
+        event["fees"] = {"currency": currency, "cost": cost}
+        trade["fee"] = dict(event["fees"])
         components.append(event)
     aggregate, = fem._coalesce_events(components)
+    return aggregate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("costs,mixed", [
+    ((0.0, 0.0), False), ((1.0, -1.0), False), ((1.0, 1.0), False), ((1.0, -1.0), True),
+])
+async def test_hyperliquid_cached_estimate_requires_resolved_currency_totals(tmp_path, costs, mixed):
+    aggregate = _hyperliquid_fee_aggregate("HYPE", costs)
+    if mixed:
+        # Equal amounts in different currencies cannot cancel each other.
+        aggregate["raw"][0]["data"]["fee"]["currency"] = "USDC"
+    aggregate.update(
+        pnl_contract=fem.PNL_CONTRACT_CURRENT, fee_paid=-0.04,
+        fee_source=fem.FEE_SOURCE_FALLBACK_PCT, fee_quality=fem.FEE_QUALITY_FALLBACK,
+    )
+    manager = FillEventsManager(
+        exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
+    )
+    manager.cache.save([FillEvent.from_dict(aggregate)])
+    if mixed or sum(costs):
+        with pytest.raises(FillEventCacheContractError, match="reason=accounting"):
+            await manager.ensure_loaded()
+        return
+    await manager.ensure_loaded()
+    assert [ev.id for ev in manager.get_events()] == ["1", "2"]
+    if not any(costs):
+        assert all(ev.fee_paid == 0.0 for ev in manager.get_events())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", [False, True])
+async def test_hyperliquid_aggregate_reconciles_reported_fees_before_sanity_policy(
+    tmp_path, mismatch
+):
+    aggregate = _hyperliquid_fee_aggregate("USDC", [1.0, 1.0])
     manager = FillEventsManager(
         exchange="hyperliquid", user="test", fetcher=_StaticFetcher([]), cache_path=tmp_path
     )
