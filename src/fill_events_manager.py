@@ -6552,6 +6552,26 @@ class FillEventsManager:
                         psize=event.psize if "psize" in raw else prev.psize,
                         pprice=event.pprice if "pprice" in raw else prev.pprice,
                     )
+                    # A repeated execution can lack a fresh conversion price.
+                    # Compare using the prior replacement only for duplicate
+                    # detection. Any change in execution or fee evidence still
+                    # publishes the newly resolved event.
+                    if (
+                        raw.get("fee_unresolved_non_quote")
+                        and event.fees
+                        and prev.fee_quality == FEE_QUALITY_SANITY_REPLACED
+                        and prev.fee_conversion_source == "ticker"
+                    ):
+                        candidate = replace(
+                            candidate,
+                            raw=_stored_fill_raw(candidate),
+                            provenance=_stored_fill_provenance(candidate),
+                            fee_paid=prev.fee_paid,
+                            fee_source=prev.fee_source,
+                            fee_quality=prev.fee_quality,
+                            fee_ratio=prev.fee_ratio,
+                            fee_conversion_source=prev.fee_conversion_source,
+                        )
                     if candidate == prev and _same_fill_payload(candidate, prev):
                         duplicate_rows += 1
                         duplicate_days.add(_day_key(prev.timestamp))

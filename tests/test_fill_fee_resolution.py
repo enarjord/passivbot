@@ -119,7 +119,8 @@ async def test_sanity_replacement_survives_publication_and_restart(
 
 
 @pytest.mark.asyncio
-async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, clock):
+@pytest.mark.parametrize("repeat_raw", [False, True])
+async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, clock, repeat_raw):
     api = TickerApi(clock)
     api.price = 500.0
     row = dict(fill({"currency": "BNB", "cost": 0.1}, clock.ms), price=100.0)
@@ -129,7 +130,9 @@ async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, 
 
     # Without a fresh conversion, replay retains the historical decision.
     api.failed = True
-    fills = manager(tmp_path, api, [cached], fallback_fee_fraction=0.0003)
+    # A venue repeats its own execution without our stored accounting fields.
+    repeat = row if repeat_raw else cached
+    fills = manager(tmp_path, api, [repeat], fallback_fee_fraction=0.0003)
     await fills.refresh()
     event = fills.get_events()[0]
     assert event.fee_paid == pytest.approx(-0.07)
@@ -139,6 +142,16 @@ async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, 
     assert meta["fee_sanity_replaced"]
     assert meta["fee_fallback_reason"] == fem.FEE_FALLBACK_REASON_SANITY_REPLACED
     assert "fee_original_paid" not in meta
+
+    assert fills.cache.load()[0].fee_paid == pytest.approx(-0.07)
+    if repeat_raw:
+        # Even without a price, changed fee evidence must replace the old row.
+        fills.fetcher.rows = [dict(row, fees={"currency": "BNB", "cost": 0.2})]
+        work = await fills.refresh()
+        assert work.changed_overlap_rows == 1
+        assert fills.cache.load()[0].fees["cost"] == 0.2
+        assert fills.get_events()[0].fee_quality == fem.FEE_QUALITY_FALLBACK
+        fills.fetcher.rows = [row]
 
     # A fresh quote can reprice the outlier under the new policy.
     api.failed = False

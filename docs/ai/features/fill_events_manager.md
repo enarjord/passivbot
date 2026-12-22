@@ -25,7 +25,9 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    Constructing a current event preserves the manager's fee decision. Replay rechecks retained
    amounts for fallback and rate estimates under the active policy and persists corrections.
    Unresolved historical estimates retain their original amount and quality, including a
-   converted sanity replacement when replay lacks a fresh ticker. Same-currency offsetting
+   converted sanity replacement when replay lacks a fresh ticker. This also applies when
+   the venue repeats the same execution and fee evidence without a fresh conversion.
+   Changes to the evidence still go through normal correction handling. Same-currency offsetting
    fees need no ticker when their net amount is zero.
    Coalescing preserves missing or malformed fee amounts for fallback resolution.
    A zero non-quote fee needs no ticker and records `fee_conversion_source=zero_amount`.
@@ -185,6 +187,13 @@ evidence, including aliased mutable containers, stays expanded. Internal compari
 serialization, and replay can read the stored raw evidence without changing the event.
 Public `event.raw` access materializes and retains a mutable plain list on that event.
 Its in-place changes are visible to later replay proof checks.
+
+Cache load and refresh share accounting reconstruction. A matching ID only locates a
+candidate for compressed storage reuse. After normalization and alias checks across raw
+evidence and fees, the SHA-256 digest of the encoded raw tree must match before reusing
+the immutable bytes. This never authorizes skipping accounting or a confirmation read.
+Position replay rounds only the annotated size to 12 decimal places. Subsequent fills
+and the returned final state use the unrounded size.
 
 A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
 the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
