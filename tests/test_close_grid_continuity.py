@@ -162,6 +162,23 @@ async def test_unproven_grid_keeps_normal_reconciliation(case):
     assert {id(o) for o in creates} == {id(o) for o in targets}
 
 
+@pytest.mark.parametrize("missing", [False, True])
+async def test_pending_fill_history_does_not_drain_confirmed_grid(missing, execution_shell):
+    rows, targets = grid()
+    if missing:
+        rows.pop(1)
+    bot = GridBot(rows)
+    bot._authoritative_pending_confirmations = {"fills": bot._ensure_freshness_ledger().epoch + 1}
+    cancels, creates = await bot.plan(targets)
+    await executor.execute_order_plan(bot, cancels, creates)
+    if missing:
+        assert not bot.cancelled
+        assert bot.created == [targets[1]]
+    else:
+        assert len(bot.cancelled) == 1
+        assert not bot.created
+
+
 async def test_interruption_and_new_intent_after_first_cancel(execution_shell):
     rows, targets = grid()
     bot = GridBot(rows)
@@ -218,7 +235,7 @@ def test_confirmed_nearby_levels_and_exact_duplicates(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "kind", ["missing", "conflict", "partial", "pending", "ambiguous", "entry"]
+    "kind", ["missing", "conflict", "partial", "pending", "fills", "ambiguous", "entry"]
 )
 def test_uncertain_or_unrelated_create_retains_bounded_delay(kind, monkeypatch):
     monkeypatch.setattr(reconciler, "_utc_ms", lambda: 10_000)
@@ -235,6 +252,8 @@ def test_uncertain_or_unrelated_create_retains_bounded_delay(kind, monkeypatch):
         rows[0].update(filled=1, remaining=99)
     elif kind == "pending":
         bot._authoritative_pending_confirmations = {"positions": 2}
+    elif kind == "fills":
+        bot._authoritative_pending_confirmations = {"fills": 2}
     elif kind == "ambiguous":
         bot.recent_order_executions.insert(0, dict(recent, id=None, execution_timestamp=8_000))
     elif kind == "entry":

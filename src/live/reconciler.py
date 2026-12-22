@@ -617,7 +617,7 @@ def ordinary_create_recovery_blocks(bot, order) -> bool:
     return callable(pending) and pending()
 
 
-def close_snapshot_blocker(bot, snapshot):
+def close_snapshot_blocker(bot, snapshot, *, require_fill_confirmation=True):
     """Share the account proof for close sequencing and uncovered-close priority."""
     def blocked(reason, *, surface=None):
         proof = {"reason": reason}
@@ -642,6 +642,8 @@ def close_snapshot_blocker(bot, snapshot):
         return blocked("account_epoch_changed")
     pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
     for name, epoch in pending.items():
+        if name == "fills" and not require_fill_confirmation:
+            continue
         if ledger.surface_epoch(name) < epoch:
             return blocked(
                 "authoritative_confirmation_pending",
@@ -5101,8 +5103,10 @@ def _grid_step(bot, symbol, pside, resting, targets, cancels, creates):
 
 def _stage_grid_changes(bot, symbol, actual, ideal, cancels, creates, psides):
     """Filter only proven ordinary grids, leaving entries and other sides untouched."""
+    # Match ordinary planning. Waiting on background fills here would fall
+    # through to bulk cancellation even with confirmed positions and orders.
     if not psides or not creates or close_snapshot_blocker(
-        bot, getattr(bot, "_current_planning_snapshot", None)
+        bot, getattr(bot, "_current_planning_snapshot", None), require_fill_confirmation=False
     ):
         return cancels, creates
     fetched = getattr(bot, "fetched_open_orders", None)

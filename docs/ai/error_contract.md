@@ -125,7 +125,9 @@ submission or explicitly rejected. An acknowledged or uncertain submission retai
 barrier.
 
 Before ranking cancellations, sequence ordinary multi-level `close_grid` replacements
-from the confirmed position and open orders. Require unfilled reduce-only limits on
+from the confirmed position and open orders. A pending background fills refresh
+alone must not disable sequencing. Keep fill-dependent admission, priority and
+duplicate checks intact. Require unfilled reduce-only limits on
 the correct side, profitable after fees and rounding, with no projected loss spending.
 Every resting level must map uniquely to a distinct current Rust level within the
 configured price tolerance. Charge tolerance substitutions against held size.
