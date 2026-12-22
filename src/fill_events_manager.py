@@ -334,7 +334,8 @@ def _quote_currency_from_symbol(symbol: object) -> str:
 
 
 def _payload_quote_notional(payload: Dict[str, object]) -> float:
-    quote_value = _raw_quote_value(payload)
+    raw_rows = _normalize_raw_field(payload.get("raw"))
+    quote_value = _raw_quote_value(raw_rows)
     if quote_value > 0.0:
         return quote_value
     for key in ("cost", "value", "notional", "quoteQty", "quote_qty", "execValue"):
@@ -347,7 +348,7 @@ def _payload_quote_notional(payload: Dict[str, object]) -> float:
     try:
         qty_abs = abs(float(payload.get("qty") or payload.get("amount") or 0.0))
         price = float(payload.get("price") or payload.get("fillPx") or 0.0)
-        c_mult = _payload_contract_multiplier(payload)
+        c_mult = _payload_contract_multiplier(payload, raw_rows)
     except Exception:
         return 0.0
     if qty_abs <= 0.0 or price <= 0.0 or c_mult <= 0.0:
@@ -630,9 +631,9 @@ def _is_synthetic_pnl_source(source: object) -> bool:
     return str(source or "").lower().startswith("synthetic_")
 
 
-def _raw_quote_value(payload: Dict[str, object]) -> float:
+def _raw_quote_value(raw_rows: list[dict[str, object]]) -> float:
     total = 0.0
-    for raw in _normalize_raw_field(payload.get("raw")):
+    for raw in raw_rows:
         if raw.get("source") == "fetch_my_trades" and raw.get("piece") in ("open", "close"):
             # The raw Hyperliquid execution is shared by both legs. Use the
             # canonical component's quantity and price for its own notional.
@@ -666,11 +667,14 @@ def _raw_quote_value(payload: Dict[str, object]) -> float:
     return total
 
 
-def _payload_contract_multiplier(payload: Dict[str, object]) -> float:
+def _payload_contract_multiplier(
+    payload: Dict[str, object], raw_rows: list[dict[str, object]] | None = None
+) -> float:
     # Bitget UTA linear execQty is already in base units. Its rounded execValue
     # is fee/notional evidence, not a contract-size measurement. Apply this on
     # cache reads too, overriding multipliers previously inferred from that value.
-    raw_rows = _normalize_raw_field(payload.get("raw"))
+    if raw_rows is None:
+        raw_rows = _normalize_raw_field(payload.get("raw"))
     if raw_rows and all(
         raw.get("source") == "uta_fills"
         and isinstance(raw.get("data"), dict)
@@ -690,23 +694,22 @@ def _payload_contract_multiplier(payload: Dict[str, object]) -> float:
     denominator = qty_abs * price
     if denominator <= 0.0:
         return explicit if explicit > 0.0 else 1.0
-    quote_value = _raw_quote_value(payload)
-    if quote_value > 0.0:
-        inferred = quote_value / denominator
-        if inferred > 0.0 and (
-            explicit <= 0.0 or _should_override_explicit_c_mult_from_raw(payload)
-        ):
+    if explicit <= 0.0 or _should_override_explicit_c_mult_from_raw(payload, raw_rows):
+        inferred = _raw_quote_value(raw_rows) / denominator
+        if inferred > 0.0:
             return inferred
     return explicit if explicit > 0.0 else 1.0
 
 
-def _should_override_explicit_c_mult_from_raw(payload: Dict[str, object]) -> bool:
+def _should_override_explicit_c_mult_from_raw(
+    payload: dict[str, object], raw_rows: list[dict[str, object]]
+) -> bool:
     """Repair stale multipliers inferred from the first child of a Bybit grouped fill."""
     if "+" not in str(payload.get("id") or ""):
         return False
     bybit_trade_rows = 0
-    for raw in _normalize_raw_field(payload.get("raw")):
-        if not isinstance(raw, dict) or raw.get("source") != "fetch_my_trades":
+    for raw in raw_rows:
+        if raw.get("source") != "fetch_my_trades":
             continue
         data = raw.get("data")
         if not isinstance(data, dict):
@@ -837,14 +840,7 @@ def compute_psize_pprice(
     initial_state: Optional[Dict[Tuple[str, str], Tuple[float, float]]] = None,
 ) -> Dict[Tuple[str, str], Tuple[float, float]]:
     """
-    Compute psize/pprice for each fill event using two-phase algorithm.
-
-    Phase 1: Forward iteration to compute final position state, storing
-             the state before each fill for use in phase 2.
-    Phase 2: Backward iteration to annotate each event with the "after" state.
-
-    This approach is cleaner than multi-pass reconciliation because working
-    backwards from a known final state is deterministic - no reconciliation needed.
+    Annotate each fill with the position after it, carrying full precision between fills.
 
     Args:
         events: List of fill event dicts (must have: symbol, position_side, side, qty, price)
@@ -854,30 +850,16 @@ def compute_psize_pprice(
     Returns:
         Final position state after all fills: {(symbol, pside): (size, price)}
     """
-    if not events:
-        return {}
-
-    # Group events by (symbol, position_side)
     grouped: Dict[Tuple[str, str], List[Dict[str, object]]] = defaultdict(list)
     for ev in events:
-        key = (
-            str(ev.get("symbol") or ""),
-            _fill_position_side(ev),
-        )
-        grouped[key].append(ev)
+        grouped[str(ev.get("symbol") or ""), _fill_position_side(ev)].append(ev)
 
     final_state: Dict[Tuple[str, str], Tuple[float, float]] = {}
 
     for key, evs in grouped.items():
         evs.sort(key=lambda x: x.get("timestamp", 0))
 
-        # Phase 1: Forward to compute final state, storing before-state for each fill
-        psize = initial_state.get(key, (0.0, 0.0))[0] if initial_state else 0.0
-        pprice = initial_state.get(key, (0.0, 0.0))[1] if initial_state else 0.0
-
-        # Store (before_psize, before_pprice, after_psize, after_pprice) for each fill
-        states: List[Tuple[float, float, float, float]] = []
-
+        psize, pprice = initial_state.get(key, (0.0, 0.0)) if initial_state else (0.0, 0.0)
         for ev in evs:
             qty_signed = float(ev.get("qty") or ev.get("amount") or 0.0) * float(
                 ev.get("c_mult", 1.0) or 1.0
@@ -885,10 +867,6 @@ def compute_psize_pprice(
             price = float(ev.get("price") or 0.0)
             add_amt, reduce_amt = _compute_add_reduce(key[1], qty_signed)
 
-            before_psize = psize
-            before_pprice = pprice
-
-            # Update position
             if add_amt > 0:
                 if psize <= 0:
                     pprice = price
@@ -901,15 +879,10 @@ def compute_psize_pprice(
                     psize = 0.0
                     pprice = 0.0
 
-            states.append((before_psize, before_pprice, psize, pprice))
+            ev["psize"] = round(psize, 12)
+            ev["pprice"] = pprice
 
         final_state[key] = (psize, pprice)
-
-        # Phase 2: Annotate each event with its after-state
-        # The states list already contains the after-state for each fill
-        for ev, (_, _, after_psize, after_pprice) in zip(evs, states):
-            ev["psize"] = round(after_psize, 12)
-            ev["pprice"] = after_pprice
 
     return final_state
 
@@ -2331,20 +2304,28 @@ class _CompactFillRaw:
 _EMPTY_FILL_RAW = _CompactFillRaw([])
 
 
-def _compact_fill_raw(raw: list, fees: object) -> list | _CompactFillRaw:
+def _compact_fill_raw(
+    raw: list, fees: object, previous: FillEvent | None = None
+) -> list | _CompactFillRaw:
     if not raw:
         return _EMPTY_FILL_RAW
     try:
         seen: set[int] = set()
         # A normalized trade may also supply the event's fee containers.
-        if _encodable_fill_evidence(raw, seen=seen) and _encodable_fill_evidence(
+        if not _encodable_fill_evidence(raw, seen=seen) or not _encodable_fill_evidence(
             fees, seen=seen
         ):
-            return _CompactFillRaw(raw)
+            return raw
+        # An ID only identifies a candidate. Recheck the normalized content
+        # after replay, including scalar types, signed zero and key order.
+        stored = _stored_fill_raw(previous) if previous is not None else None
+        if type(stored) is _CompactFillRaw:
+            if hashlib.sha256(marshal.dumps(raw, 2)).digest() == stored._digest:
+                return stored
+        return _CompactFillRaw(raw)
     except (TypeError, ValueError, OverflowError, RecursionError, zlib.error):
         # Compaction is optional. Retain the original evidence on codec failure.
         return raw
-    return raw
 
 
 @dataclass(frozen=True, slots=True)
@@ -2455,7 +2436,9 @@ class FillEvent:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Dict[str, object]) -> "FillEvent":
+    def from_dict(
+        cls, data: Dict[str, object], *, previous: FillEvent | None = None
+    ) -> FillEvent:
         required = [
             "id",
             "timestamp",
@@ -2478,6 +2461,7 @@ class FillEvent:
         pnl_status = sys.intern(str(data.get("pnl_status") or "complete").lower())
         provenance = data.get("provenance")
         fees = data.get("fees")
+        raw = _normalize_raw_field(data.get("raw"))
         return cls(
             id=str(data["id"]),
             source_ids=(
@@ -2528,8 +2512,8 @@ class FillEvent:
             order_id=fill_order_id(data) or (None if data.get("order_id", "") != "" else ""),
             psize=_fill_float(data.get("psize", 0.0)),
             pprice=_fill_float(data.get("pprice", 0.0)),
-            c_mult=_payload_contract_multiplier(data),
-            raw=_compact_fill_raw(_normalize_raw_field(data.get("raw")), fees),
+            c_mult=_payload_contract_multiplier(data, raw),
+            raw=_compact_fill_raw(raw, fees, previous),
             provenance=provenance if isinstance(provenance, dict) else {},
         )
 
@@ -5122,8 +5106,13 @@ class FillEventsManager:
         return events, len(cached) - len(events)
 
     def _replay_fill_payload(
-        self, payload: list[dict[str, object]], *, flat_replay_start_ms: int
-    ) -> None:
+        self,
+        payload: list[dict[str, object]],
+        previous: dict[str, FillEvent],
+        *,
+        flat_replay_start_ms: int,
+        pnl_observations: Sequence[PnlObservation] = (),
+    ) -> tuple[list[FillEvent], set[str]]:
         for raw in payload:
             self._apply_fee_policy(raw)
         ensure_qty_signage(payload)
@@ -5133,11 +5122,19 @@ class FillEventsManager:
             payload, hyperliquid_flat_replay_start_ms=flat_replay_start_ms
         )
 
+        days = set()
+        if any(_payload_pnl_status(row) == "pending" for row in payload):
+            days = self._synthesize_missing_pnls(payload)
+        days.update(self._reconcile_pnl_observations(payload, pnl_observations))
+        events = [FillEvent.from_dict(row, previous=previous.get(row["id"])) for row in payload]
+        return events, days
+
     def _normalize_loaded_fill_tape(
         self, events: list[FillEvent], *, flat_replay_start_ms: int
     ) -> tuple[list[FillEvent], set[str]]:
         # These events are local to the load. Readers only see the last published tape.
-        payload = [ev.to_dict() for ev in events]
+        by_id = {ev.id: ev for ev in events}
+        payload = [ev._to_dict(for_replay=True) for ev in events]
         exchange = self.exchange.lower()
         if exchange == "hyperliquid":
             payload = _expand_hyperliquid_coalesced_events(payload)
@@ -5147,9 +5144,7 @@ class FillEventsManager:
             _restore_cached_bitget_fill_sides(payload)
         elif exchange == "okx":
             _restore_cached_okx_net_position_sides(payload)
-        self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
-        synthesized_days = self._synthesize_missing_pnls(payload)
-        return [FillEvent.from_dict(ev) for ev in payload], synthesized_days
+        return self._replay_fill_payload(payload, by_id, flat_replay_start_ms=flat_replay_start_ms)
 
     async def ensure_loaded(self, *, allow_legacy_contract: bool = False) -> None:
         if self._loaded:
@@ -6281,14 +6276,12 @@ class FillEventsManager:
         # raw and provenance are read without materializing either on the
         # published event.
         payload = [event._to_dict(for_replay=True) for event in events]
-        self._replay_fill_payload(payload, flat_replay_start_ms=flat_replay_start_ms)
-        replay_days = (
-            self._synthesize_missing_pnls(payload)
-            if any(ev.pnl_pending for ev in events)
-            else set()
+        events, replay_days = self._replay_fill_payload(
+            payload,
+            updated_map,
+            flat_replay_start_ms=flat_replay_start_ms,
+            pnl_observations=pnl_observations,
         )
-        replay_days.update(self._reconcile_pnl_observations(payload, pnl_observations))
-        events = [FillEvent.from_dict(ev) for ev in payload]
         if self.exchange.lower() == "hyperliquid":
             replay_days.update(
                 _day_key(event.timestamp) for event in events
@@ -6490,7 +6483,7 @@ class FillEventsManager:
                     merged["pnl_status"] = prev.pnl_status
                     merged["pnl_source"] = prev.pnl_source
                     merged["pnl_synthetic_reason"] = prev.pnl_synthetic_reason
-                    event = FillEvent.from_dict(merged)
+                    event = FillEvent.from_dict(merged, previous=event)
                 preserved_provenance = next(
                     (
                         _stored_fill_provenance(existing)
