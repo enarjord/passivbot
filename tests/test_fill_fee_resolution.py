@@ -139,6 +139,32 @@ async def test_exact_repeat_without_ticker_preserves_converted_fee(tmp_path, clo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initially_unpriced", [False, True])
+async def test_exact_repeat_after_conversion_window_keeps_historical_fee(
+    tmp_path, clock, initially_unpriced
+):
+    api = TickerApi(clock)
+    api.price = 500.0
+    api.failed = initially_unpriced
+    row = dict(fill({"currency": "BNB", "cost": 0.0001}, clock.ms), price=100.0)
+    await manager(tmp_path, api, [row], fallback_fee_fraction=0.0007).refresh()
+
+    # Even a working ticker cannot price an old execution. Changing the
+    # fallback must not rewrite history just because the exchange repeats it.
+    api.failed = False
+    clock.ms += 25 * 60 * 60 * 1000
+    fills = manager(tmp_path, api, [row], fallback_fee_fraction=0.0003)
+    work = await fills.refresh()
+    assert api.calls == 1
+    for event in (fills.get_events()[0], fills.cache.load()[0]):
+        assert event.fee_paid == pytest.approx(-0.07 if initially_unpriced else -0.05)
+        assert event.fee_quality == (
+            fem.FEE_QUALITY_FALLBACK if initially_unpriced else fem.FEE_QUALITY_CONVERTED
+        )
+    assert work.duplicate_rows == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("repeat_raw", [False, True])
 async def test_converted_sanity_replacement_retries_and_recovers_zero(tmp_path, clock, repeat_raw):
     api = TickerApi(clock)

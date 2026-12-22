@@ -6560,11 +6560,7 @@ class FillEventsManager:
                     # Compare using the prior decision only for duplicate
                     # detection. Any change in execution or fee evidence still
                     # publishes the newly resolved event.
-                    if (
-                        raw.get("fee_unresolved_non_quote")
-                        and event.fees
-                        and prev.fee_conversion_source == "ticker"
-                    ):
+                    if raw.get("fee_unresolved_non_quote") and event.fees:
                         candidate = replace(
                             candidate,
                             raw=_stored_fill_raw(candidate),
