@@ -3450,6 +3450,65 @@ def test_completed_candle_health_non_required_window_does_not_fail_overall(tmp_p
     assert report["timeframes"]["15m"]["missing_candles"] == 1
 
 
+def test_disk_coverage_requires_disk_boundaries_and_keeps_open_tail(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "SPARSE/USDT:USDT"
+    step = ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(5), timeframe="1m")
+    cm._record_verified_gap(symbol, 3 * step, 4 * step, reason=GAP_REASON_NO_TRADES)
+    cm._cache[symbol] = _resolution_candles(2, 3, 4)
+    report = cm.check_disk_coverage(symbol, 3 * step, 5 * step)
+    assert not report["ok"]
+    assert report["loaded_rows"] == 1
+    assert report["missing_spans"] == [(3 * step, 4 * step)]
+    assert report["verified_no_trade_missing_candles"] == 0
+    assert cm._cache[symbol]["ts"].tolist() == [2 * step, 3 * step, 4 * step]
+
+    # The disk seed can precede the window. A successor outside the audited end
+    # cannot close the audited tail, even when present in the same shard.
+    cm._persist_batch(symbol, _resolution_candles(2), timeframe="1m")
+    tail = cm.check_disk_coverage(symbol, 2 * step, 4 * step)
+    assert not tail["ok"]
+    assert tail["missing_spans"] == [(3 * step, 4 * step)]
+    recovered = cm.check_disk_coverage(symbol, 3 * step, 5 * step)
+    assert recovered["ok"]
+    assert recovered["raw_missing_candles"] == recovered["verified_no_trade_missing_candles"] == 2
+    assert recovered["missing_candles"] == 0
+
+
+def test_disk_coverage_splits_unresolved_minutes_and_rechecks_late_rows(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "MIXED/USDT:USDT"
+    step = ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(1, 5))
+    cm._record_verified_gap(symbol, 3 * step, 3 * step)
+    cm._record_verified_gap(symbol, 4 * step, 4 * step, reason=GAP_REASON_NO_ARCHIVE)
+    report = cm.check_disk_coverage(symbol, step, 5 * step)
+    assert not report["ok"]
+    assert report["raw_missing_candles"] == 3
+    assert report["verified_no_trade_missing_candles"] == 1
+    assert report["missing_spans"] == [(2 * step, 2 * step), (4 * step, 4 * step)]
+
+    cm._persist_batch(symbol, _resolution_candles(2, 3, 4))
+    recovered = cm.check_disk_coverage(symbol, step, 5 * step)
+    assert recovered["ok"]
+    assert recovered["loaded_rows"] == 5
+    assert recovered["raw_missing_candles"] == recovered["verified_no_trade_missing_candles"] == 0
+
+
+def test_disk_coverage_does_not_apply_minute_proof_to_hourly_gaps(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "HOUR/USDT:USDT"
+    hour = 60 * ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(60, 180), timeframe="1h")
+    cm._record_verified_gap(symbol, 2 * hour, 2 * hour, reason=GAP_REASON_NO_TRADES)
+    report = cm.check_disk_coverage(symbol, hour, 3 * hour, timeframe="1h")
+    assert not report["ok"]
+    assert report["missing_spans"] == [(2 * hour, 2 * hour)]
+    assert report["missing_candles"] == report["raw_missing_candles"] == 1
+    assert report["verified_no_trade_missing_candles"] == 0
+
+
 def test_completed_candle_health_distinguishes_verified_sparse_continuity(tmp_path):
     class _Ex:
         id = "kucoinfutures"
