@@ -143,6 +143,12 @@ update waits for confirmation. A fill, changed strategy, ambiguous pairing or ri
 action can change the next plan. A single level can still leave a gap between
 cancellation and replacement.
 
+For a single trailing close, the bot confirms cancellation and checks the account
+before placing a replacement. Within the same minute it can reuse an EMA after
+checking the completed candles again. The bot requests current quotes and reruns
+the strategy and risk checks. A fill or a change in risk limits can change the
+replacement or rule it out.
+
 ## Cancellation updates
 
 An exchange can report zero remaining quantity when it cancels an unfilled order.

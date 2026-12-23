@@ -1601,6 +1601,57 @@ async def test_get_latest_ema_metric_spans_batches_and_matches_individual_helper
 
 
 @pytest.mark.asyncio
+async def test_same_minute_ema_reuses_only_identical_validated_windows(tmp_path, monkeypatch):
+    now = 1_800_000_000_000
+    symbol = "TEST/USDT"
+    with CandlestickManager(exchange=None, exchange_name="demo", cache_dir=str(tmp_path)) as cm:
+        cm._now_ms_callback = lambda: now
+        rows = _resolution_candles(*range(12))
+        rows["ts"] += now - len(rows) * ONE_MIN_MS
+        cm._cache[symbol] = rows
+        spans = {"close": [2.0, 5.0], "log_range": [3.0], "qv": [4.0], "forager_log_range": [3.0]}
+        original = cm._ema_metric_series
+        derived = []
+
+        def observe(metric, arr):
+            derived.append((metric, len(arr)))
+            return original(metric, arr)
+
+        monkeypatch.setattr(cm, "_ema_metric_series", observe)
+        read = cm.get_latest_ema_metric_spans
+        first = await read(symbol, spans)
+        assert len(derived) == 5
+        derived.clear()
+        now += 1_000
+        assert await read(symbol, spans) == first
+        assert not derived
+
+        # A bias-corrected scalar without its recurrence state must rebuild.
+        cm._ema_bias_state.clear()
+        assert await read(symbol, spans) == first
+        assert derived == [("log_range", 6)]
+        derived.clear()
+
+        # A same-end correction affects only the long close window.
+        cm._cache[symbol]["c"][-9] += 0.5
+        corrected = await read(symbol, spans)
+        assert derived == [("close", 10)]
+        assert corrected["close"][5.0] != first["close"][5.0]
+        assert corrected["close"][2.0] == first["close"][2.0]
+
+        # A history correction outside the visible window invalidates continuation.
+        cm._invalidate_ema_cache(symbol, timeframe="1m", changed_from_ts=int(rows[0]["ts"]))
+        derived.clear()
+        assert await read(symbol, spans) == corrected
+        assert len(derived) == 5
+
+        # The same scalar cannot stand in for a missing final candle.
+        now += ONE_MIN_MS
+        missing = await read(symbol, spans)
+        assert all(math.isnan(value) for metric in missing.values() for value in metric.values())
+
+
+@pytest.mark.asyncio
 async def test_latest_ema_helpers_reject_short_tail_without_caching(tmp_path, monkeypatch):
     cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
     fixed_now_ms = 1725590400000
@@ -4669,6 +4720,12 @@ async def test_live_ema_provisionally_fills_bounded_unknown_gap_and_recomputes(
     assert np.array_equal(cm._cache[symbol], authoritative)
     assert missing in cm._synthetic_timestamps[symbol]
     assert ("close", 3.0, str(ONE_MIN_MS)) in cm._ema_cache[symbol]
+    # Even identical provisional rows must go through the gap policy again.
+    key = ("close", 3.0, str(ONE_MIN_MS))
+    source = cm._ema_inputs[symbol][key]
+    repeated = await cm.get_latest_ema_metric_spans(symbol, {"close": [3.0]}, allow_remote_fetch=False)
+    assert repeated["close"][3.0] == pytest.approx(provisional)
+    assert cm._ema_inputs[symbol][key] is not source
     strict_after_provisional = await cm.get_latest_ema_close(
         symbol,
         3.0,
