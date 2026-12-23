@@ -11336,6 +11336,32 @@ class CandlestickManager:
         previous = cache.get(key)
         source = inputs.get(key)
         period_ms = int(key[2])
+        metric = str(key[0]).split(":")[0]
+        bias_corrected = metric == "log_range"
+        bias_state = self.__dict__.setdefault("_ema_bias_state", {}) if bias_corrected else None
+        state = bias_state.get((symbol, key)) if bias_state is not None else None
+
+        # The batched reader already checked coverage on this load. For a repeat
+        # of the exact completed window, skip building metric and suffix arrays.
+        # Keep projections, synthetic rows and separately supplied series on
+        # their usual paths. History corrections invalidate the scalar itself.
+        if (
+            commit
+            and period_ms == ONE_MIN_MS
+            and values is None
+            and synthesized_ts is not None
+            and not synthesized_ts
+            and previous is not None
+            and source is not None
+            and arr.size
+            and previous[1] == end_ts == int(arr[-1]["ts"])
+            and math.isfinite(previous[0])
+            and (not bias_corrected or state is not None)
+            and np.array_equal(source, arr)
+        ):
+            cache[key] = (previous[0], int(end_ts), int(now))
+            return previous[0]
+
         if arr.size > 1 and str(self.exchange_name).lower() != "fake":
             discontinuities = np.flatnonzero(np.diff(arr["ts"].astype(np.int64)) != period_ms)
             if discontinuities.size:
@@ -11343,7 +11369,6 @@ class CandlestickManager:
                 arr = arr[offset:]
                 if values is not None:
                     values = np.asarray(values)[offset:]
-        metric = str(key[0]).split(":")[0]
         series = self._ema_metric_series(metric, arr) if values is None else values
         # Skip unverified internal-gap synthetic rows for volume/log_range EMAs
         # rather than injecting 0.0 volume or 0.0 log-range. Verified no-trade
@@ -11361,9 +11386,6 @@ class CandlestickManager:
             if unverified_mask is not None:
                 series = np.array(series, dtype=np.float64, copy=True)
                 series[unverified_mask] = np.nan
-        bias_corrected = metric == "log_range"
-        bias_state = self.__dict__.setdefault("_ema_bias_state", {}) if bias_corrected else None
-        state = bias_state.get((symbol, key)) if bias_state is not None else None
         samples = np.asarray(series)[-max(1, math.ceil(2 * span)):]
         alpha = min(1.0, 2.0 / (float(span) + 1.0))
         numerator = denominator = 0.0
@@ -13980,23 +14002,7 @@ class CandlestickManager:
         out: Dict[str, Dict[float, float]] = {
             metric_key: {} for metric_key in normalized
         }
-        missing: Dict[str, List[float]] = {}
-        for metric_key, spans in normalized.items():
-            cache_metric_key = (
-                metric_key
-                if allow_provisional_internal_gaps
-                else f"{metric_key}:strict"
-            )
-            for span in spans:
-                _start_ts, end_ts = await self._latest_finalized_range(
-                    span, period_ms=period_ms
-                )
-                key = (cache_metric_key, float(span), tf_key)
-                missing.setdefault(metric_key, []).append(span)
-        if not missing:
-            return out
-
-        max_span = max(span for spans in missing.values() for span in spans)
+        max_span = max(span for spans in normalized.values() for span in spans)
         start_ts, end_ts = await self._latest_finalized_range(
             max_span, period_ms=period_ms
         )
@@ -14025,7 +14031,7 @@ class CandlestickManager:
                     raw = np.concatenate((raw, hour))
                     preview_age = age
         if raw.size == 0:
-            for metric_key, spans in missing.items():
+            for metric_key, spans in normalized.items():
                 out[metric_key].update({span: float("nan") for span in spans})
             return out
 
@@ -14034,7 +14040,7 @@ class CandlestickManager:
         index = None
         if period_ms == ONE_MIN_MS and str(self.exchange_name or "").lower() != "fake":
             index = self._ensure_symbol_index(symbol)
-        for metric_key, spans in missing.items():
+        for metric_key, spans in normalized.items():
             cache_metric_key = (
                 metric_key
                 if allow_provisional_internal_gaps
