@@ -4534,12 +4534,31 @@ class Passivbot:
         """
         return self.config_get(["bot", pside, key], symbol)
 
-    def _live_strategy_warmup_lookup(self):
+    def _live_h1_span(self, pside: str, symbol: str, span: float) -> float:
+        """Apply static side permission without using transient Forager selection."""
+        from config.activation import side_enabled
+
+        # A resting order is not a position. Disabling entries still leaves
+        # management of existing positions on that same side intact.
+        if span > 0.0 and (
+            side_enabled(self.config, pside) or self.has_position(pside=pside, symbol=symbol)
+        ):
+            return span
+        return 0.0
+
+    def _live_strategy_warmup_lookup(self, *, h1_consumers=None):
         """Resolve each strategy once within one synchronous warmup calculation."""
         strategy_cache = {}
-        return lambda pside, key, symbol: Passivbot._live_strategy_warmup_value(
-            self, pside, key, symbol, strategy_cache=strategy_cache
-        )
+
+        def lookup(pside, key, symbol):
+            span = Passivbot._live_strategy_warmup_value(
+                self, pside, key, symbol, strategy_cache=strategy_cache
+            )
+            if h1_consumers is not None and span > 0.0 and key in STRATEGY_WARMUP_H1_PROBE_KEYS:
+                h1_consumers.add((pside, symbol))
+            return span
+
+        return lookup
 
     def _live_strategy_warmup_value(
         self, pside: str, key: str, symbol: str, *, strategy_cache=None
@@ -4547,6 +4566,8 @@ class Passivbot:
         """Return strategy-scoped indicator spans for live candle warmup."""
         strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
         if not callable(strategy_getter):
+            if key == "log_range_ema_span_1h_candles":
+                return Passivbot._live_required_h1_log_range_span(self, pside, symbol)
             try:
                 if key == "entry_log_range_ema_span_1h_candles":
                     raw = self.bp(pside, "entry_volatility_ema_span_hours", symbol)
@@ -4554,11 +4575,14 @@ class Passivbot:
                     raw = self.bp(pside, key, symbol)
             except KeyError:
                 return 0.0
-            return Passivbot._positive_finite_warmup_value(
+            span = Passivbot._positive_finite_warmup_value(
                 raw,
                 context=f"strategy {pside}.{key}",
                 symbol=symbol,
             )
+            if key in STRATEGY_WARMUP_H1_PROBE_KEYS:
+                return Passivbot._live_h1_span(self, pside, symbol, span)
+            return span
 
         cache_key = (pside, symbol)
         if strategy_cache is not None and cache_key in strategy_cache:
@@ -4583,9 +4607,9 @@ class Passivbot:
 
         if span > 0.0:
             if key in STRATEGY_WARMUP_H1_PROBE_KEYS:
-                if "volatility_ema_span_hours" in strategy_cfg.get("entry", {}):
-                    return span
-                return Passivbot._required_log_range_span(strategy_cfg, span, "1h", pside, symbol)
+                if "volatility_ema_span_hours" not in strategy_cfg.get("entry", {}):
+                    span = Passivbot._required_log_range_span(strategy_cfg, span, "1h", pside, symbol)
+                return Passivbot._live_h1_span(self, pside, symbol, span)
             if key in STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS:
                 return Passivbot._required_log_range_span(strategy_cfg, span, "1m", pside, symbol)
         return span
@@ -4652,11 +4676,10 @@ class Passivbot:
                 close_m1_weight=legacy_value("close_log_range_1m_slope"),
                 close_h1_weight=legacy_value("close_log_range_1h_slope"),
             )
-        return Passivbot._required_h1_log_range_span_for_strategy(
-            strategy_params,
-            pside=pside,
-            symbol=symbol,
+        span = Passivbot._required_h1_log_range_span_for_strategy(
+            strategy_params, pside=pside, symbol=symbol
         )
+        return Passivbot._live_h1_span(self, pside, symbol, span)
 
     def _legacy_bp_warmup_value(self, pside: str, key: str, symbol: str) -> float:
         """Read one legacy ``bp`` strategy value; a missing key counts as disabled."""
@@ -4873,6 +4896,7 @@ class Passivbot:
             2 * 24 * 60
         )  # minutes; match CandlestickManager large-span logic
 
+        h1_consumers: set[tuple[str, str]] = set()
         per_symbol_win, per_symbol_h1_hours, per_symbol_skip_historical = (
             compute_live_warmup_windows(
                 symbols_by_side,
@@ -4884,7 +4908,9 @@ class Passivbot:
                     (getattr(self, "PB_modes", {}).get(pside, {}) or {}).get(sym),
                 ),
                 forager_enabled=forager_needed,
-                strategy_lookup=Passivbot._live_strategy_warmup_lookup(self),
+                strategy_lookup=Passivbot._live_strategy_warmup_lookup(
+                    self, h1_consumers=h1_consumers
+                ),
                 forager_lookup=lambda pside, key, sym: Passivbot._live_forager_warmup_value(
                     self, pside, key, sym
                 ),
@@ -5088,14 +5114,15 @@ class Passivbot:
             window_max_candles=wmax,
         )
 
-        # Warm 1h candles for grid log-range EMAs
-        hour_sem = asyncio.Semaphore(max(1, int(concurrency)))
+        # Give held strategy inputs first use of the shared hourly deadline.
+        held_hours = {
+            sym for side, sym in h1_consumers if self.has_position(pside=side, symbol=sym)
+        }
+        other_hours = [s for s in symbols if per_symbol_h1_hours.get(s) and s not in held_hours]
 
         async def warm_hour(sym: str):
-            async with hour_sem:
-                warm_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
-                if warm_hours <= 0:
-                    return
+            async with sem:
+                warm_hours = per_symbol_h1_hours[sym]
                 start_ts = int(end_final_hour - warm_hours * 60 * ONE_MIN_MS)
                 try:
                     await self.cm.get_candles(
@@ -5117,7 +5144,23 @@ class Passivbot:
                         )
 
         with budget(45.0 if background_context else 10.0) if callable(budget) else nullcontext():
-            await asyncio.gather(*(warm_hour(s) for s in symbols))
+            priority = sorted(held_hours)
+            for start in range(0, len(priority), concurrency):
+                # Share remaining time across waves. Nested deadlines never
+                # renew the outer budget; fast waves leave their time available.
+                waves = math.ceil((len(priority) - start) / concurrency)
+                wave_budget = nullcontext()
+                if waves > 1 and callable(budget):
+                    try:
+                        remaining = self.cm._remote_fetch_time_remaining()
+                    except TimeoutError:
+                        remaining = None  # outer deadline still permits local reads
+                    if remaining is not None:
+                        wave_budget = budget(remaining / waves)
+                with wave_budget:
+                    wave = priority[start : start + concurrency]
+                    await asyncio.gather(*(warm_hour(s) for s in wave))
+            await asyncio.gather(*(warm_hour(s) for s in other_hours))
 
         # Flush batched zero-candle synthesis warnings
         self.cm.flush_synth_candle_batch()
@@ -15146,11 +15189,10 @@ class Passivbot:
                 )
                 if m1_lr_span > 0.0:
                     need_m1_lr_spans[symbol].add(m1_lr_span)
-                h1_span = Passivbot._required_h1_log_range_span_for_strategy(
-                    strategy_params,
-                    pside=pside,
-                    symbol=symbol,
+                h1_span = Passivbot._required_log_range_span(
+                    strategy_params, requirements.max_h1_span_hours, "1h", pside, symbol,
                 )
+                h1_span = Passivbot._live_h1_span(self, pside, symbol, h1_span)
                 if h1_span > 0.0 and math.isfinite(h1_span):
                     need_h1_lr_spans[symbol].add(h1_span)
 
@@ -17165,6 +17207,16 @@ class Passivbot:
         # 3. Cache-only flat forager candidates run THIRD with
         #    allow_remote_fetch=False, never consuming the hot-path remote budget.
         symbols_with_pos = [s for s in symbols if has_position(s)]
+        # A paginated read can spend the entire bundle deadline on paced
+        # exchanges. Rotate the first held hourly consumer on each preparation.
+        held_hours = [s for s in symbols_with_pos if need_h1_lr_spans[s]]
+        if len(held_hours) > 1:
+            offset = getattr(self, "_held_hour_fetch_offset", 0) % len(held_hours)
+            self._held_hour_fetch_offset = offset + 1
+            rotated = iter(held_hours[offset:] + held_hours[:offset])
+            symbols_with_pos = [
+                next(rotated) if need_h1_lr_spans[s] else s for s in symbols_with_pos
+            ]
         symbols_with_pos_set = set(symbols_with_pos)
         symbols_with_oo_only = [
             s
@@ -20003,21 +20055,13 @@ class Passivbot:
         if not isinstance(surface_failure_retry_after, dict):
             surface_failure_retry_after = {}
 
-        required_h1_symbols: set[str] = set()
-        for pside, symbols in refreshable_by_side.items():
-            for sym in symbols:
-                if int(per_symbol_h1_hours.get(sym, 0) or 0) <= 0:
-                    continue
-                if Passivbot._live_required_h1_log_range_span(self, pside, sym) > 0.0:
-                    required_h1_symbols.add(sym)
-
         surface_specs: List[Tuple[str, str, int]] = []
         for sym in candidates:
             surface_specs.append(
                 ("1m", sym, max(1, int(per_symbol_win.get(sym, default_win))))
             )
             h1_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
-            if h1_hours > 0 and sym in required_h1_symbols:
+            if h1_hours > 0:
                 surface_specs.append(("1h", sym, h1_hours))
         # Planning derives its age limit from the fresh candle surfaces.
         # Historical repair shares the fetch budget without delaying tail refreshes.

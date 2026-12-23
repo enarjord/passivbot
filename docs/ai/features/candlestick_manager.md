@@ -171,6 +171,14 @@ requests a coarser tier only while minutes remain missing, and returns each row'
 timeframe. Coarse-to-1m expansion is vectorized for buckets of four or more minutes and
 matches the scalar path row for row.
 
+For native hourly strategy log range, combine only the weighted spans of explicitly
+enabled sides and sides holding a position on that symbol. Apply the same rule to
+startup and broad warmup, current disk audit windows, candidate refresh and planning.
+A resting order alone does not activate a disabled side. Keep enabled candidates
+eligible for warmup independently of the previous Forager selection and temporary
+mode restrictions. Preserve distinct spans for planning, and size acquisition windows
+from their maximum. Price bands, ranking inputs and RMS supplementation remain separate.
+
 Ordinary native higher-timeframe reads reuse verified persisted rows and fetch only missing spans,
 with one source bucket of overlap on each side. Overlapping requests are coalesced; the overlap
 retains within-response evidence for KuCoin's no-tick gaps. Pages persisted before a deadline or
@@ -671,6 +679,12 @@ Expired acquisition raises `TimeoutError` through existing per-input availabilit
 handling. Complete cache reads remain available after expiry; a missing member
 stays in the planning cohort with explicit missing inputs for Rust's consumer and
 ranking policy. No neutral value, partial ranking universe, or candle is invented.
+
+Hourly warmup gives held consumers first access to the shared deadline. Each group
+of up to the configured concurrency receives an equal share of the remaining remote
+time across pending held groups. Other symbols can use the time left over. During
+ordinary preparation, rotate the first held hourly consumer between bundles. This
+in-memory scheduling offset can reset at restart and grants no input readiness.
 
 Pages persisted before timeout remain useful to later reads. File-lock acquisition
 and release are nonblocking operations in the owning task, with no worker-thread

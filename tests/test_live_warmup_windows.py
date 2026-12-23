@@ -137,6 +137,8 @@ def test_trailing_grid_v7_startup_warmup_uses_nested_entry_volatility_hours():
     import passivbot as pb_mod
 
     class FakeBot:
+        config = {"bot": {"long": {"enabled": True}}}
+
         def _strategy_params_to_rust_dict(self, pside, symbol):
             assert pside == "long"
             assert symbol == "BTC"
@@ -277,7 +279,10 @@ def test_warmup_reuses_strategy_only_within_calculation(kind):
         params['ema_span_0_minutes'] = spans[side, symbol]
         return params
 
-    bot = SimpleNamespace(_strategy_params_to_rust_dict=getter)
+    bot = SimpleNamespace(
+        _strategy_params_to_rust_dict=getter,
+        config={"bot": {"long": {"enabled": True}, "short": {"enabled": True}}},
+    )
     symbols = {'long': {'A', 'B'}, 'short': {'A'}}
 
     def calculate(lookup):
