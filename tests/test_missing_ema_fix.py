@@ -2070,7 +2070,7 @@ async def test_new_forager_normal_symbols_are_warmed_before_planning():
     assert warmed == {"HYPE/USDT:USDT"}
     assert len(bot.calls) == 1
     assert bot.calls[0]["symbols_override"] == ["HYPE/USDT:USDT"]
-    assert bot.calls[0]["ttl_ms"] == 0
+    assert bot.calls[0]["force_1m_refresh"] is True
     assert bot.calls[0]["skip_jitter"] is True
     assert bot.calls[0]["context"] == "forager-selected warmup"
     assert bot._forager_new_normal_warmup_symbols == {
