@@ -291,6 +291,28 @@ class _TrailingAnchor:
     minimum_generation: int
     timestamp: int | None = None
     degraded: dict | None = None
+    recovery_floor_ms: int = 0
+    confirmed_ms: int = 0
+
+    def candidate_ms(self, bot, symbol, pside, fill):
+        """Select a possible reset without consuming a refresh or changing readiness."""
+        if not fill or not fill["epoch"].startswith("fill:"):
+            return None
+        ts = fill["timestamp"]
+        if ts <= 0 or ts < self.confirmed_ms:
+            return None
+        if self.degraded is None and ts <= (self.timestamp or 0):
+            return None
+        if not bot._fill_anchor_matches_size(symbol, self.position[0], fill):
+            return None
+        if self.degraded is not None and ts <= self.timestamp:
+            if (
+                ts < self.recovery_floor_ms
+                or ts < (bot._position_open_timestamp_from_row(bot.positions[symbol][pside]) or 0)
+                or fill.get("ambiguous")
+            ):
+                return None
+        return ts
 
 
 class PendingRealizedPnl(RuntimeError):
@@ -8626,6 +8648,8 @@ class Passivbot:
                     event, fallback_occurrence_by_index.get(index, 0)
                 ),
             }
+            if terminal is None:
+                anchor["ambiguous"] = True
             for field in ("psize", "pprice"):
                 try:
                     value = float(getattr(event, field))
@@ -8710,6 +8734,8 @@ class Passivbot:
             first_wait = (
                 state.wait_started_monotonic if state and state.timestamp is None else sync.clock()
             )
+            # A basis correction requires a fresh receipt, but does not prove a fill.
+            same_size = state is not None and state.position[0] == position[0]
             state = _TrailingAnchor(
                 position,
                 self._completed_candle_health_now_ms(),
@@ -8719,6 +8745,12 @@ class Passivbot:
                     getattr(self, "_trailing_fill_fetch_generation", 0),
                 )
                 + 1,
+                confirmed_ms=state.confirmed_ms if same_size else 0,
+                recovery_floor_ms=(
+                    state.recovery_floor_ms
+                    if same_size
+                    else getattr(self, "_trailing_previous_snapshot_ms", 0)
+                ),
             )
             if not hasattr(self, "trailing_prices"):
                 self.trailing_prices = {}
@@ -8733,13 +8765,24 @@ class Passivbot:
         state = self._observe_trailing_position(
             (symbol, pside), (position["size"], position["price"])
         )
-        refreshed = getattr(self, "_trailing_fill_fetch_generation", 0) >= state.minimum_generation
+        completed = getattr(self, "_trailing_fill_fetch_generation", 0)
+        refreshed = completed >= state.minimum_generation
+        if state.degraded is not None:
+            # An unfinished or failed refresh can already have edited the cache.
+            refreshed = refreshed and completed >= getattr(
+                self, "_trailing_fill_refresh_started_generation", 0
+            )
         fill_ts = fill["timestamp"] if fill and fill["epoch"].startswith("fill:") else 0
-        if (
-            refreshed
-            and fill_ts > (state.timestamp or 0)
-            and self._fill_anchor_matches_size(symbol, position["size"], fill)
-        ):
+        candidate = state.candidate_ms(self, symbol, pside, fill)
+        if candidate is not None and refreshed:
+            if state.degraded is not None and candidate <= state.timestamp:
+                # Coverage and partial progress can change during candle acquisition.
+                # Only consumption needs their proof to expand the working window.
+                pending = position_fill_sync.state(self).pending.get((symbol, pside))
+                if (pending and (pending.order_only or pending.awaiting_position)) or not (
+                    self._fill_history_coverage_status(start_ms=candidate).get("ready")
+                ):
+                    return state.timestamp, state.degraded
             fill_price = fill.get("pprice")
             if fill_price is not None and not self._within_absolute_tolerance(
                 fill_price,
@@ -8753,7 +8796,12 @@ class Passivbot:
                     logging.INFO,
                     dict(exchange_price=position["price"], fill_price=fill_price),
                 )
-            state.timestamp = fill_ts
+            if state.degraded is not None:
+                self._report_trailing_observation(
+                    symbol, pside, "anchor_recovered", logging.INFO,
+                    dict(previous_anchor_ts=state.timestamp, anchor_ts=candidate),
+                )
+            state.confirmed_ms = state.timestamp = candidate
             state.degraded = None
         if state.timestamp is not None:
             return state.timestamp, state.degraded
@@ -8761,6 +8809,8 @@ class Passivbot:
             reason = "post_snapshot_fill_refresh_pending"
         elif fill_ts <= 0:
             reason = "missing_fill_anchor"
+        elif fill_ts < state.confirmed_ms:
+            reason = "fill_before_confirmed_anchor"
         else:
             reason = "fill_size_mismatch"
         wait_s = position_fill_sync.state(self).clock() - state.wait_started_monotonic
@@ -8779,6 +8829,10 @@ class Passivbot:
             key=lambda item: item[1],
         )
         state.timestamp = timestamp
+        # A cache edit alone cannot repair failed confirmation. A fetch already
+        # in flight after observation may still finish with no new executions.
+        state.minimum_generation = max(state.minimum_generation, completed + 1)
+        state.recovery_floor_ms = max(state.recovery_floor_ms, fill_ts)
         state.degraded = dict(
             reason=reason,
             anchor_source=source,
@@ -8931,12 +8985,13 @@ class Passivbot:
             for pside, anchor in sides.items():
                 timestamp = anchor["timestamp"]
                 state = getattr(self, "_trailing_anchors", {}).get((symbol, pside))
-                if state and state.timestamp:
-                    # Include the working window in case the latest fill cannot confirm.
-                    timestamp = state.timestamp
-                elif state and not self._fill_anchor_matches_size(symbol, state.position[0], anchor):
-                    # Truncated history cannot confirm this fill. Load the fallback window.
-                    timestamp = state.first_observed_ms
+                if state:
+                    # The receipt may arrive during acquisition. Cover both possible
+                    # windows and recheck the current facts after the await.
+                    candidate = state.candidate_ms(self, symbol, pside, anchor)
+                    timestamp = state.timestamp or state.first_observed_ms
+                    if candidate is not None:
+                        timestamp = min(timestamp, candidate)
                 starts.append((timestamp // ONE_MIN_MS + 1) * ONE_MIN_MS)
             if symbol in earlier:
                 starts.append((earlier[symbol] // ONE_MIN_MS + 1) * ONE_MIN_MS)
@@ -14056,6 +14111,7 @@ class Passivbot:
         for key in held:
             position = positions_new[key[0]][key[1]]
             self._observe_trailing_position(key, (position["size"], position["price"]))
+        self._trailing_previous_snapshot_ms = self._completed_candle_health_now_ms()
         return fetched_positions_old, self.fetched_positions
 
     def _normalize_balance_diagnostics(self, _raw_balance) -> dict:
