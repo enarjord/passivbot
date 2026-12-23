@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reuse complete [hourly candle history](docs/live.md#hourly-strategy-inputs) when Forager selects a symbol for normal trading. Warmup still refreshes one-minute candles and requests missing hours with neighboring candles.
+
 - Fix false [candle disk coverage warnings](docs/live.md#checking-candle-gaps-on-disk) from extra history and verified no-trade intervals. The audit now checks disk rows independently of memory and still warns on unresolved gaps and missing tails.
 
 - [Replace confirmed take-profit grids one level at a time](docs/live.md#take-profit-grid-updates) when prices still pair uniquely and the position can fund the replacements. A confirmed unfilled strategy close no longer delays a nearby distinct level as a duplicate.

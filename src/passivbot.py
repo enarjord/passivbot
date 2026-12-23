@@ -4752,6 +4752,7 @@ class Passivbot:
         concurrency: int | None = None,
         window_candles: int | None = None,
         ttl_ms: int = 300_000,
+        force_1m_refresh: bool = False,
         symbols_override: Optional[Iterable[str]] = None,
         skip_jitter: bool = False,
         context: str = "warmup",
@@ -4760,7 +4761,8 @@ class Passivbot:
 
         - concurrency: max in-flight symbols; if None, uses config or exchange-specific default
         - window_candles: number of 1m candles to warm; defaults to CandlestickManager.default_window_candles
-        - ttl_ms: skip refresh if data newer than this TTL exists
+        - ttl_ms: refresh TTL for both timeframes (zero forces both refreshes)
+        - force_1m_refresh: force minute freshness while preserving the hourly TTL
         - symbols_override: optional exact symbol set for minimal active-symbol warmup
 
         Logs a minimal countdown when warming >20 symbols.
@@ -4857,6 +4859,7 @@ class Passivbot:
                 await self._sleep_unless_shutdown(jitter, stage="warmup_jitter")
 
         n = len(symbols)
+        minute_ttl_ms = 0 if force_1m_refresh else ttl_ms
         now = utc_ms()
         end_final = (now // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
         # Determine window per symbol based on actual EMA needs (lazy & frugal).
@@ -4923,7 +4926,7 @@ class Passivbot:
                 (min(wmins), max(wmins)) if wmins else (default_win, default_win)
             )
             logging.debug(
-                f"[warmup] {context}: {n} symbols, concurrency={concurrency}, ttl={int(ttl_ms/1000)}s, window=[{wmin},{wmax}]m"
+                f"[warmup] {context}: {n} symbols, concurrency={concurrency}, ttl={int(minute_ttl_ms/1000)}s, window=[{wmin},{wmax}]m"
             )
             try:
                 longest_span = int(math.ceil(wmax / max(1.0, (1.0 + activation_span_fraction))))
@@ -5009,7 +5012,7 @@ class Passivbot:
                         sym,
                         timeframe="1m",
                         required_candles=win,
-                        ttl_ms=ttl_ms,
+                        ttl_ms=minute_ttl_ms,
                         now_ms=now,
                     )
                     if bool(decision.get("accepted")):
@@ -5023,7 +5026,7 @@ class Passivbot:
                         sym,
                         start_ts=start_ts,
                         end_ts=None,
-                        max_age_ms=ttl_ms,
+                        max_age_ms=minute_ttl_ms,
                         strict=False,
                         skip_historical_gap_fill=skip_hist,  # allow gap fill on large warmup spans
                         max_lookback_candles=win,
@@ -5083,7 +5086,7 @@ class Passivbot:
             reason_counts=cache_reason_counts,
             elapsed_ms=max(0, int(utc_ms() - started_ms)),
             concurrency=concurrency,
-            ttl_ms=ttl_ms,
+            ttl_ms=minute_ttl_ms,
             window_min_candles=wmin,
             window_max_candles=wmax,
         )
@@ -14890,7 +14893,7 @@ class Passivbot:
         )
         await self.warmup_candles_staggered(
             symbols_override=due,
-            ttl_ms=0,
+            force_1m_refresh=True,
             skip_jitter=True,
             context="forager-selected warmup",
         )
