@@ -47,8 +47,15 @@ one-minute candles. If the strategy needs hourly candles, warmup reuses
 complete local history and requests missing hours with adjacent candles
 for overlap. If the exchange previously returned only newer history,
 the bot can wait up to 24 hours before retrying the missing start of
-the window. It still checks for newly closed hours and unrelated gaps.
+the window. It retries unresolved internal gaps after five minutes.
+These delays apply only to hours already checked. The bot can still
+request newer pages and newly closed hours.
 The missing hours do not count toward required EMA coverage.
+
+When an exchange returns an empty page for the latest closed minute,
+ordinary reads can share that result for two seconds. A new minute or
+an urgent boundary poll can trigger another request sooner. An empty
+page supplies no price or volume.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.

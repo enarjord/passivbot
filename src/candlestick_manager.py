@@ -936,8 +936,8 @@ class _KnownGapIndex:
 _GAP_MAX_RETRIES = 3
 _GAP_PERSISTENT_RETRY_MS = 7 * 24 * 60 * 60 * 1000
 _NATIVE_PREFIX_RETRY_MS = 24 * 60 * ONE_MIN_MS
-_NATIVE_UNCONFIRMED_PREFIX_RETRY_MS = 5 * ONE_MIN_MS
-_NATIVE_PREFIX_RETRY_CAP = 8
+_NATIVE_GAP_RETRY_MS = 5 * ONE_MIN_MS
+_NATIVE_GAP_RETRY_CAP = 128
 _KUCOIN_CONTEXTUAL_GAP_RETRY_MS = 5 * 60 * 1000
 _HYPERLIQUID_RECENT_GAP_HORIZON_MS = 2 * 60 * 60 * 1000
 _HYPERLIQUID_RECENT_GAP_MAX_SPAN_MS = 2 * 60 * 60 * 1000
@@ -1992,7 +1992,8 @@ class CandlestickManager:
         self._current_close_cache: Dict[str, Tuple[float, int]] = {}
         self._tf_range_cache: Dict[str, OrderedDict[Tuple[str, int, int], _NativeRangeMemo]] = {}
         self._tf_range_cache_cap = 8
-        self._native_prefix_retries: Dict[Tuple[str, str], List[Tuple[int, int, int]]] = {}
+        self._empty_minute_polls: Dict[str, Tuple[int, int, int]] = {}
+        self._native_gap_retries: Dict[Tuple[str, str], List[Tuple[int, int, int]]] = {}
         self._projected_open_tail_ema_cache: Dict[
             str,
             OrderedDict[
@@ -5995,6 +5996,15 @@ class CandlestickManager:
             spans.append((int(ts[-1] + step_ms), int(end_ts)))
         return spans
 
+    def _native_deferred_spans(
+        self, symbol: str, timeframe: str, now_ms: int,
+    ) -> list[Tuple[int, int]]:
+        return sorted(
+            (lo, hi)
+            for lo, hi, retry_at in self._native_gap_retries.get((symbol, timeframe), ())
+            if now_ms < retry_at
+        )
+
     @staticmethod
     def _native_fetch_spans(
         missing: List[Tuple[int, int]],
@@ -6004,7 +6014,7 @@ class CandlestickManager:
         deferred: Iterable[Tuple[int, int]],
     ) -> List[Tuple[int, int]]:
         # Split the requested range first so even the overlap candles stay
-        # outside deferred prefixes. Only ranges with missing rows need REST.
+        # outside deferred gaps. Only ranges with missing rows need REST.
         windows = []
         cursor = start_ts
         for gap_start, gap_end in sorted(deferred):
@@ -6132,7 +6142,7 @@ class CandlestickManager:
                     known_gaps=self._get_known_gaps_in_range(symbol, s_ts, e_ts, index=index),
                     include_runtime=False,
                 )
-                missing = self._subtract_minute_spans(missing, sorted(masks))
+                missing = self._subtract_spans(missing, sorted(masks))
 
         missing_candles = sum((e - s) // step_ms + 1 for s, e in missing)
         if missing:
@@ -6331,22 +6341,31 @@ class CandlestickManager:
                     reason = str(gap.get("reason", GAP_REASON_AUTO))
                     if reason == GAP_REASON_NO_TRADES:
                         continue
-                    retry_due = self._should_retry_gap(gap, now_ms=ts_now)
-                    if (
-                        not retry_due
-                        and isinstance(self._ex_id, str)
-                        and "kucoin" in self._ex_id.lower()
-                        and reason in {GAP_REASON_AUTO, GAP_REASON_FETCH_FAILED}
-                        and self._kucoin_contextual_retry_due(gap, now_ms=ts_now)
-                    ):
-                        retry_due = True
-                    if not retry_due:
+                    if not self._should_retry_gap(gap, now_ms=ts_now):
                         deferred_masks.append(clipped_gap)
 
                 verified_no_trade_spans = intersect_missing(verified_masks)
                 deferred_missing_spans = intersect_missing(deferred_masks)
-                refreshable_missing_spans = self._subtract_minute_spans(
+                if deferred_missing_spans and self._record_payload_gaps_as_known:
+                    checked = _KnownGapIndex(known_gaps)
+                    eligible = [
+                        (lo, hi) for lo, hi in missing
+                        if self._kucoin_verification_bounds(
+                            symbol, combined, lo, hi, checked, now_ms=ts_now
+                        ) is not None
+                    ]
+                    deferred_missing_spans = self._subtract_spans(
+                        deferred_missing_spans, eligible
+                    )
+                refreshable_missing_spans = self._subtract_spans(
                     missing, merge_spans([*verified_no_trade_spans, *deferred_missing_spans])
+                )
+
+            elif missing:
+                deferred = self._native_deferred_spans(symbol, tf_norm, ts_now)
+                refreshable_missing_spans = self._subtract_spans(missing, deferred, step_ms)
+                deferred_missing_spans = self._subtract_spans(
+                    missing, refreshable_missing_spans, step_ms
                 )
 
             def span_candle_count(spans: Iterable[Tuple[int, int]]) -> int:
@@ -7192,7 +7211,7 @@ class CandlestickManager:
                     first_ts=first_ts,
                     last_ts=last_ts,
                 )
-                return res or []
+                return res
             except Exception as e:  # pragma: no cover - network not used in tests
                 last_exc = e
                 raw_err_type = type(e).__name__
@@ -7763,6 +7782,27 @@ class CandlestickManager:
             self._projected_open_tail_ema_cache.pop(symbol, None)
             self._invalidate_ema_cache(symbol, timeframe="1m")
 
+    def _kucoin_verification_bounds(
+        self, symbol: str, rows: np.ndarray, start: int, end: int,
+        gaps: _KnownGapIndex, *, now_ms: int,
+    ) -> Optional[Tuple[int, int]]:
+        """A sorted missing run needs two observed neighbours in one proof page."""
+        if not self._record_payload_gaps_as_known:
+            return None
+        left, right = start - ONE_MIN_MS, end + ONE_MIN_MS
+        if self._kucoin_contextual_gap_request(left, right) is None:
+            return None
+        provisional = self._synthetic_timestamps.get(symbol, ())
+        for bound in (left, right):
+            pos = np.searchsorted(rows["ts"], bound)
+            if pos == rows.size or rows["ts"][pos] != bound or bound in provisional:
+                return None
+        if not self._kucoin_contextual_verification_due(
+            gaps.overlapping(start, end), start, end, now_ms=now_ms
+        ):
+            return None
+        return left, right
+
     def _kucoin_contextual_gap_request(
         self, left_ts: int, right_ts: int
     ) -> Optional[Tuple[int, int]]:
@@ -8028,10 +8068,14 @@ class CandlestickManager:
         raise_on_partial_empty_page: bool = False,
         single_page: bool = False,
         seed_cold_okx_hourly_tail: bool = False,
+        attempted_pages: Optional[list[Tuple[int, int]]] = None,
     ) -> np.ndarray:
         """Fetch OHLCV from `since_ms` up to but excluding `end_exclusive_ms`.
 
         Uses ccxt pagination via since+limit. Returns CANDLE_DTYPE array.
+        Optional attempted_pages receives inclusive retry intervals, bounded by
+        each page limit and, for nonempty pages, the last accepted timestamp.
+        These intervals are scheduling hints only and never establish coverage.
         """
         if self.exchange is None:
             return np.empty((0,), dtype=CANDLE_DTYPE)
@@ -8080,6 +8124,34 @@ class CandlestickManager:
                 end_excl - period_ms
             )
 
+        def record_page(page_limit: int, through: int) -> None:
+            # A successful request can only defer the page it inspected.
+            if attempted_pages is None:
+                return
+            if "weex" in str(self._ex_id).lower():
+                page_limit, _ = self._weex_ohlcv_request_plan(
+                    since_ms=since, end_exclusive_ms=end_excl, timeframe=tf_norm
+                )
+            lo = max(since_start, since)
+            hi = min(through, min(end_excl, since + page_limit * period_ms) - period_ms)
+            if lo <= hi:
+                if attempted_pages and attempted_pages[-1][1] + period_ms >= lo:
+                    prev_lo, prev_hi = attempted_pages[-1]
+                    attempted_pages[-1] = (prev_lo, max(prev_hi, hi))
+                else:
+                    attempted_pages.append((lo, hi))
+
+        async def read_page(page_limit: int, *, retry: bool) -> list:
+            page = await self._ccxt_fetch_ohlcv_once(
+                symbol, since, page_limit, end_exclusive_ms=end_excl, tf=tf_norm,
+                **({} if retry else {"retry": False}),
+            )
+            if not isinstance(page, (list, tuple)):
+                raise ValueError("Invalid OHLCV response, expected a sequence of rows")
+            if not page:
+                record_page(page_limit, end_excl - period_ms)
+            return page
+
         while since < end_excl:
             self._raise_if_shutdown_requested("fetch_ohlcv_paginated")
             self._remote_fetch_time_remaining()
@@ -8094,10 +8166,7 @@ class CandlestickManager:
             ):
                 probe_limit = 1000
             use_limit = probe_limit or limit
-            page = await self._ccxt_fetch_ohlcv_once(
-                symbol, since, use_limit, end_exclusive_ms=end_excl, tf=tf_norm,
-                **({"retry": False} if single_page else {}),
-            )
+            page = await read_page(use_limit, retry=not single_page)
             tail_probe = False
             if (
                 not page and seed_cold_okx_hourly_tail and not single_page and pages == 0
@@ -8109,10 +8178,8 @@ class CandlestickManager:
                 if tail_since > since:
                     since = tail_since
                     tail_probe = True
-                    page = await self._ccxt_fetch_ohlcv_once(
-                        symbol, since, tail_limit, end_exclusive_ms=end_excl,
-                        tf=tf_norm, retry=False,
-                    )
+                    use_limit = tail_limit
+                    page = await read_page(use_limit, retry=False)
             if not page:
                 if (
                     raise_on_partial_empty_page
@@ -8178,6 +8245,11 @@ class CandlestickManager:
                     )
                 break
             raw_arr_size = int(arr.size)
+            if (
+                attempted_pages is not None and raw_arr_size == len(page)
+                and np.any((arr["ts"] >= since) & (arr["ts"] < end_excl))
+            ):
+                record_page(use_limit, int(arr["ts"][-1]))
             arr = self._synthesize_verified_sparse_payload_gaps(
                 arr,
                 period_ms=period_ms,
@@ -9751,7 +9823,7 @@ class CandlestickManager:
           For 1m this returns a detached copy of retained source rows, without
           filling gaps or adding a price seed from outside the requested range.
         - If `force_refetch_gaps` is True: clears known minute gaps before fetching
-          or bypasses the native higher-timeframe prefix retry cooldown.
+          or bypasses the native higher-timeframe gap retry cooldown.
         - If `fill_leading_gaps` is True: synthesize zero-candles even before the
           first real data point (useful for EMA calculation)
         - If `fill_trailing_gaps` is set: override the default open-tail policy.
@@ -9884,20 +9956,14 @@ class CandlestickManager:
                         first = min(first, row_start) if first is not None else row_start
                     return (first // period_ms) * period_ms if first is not None else None
 
-                def plan_spans(
-                    missing: List[Tuple[int, int]], first: Optional[int]
-                ) -> List[Tuple[int, int]]:
+                def plan_spans(missing: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
                     if max_age_ms == 0:
                         return [(start_ts, end_ts)]
-                    now_ms = self._now_ms()
-                    deferred = [
-                        (lo, min(hi, first - period_ms) if first is not None else hi)
-                        for lo, hi, retry_at in self._native_prefix_retries.get(retry_key, ())
-                        if retry_at > now_ms and (first is None or lo < first)
-                    ]
+                    deferred = [] if strict or force_refetch_gaps else (
+                        self._native_deferred_spans(symbol, out_tf, self._now_ms())
+                    )
                     return self._native_fetch_spans(
-                        missing or [(start_ts, end_ts)], start_ts, end_ts, period_ms,
-                        () if force_refetch_gaps else deferred,
+                        missing or [(start_ts, end_ts)], start_ts, end_ts, period_ms, deferred,
                     )
 
                 disk_arr = read_native_disk()
@@ -9910,7 +9976,7 @@ class CandlestickManager:
 
                 missing = missing_from(disk_arr) if max_age_ms != 0 else []
                 first = earliest_known_candle(disk_arr)
-                if not plan_spans(missing, first):
+                if not plan_spans(missing):
                     return disk_arr
 
                 async with self._acquire_fetch_lock(symbol, out_tf):
@@ -9926,7 +9992,7 @@ class CandlestickManager:
                         missing = missing_from(disk_arr) if max_age_ms != 0 else []
                         first = earliest_known_candle(disk_arr)
                     # Another reader can record a cooldown without changing any files.
-                    fetch_spans = plan_spans(missing, first)
+                    fetch_spans = plan_spans(missing)
                     if not fetch_spans:
                         return disk_arr
 
@@ -9950,7 +10016,10 @@ class CandlestickManager:
 
                     fetched_ranges = []
                     for span_start, span_end in fetch_spans:
+                        attempted_pages = []
                         pagination_options = {}
+                        if not (strict or force_refetch_gaps or max_age_ms == 0):
+                            pagination_options["attempted_pages"] = attempted_pages
                         if (
                             exid == "okx"
                             and period_ms == 60 * ONE_MIN_MS
@@ -9971,7 +10040,9 @@ class CandlestickManager:
                                 raise_on_partial_empty_page=max_age_ms == 0,
                                 **pagination_options,
                             )
-                        except TypeError:
+                        except TypeError as exc:
+                            if "unexpected keyword argument" not in str(exc):
+                                raise
                             batch = await self._fetch_ohlcv_paginated(
                                 symbol,
                                 span_start,
@@ -9985,24 +10056,37 @@ class CandlestickManager:
                             fetched_ranges.append(batch)
                             row_start = (int(batch[0]["ts"]) // period_ms) * period_ms
                             first = min(first, row_start) if first is not None else row_start
-                        # Only remember a leading, attempted interval. Empty or
-                        # incomplete acquisition is weaker evidence and gets a short retry.
-                        prefix_end = min(span_end, first - period_ms) if first is not None else span_end
-                        if span_start <= prefix_end:
+                        if attempted_pages:
+                            # Keep a late newest bucket with a prior basis immediately
+                            # eligible for held reads. Only retry holes on probed pages.
+                            rows = self._slice_ts_range(
+                                disk_arr, span_start, span_end, assume_sorted=True
+                            )
+                            if batch.size:
+                                rows = self._merge_overwrite(rows, batch)
+                            long_prefix = (
+                                first is not None
+                                and "seed_cold_okx_hourly_tail" not in pagination_options
+                                and (not batch.size or int(batch[-1]["ts"]) == span_end)
+                            )
                             now_ms = self._now_ms()
-                            longer_retry = first is not None and not pagination_options and (
-                                not batch.size or int(batch[-1]["ts"]) == span_end
-                            )
-                            retry_ms = (
-                                _NATIVE_PREFIX_RETRY_MS if longer_retry
-                                else _NATIVE_UNCONFIRMED_PREFIX_RETRY_MS
-                            )
                             active = [
-                                entry for entry in self._native_prefix_retries.get(retry_key, ())
+                                entry for entry in self._native_gap_retries.get(retry_key, ())
                                 if entry[2] > now_ms
                             ]
-                            active.append((span_start, prefix_end, now_ms + retry_ms))
-                            self._native_prefix_retries[retry_key] = active[-_NATIVE_PREFIX_RETRY_CAP:]
+                            for lo, hi in attempted_pages:
+                                if rows.size and hi == span_end:
+                                    hi = min(hi, int(rows[-1]["ts"]))
+                                if hi < lo:
+                                    continue
+                                for a, b in self._missing_spans_step(rows, lo, hi, period_ms):
+                                    delay = (
+                                        _NATIVE_PREFIX_RETRY_MS
+                                        if long_prefix and b < first
+                                        else _NATIVE_GAP_RETRY_MS
+                                    )
+                                    active.append((a, b, now_ms + delay))
+                            self._native_gap_retries[retry_key] = active[-_NATIVE_GAP_RETRY_CAP:]
                     fetched = (
                         np.concatenate(fetched_ranges)
                         if fetched_ranges
@@ -10070,6 +10154,7 @@ class CandlestickManager:
         if start_ts > end_ts:
             return np.empty((0,), dtype=CANDLE_DTYPE)
 
+        coalesce_empty = not (strict or force_refetch_gaps or max_age_ms == 0)
         # Optionally refresh if range touches the latest finalized minute
         allow_fetch_present = True
         skip_present_fetch_due_to_ttl = False
@@ -10151,13 +10236,15 @@ class CandlestickManager:
                     now=now,
                 )
                 need_refresh = (
-                    last_ref == 0
+                    not coalesce_empty
+                    or last_ref == 0
                     or (now - last_ref) > int(max_age_ms)
                     or (last_known_final and end_ts - last_known_final > ONE_MIN_MS)
                 )
                 boundary_refresh = False
                 if (
-                    last_known_final == latest_finalized - ONE_MIN_MS
+                    coalesce_empty
+                    and last_known_final == latest_finalized - ONE_MIN_MS
                     and self._urgent_1m_symbols_provider is not None
                     and symbol in self._urgent_1m_symbols_provider()
                 ):
@@ -10170,7 +10257,9 @@ class CandlestickManager:
                             symbol, through_ts=end_ts, skip_if_refreshed_since_ms=ready_ms
                         )
                 if need_refresh and not boundary_refresh:
-                    await self.refresh(symbol, through_ts=end_ts)
+                    await self.refresh(
+                        symbol, through_ts=end_ts, coalesce_empty=coalesce_empty
+                    )
                 else:
                     # A boundary poll already attempted the missing tail. Keep
                     # the same follow-up policy as a current TTL checkpoint.
@@ -10551,21 +10640,12 @@ class CandlestickManager:
                                         continue
                                     batch_callback_called = False
                                     try:
-                                        try:
-                                            fetched = await self._fetch_ohlcv_paginated(
-                                                symbol,
-                                                s2,
-                                                span_end_excl,
-                                                on_batch=_persist_hist_batch,
-                                                raise_on_partial_empty_page=max_age_ms == 0,
-                                            )
-                                        except TypeError:
-                                            fetched = await self._fetch_ohlcv_paginated(
-                                                symbol,
-                                                s2,
-                                                span_end_excl,
-                                            )
-                                        if fetched.size and not batch_callback_called:
+                                        fetched = await self._fetch_live_minutes(
+                                            symbol, s2, span_end_excl, on_batch=_persist_hist_batch,
+                                            raise_on_partial_empty_page=max_age_ms == 0,
+                                            coalesce=coalesce_empty and not historical,
+                                        )
+                                        if fetched is not None and fetched.size and not batch_callback_called:
                                             _persist_hist_batch(fetched)
                                     finally:
                                         _flush_hist_deferred_index()
@@ -10601,242 +10681,52 @@ class CandlestickManager:
                                             reason=GAP_REASON_FETCH_FAILED,
                                             increment_retry=True,
                                         )
-        elif self.exchange is not None and allow_fetch_present:
-            # Range touches present (end at or beyond current minute); fetch up to current minute inclusive
-            end_current = _floor_minute(now)
-            end_excl = min(end_ts + ONE_MIN_MS, end_current + ONE_MIN_MS)
-            if start_ts < end_excl:
-                need_fetch = False
-                fetch_start = start_ts
-                if sub.size == 0:
-                    need_fetch = True
-                else:
-                    last_have = int(sub[-1]["ts"]) if sub.size else start_ts - ONE_MIN_MS
-                    if last_have < end_excl - ONE_MIN_MS:
-                        need_fetch = True
-                        fetch_start = max(start_ts, last_have + ONE_MIN_MS)
-                self._log(
-                    "debug",
-                    "get_candles_present_decision",
-                    symbol=symbol,
-                    need_fetch=need_fetch,
-                    fetch_start=fetch_start,
-                    last_have=int(sub[-1]["ts"]) if sub.size else None,
-                    end_excl=end_excl,
-                    sub_size=int(sub.shape[0]) if sub.size else 0,
-                )
-                if need_fetch:
-                    adjusted_fetch_start = (
-                        self._fetch_start_after_deferred_gap_prefix(
-                            symbol,
-                            fetch_start,
-                            end_excl - ONE_MIN_MS,
-                            now_ms=now,
-                        )
-                    )
-                    if adjusted_fetch_start is None:
-                        need_fetch = False
-                        self._log(
-                            "debug",
-                            "known_gap_retry_deferred_present",
-                            symbol=symbol,
-                            fetch_start=fetch_start,
-                            end_ts=end_ts,
-                        )
-                    else:
-                        fetch_start = adjusted_fetch_start
-                if need_fetch:
-                    async with self._acquire_fetch_lock(symbol, "1m"):
-                        arr = load_query_rows()
-                        sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
-                        last_have = int(sub[-1]["ts"]) if sub.size else start_ts - ONE_MIN_MS
-                        need_fetch_inner = sub.size == 0 or last_have < end_excl - ONE_MIN_MS
-                        fetch_start_inner = (
-                            max(start_ts, last_have + ONE_MIN_MS)
-                            if sub.size
-                            else start_ts
-                        )
-                        if need_fetch_inner:
-                            adjusted_fetch_start_inner = (
-                                self._fetch_start_after_deferred_gap_prefix(
-                                    symbol,
-                                    fetch_start_inner,
-                                    end_excl - ONE_MIN_MS,
-                                    now_ms=now,
-                                )
-                            )
-                            if adjusted_fetch_start_inner is None:
-                                need_fetch_inner = False
-                                self._log(
-                                    "debug",
-                                    "known_gap_retry_deferred_present",
-                                    symbol=symbol,
-                                    fetch_start=fetch_start_inner,
-                                    end_ts=end_ts,
-                                )
-                            else:
-                                fetch_start_inner = adjusted_fetch_start_inner
-                        self._log(
-                            "debug",
-                            "get_candles_present_inner",
-                            symbol=symbol,
-                            need_fetch=need_fetch_inner,
-                            fetch_start=fetch_start_inner,
-                            last_have=last_have if sub.size else None,
-                            end_excl=end_excl,
-                            sub_size=int(sub.shape[0]) if sub.size else 0,
-                        )
-                        if need_fetch_inner:
-                            persisted_batches = False
 
-                            def _persist_present_batch(batch: np.ndarray) -> None:
-                                nonlocal persisted_batches
-                                batch = self._slice_ts_range(_ensure_dtype(batch), start_ts, end_ts)
-                                if not batch.size:
-                                    return
-                                persisted_batches = True
-                                self._persist_batch(
-                                    symbol,
-                                    batch,
-                                    timeframe="1m",
-                                    merge_cache=True,
-                                    last_refresh_ms=now,
-                                )
-
-                            try:
-                                fetched = await self._fetch_ohlcv_paginated(
-                                    symbol,
-                                    fetch_start_inner,
-                                    end_excl,
-                                    on_batch=_persist_present_batch,
-                                    raise_on_partial_empty_page=max_age_ms == 0,
-                                )
-                            except TypeError:
-                                fetched = await self._fetch_ohlcv_paginated(
-                                    symbol,
-                                    fetch_start_inner,
-                                    end_excl,
-                                )
-                            fetched = self._slice_ts_range(_ensure_dtype(fetched), start_ts, end_ts)
-                            if fetched.size and not persisted_batches:
-                                self._persist_batch(
-                                    symbol,
-                                    fetched,
-                                    timeframe="1m",
-                                    merge_cache=True,
-                                    last_refresh_ms=now,
-                                )
-                        arr = load_query_rows()
-                        sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
-
-        # Best-effort tail completion (present-only): if we still miss trailing
-        # minutes within the requested window, attempt one more fetch from the
-        # last available ts. Skip for historical ranges to avoid redundant calls
-        # when exchanges have permanent holes.
         if self.exchange is not None and allow_fetch_present and not historical:
-            end_current = _floor_minute(now)
-            end_excl_range = (
-                end_ts + ONE_MIN_MS
-                if historical
-                else min(end_ts + ONE_MIN_MS, end_current + ONE_MIN_MS)
-            )
-            for _ in range(2):
-                if sub.size == 0:
+            # Recheck after refresh or a historical acquisition that touched the tail.
+            end_excl = end_ts + ONE_MIN_MS
+            lower_bound = start_ts
+            for _ in range(3):
+                if sub.size and int(sub[-1]["ts"]) >= end_ts:
                     break
-                last_have = int(sub[-1]["ts"]) if sub.size else start_ts - ONE_MIN_MS
-                if last_have >= end_excl_range - ONE_MIN_MS:
-                    break
-                fetch_start = last_have + ONE_MIN_MS
-                if fetch_start >= end_excl_range:
-                    break
-                adjusted_fetch_start = self._fetch_start_after_deferred_gap_prefix(
-                    symbol,
-                    fetch_start,
-                    end_excl_range - ONE_MIN_MS,
-                    now_ms=now,
-                )
-                if adjusted_fetch_start is None:
-                    self._log(
-                        "debug",
-                        "known_gap_retry_deferred_tail_completion",
-                        symbol=symbol,
-                        fetch_start=fetch_start,
-                        end_ts=end_ts,
-                    )
-                    break
-                fetch_start = adjusted_fetch_start
                 async with self._acquire_fetch_lock(symbol, "1m"):
                     arr = load_query_rows()
-                    sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
-                    if sub.size == 0:
-                        break
+                    sub = self._slice_ts_range(arr, start_ts, end_ts)
                     last_have = int(sub[-1]["ts"]) if sub.size else start_ts - ONE_MIN_MS
-                    if last_have >= end_excl_range - ONE_MIN_MS:
+                    if last_have >= end_ts:
                         break
-                    fetch_start = last_have + ONE_MIN_MS
-                    if fetch_start >= end_excl_range:
-                        break
-                    adjusted_fetch_start = (
-                        self._fetch_start_after_deferred_gap_prefix(
-                            symbol,
-                            fetch_start,
-                            end_excl_range - ONE_MIN_MS,
-                            now_ms=now,
-                        )
+                    fetch_start = self._fetch_start_after_deferred_gap_prefix(
+                        symbol, max(lower_bound, last_have + ONE_MIN_MS), end_ts, now_ms=now
                     )
-                    if adjusted_fetch_start is None:
-                        self._log(
-                            "debug",
-                            "known_gap_retry_deferred_tail_completion",
-                            symbol=symbol,
-                            fetch_start=fetch_start,
-                            end_ts=end_ts,
-                        )
+                    if fetch_start is None:
                         break
-                    fetch_start = adjusted_fetch_start
                     persisted_batches = False
 
-                    def _persist_tail_batch(batch: np.ndarray) -> None:
+                    def _persist_present_batch(batch: np.ndarray) -> None:
                         nonlocal persisted_batches
                         batch = self._slice_ts_range(_ensure_dtype(batch), start_ts, end_ts)
-                        if not batch.size:
-                            return
-                        persisted_batches = True
-                        self._persist_batch(
-                            symbol,
-                            batch,
-                            timeframe="1m",
-                            merge_cache=True,
-                            last_refresh_ms=now,
-                        )
+                        if batch.size:
+                            persisted_batches = True
+                            self._persist_batch(
+                                symbol, batch, timeframe="1m", merge_cache=True, last_refresh_ms=now,
+                            )
 
-                    try:
-                        fetched = await self._fetch_ohlcv_paginated(
-                            symbol,
-                            fetch_start,
-                            end_excl_range,
-                            on_batch=_persist_tail_batch,
-                            raise_on_partial_empty_page=max_age_ms == 0,
-                        )
-                    except TypeError:
-                        fetched = await self._fetch_ohlcv_paginated(
-                            symbol,
-                            fetch_start,
-                            end_excl_range,
-                        )
-                    fetched = self._slice_ts_range(_ensure_dtype(fetched), start_ts, end_ts)
-                    if fetched.size == 0:
+                    fetched = await self._fetch_live_minutes(
+                        symbol, fetch_start, end_excl, on_batch=_persist_present_batch,
+                        raise_on_partial_empty_page=max_age_ms == 0, coalesce=coalesce_empty,
+                    )
+                    if fetched is not None and fetched.size:
+                        if not persisted_batches:
+                            _persist_present_batch(fetched)
+                        arr = load_query_rows()
+                        sub = self._slice_ts_range(arr, start_ts, end_ts)
+                        if sub.size and int(sub[-1]["ts"]) > last_have:
+                            continue
+                    # A forward page can stop inside a long omission. Probe
+                    # the newest page once, without certifying the skipped gap.
+                    lower_bound = end_excl - self._ohlcv_page_capacity() * ONE_MIN_MS
+                    if not coalesce_empty or lower_bound <= fetch_start:
                         break
-                    if not persisted_batches:
-                        self._persist_batch(
-                            symbol,
-                            fetched,
-                            timeframe="1m",
-                            merge_cache=True,
-                            last_refresh_ms=now,
-                        )
-                    arr = load_query_rows()
-                    sub = self._slice_ts_range(arr, start_ts, end_ts)
 
         # Gap-oriented fetch and tagging (present-only): try filling internal
         # gaps once; mark remaining as known gaps. Skip for pure historical
@@ -10855,58 +10745,22 @@ class CandlestickManager:
                         for gap in current_gap_index().overlapping(s, e)
                     )
 
-                def kucoin_verification_bounds(
-                    candles: np.ndarray, s: int, e: int, checked_gaps: _KnownGapIndex
-                ) -> Optional[Tuple[int, int]]:
-                    """Return real rows bracketing a KuCoin sparse 1m gap.
-
-                    A retry restricted to the absent timestamps cannot prove a
-                    no-trade interval: KuCoin simply returns an empty payload.
-                    Querying the nearest real row on each side lets one
-                    successful raw payload prove the omission without treating
-                    an outage or terminal empty page as market data.
-                    """
-                    if not self._record_payload_gaps_as_known or not (
-                        isinstance(self._ex_id, str)
-                        and "kucoin" in self._ex_id.lower()
-                    ):
-                        return None
-                    if not self._kucoin_contextual_verification_due(
-                        checked_gaps.overlapping(s, e), s, e, now_ms=now
-                    ):
-                        return None
-                    real = np.sort(_ensure_dtype(candles), order="ts")
-                    provisional = self._synthetic_timestamps.get(symbol, set())
-                    if provisional:
-                        real = real[
-                            ~np.isin(
-                                real["ts"].astype(np.int64),
-                                np.asarray(tuple(provisional), dtype=np.int64),
-                            )
-                        ]
-                    if real.size < 2:
-                        return None
-                    timestamps = real["ts"].astype(np.int64)
-                    before = timestamps[timestamps < int(s)]
-                    after = timestamps[timestamps > int(e)]
-                    if before.size == 0 or after.size == 0:
-                        return None
-                    left_ts, right_ts = int(before[-1]), int(after[0])
-                    if self._kucoin_contextual_gap_request(left_ts, right_ts) is None:
-                        return None
-                    return left_ts, right_ts
-
                 # Attempt limited targeted fetches for unknown spans
                 attempts = 0
                 max_attempts = 10 if self._ccxt_since_exclusive else 3
                 attempted: List[Tuple[int, int]] = []
                 checked_gaps = None
                 for s, e in missing:
+                    if e == end_ts and coalesce_empty and not span_has_unverified_gap_present(s, e):
+                        # Present completion already owns this open tail.
+                        continue
                     if attempts >= max_attempts:
                         break
                     if checked_gaps is None:
                         checked_gaps = current_gap_index()
-                    contextual_bounds = kucoin_verification_bounds(sub, s, e, checked_gaps)
+                    contextual_bounds = self._kucoin_verification_bounds(
+                        symbol, sub, s, e, checked_gaps, now_ms=now
+                    )
                     if contextual_bounds is None:
                         adjusted_gap_start = (
                             self._fetch_start_after_deferred_gap_prefix(
@@ -10940,7 +10794,9 @@ class CandlestickManager:
                         ):
                             continue
                         locked_gaps = current_gap_index()
-                        contextual_bounds = kucoin_verification_bounds(arr, s, e, locked_gaps)
+                        contextual_bounds = self._kucoin_verification_bounds(
+                            symbol, sub, s, e, locked_gaps, now_ms=now
+                        )
                         if contextual_bounds is None:
                             adjusted_gap_start = (
                                 self._fetch_start_after_deferred_gap_prefix(
@@ -10988,24 +10844,16 @@ class CandlestickManager:
                                     last_refresh_ms=now,
                                 )
 
-                            try:
-                                fetched = await self._fetch_ohlcv_paginated(
-                                    symbol,
-                                    fetch_start,
-                                    end_excl_gap,
-                                    on_batch=_persist_gap_batch,
-                                    raise_on_partial_empty_page=max_age_ms == 0,
-                                )
-                            except TypeError:
-                                fetched = await self._fetch_ohlcv_paginated(
-                                    symbol,
-                                    fetch_start,
-                                    end_excl_gap,
-                                )
+                            fetched = await self._fetch_live_minutes(
+                                symbol, fetch_start, end_excl_gap, on_batch=_persist_gap_batch,
+                                raise_on_partial_empty_page=max_age_ms == 0, coalesce=coalesce_empty,
+                            )
+                            if fetched is None:
+                                continue
                         gap_index = None
                         attempts += 1
                         if contextual_bounds is None:
-                            attempted.append((int(s), int(e)))
+                            attempted.append((fetch_start, int(e)))
                         fetched = self._slice_ts_range(
                             _ensure_dtype(fetched), start_ts, end_ts
                         )
@@ -12595,8 +12443,8 @@ class CandlestickManager:
             attempts.popitem(last=False)
 
     @staticmethod
-    def _subtract_minute_spans(
-        spans: list[Tuple[int, int]], covered: list[Tuple[int, int]]
+    def _subtract_spans(
+        spans: list[Tuple[int, int]], covered: list[Tuple[int, int]], step: int = ONE_MIN_MS
     ) -> list[Tuple[int, int]]:
         if not spans or not covered:
             return list(spans)
@@ -12610,8 +12458,8 @@ class CandlestickManager:
             while k < len(covered) and covered[k][0] <= hi:
                 c_lo, c_hi = covered[k]
                 if c_lo > cur:
-                    out.append((cur, c_lo - ONE_MIN_MS))
-                cur = max(cur, c_hi + ONE_MIN_MS)
+                    out.append((cur, c_lo - step))
+                cur = max(cur, c_hi + step)
                 if cur > hi:
                     break
                 k += 1
@@ -12669,7 +12517,7 @@ class CandlestickManager:
             "ideal_lookback_minutes": memo.ideal_closes,
         }
 
-    def _rms_page_capacity(self) -> int:
+    def _ohlcv_page_capacity(self) -> int:
         exid = str(self._ex_id or "").lower()
         capacity = self._ccxt_limit_default
         if "weex" in exid:
@@ -12709,11 +12557,11 @@ class CandlestickManager:
                 remaining.append((int(lo), clipped_hi))
         if not remaining:
             return None
-        remaining = self._subtract_minute_spans(remaining, self._rms_no_trade_spans(symbol))
+        remaining = self._subtract_spans(remaining, self._rms_no_trade_spans(symbol))
         if not remaining:
             return None
         exid = str(self._ex_id or "").lower()
-        capacity = self._rms_page_capacity()
+        capacity = self._ohlcv_page_capacity()
         for timeframe, tf_minutes in self._rms_supported_coarse_tiers():
             period_ms = tf_minutes * ONE_MIN_MS
             finalized_end = (int(now_ms) // period_ms) * period_ms - period_ms
@@ -12770,7 +12618,7 @@ class CandlestickManager:
                     (int(present[s]), int(present[e]) + period_ms - ONE_MIN_MS)
                     for s, e in zip(starts, ends)
                 ]
-                remaining = self._subtract_minute_spans(remaining, covered)
+                remaining = self._subtract_spans(remaining, covered)
                 if not remaining:
                     return None
         return None
@@ -12784,7 +12632,7 @@ class CandlestickManager:
         period_ms = _tf_to_ms(timeframe)
         now_ms = self._now_ms()
         failures = self.__dict__.setdefault("_rms_supplement_failures", {})
-        capacity = self._rms_page_capacity()
+        capacity = self._ohlcv_page_capacity()
         try:
             async with self._acquire_fetch_lock(symbol, timeframe):
                 disk_before = self._load_from_disk(
@@ -12863,11 +12711,7 @@ class CandlestickManager:
             symbol, {"1m": count}, now_ms=now_ms, exclude_verified_no_trade_from_repair=True
         )["timeframes"]["1m"]
         exid = str(self._ex_id or "").lower()
-        capacity = self._ccxt_limit_default
-        if "weex" in exid:
-            capacity = _WEEX_HISTORICAL_OHLCV_LIMIT
-        if self._ccxt_since_exclusive:
-            capacity -= self._ccxt_page_overlap_candles
+        capacity = self._ohlcv_page_capacity()
         # These venues cap age independently of their per-call page capacity.
         earliest = 0
         if "hyperliquid" in exid:
@@ -12920,19 +12764,13 @@ class CandlestickManager:
             existing = self._slice_ts_range(rows, start_ts, end_ts)
             for lo, hi in reversed(self._missing_spans(existing, start_ts, end_ts)):
                 ranges = self._fetch_ranges_excluding_deferred_gaps(symbol, lo, hi)
-                left, right = lo - ONE_MIN_MS, hi + ONE_MIN_MS
-                has_real_borders = (
-                    np.any(rows["ts"] == left) and np.any(rows["ts"] == right)
+                bounds = self._kucoin_verification_bounds(
+                    symbol, rows, lo, hi,
+                    _KnownGapIndex(self._get_known_gaps_in_range(symbol, lo, hi)),
+                    now_ms=self._now_ms(),
                 )
-                if (
-                    self._record_payload_gaps_as_known
-                    and has_real_borders
-                    and self._kucoin_contextual_gap_request(left, right) is not None
-                    and self._kucoin_contextual_verification_due(
-                        _KnownGapIndex(self._get_known_gaps_in_range(symbol, lo, hi)).overlapping(lo, hi),
-                        lo, hi, now_ms=self._now_ms(),
-                    )
-                ):
+                if bounds is not None:
+                    left, right = bounds
                     fetched, verified = await self._fetch_kucoin_contextual_gap_page(
                         symbol,
                         left_boundary_ts=left,
@@ -14230,6 +14068,46 @@ class CandlestickManager:
         for t in tasks:
             await t
 
+    async def _fetch_live_minutes(
+        self, symbol: str, start: int, end_exclusive: int, *,
+        on_batch: Callable[[np.ndarray], None], raise_on_partial_empty_page: bool,
+        coalesce: bool,
+    ) -> Optional[np.ndarray]:
+        """Under the fetch lock, share only a successful empty finalized-tail page.
+
+        None means no usable attempt. Do not advance refresh or gap retry clocks.
+        """
+        now = self._now_ms()
+        live = coalesce and end_exclusive == _floor_minute(now)
+        previous = self._empty_minute_polls.get(symbol)
+        if live and previous is not None:
+            lo, end, at = previous
+            if (
+                end == end_exclusive and lo <= start
+                and 0 <= now - at < _LIVE_1M_FINALIZATION_GRACE_MS
+            ):
+                return None
+
+        pages = []
+        try:
+            rows = await self._fetch_ohlcv_paginated(
+                symbol, start, end_exclusive, on_batch=on_batch,
+                raise_on_partial_empty_page=raise_on_partial_empty_page,
+                **({"attempted_pages": pages} if live else {}),
+            )
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            rows = await self._fetch_ohlcv_paginated(symbol, start, end_exclusive)
+        if rows.size and end_exclusive == _floor_minute(now):
+            self._empty_minute_polls.pop(symbol, None)
+        elif live:
+            if not pages:
+                return None
+            if pages[-1][1] == end_exclusive - ONE_MIN_MS:
+                self._empty_minute_polls[symbol] = (start, end_exclusive, self._now_ms())
+        return rows
+
     async def refresh(
         self,
         symbol: str,
@@ -14238,6 +14116,7 @@ class CandlestickManager:
         raise_on_partial_empty_page: bool = False,
         force_overlap: bool = False,
         skip_if_refreshed_since_ms: Optional[int] = None,
+        coalesce_empty: bool = True,
     ) -> None:
         """Fetch new candles and merge into cache.
 
@@ -14246,6 +14125,7 @@ class CandlestickManager:
         - No-op if `self.exchange` is None
         - ``force_overlap`` performs the overlap fetch even when the cached tail
           is already current; this is used for periodic REST integrity audits.
+        - ``coalesce_empty`` permits brief reuse of successful empty tail pages.
         - ``skip_if_refreshed_since_ms`` coalesces concurrent live boundary polls,
           including a poll that completed with no new candle.
         """
@@ -14338,7 +14218,7 @@ class CandlestickManager:
                 return None
 
             persisted_batches = False
-            now_fetch = _utc_now_ms()
+            now_fetch = self._now_ms()
             self._log(
                 "debug",
                 "refresh_fetch",
@@ -14374,37 +14254,32 @@ class CandlestickManager:
                 )
             )
             attempted_unknown_gaps: List[Tuple[int, int]] = []
-            for fetch_start, fetch_end in fetch_ranges:
-                attempted_unknown_gaps.extend(
-                    self._due_unverified_gap_ranges(
-                        symbol,
-                        int(fetch_start),
-                        int(fetch_end),
-                        now_ms=now,
-                    )
-                )
             fetched_parts: List[np.ndarray] = []
+            attempted = False
             for fetch_start, fetch_end in fetch_ranges:
-                fetch_end_exclusive = min(
-                    end_exclusive, int(fetch_end) + ONE_MIN_MS
-                )
+                fetch_end_exclusive = min(end_exclusive, int(fetch_end) + ONE_MIN_MS)
                 if int(fetch_start) >= fetch_end_exclusive:
                     continue
-                try:
-                    fetched = await self._fetch_ohlcv_paginated(
-                        symbol,
-                        int(fetch_start),
-                        fetch_end_exclusive,
-                        on_batch=_persist_refresh_batch,
-                        raise_on_partial_empty_page=raise_on_partial_empty_page,
-                    )
-                except TypeError:
-                    fetched = await self._fetch_ohlcv_paginated(
-                        symbol, int(fetch_start), fetch_end_exclusive
-                    )
-                fetched = _ensure_dtype(fetched)
+                due = self._due_unverified_gap_ranges(
+                    symbol, int(fetch_start), int(fetch_end), now_ms=now,
+                )
+                fetched = await self._fetch_live_minutes(
+                    symbol, int(fetch_start), fetch_end_exclusive,
+                    on_batch=_persist_refresh_batch,
+                    raise_on_partial_empty_page=raise_on_partial_empty_page,
+                    coalesce=coalesce_empty and not (
+                        force_overlap or raise_on_partial_empty_page
+                        or skip_if_refreshed_since_ms is not None
+                    ),
+                )
+                if fetched is None:
+                    continue
+                attempted = True
+                attempted_unknown_gaps.extend(due)
                 if fetched.size:
-                    fetched_parts.append(fetched)
+                    fetched_parts.append(_ensure_dtype(fetched))
+            if not attempted:
+                return None
             new_arr = (
                 np.concatenate(fetched_parts)
                 if fetched_parts

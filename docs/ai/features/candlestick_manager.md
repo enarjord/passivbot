@@ -193,13 +193,15 @@ identities, including absent days, without reopening candle files. Source change
 disk validation, and corrections invalidate affected EMA continuation. Windows uses canonical disk
 reads because file change times do not detect all in-place corrections there.
 
-Ordinary native reads defer repeated REST requests for an attempted missing leading interval
-per symbol and timeframe. A response that reaches its requested end with later-starting history,
-or an empty prefix with a later cached basis, can defer that prefix for 24 hours. An empty result
-without a cached basis, an incomplete result, or the cold OKX tail acquisition uses a five-minute
-retry. These clocks are in memory. Newly finalized candles and unrelated gaps remain fetchable.
-`force_refetch_gaps=True` bypasses the cooldown for missing spans, and `max_age_ms=0` refetches the
-full requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
+Ordinary native reads defer only unresolved buckets on attempted pages per symbol and
+timeframe. A later-starting response reaching the requested end, or an empty prefix with
+a later cached basis, can defer the probed prefix for 24 hours. Internal gaps, empty
+pages without a basis, incomplete results and cold OKX tail acquisition use a five-minute
+retry. A malformed page establishes no retry interval. Keep the missing newest bucket
+with an earlier basis available for immediate retry. Unprobed pages and newly finalized
+suffixes remain eligible. Retry intervals are bounded in memory and disappear on restart.
+Strict reads and `force_refetch_gaps=True` bypass them. `max_age_ms=0` refetches the full
+requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
 
 Warmup for newly selected Forager symbols forces the 1m refresh and uses ordinary native
 reads for required 1h windows. An explicit warmup `ttl_ms=0` still forces both timeframes.
@@ -380,13 +382,13 @@ results and cancellation propagate.
    never-attempted 1m fetches before native 1h backfills. Staleness targets count the
    ordinary 1m and required native 1h surfaces refreshed in the background. Historical
    RMS pages share the fetch budget without extending the freshness target. Coverage
-   inspections keep long disk windows out of the runtime candle cache. A native 1h
-   range with a fresh tail and only an
-   unavailable leading prefix remains nontradable and is retried at most once per 24 hours after a
-   successful nonempty fetch which still proves the same requested leading-prefix gap; changed
-   requirements, empty results, partial pagination failures, and other failed fetches remain
-   eligible for normal retry. Dense post-listing history which is shorter than the configured 1h
-   warmup remains unavailable until enough real buckets exist; pre-listing hours are never
+   inspections keep long disk windows out of the runtime candle cache. Forager uses the
+   manager's native retry intervals without imposing another prefix delay. An unchanged
+   open tail with a cached basis can defer candidate refresh until the earlier of the next
+   bucket or the normal empty-result deadline, including when other missing intervals
+   are already deferred. Leave independently due history eligible. Dense post-listing history
+   shorter than the configured 1h warmup remains unavailable until enough real buckets exist.
+   Pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are
    open.
    When enabled and supported by CCXT Pro, proven-final public 1m WebSocket rows for urgent symbols
@@ -591,7 +593,8 @@ results and cancellation propagate.
     metadata snapshot per check. Live present and historical scans index overlapping
     records without merging their retry clocks, and rebuild the read index when canonical
     metadata changes locally or through a shared-cache writer. Contextual proof is scheduled only when both real bounds and the
-    overlap fit one request page; wider gaps remain unavailable under ordinary retry policy. Ordinary
+    overlap fit one request page. Health, present acquisition and RMS repair share this
+    eligibility test. Wider gaps remain unavailable under ordinary retry policy. Ordinary
     missing-range retries retain their existing independent schedule.
 15. Urgent active-candle refresh records and reports incomplete symbol coverage but does not itself
     gate the whole planner cycle. Canonical EMA consumers determine symbol/order-class readiness;
@@ -730,7 +733,12 @@ Live urgent 1m reads with a regular refresh TTL can poll for a single missing ne
 candle two seconds after the minute boundary, even when the previous REST checkpoint is within the
 TTL. A canonical WebSocket candle is available as soon as it is verified and persisted. Concurrent
 boundary polls recheck the checkpoint under the fetch lock. A completed poll with no new candle
-returns to the regular retry policy. Cache-only reads and older gaps retain their existing policy.
+returns to the regular retry policy. Ordinary reads share a successful empty 1m page under
+the fetch lock for two seconds when it covers the same finalized endpoint and requested suffix.
+This in-memory observation grants no continuity proof and does not renew itself on reuse.
+New minutes, urgent boundary polls, strict or forced reads and integrity audits bypass reuse.
+A stalled ordinary read spanning more than one page may probe the newest page once so a
+quiet interval cannot strand newer rows. Do not infer continuity across the skipped range.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
 loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep

@@ -4090,7 +4090,7 @@ async def test_forager_candidate_refresh_interleaves_h1_health_scans(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeypatch):
+async def test_forager_candidate_refresh_follows_manager_native_history_eligibility(monkeypatch):
     import passivbot as pb_mod
 
     now_holder = {"ms": 48 * 60 * 60_000}
@@ -4144,6 +4144,7 @@ async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeyp
                 "timeframes": {
                     timeframe: {
                         "coverage_ok": False,
+                        "refresh_needed": required > 10 or now_ms >= 72 * 60 * 60_000,
                         "loaded_rows": required - 5,
                         "start_ts": start_ts,
                         "last_cached_ts": last_cached_ts,
@@ -4243,7 +4244,8 @@ async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monkeypatch):
+@pytest.mark.parametrize("due", ["prefix", "tail", "both"])
+async def test_forager_candidate_refresh_defers_only_unchanged_tail_work(monkeypatch, due):
     import passivbot as pb_mod
 
     now_holder = {"ms": 48 * 60 * 60_000}
@@ -4275,7 +4277,13 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
                     }
                 }
             start_ts = now_ms - required * 60 * 60_000
-            last_cached_ts = now_ms - 60 * 60_000
+            hour = 60 * 60_000
+            latest = (now_ms // hour - 1) * hour
+            prefix = (start_ts, start_ts + 4 * hour)
+            tail = (latest, latest)
+            gaps = [prefix] if due == "prefix" else [prefix, tail]
+            refreshable = [tail] if due == "tail" else gaps
+            last_cached_ts = latest if due == "prefix" else latest - hour
             return {
                 "timeframes": {
                     timeframe: {
@@ -4283,11 +4291,12 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
                         "loaded_rows": required - 5,
                         "start_ts": start_ts,
                         "last_cached_ts": last_cached_ts,
-                        "last_cached_age_ms": 0,
-                        "missing_candles": 5,
-                        "missing_spans": [(start_ts, start_ts + 4 * 60 * 60_000)],
-                        "tail_gap_candles": 0,
-                        "open_tail_gap": False,
+                        "last_cached_age_ms": latest - last_cached_ts,
+                        "missing_candles": 5 + int(due != "prefix"),
+                        "missing_spans": gaps,
+                        "refreshable_missing_spans": refreshable,
+                        "tail_gap_candles": int(due != "prefix"),
+                        "open_tail_gap": due != "prefix",
                     }
                 }
             }
@@ -4346,7 +4355,7 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
     now_holder["ms"] += 60_000
     await pb_mod.Passivbot._refresh_forager_candidate_candles(bot)
 
-    assert len(bot.cm.fetch_calls) == 2
+    assert len(bot.cm.fetch_calls) == (1 if due == "tail" else 3)
 
 
 @pytest.mark.asyncio

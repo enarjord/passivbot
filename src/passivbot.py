@@ -8078,17 +8078,7 @@ class Passivbot:
                 no_basis = loaded_rows <= 0 or last_cached_ts is None
                 missing_candles = int(report.get("missing_candles", 0) or 0)
                 tail_gap_candles = int(report.get("tail_gap_candles", 0) or 0)
-                missing_spans = list(report.get("missing_spans", []) or [])
-                start_ts = report.get("start_ts")
-                leading_gap_only = bool(
-                    not report.get("open_tail_gap")
-                    and len(missing_spans) == 1
-                    and start_ts is not None
-                    and len(missing_spans[0]) >= 2
-                    and int(missing_spans[0][0]) <= int(start_ts)
-                    and last_cached_ts is not None
-                    and int(missing_spans[0][1]) < int(last_cached_ts)
-                )
+                due = report.get("refreshable_missing_spans", [])
                 return {
                     "coverage_ok": bool(report.get("coverage_ok")),
                     "refresh_needed": bool(
@@ -8120,7 +8110,10 @@ class Passivbot:
                     "tail_only": bool(report.get("open_tail_gap"))
                     and missing_candles > 0
                     and missing_candles == tail_gap_candles,
-                    "leading_gap_only": leading_gap_only,
+                    "only_tail_due": bool(
+                        report.get("open_tail_gap") and due and last_cached_ts is not None
+                        and all(lo > last_cached_ts for lo, _ in due)
+                    ),
                     "no_basis": no_basis,
                     "last_refresh_ms": int(report.get("last_refresh_ms", 0) or 0),
                     "last_ws_final_ts": report.get("last_ws_final_ts"),
@@ -8140,7 +8133,6 @@ class Passivbot:
                     "missing_candles": max(1, int(required_candles)),
                     "tail_gap_candles": max(1, int(required_candles)),
                     "tail_only": False,
-                    "leading_gap_only": False,
                     "no_basis": True,
                     "last_cached_ts": None,
                 }
@@ -8152,7 +8144,6 @@ class Passivbot:
             "missing_candles": 0 if age_ms <= 0 else 1,
             "tail_gap_candles": 0 if age_ms <= 0 else 1,
             "tail_only": age_ms > 0,
-            "leading_gap_only": False,
             "no_basis": age_ms >= now,
             "last_cached_ts": None,
         }
@@ -20031,9 +20022,6 @@ class Passivbot:
         surface_attempts = getattr(self, "_forager_surface_attempt_ms", None)
         if not isinstance(surface_attempts, dict):
             surface_attempts = {}
-        surface_successes = getattr(self, "_forager_surface_success_ms", None)
-        if not isinstance(surface_successes, dict):
-            surface_successes = {}
         surface_checks = getattr(self, "_forager_surface_check_ms", None)
         if not isinstance(surface_checks, dict):
             surface_checks = {}
@@ -20119,13 +20107,6 @@ class Passivbot:
             key: int(value)
             for key, value in surface_attempts.items()
             if key in eligible_surface_keys
-        }
-        surface_successes = {
-            key: int(value)
-            for key, value in surface_successes.items()
-            if isinstance(key, tuple)
-            and len(key) == 3
-            and (key[0], key[1]) in eligible_surface_keys
         }
         surface_checks = {
             key: int(value)
@@ -20213,21 +20194,6 @@ class Passivbot:
                 attempted_surfaces.add(surface_key)
                 continue
             last_attempt_ms = int(surface_attempts.get(surface_key, 0) or 0)
-            surface_success_key = (sym, timeframe, int(required_candles))
-            last_success_ms = int(surface_successes.get(surface_success_key, 0) or 0)
-            if (
-                timeframe == "1h"
-                and bool(surface_health.get("leading_gap_only"))
-                and last_success_ms > 0
-                and now - last_success_ms < 24 * 60 * 60_000
-            ):
-                # A fresh native-1h tail with only a missing requested prefix is
-                # consistent with exchange history beginning after our warmup
-                # window. Keep the candidate unavailable, but do not spend REST
-                # budget retrying that unchanged prefix every refresh cycle.
-                surface_checks[surface_key] = checked_ms
-                attempted_surfaces.add(surface_key)
-                continue
             priority = (
                 last_attempt_ms,
                 0 if no_basis else 1,
@@ -20244,7 +20210,6 @@ class Passivbot:
             side in ready_sides for side, req in required_by_side.items() if req
         )
         self._forager_surface_attempt_ms = surface_attempts
-        self._forager_surface_success_ms = surface_successes
         self._forager_surface_check_ms = surface_checks
         self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
         if not stale and not (optional_coarse_specs and startup_ready and max_cycle_tokens > 0):
@@ -20476,15 +20441,22 @@ class Passivbot:
                         no_progress = post_last is None or (
                             pre_last is not None and int(post_last) <= int(pre_last)
                         )
-                        empty_or_unchanged_tail = bool(
+                        # Native history retries belong to the manager. A cold
+                        # page can leave newer, unprobed pages due immediately.
+                        empty_or_unchanged_tail = (
                             not post_health.get("coverage_ok")
                             and no_progress
-                            and (post_health.get("no_basis") or post_health.get("tail_only"))
+                            and (
+                                (timeframe == "1m" and post_health.get("no_basis"))
+                                or post_health.get("only_tail_due")
+                                or (post_health.get("tail_only") and not post_health.get("no_basis"))
+                            )
                         )
                         if empty_or_unchanged_tail:
-                            surface_failure_retry_after[surface_key] = int(
-                                utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
-                            )
+                            deadline = int(utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS)
+                            if post_last is not None:
+                                deadline = min(deadline, end_ts + 2 * period_ms)
+                            surface_failure_retry_after[surface_key] = deadline
                             logging.debug(
                                 "[candle] forager refresh made no tail progress | "
                                 "symbol=%s timeframe=%s action=defer_surface_retry",
@@ -20496,20 +20468,6 @@ class Passivbot:
                         self._forager_surface_failure_retry_after_ms = (
                             surface_failure_retry_after
                         )
-                        if timeframe == "1h":
-                            try:
-                                refreshed_rows = int(refreshed.size)
-                            except (AttributeError, TypeError, ValueError):
-                                try:
-                                    refreshed_rows = len(refreshed)
-                                except (TypeError, ValueError):
-                                    refreshed_rows = 0
-                            success_key = (sym, timeframe, int(required_candles))
-                            if refreshed_rows > 0 and bool(post_health.get("leading_gap_only")):
-                                surface_successes[success_key] = int(utc_ms())
-                            else:
-                                surface_successes.pop(success_key, None)
-                        self._forager_surface_success_ms = surface_successes
                     refreshed_count += 1
                     if fetch_delay_s > 0:
                         sleep_s = fetch_delay_s
