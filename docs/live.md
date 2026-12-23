@@ -43,7 +43,11 @@ before all inputs are available. Planning checks the actual values and rotates
 which held symbol gets the first hourly request on subsequent passes.
 On exchanges with request spacing, each held symbol that needs the latest hour
 gets a turn for one page before deeper history repair, while the shared request
-budget lasts. Minute repairs batch nearby gaps without expanding a small gap
+budget lasts. If the first request fails, the bot can retry after the other
+symbols get a turn. Exchange rate limits still apply. The bot checks for
+corrections to shared hourly files before using them.
+
+Ordinary minute repairs batch nearby gaps without expanding a small gap
 to the whole UTC day. A timeout preserves progress on earlier empty pages so
 unavailable history need not consume the budget every cycle. Up to one page
 of missing minutes after the last observation stays eligible for late publication.

@@ -129,7 +129,7 @@ async def test_empty_leading_day_does_not_strand_later_minutes_or_forced_retry(t
             "X", start_ts=100 * M, end_ts=1800 * M, standardize=False,
             max_age_ms=0, force_refetch_gaps=True,
         )
-        assert calls == [(100, 1440), (1440, 1801)]
+        assert calls == [(100, 1440), (1100, 1440), (1440, 1801)]
         np.testing.assert_array_equal(result, rows(1440, 1801))
 
 
@@ -206,7 +206,13 @@ async def test_long_empty_live_history_keeps_a_rolling_page_for_late_rows(tmp_pa
             published_from = end if attempt < 4 else end - 75
             result = await cm.get_candles("X", start_ts=(end - width) * M, standardize=False)
             gaps = cm._get_known_gaps_enhanced("X")
-            assert gaps and max(g["end_ts"] for g in gaps) < (end - capacity) * M
+            # Until publication the full suffix stays open. Once the late rows
+            # arrive, only the holes before them can receive a retry stamp.
+            latest_gap = max(g["end_ts"] for g in gaps)
+            if attempt < 4:
+                assert latest_gap < (end - capacity) * M
+            else:
+                assert latest_gap == (published_from - 1) * M
             if attempt == 3:
                 assert len(calls) <= 2
             if attempt < 4:
@@ -345,3 +351,95 @@ async def test_live_retry_limit_applies_before_last_observed_minute(tmp_path, la
             (g["start_ts"], g["end_ts"], g["retry_count"])
             for g in cm._get_known_gaps_enhanced("X")
         ] == [(hole * M, hole * M, 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True])
+async def test_forced_historical_audit_rechecks_cached_boundary(tmp_path, strict):
+    from candlestick_manager import OhlcvTerminalEmptyPage
+
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            return rows(first, min(first + limit, 300)).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 2000 * M
+        cm._cache["X"] = rows(100, 300)
+        with pytest.raises(OhlcvTerminalEmptyPage):
+            await cm.get_candles(
+                "X", start_ts=100 * M, end_ts=1199 * M, max_age_ms=0, strict=strict
+            )
+
+
+@pytest.mark.asyncio
+async def test_empty_audit_page_continues_before_deferring_later_minutes(tmp_path):
+    calls = []
+
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            calls.append(since // M)
+            return []
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 2000 * M
+        cm._cache["X"] = rows(100, 300)
+        result = await cm.get_candles("X", start_ts=100 * M, end_ts=1199 * M, max_age_ms=0)
+        np.testing.assert_array_equal(result, rows(100, 300))
+        assert calls == list(range(100, 1200, 200))
+        cached = await cm.get_candles(
+            "X", start_ts=100 * M, end_ts=1199 * M, allow_remote_fetch=False
+        )
+        np.testing.assert_array_equal(cached, rows(100, 300))
+
+
+@pytest.mark.asyncio
+async def test_new_live_rows_bound_gaps_across_completed_pages(tmp_path):
+    calls = []
+    holes = {4850, 4899, 4920}
+
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            calls.append(first)
+            return rows(first, min(first + limit, 5000), holes).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 5000 * M
+        for hole in holes:
+            for _ in range(2):
+                cm._add_known_gap("X", hole * M, hole * M, reason="fetch_failed")
+        initial = await cm.get_candles("X", start_ts=1900 * M, standardize=False)
+        np.testing.assert_array_equal(initial, rows(1900, 5000, holes))
+        calls.clear()
+        await cm.get_candles("X", start_ts=1900 * M, standardize=False)
+        assert not calls
+        assert [(g["start_ts"] // M, g["retry_count"]) for g in cm._get_known_gaps_enhanced("X")] == [
+            (4850, 3), (4899, 3), (4920, 3)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_empty_audit_page_does_not_defer_an_interrupted_remainder(tmp_path):
+    class Exchange:
+        id = "bitunix"
+
+    async def fetch(symbol, since, until, **kwargs):
+        if since >= 300 * M:
+            raise TimeoutError
+        return rows(0, 0)
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 2000 * M
+        cm._fetch_ohlcv_paginated = fetch
+        with pytest.raises(TimeoutError):
+            await cm.get_candles("X", start_ts=100 * M, end_ts=1199 * M, max_age_ms=0)
+        assert [(g["start_ts"], g["end_ts"]) for g in cm._get_known_gaps_enhanced("X")] == [
+            (100 * M, 299 * M)
+        ]

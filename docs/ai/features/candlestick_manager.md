@@ -287,9 +287,10 @@ results and cancellation propagate.
    unresolved minutes, including empty responses, before the next request. Later timeout or
    cancellation preserves those retries. Exclude covered rows, deferred gaps and unprobed
    minutes. In a live window keep up to one page of the open suffix eligible for delayed
-   publication regardless of batch alignment. Gaps before the last observed minute still
-   follow normal retry limits. Contextual proof remains independent. Forced audits retain
-   terminal-page errors.
+   publication regardless of batch alignment. As each page arrives, apply normal retry
+   limits to gaps bounded by newer rows. Contextual proof remains independent. Forced
+   audits keep their UTC-day boundaries and terminal-page errors. After an empty first
+   page, continue at the next page before recording retries for the remainder.
    Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into
    gap repair. A terminal empty page, or a successful refresh which leaves an empty or unchanged
@@ -744,9 +745,11 @@ Live EMA preparation keeps serial symbol loading when candle fetch pacing is pos
 loading when it is zero. After urgent active-minute refresh, paced preparation gives each held
 hourly consumer in rotation at most one page for its missing native tail before per-symbol
 history and ranking work. Lock waits, pacing and transport share the original bundle deadline.
-One slow request can exhaust it. Use the same rows for the per-symbol read unless the window
-or native generation changed or older repair remains. Exclude an already attempted suffix from
-that repair. Check minute preview eligibility after the current close read. Both stages count
+One slow request can exhaust it. A failed first turn leaves retries to the ordinary
+held reader after the other turns. While budget remains, that attempt alone cannot
+start the overlapping-range failure cooldown. Global backoff still applies immediately.
+At consumption the native reader revalidates shared file identities. Exclude the attempted suffix from deeper repair unless the hour window or
+local generation changed. Check minute preview eligibility after the current close read. Both stages count
 as one symbol for timing. Serial preparation yields without adding a delay between symbols.
 
 Concurrent reads, including startup warmup, share one manager's CCXT OHLCV pacing.

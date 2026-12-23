@@ -71,7 +71,7 @@ from typing import (
     TYPE_CHECKING,
 )
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 if TYPE_CHECKING:
     import aiohttp
@@ -204,10 +204,9 @@ class HeldHourTurn:
     symbol: str
     start_ts: int
     end_ts: int
-    rows: Optional[np.ndarray] = None
+    tail_only: bool = True
     generation: int = 0
     attempted_start: Optional[int] = None
-    history_pending: bool = False
 
 
 class _NativeRangeMemo(NamedTuple):
@@ -6017,6 +6016,7 @@ class CandlestickManager:
         *,
         overlap: bool = True,
         page_capacity: Optional[int] = None,
+        audit_days: bool = False,
     ) -> List[Tuple[int, int]]:
         """Clip ordered holes to retryable windows, batching nearby work within a page."""
         # Split the requested range first so even the overlap candles stay
@@ -6045,9 +6045,14 @@ class CandlestickManager:
                     break
                 lo = max(window_start, gap_start)
                 hi = min(window_end, gap_end)
-                # Retain real neighbours for within-response no-tick proof
-                # only when they fit. Never add a page just for context.
-                if overlap and (page_ms is None or hi - lo + 2 * period_ms < page_ms):
+                if audit_days:
+                    # Preserve the cached part of each forced UTC-day audit so
+                    # pagination can distinguish an empty first page from a stall.
+                    day_ms = 1440 * ONE_MIN_MS
+                    lo = max(window_start, lo // day_ms * day_ms)
+                    hi = min(window_end, (hi // day_ms + 1) * day_ms - period_ms)
+                elif overlap and (page_ms is None or hi - lo + 2 * period_ms < page_ms):
+                    # Only include neighbours for no-tick proof when they fit.
                     lo = max(window_start, lo - period_ms)
                     hi = min(window_end, hi + period_ms)
                 if len(spans) > first_span and (
@@ -6058,22 +6063,6 @@ class CandlestickManager:
                 else:
                     spans.append((lo, hi))
         return spans
-
-    def _historical_batches(
-        self, windows: List[Tuple[int, int]], *, strict_pages: bool
-    ) -> Iterable[Tuple[int, int]]:
-        # An empty or stalled page says nothing about newer history. Keep
-        # strict multi-page audits intact for their terminal-page errors.
-        page_ms = self._ohlcv_page_capacity() * ONE_MIN_MS
-        day_ms = 1440 * ONE_MIN_MS
-        for lo, hi in windows:
-            while hi - lo >= page_ms:
-                boundary = (lo // day_ms + 1) * day_ms if strict_pages else lo + page_ms
-                if boundary > hi:
-                    break
-                yield lo, boundary - ONE_MIN_MS
-                lo = boundary
-            yield lo, hi
 
     def _verified_no_trade_masks(
         self,
@@ -7083,6 +7072,7 @@ class CandlestickManager:
         *,
         tf: Optional[str] = None,
         retry: bool = True,
+        retry_pending: bool = False,
     ) -> list:
         """Fetch a single OHLCV page from ccxt, with basic retry/backoff."""
         self._raise_if_shutdown_requested("ccxt_fetch_ohlcv_once")
@@ -7310,9 +7300,15 @@ class CandlestickManager:
                     raise
                 if budget_expired:
                     raise TimeoutError("live candle acquisition budget expired") from e
-                if exhausted:
+                # A held tail gets one attempt before the ordinary reader owns
+                # recovery. Its first miss has not exhausted transport retries.
+                if retry_pending:
+                    action = "retry_pending"
+                elif exhausted:
                     self._defer_rest_failure(fetch_range)
-                action = "exhausted" if exhausted else "retry"
+                    action = "exhausted"
+                else:
+                    action = "retry"
                 self._throttled_warning(
                     f"ccxt_fetch_ohlcv_failed:{symbol}:{tf_norm}:{err_type}:{action}",
                     "ccxt_fetch_ohlcv_failed",
@@ -7324,6 +7320,10 @@ class CandlestickManager:
                     error_type=err_type,
                     action=action,
                 )
+                if retry_pending:
+                    raise OhlcvFetchError(
+                        f"Initial OHLCV request failed symbol={symbol} tf={tf_norm}"
+                    ) from e
                 sleep_s = max(backoff, global_backoff)
                 # Bybit: be more persistent on transient network-ish errors.
                 if is_bybit and (
@@ -8070,6 +8070,7 @@ class CandlestickManager:
         on_batch: Optional[Callable[[np.ndarray], None]] = None,
         raise_on_partial_empty_page: bool = False,
         single_page: bool = False,
+        retry_pending: bool = False,
         seed_cold_okx_hourly_tail: bool = False,
     ) -> np.ndarray:
         """Fetch OHLCV from `since_ms` up to but excluding `end_exclusive_ms`.
@@ -8140,6 +8141,7 @@ class CandlestickManager:
             page = await self._ccxt_fetch_ohlcv_once(
                 symbol, since, use_limit, end_exclusive_ms=end_excl, tf=tf_norm,
                 **({"retry": False} if single_page else {}),
+                **({"retry_pending": True} if retry_pending else {}),
             )
             tail_probe = False
             if (
@@ -9928,7 +9930,7 @@ class CandlestickManager:
                         first = min(first, row_start) if first is not None else row_start
                     return (first // period_ms) * period_ms if first is not None else None
 
-                tail_only = _held_hour_turn is not None and _held_hour_turn.rows is None
+                tail_only = _held_hour_turn is not None and _held_hour_turn.tail_only
 
                 def plan_spans(
                     missing: List[Tuple[int, int]], first: Optional[int]
@@ -9943,7 +9945,6 @@ class CandlestickManager:
                     ]
                     if _held_hour_turn is not None:
                         if tail_only:
-                            _held_hour_turn.history_pending = False
                             _held_hour_turn.attempted_start = None
                         elif _held_hour_turn.attempted_start is not None:
                             # Do not repeat the suffix, even if its page was empty.
@@ -9957,10 +9958,8 @@ class CandlestickManager:
                     # A cached end bucket may be just the overlap of an older hole.
                     lo, hi = fetch_spans[-1]
                     if hi != end_ts or not missing or missing[-1][1] != end_ts:
-                        _held_hour_turn.history_pending = True
                         return []
                     page_start = max(lo, hi - (self._ohlcv_page_capacity() - 1) * period_ms)
-                    _held_hour_turn.history_pending = len(fetch_spans) > 1 or page_start > lo
                     _held_hour_turn.attempted_start = page_start
                     return [(page_start, hi)]
 
@@ -10014,7 +10013,9 @@ class CandlestickManager:
 
                     fetched_ranges = []
                     for span_start, span_end in fetch_spans:
-                        pagination_options = {"single_page": True} if tail_only else {}
+                        pagination_options = (
+                            {"single_page": True, "retry_pending": True} if tail_only else {}
+                        )
                         if (
                             exid == "okx"
                             and period_ms == 60 * ONE_MIN_MS
@@ -10489,7 +10490,8 @@ class CandlestickManager:
                     return self._missing_fetch_spans(
                         spans, adj_start_ts, end_ts, ONE_MIN_MS, deferred,
                         overlap=self._record_payload_gaps_as_known,
-                        page_capacity=self._ohlcv_page_capacity(),
+                        audit_days=max_age_ms == 0,
+                        page_capacity=None if max_age_ms == 0 else self._ohlcv_page_capacity(),
                     )
 
                 unknown_missing = fetchable_missing_spans(missing_before)
@@ -10570,12 +10572,16 @@ class CandlestickManager:
                                 retry_end = end_ts if historical else end_ts - page_ms
                                 if sub.size:
                                     retry_end = max(retry_end, int(sub[-1]["ts"]))
-                                for s2, e2 in self._historical_batches(
-                                    unknown_after, strict_pages=max_age_ms == 0
-                                ):
-                                    span_end_excl = min(
-                                        e2 + ONE_MIN_MS, end_excl
+                                pending_tail = []
+                                batches = deque(unknown_after)
+                                day_ms = 1440 * ONE_MIN_MS
+                                while batches:
+                                    s2, window_end = batches.popleft()
+                                    # Only forced audits paginate across a full UTC day.
+                                    boundary = (
+                                        (s2 // day_ms + 1) * day_ms if max_age_ms == 0 else s2 + page_ms
                                     )
+                                    span_end_excl = min(window_end + ONE_MIN_MS, boundary, end_excl)
                                     if s2 >= span_end_excl:
                                         continue
                                     batch_callback_called = False
@@ -10601,18 +10607,28 @@ class CandlestickManager:
                                     # A later timeout must not erase completed work.
                                     # A strict multi-page audit can return empty on its
                                     # first request, without probing the rest of the day.
-                                    attempted_end = min(e2, retry_end)
                                     if not fetched.size:
-                                        attempted_end = min(attempted_end, s2 + page_ms - ONE_MIN_MS)
-                                    if s2 <= attempted_end:
-                                        if authoritative_start_ts is not None and fetched.size:
-                                            # Earlier observed rows can correct the lower bound.
+                                        span_end_excl = min(span_end_excl, s2 + page_ms)
+                                    if span_end_excl <= window_end:
+                                        batches.appendleft((span_end_excl, window_end))
+                                    attempted_end = span_end_excl - ONE_MIN_MS
+                                    if fetched.size:
+                                        if authoritative_start_ts is not None:
                                             authoritative_start_ts = self._get_authoritative_start_ts(symbol)
+                                        retry_end = max(retry_end, int(fetched[-1]["ts"]))
+                                    # A later page may bound missing minutes left open
+                                    # by a previous one. Only the live suffix waits.
+                                    pending_tail.append((s2, attempted_end))
+                                    if pending_tail[0][0] <= retry_end:
                                         self._stamp_unresolved_gap_attempts(
-                                            symbol, [(s2, attempted_end)], fetched,
-                                            query_rows=sub,
+                                            symbol, [(lo, min(hi, retry_end)) for lo, hi in pending_tail],
+                                            fetched, query_rows=sub,
                                             authoritative_start_ts=authoritative_start_ts,
                                         )
+                                        pending_tail = [
+                                            (max(lo, retry_end + ONE_MIN_MS), hi)
+                                            for lo, hi in pending_tail if hi > retry_end
+                                        ]
                                 arr = load_query_rows()
                                 sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
         elif self.exchange is not None and allow_fetch_present:
@@ -13991,11 +14007,12 @@ class CandlestickManager:
         """Read the normal native window but admit at most one page for a missing tail."""
         start, end = await self._latest_finalized_range(span, period_ms=60 * ONE_MIN_MS)
         turn = HeldHourTurn(symbol, start, end)
-        turn.rows = await self.get_candles(
+        await self.get_candles(
             symbol, start_ts=start, end_ts=end, timeframe="1h", max_age_ms=max_age_ms,
             allow_remote_fetch=True, fill_trailing_gaps=False,
             allow_provisional_internal_gaps=True, _held_hour_turn=turn,
         )
+        turn.tail_only = False
         turn.generation = self._ema_generation(symbol, "1h")
         return turn
 
@@ -14045,21 +14062,18 @@ class CandlestickManager:
             or held_hour_turn.generation != self._ema_generation(symbol, "1h")
         ):
             held_hour_turn = None
-        if held_hour_turn is not None and not held_hour_turn.history_pending:
-            # Assess the minute preview only now, after the symbol's current close read.
-            raw, synthesized_ts = held_hour_turn.rows, set()
-        else:
-            raw, synthesized_ts = await self._get_candles_tracking_synthetics(
-                symbol,
-                **({"_held_hour_turn": held_hour_turn} if held_hour_turn is not None else {}),
-                start_ts=start_ts,
-                end_ts=end_ts,
-                max_age_ms=max_age_ms,
-                timeframe=out_tf,
-                allow_remote_fetch=allow_remote_fetch,
-                fill_trailing_gaps=False,
-                allow_provisional_internal_gaps=allow_provisional_internal_gaps,
-            )
+        # The native reader validates shared files, even after a local tail turn.
+        raw, synthesized_ts = await self._get_candles_tracking_synthetics(
+            symbol,
+            **({"_held_hour_turn": held_hour_turn} if held_hour_turn is not None else {}),
+            start_ts=start_ts,
+            end_ts=end_ts,
+            max_age_ms=max_age_ms,
+            timeframe=out_tf,
+            allow_remote_fetch=allow_remote_fetch,
+            fill_trailing_gaps=False,
+            allow_provisional_internal_gaps=allow_provisional_internal_gaps,
+        )
         # Only the held-position hourly log-range reader opts into a preview.
         # Always try native data first, even on repeated reads of the same hour.
         preview_age = None
