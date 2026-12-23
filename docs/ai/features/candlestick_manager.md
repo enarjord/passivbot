@@ -286,8 +286,9 @@ results and cancellation propagate.
    timestamps so an empty page cannot strand later work. Record each successful batch's
    unresolved minutes, including empty responses, before the next request. Later timeout or
    cancellation preserves those retries. Exclude covered rows, deferred gaps and unprobed
-   minutes. In a live window keep the newest page of minutes eligible for delayed publication
-   regardless of batch alignment. Contextual proof remains independent. Forced audits retain
+   minutes. In a live window keep up to one page of the open suffix eligible for delayed
+   publication regardless of batch alignment. Gaps before the last observed minute still
+   follow normal retry limits. Contextual proof remains independent. Forced audits retain
    terminal-page errors.
    Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into

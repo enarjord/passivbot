@@ -10565,9 +10565,11 @@ class CandlestickManager:
 
                                 authoritative_start_ts = self._get_authoritative_start_ts(symbol)
                                 page_ms = self._ohlcv_page_capacity() * ONE_MIN_MS
-                                # Exempt a full rolling page of the open tail,
-                                # independent of the alignment of the last batch.
+                                # Protect up to a page of unpublished tail minutes.
+                                # A later observed row makes an older hole internal.
                                 retry_end = end_ts if historical else end_ts - page_ms
+                                if sub.size:
+                                    retry_end = max(retry_end, int(sub[-1]["ts"]))
                                 for s2, e2 in self._historical_batches(
                                     unknown_after, strict_pages=max_age_ms == 0
                                 ):

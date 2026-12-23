@@ -309,3 +309,39 @@ async def test_history_evidence_can_move_the_authoritative_start_earlier(tmp_pat
             (g["start_ts"] // M, g["end_ts"] // M, g["reason"])
             for g in cm._get_known_gaps_enhanced("X")
         ] == [(100, 199, "pre_inception"), (201, 400, "fetch_failed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [0, 3])
+async def test_live_retry_limit_applies_before_last_observed_minute(tmp_path, late):
+    end = 5000
+    hole = end - 80
+    calls = []
+
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            calls.append(since // M)
+            return []
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: end * M
+        cm._cache["X"] = rows(end - 3100, end - late, {hole})
+        for _ in range(2):
+            cm._add_known_gap("X", hole * M, hole * M, reason="fetch_failed")
+
+        async def read():
+            await cm.get_candles("X", start_ts=(end - 3100) * M, standardize=False)
+
+        await read()
+        assert hole in calls
+        cm._now_ms_callback = lambda: end * M + 3_000
+        calls.clear()
+        await read()
+        assert hole not in calls
+        assert bool(calls) == bool(late)
+        assert [
+            (g["start_ts"], g["end_ts"], g["retry_count"])
+            for g in cm._get_known_gaps_enhanced("X")
+        ] == [(hole * M, hole * M, 3)]
