@@ -49,13 +49,16 @@ for overlap. If the exchange previously returned only newer history,
 the bot can wait up to 24 hours before retrying the missing start of
 the window. It retries unresolved internal gaps after five minutes.
 These delays apply only to hours already checked. The bot can still
-request newer pages and newly closed hours.
+request newer pages and newly closed hours. If earlier hourly history exists,
+the bot can retry the latest closed hour immediately, even when the previous
+request covered only that hour.
 The missing hours do not count toward required EMA coverage.
 
-When an exchange returns an empty page for the latest closed minute,
-ordinary reads can share that result for two seconds. A new minute or
-an urgent boundary poll can trigger another request sooner. An empty
-page supplies no price or volume.
+When a successful poll finds no candle for the latest closed minute,
+ordinary reads can share that result for two seconds. The bot still
+saves corrections to earlier candles. A new minute or an urgent
+boundary poll can trigger another request sooner. A missing minute
+supplies no price or volume.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.

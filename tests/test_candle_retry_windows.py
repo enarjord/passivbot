@@ -271,3 +271,168 @@ async def test_partial_native_page_cannot_defer_a_rejected_followup(tmp_path):
     assert source.calls == [100 * H, 101 * H]
     report = cm.get_completed_candle_health(SYMBOL, {"1h": 5}, now_ms=105 * H)["timeframes"]["1h"]
     assert report["refreshable_missing_spans"] == [(101 * H, 103 * H)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("basis", ["indexed", "reopened", "arrives_later"])
+async def test_narrow_hour_poll_keeps_latest_hour_available_to_strategy(tmp_path, basis):
+    source = Source()
+    latest = 144 * H  # Earlier rows occupy a different shard.
+    now = latest + H + 10_000
+    history = np.array([row(ts) for ts in range(latest - 24 * H, latest, H)], dtype=CANDLE_DTYPE)
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    if basis != "arrives_later":
+        cm._persist_batch(SYMBOL, history, timeframe="1h")
+    if basis == "reopened":
+        cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: now
+
+    def due():
+        report = cm.get_completed_candle_health(SYMBOL, {"1h": 1}, now_ms=now)
+        return report["timeframes"]["1h"]["refreshable_missing_spans"]
+
+    narrow = await cm.get_candles(
+        SYMBOL, start_ts=latest, end_ts=latest, timeframe="1h", standardize=False
+    )
+    assert not narrow.size
+    if basis == "arrives_later":
+        assert not due()
+        writer = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+        writer._persist_batch(SYMBOL, history, timeframe="1h")
+    now += 1_000
+    assert due() == [(latest, latest)]
+    source.rows = [row(latest)]
+    metrics = await cm.get_latest_ema_metric_spans(
+        SYMBOL, {"log_range": [8.0]}, timeframe="1h", max_age_ms=M,
+        allow_local_hour_preview=False, held_hour_rollups={},
+    )
+    assert np.isfinite(metrics["log_range"][8.0])
+    assert len(source.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_historical_request_end_is_not_the_latest_finalized_hour(tmp_path):
+    source = Source()
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: 160 * H
+    cm._persist_batch(
+        SYMBOL, np.array([row(150 * H), row(158 * H)], dtype=CANDLE_DTYPE), timeframe="1h"
+    )
+    for _ in range(3):
+        data = await cm.get_candles(SYMBOL, start_ts=150 * H, end_ts=153 * H, timeframe="1h")
+        assert data["ts"].tolist() == [150 * H]
+    assert len(source.calls) == 1
+    report = cm.get_completed_candle_health(SYMBOL, {"1h": 10}, now_ms=160 * H)
+    assert report["timeframes"]["1h"]["refreshable_missing_spans"] == [
+        (154 * H, 157 * H), (159 * H, 159 * H)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent", [False, True])
+@pytest.mark.parametrize(
+    "venue,forming", [("bybit", True), ("kucoinfutures", True), ("kucoinfutures", False), ("demo", False)]
+)
+async def test_empty_suffix_of_overlap_poll_is_shared(tmp_path, venue, forming, concurrent):
+    class Overlap(Source):
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append(since)
+            await asyncio.sleep(0)
+            lower = since + M if venue == "kucoinfutures" else since
+            upper = params.get("until", now)
+            return [r for r in self.rows if lower <= r[0] <= upper][:limit]
+
+    source = Overlap()
+    source.id = venue
+    now = 300 * M + 15_000
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path), overlap_candles=2)
+    cm._now_ms_callback = lambda: now
+    seed = [row(n * M) for n in range(290, 297)]
+    cm._persist_batch(SYMBOL, np.array(seed, dtype=CANDLE_DTYPE), timeframe="1m")
+    # The overlap corrects the last stored volume. Only some endpoints
+    # honor the exclusive end bound and omit the still-forming candle.
+    corrected = seed[:-1] + [row(296 * M, 9)]
+    source.rows = corrected + ([row(300 * M)] if forming else [])
+
+    async def read():
+        return await cm.get_candles(SYMBOL, start_ts=290 * M, max_age_ms=M)
+
+    results = await asyncio.gather(*(read() for _ in range(4))) if concurrent else [
+        await read() for _ in range(4)
+    ]
+    for result in results:
+        assert result["ts"].tolist() == [n * M for n in range(290, 297)]
+        assert result["bv"][-1] == 9
+    expected = [293 * M, 295 * M] if venue == "kucoinfutures" else [294 * M, 297 * M]
+    assert source.calls == expected
+    assert not cm._get_known_gaps_enhanced(SYMBOL)
+    source.rows = corrected + [row(n * M) for n in range(297, 301)]
+    now += 1_999
+    assert (await read())["ts"][-1] == 296 * M
+    assert source.calls == expected
+    now += 1
+    assert (await read())["ts"][-1] == 299 * M
+    assert source.calls == expected + expected[:1]
+
+
+@pytest.mark.asyncio
+async def test_empty_followup_does_not_hide_rejected_minute_in_overlap(tmp_path):
+    class MixedPage(Source):
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append(since)
+            if len(self.calls) == 1:
+                return [row(98 * M, 7), row(99 * M, -1), row(100 * M)]
+            return [] if len(self.calls) == 2 else [row(99 * M)]
+
+    source = MixedPage()
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path), overlap_candles=1)
+    cm._now_ms_callback = lambda: 100 * M
+    cm._persist_batch(SYMBOL, np.array([row(98 * M)], dtype=CANDLE_DTYPE), timeframe="1m")
+    await cm.refresh(SYMBOL)
+    result = await cm.get_candles(SYMBOL, start_ts=98 * M)
+    assert result["bv"].tolist() == [7, 1]
+    assert len(source.calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tf,step", [("1m", M), ("1h", H)])
+@pytest.mark.parametrize("kind", ["forming", "future", "rejected"])
+async def test_only_valid_forming_page_can_defer_missing_completed_rows(tmp_path, tf, step, kind):
+    source = Source()
+    source.id = "bybit"
+    now = 200 * step + 3_000
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: now
+    source.rows = [row((201 if kind == "future" else 200) * step)]
+    if kind == "rejected":
+        source.rows.insert(0, row(199 * step, -1))
+    for _ in range(2):
+        data = await cm.get_candles(SYMBOL, start_ts=199 * step, timeframe=tf)
+        assert not data.size
+    assert len(source.calls) == (1 if kind == "forming" else 2)
+
+
+@pytest.mark.asyncio
+async def test_forming_hour_cannot_defer_an_unprobed_page(tmp_path):
+    source = Source()
+    source.id = "bybit"
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: 200 * H
+    cm._ccxt_limit_default = 4
+    source.rows = [row(200 * H)]
+    await cm.get_candles(SYMBOL, start_ts=190 * H, timeframe="1h")
+    report = cm.get_completed_candle_health(SYMBOL, {"1h": 10}, now_ms=200 * H)
+    assert report["timeframes"]["1h"]["refreshable_missing_spans"] == [(194 * H, 199 * H)]
+
+
+@pytest.mark.asyncio
+async def test_native_prefix_progress_when_provider_ignores_upper_bound(tmp_path):
+    source = Source()
+    source.rows = [row(n * H) for n in range(16, 20)]
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    cm._now_ms_callback = lambda: 20 * H
+    cm._ccxt_limit_default = 4
+    for _ in range(4):
+        data = await cm.get_candles(SYMBOL, start_ts=8 * H, timeframe="1h")
+        assert data["ts"].tolist() == [n * H for n in range(16, 20)]
+    assert source.calls == [("1h", 8 * H, 4), ("1h", 12 * H, 4)]

@@ -197,9 +197,12 @@ Ordinary native reads defer only unresolved buckets on attempted pages per symbo
 timeframe. A later-starting response reaching the requested end, or an empty prefix with
 a later cached basis, can defer the probed prefix for 24 hours. Internal gaps, empty
 pages without a basis, incomplete results and cold OKX tail acquisition use a five-minute
-retry. A malformed page establishes no retry interval. Keep the missing newest bucket
-with an earlier basis available for immediate retry. Unprobed pages and newly finalized
-suffixes remain eligible. Retry intervals are bounded in memory and disappear on restart.
+retry. A valid response containing just the current forming bucket counts as an empty
+probe up to the page limit. A malformed page establishes no retry interval. Keep the
+latest finalized bucket immediately eligible when earlier history exists, even outside
+the requested range or added during a cooldown. This exception does not apply to the
+end of a historical query. Unprobed pages and newly finalized suffixes remain eligible.
+Retry intervals are bounded in memory and disappear on restart.
 Strict reads and `force_refetch_gaps=True` bypass them. `max_age_ms=0` refetches the full
 requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
 
@@ -733,8 +736,11 @@ Live urgent 1m reads with a regular refresh TTL can poll for a single missing ne
 candle two seconds after the minute boundary, even when the previous REST checkpoint is within the
 TTL. A canonical WebSocket candle is available as soon as it is verified and persisted. Concurrent
 boundary polls recheck the checkpoint under the fetch lock. A completed poll with no new candle
-returns to the regular retry policy. Ordinary reads share a successful empty 1m page under
-the fetch lock for two seconds when it covers the same finalized endpoint and requested suffix.
+returns to the regular retry policy. Under the fetch lock, ordinary reads can share a
+successful poll for two seconds when it checked the whole requested suffix and found no
+candle at the same finalized endpoint. Persist valid overlap corrections. An empty page,
+the forming minute alone, or a short intentional overlap repeating the previous tail can
+finish the poll. Rejected rows prevent sharing.
 This in-memory observation grants no continuity proof and does not renew itself on reuse.
 New minutes, urgent boundary polls, strict or forced reads and integrity audits bypass reuse.
 A stalled ordinary read spanning more than one page may probe the newest page once so a

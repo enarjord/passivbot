@@ -5996,13 +5996,29 @@ class CandlestickManager:
             spans.append((int(ts[-1] + step_ms), int(end_ts)))
         return spans
 
+    def _earliest_native_candle(
+        self, symbol: str, timeframe: str, rows: np.ndarray,
+    ) -> Optional[int]:
+        # Native disk reads refresh this index even when no requested shard exists.
+        first = self._index.get(f"{symbol}::{timeframe}", {}).get("meta", {}).get("observed_start_ts")
+        if rows.size:
+            row_start = int(rows[0]["ts"])
+            first = min(first, row_start) if first is not None else row_start
+        return first
+
+    @staticmethod
+    def _native_retry_end(first: Optional[int], latest: int, step: int) -> int:
+        # Only the actual latest completed bucket can be late. An earlier
+        # observation can be outside this query or arrive during a cooldown.
+        return latest - step if first is not None and first < latest else latest
+
     def _native_deferred_spans(
-        self, symbol: str, timeframe: str, now_ms: int,
+        self, symbol: str, timeframe: str, now_ms: int, through: int,
     ) -> list[Tuple[int, int]]:
         return sorted(
-            (lo, hi)
+            (lo, min(hi, through))
             for lo, hi, retry_at in self._native_gap_retries.get((symbol, timeframe), ())
-            if now_ms < retry_at
+            if now_ms < retry_at and lo <= through
         )
 
     @staticmethod
@@ -6362,7 +6378,10 @@ class CandlestickManager:
                 )
 
             elif missing:
-                deferred = self._native_deferred_spans(symbol, tf_norm, ts_now)
+                first = self._earliest_native_candle(symbol, tf_norm, combined)
+                deferred = self._native_deferred_spans(
+                    symbol, tf_norm, ts_now, self._native_retry_end(first, latest_expected, step_ms)
+                )
                 refreshable_missing_spans = self._subtract_spans(missing, deferred, step_ms)
                 deferred_missing_spans = self._subtract_spans(
                     missing, refreshable_missing_spans, step_ms
@@ -8074,7 +8093,8 @@ class CandlestickManager:
 
         Uses ccxt pagination via since+limit. Returns CANDLE_DTYPE array.
         Optional attempted_pages receives inclusive retry intervals, bounded by
-        each page limit and, for nonempty pages, the last accepted timestamp.
+        each page limit. Empty pages and valid responses reaching the forming
+        bucket can account for an absent finalized suffix.
         These intervals are scheduling hints only and never establish coverage.
         """
         if self.exchange is None:
@@ -8233,6 +8253,11 @@ class CandlestickManager:
                         rejected_timestamps=rejected_payload_timestamps,
                         rejected_ranges=rejected_ranges,
                     )
+            if tf_norm == "1m" and attempted_pages is not None and arr.size != len(page):
+                # Even a subsequent empty page cannot certify an earlier rejected
+                # row as an empty poll. Keep persisting accepted corrections.
+                attempted_pages.clear()
+                attempted_pages = None
             if arr.size == 0:
                 if (
                     raise_on_partial_empty_page
@@ -8245,11 +8270,15 @@ class CandlestickManager:
                     )
                 break
             raw_arr_size = int(arr.size)
-            if (
-                attempted_pages is not None and raw_arr_size == len(page)
-                and np.any((arr["ts"] >= since) & (arr["ts"] < end_excl))
-            ):
-                record_page(use_limit, int(arr["ts"][-1]))
+            last_raw_ts = (
+                int(arr["ts"][-1])
+                if attempted_pages is not None and raw_arr_size == len(page) else None
+            )
+            if raw_arr_size == 1 and last_raw_ts == end_excl:
+                # A forming-only response at the current boundary is a
+                # successful poll, never evidence of a finalized candle.
+                if end_excl == (self._now_ms() // period_ms) * period_ms:
+                    record_page(use_limit, end_excl - period_ms)
             arr = self._synthesize_verified_sparse_payload_gaps(
                 arr,
                 period_ms=period_ms,
@@ -8398,6 +8427,16 @@ class CandlestickManager:
                         },
                     )
                     break
+            if last_raw_ts is not None:
+                # Use only finalized rows inside the requested end. An
+                # intentional, short overlap repeating the previous tail
+                # also completes a live poll without supplying a new minute.
+                repeated_overlap = (
+                    tf_norm == "1m" and self._ccxt_page_overlap_candles > 0
+                    and response_last_ts == prev_last_ts and int(arr["ts"][0]) >= since
+                    and raw_arr_size < use_limit and last_raw_ts <= end_excl
+                )
+                record_page(use_limit, end_excl - period_ms if repeated_overlap else response_last_ts)
             if response_stalled:
                 if raise_on_partial_empty_page and not _requested_end_is_covered():
                     _raise_terminal_empty_page(
@@ -9948,19 +9987,14 @@ class CandlestickManager:
                     aligned = rows[rows["ts"] % period_ms == 0]
                     return self._missing_spans_step(aligned, start_ts, end_ts, period_ms)
 
-                def earliest_known_candle(rows: np.ndarray) -> Optional[int]:
-                    indexed = self._index.get(f"{symbol}::{out_tf}", {}).get("meta", {})
-                    first = indexed.get("observed_start_ts")
-                    if rows.size:
-                        row_start = int(rows[0]["ts"])
-                        first = min(first, row_start) if first is not None else row_start
-                    return (first // period_ms) * period_ms if first is not None else None
-
                 def plan_spans(missing: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
                     if max_age_ms == 0:
                         return [(start_ts, end_ts)]
                     deferred = [] if strict or force_refetch_gaps else (
-                        self._native_deferred_spans(symbol, out_tf, self._now_ms())
+                        self._native_deferred_spans(
+                            symbol, out_tf, self._now_ms(),
+                            self._native_retry_end(first, finalized_end, period_ms),
+                        )
                     )
                     return self._native_fetch_spans(
                         missing or [(start_ts, end_ts)], start_ts, end_ts, period_ms, deferred,
@@ -9975,7 +10009,7 @@ class CandlestickManager:
                     return disk_arr
 
                 missing = missing_from(disk_arr) if max_age_ms != 0 else []
-                first = earliest_known_candle(disk_arr)
+                first = self._earliest_native_candle(symbol, out_tf, disk_arr)
                 if not plan_spans(missing):
                     return disk_arr
 
@@ -9990,7 +10024,7 @@ class CandlestickManager:
                             remember_native_rows(disk_arr)
                             return disk_arr
                         missing = missing_from(disk_arr) if max_age_ms != 0 else []
-                        first = earliest_known_candle(disk_arr)
+                        first = self._earliest_native_candle(symbol, out_tf, disk_arr)
                     # Another reader can record a cooldown without changing any files.
                     fetch_spans = plan_spans(missing)
                     if not fetch_spans:
@@ -10074,9 +10108,9 @@ class CandlestickManager:
                                 entry for entry in self._native_gap_retries.get(retry_key, ())
                                 if entry[2] > now_ms
                             ]
+                            through = self._native_retry_end(first, finalized_end, period_ms)
                             for lo, hi in attempted_pages:
-                                if rows.size and hi == span_end:
-                                    hi = min(hi, int(rows[-1]["ts"]))
+                                hi = min(hi, through)
                                 if hi < lo:
                                     continue
                                 for a, b in self._missing_spans_step(rows, lo, hi, period_ms):
@@ -14099,12 +14133,15 @@ class CandlestickManager:
             if "unexpected keyword argument" not in str(exc):
                 raise
             rows = await self._fetch_ohlcv_paginated(symbol, start, end_exclusive)
-        if rows.size and end_exclusive == _floor_minute(now):
+        latest = end_exclusive - ONE_MIN_MS
+        if rows.size and int(rows[-1]["ts"]) >= latest and end_exclusive == _floor_minute(now):
             self._empty_minute_polls.pop(symbol, None)
         elif live:
-            if not pages:
+            # Pagination may have persisted overlap corrections before its
+            # terminal empty page. Share only a fully probed request.
+            if not rows.size and not pages:
                 return None
-            if pages[-1][1] == end_exclusive - ONE_MIN_MS:
+            if pages == [(start, latest)]:
                 self._empty_minute_polls[symbol] = (start, end_exclusive, self._now_ms())
         return rows
 
