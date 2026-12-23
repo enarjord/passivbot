@@ -4762,7 +4762,7 @@ class Passivbot:
         - concurrency: max in-flight symbols; if None, uses config or exchange-specific default
         - window_candles: number of 1m candles to warm; defaults to CandlestickManager.default_window_candles
         - ttl_ms: refresh TTL for both timeframes (zero forces both refreshes)
-        - force_1m_refresh: force minute freshness while preserving the hourly TTL
+        - force_1m_refresh: force minute freshness without changing the hourly read policy
         - symbols_override: optional exact symbol set for minimal active-symbol warmup
 
         Logs a minimal countdown when warming >20 symbols.
