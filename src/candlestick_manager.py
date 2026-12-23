@@ -8070,12 +8070,15 @@ class CandlestickManager:
         on_batch: Optional[Callable[[np.ndarray], None]] = None,
         raise_on_partial_empty_page: bool = False,
         single_page: bool = False,
+        retry_single_page: bool = False,
         retry_pending: bool = False,
         seed_cold_okx_hourly_tail: bool = False,
     ) -> np.ndarray:
         """Fetch OHLCV from `since_ms` up to but excluding `end_exclusive_ms`.
 
         Uses ccxt pagination via since+limit. Returns CANDLE_DTYPE array.
+        Single-page budget turns normally make one attempt. Historical repair
+        controls pagination itself but keeps normal transport retries.
         """
         if self.exchange is None:
             return np.empty((0,), dtype=CANDLE_DTYPE)
@@ -8140,7 +8143,7 @@ class CandlestickManager:
             use_limit = probe_limit or limit
             page = await self._ccxt_fetch_ohlcv_once(
                 symbol, since, use_limit, end_exclusive_ms=end_excl, tf=tf_norm,
-                **({"retry": False} if single_page else {}),
+                **({"retry": False} if single_page and not retry_single_page else {}),
                 **({"retry_pending": True} if retry_pending else {}),
             )
             tail_probe = False
@@ -10564,21 +10567,33 @@ class CandlestickManager:
                                     span_end_excl = min(window_end + ONE_MIN_MS, boundary, end_excl)
                                     if s2 >= span_end_excl:
                                         continue
+                                    # An exclusive cursor can return one more real neighbour
+                                    # than the conservative page width. Keep that evidence
+                                    # only when the neighbour is inside the same due span.
+                                    sparse_page = (
+                                        self._record_payload_gaps_as_known
+                                        and max_age_ms != 0 and span_end_excl <= window_end
+                                    )
+                                    page_options = (
+                                        {"single_page": True, "retry_single_page": True}
+                                        if sparse_page else {}
+                                    )
                                     batch_callback_called = False
                                     try:
                                         try:
                                             fetched = await self._fetch_ohlcv_paginated(
                                                 symbol,
                                                 s2,
-                                                span_end_excl,
+                                                span_end_excl + ONE_MIN_MS if sparse_page else span_end_excl,
                                                 on_batch=_persist_hist_batch,
                                                 raise_on_partial_empty_page=max_age_ms == 0,
+                                                **page_options,
                                             )
-                                        except TypeError:
+                                        except TypeError as exc:
+                                            if "unexpected keyword argument" not in str(exc):
+                                                raise
                                             fetched = await self._fetch_ohlcv_paginated(
-                                                symbol,
-                                                s2,
-                                                span_end_excl,
+                                                symbol, s2, span_end_excl,
                                             )
                                         if fetched.size and not batch_callback_called:
                                             _persist_hist_batch(fetched)
@@ -10589,6 +10604,11 @@ class CandlestickManager:
                                     # first request, without probing the rest of the day.
                                     if not fetched.size:
                                         span_end_excl = min(span_end_excl, s2 + page_ms)
+                                    elif sparse_page and int(fetched[-1]["ts"]) > s2:
+                                        # Repeat the last real row for same-response proof.
+                                        # An empty or stalled page still advances by capacity.
+                                        last = int(fetched[-1]["ts"])
+                                        span_end_excl = last if last < window_end else last + ONE_MIN_MS
                                     if span_end_excl <= window_end:
                                         batches.appendleft((span_end_excl, window_end))
                                     attempted_end = span_end_excl - ONE_MIN_MS

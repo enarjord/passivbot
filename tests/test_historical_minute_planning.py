@@ -509,3 +509,68 @@ async def test_long_read_respects_fresh_single_minute_tail(tmp_path):
         cm._ensure_symbol_index("X")["meta"]["last_refresh_ms"] = now - 100
         result = await cm.get_candles("X", start_ts=1900 * M, max_age_ms=60_000)
         np.testing.assert_array_equal(result, rows(1900, 4999))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holes", [{297}, {298}, {299}, {297, 298, 299, 300}])
+@pytest.mark.parametrize("exclusive", [True, False])
+async def test_sparse_history_keeps_same_response_proof_at_page_edge(tmp_path, holes, exclusive):
+    calls = []
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            calls.append(first)
+            if not published:
+                return []
+            # A bounded, trade-only response can include the right neighbour
+            # even if it falls just beyond the nominal page of timestamps.
+            return rows(first + int(exclusive), first + limit + 1, holes)[:limit].tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 1000 * M
+
+        async def read():
+            return await cm.get_candles("X", start_ts=100 * M, end_ts=599 * M)
+
+        published = False
+        for _ in range(2):
+            assert not (await read()).size
+        published = True
+        calls.clear()
+        data = await read()
+        np.testing.assert_array_equal(data["ts"], np.arange(100, 600) * M)
+        assert len(calls) == 3
+        assert [(g["start_ts"] // M, g["end_ts"] // M, g["reason"])
+                for g in cm._get_known_gaps_enhanced("X")] == [(min(holes), max(holes), "no_trades")]
+        calls.clear()
+        np.testing.assert_array_equal(await read(), data)
+        assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_page_boundary_needs_two_real_bounds_in_one_response(tmp_path, invalid):
+    calls = []
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M + 1
+            calls.append(first)
+            if len(calls) == 1:
+                page = rows(first, 300 if invalid else 298)
+                if invalid:
+                    page["bv"][page["ts"] == 298 * M] = -1
+                return page.tolist()
+            # Right boundary only. The cached left row is not evidence.
+            return rows(max(first, 299), min(first + limit, 600)).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 1000 * M
+        result = await cm.get_candles("X", start_ts=100 * M, end_ts=599 * M)
+        np.testing.assert_array_equal(result, rows(100, 600, {298}))
+        assert all(g["reason"] != "no_trades" for g in cm._get_known_gaps_enhanced("X"))

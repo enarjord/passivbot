@@ -283,9 +283,11 @@ results and cancellation propagate.
    retryable intervals before batching. Combine nearby work within a page, including across UTC
    midnight, and keep real neighbours for sparse payload proof. No batch may consist solely of
    cached rows between deferred gaps. Bound ordinary historical requests to one page of
-   timestamps so an empty page cannot strand later work. Record each successful batch's
-   unresolved minutes, including empty responses, before the next request. Later timeout or
-   cancellation preserves those retries. Exclude covered rows, deferred gaps and unprobed
+   timestamps so an empty page cannot strand later work. For sparse responses, keep the
+   last real candle as context for the next page within the same due range. Only a single
+   response containing both bounds can prove an omission. Record unresolved minutes after
+   each completed batch, including successful empty responses. A timeout or cancellation
+   in a later batch preserves those retries. Exclude covered rows, deferred gaps and unprobed
    minutes. In a live window keep up to one page of the open suffix eligible for delayed
    publication regardless of batch alignment. As each page arrives, apply normal retry
    limits to gaps bounded by newer rows. When historical repair is active, the same planner
