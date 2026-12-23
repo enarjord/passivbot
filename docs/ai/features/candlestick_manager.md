@@ -193,6 +193,9 @@ retry. These clocks are in memory. Newly finalized candles and unrelated gaps re
 `force_refetch_gaps=True` bypasses the cooldown for missing spans, and `max_age_ms=0` refetches the
 full requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
 
+Warmup for newly selected Forager symbols forces the 1m refresh and uses ordinary native
+reads for required 1h windows. An explicit warmup `ttl_ms=0` still forces both timeframes.
+
 For held positions, the batched live hourly log-range reader first requests native rows.
 If only the last required hour is absent, a contiguous observed in-memory minute window
 can supply its high and low for less than 120 seconds after that hour closes. The preview

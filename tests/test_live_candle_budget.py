@@ -2750,6 +2750,90 @@ async def test_warmup_candles_reuses_fresh_1m_cache(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing_hours", "force_all", "expected_spans"),
+    [
+        pytest.param(set(), False, [], id="complete"),
+        pytest.param({11}, False, [(10, 12)], id="rollover"),
+        pytest.param({4, 8}, False, [(3, 6), (7, 10)], id="internal-gaps"),
+        pytest.param({0, 1}, False, [(0, 3)], id="missing-prefix"),
+        pytest.param(set(), True, [(0, 12)], id="explicit-force"),
+    ],
+)
+async def test_forager_warmup_refreshes_minutes_and_repairs_native_hours(
+    tmp_path, monkeypatch, missing_hours, force_all, expected_spans
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, ONE_MIN_MS, CandlestickManager
+    from config.schema import get_expanded_config_prototype
+
+    symbol = "NEW/USDT:USDT"
+    hour = 60 * ONE_MIN_MS
+    start = 1_800_000_000_000
+    now = start + 12 * hour
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(
+        pb, "compute_live_warmup_windows",
+        lambda *args, **kwargs: ({symbol: 12}, {symbol: 12}, {}),
+    )
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "fake"
+    bot.config = get_expanded_config_prototype()
+    bot.approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
+    bot.get_current_n_positions = bot.get_max_n_positions = lambda pside: 0
+    bot.is_forager_mode = lambda pside: pside == "long"
+    bot._forager_new_normal_warmup_symbols = {symbol}
+    bot.stop_signal_received = False
+
+    def candles(timestamps):
+        return np.array([(ts, 1, 2, 1, 1, 1) for ts in timestamps], dtype=CANDLE_DTYPE)
+
+    requests = []
+    with CandlestickManager(
+        exchange=SimpleNamespace(id="fake"), cache_dir=str(tmp_path), archive_enabled=False
+    ) as cm:
+        bot.cm = cm
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(
+            symbol, candles(range(now - 12 * ONE_MIN_MS, now, ONE_MIN_MS)),
+            timeframe="1m", merge_cache=True, last_refresh_ms=now,
+        )
+        cm._persist_batch(
+            symbol, candles(start + i * hour for i in range(12) if i not in missing_hours),
+            timeframe="1h",
+        )
+        cm.refresh = AsyncMock()
+
+        async def fetch(symbol, since, until, *, timeframe, **kwargs):
+            requests.append((timeframe, since, until, cm._remote_fetch_time_remaining()))
+            return candles(range(since, until, hour))
+
+        cm._fetch_ohlcv_paginated = fetch
+        if force_all:
+            await bot.warmup_candles_staggered(
+                symbols_override=[symbol], skip_jitter=True, ttl_ms=0
+            )
+        else:
+            assert await bot._warmup_new_forager_normal_symbols([symbol]) == {symbol}
+
+        cm.refresh.assert_awaited_once_with(
+            symbol=symbol, through_ts=now - ONE_MIN_MS, raise_on_partial_empty_page=True
+        )
+        assert [(tf, lo, hi) for tf, lo, hi, _ in requests] == [
+            ("1h", start + lo * hour, start + hi * hour) for lo, hi in expected_spans
+        ]
+        assert all(0 < remaining <= 10 for *_, remaining in requests)
+        rows = await cm.get_candles(
+            symbol, start_ts=start, timeframe="1h", allow_remote_fetch=False
+        )
+        assert rows["ts"].tolist() == list(range(start, now, hour))
+
+
+@pytest.mark.asyncio
 async def test_newly_normal_forager_warmup_trigger_is_debug_only(monkeypatch, caplog):
     import passivbot as pb_mod
 
@@ -2777,7 +2861,7 @@ async def test_newly_normal_forager_warmup_trigger_is_debug_only(monkeypatch, ca
     assert bot.calls == [
         {
             "symbols_override": ["NEW/USDT:USDT"],
-            "ttl_ms": 0,
+            "force_1m_refresh": True,
             "skip_jitter": True,
             "context": "forager-selected warmup",
         }
