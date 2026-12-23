@@ -5739,30 +5739,30 @@ class CandlestickManager:
         symbol: str,
         attempted_ranges: List[Tuple[int, int]],
         fetched: np.ndarray,
+        *,
+        query_rows: Optional[np.ndarray] = None,
+        authoritative_start_ts: Optional[int] = None,
     ) -> None:
-        """Record retry time for every still-missing minute in attempted known gaps."""
-        if not attempted_ranges:
-            return
-        cached = _ensure_dtype(
-            self._cache.get(symbol, np.empty((0,), dtype=CANDLE_DTYPE))
-        )
-        cached = self._merge_overwrite(cached, fetched)
+        """Stamp only attempted minutes still absent after persistence and proof."""
         for start_ts, end_ts in attempted_ranges:
-            present = (
-                self._slice_ts_range(cached, int(start_ts), int(end_ts))
-                if cached.size
-                else cached
-            )
-            for missing_start, missing_end in self._missing_spans(
-                present, int(start_ts), int(end_ts)
-            ):
-                self._add_known_gap(
-                    symbol,
-                    int(missing_start),
-                    int(missing_end),
-                    reason=GAP_REASON_FETCH_FAILED,
-                    increment_retry=True,
-                )
+            present = fetched[:0]
+            # Retention can evict query rows, and new rows may arrive during
+            # a fetch. Inspect just the attempted slice of each sorted source.
+            for rows in (fetched, query_rows, self._cache.get(symbol)):
+                if rows is not None and rows.size:
+                    ts = rows["ts"]
+                    left, right = bisect_left(ts, start_ts), bisect_right(ts, end_ts)
+                    if left < right:
+                        page = rows[left:right]
+                        present = self._merge_overwrite(page, present) if present.size else page
+            for lo, hi in self._missing_spans(present, start_ts, end_ts):
+                for start, end in self._fetch_ranges_excluding_deferred_gaps(symbol, lo, hi):
+                    if authoritative_start_ts is not None and end < authoritative_start_ts:
+                        self._add_known_gap(
+                            symbol, start, end, reason="pre_inception", retry_count=_GAP_MAX_RETRIES
+                        )
+                    else:
+                        self._add_known_gap(symbol, start, end, reason=GAP_REASON_FETCH_FAILED)
 
     def _fetch_ranges_excluding_deferred_gaps(
         self,
@@ -10470,7 +10470,7 @@ class CandlestickManager:
                 # Skip fetch if all missing spans are already known persistent gaps
                 missing_before = self._missing_spans(sub, start_ts, end_ts)
 
-                def fetchable_missing_spans(spans, *, batch=True):
+                def fetchable_missing_spans(spans):
                     # Present completion owns a short open suffix with a cached
                     # basis. Cold windows still need forward historical progress.
                     if (
@@ -10488,8 +10488,8 @@ class CandlestickManager:
                     )
                     return self._missing_fetch_spans(
                         spans, adj_start_ts, end_ts, ONE_MIN_MS, deferred,
-                        overlap=batch and self._record_payload_gaps_as_known,
-                        page_capacity=self._ohlcv_page_capacity() if batch else None,
+                        overlap=self._record_payload_gaps_as_known,
+                        page_capacity=self._ohlcv_page_capacity(),
                     )
 
                 unknown_missing = fetchable_missing_spans(missing_before)
@@ -10563,6 +10563,11 @@ class CandlestickManager:
                                     last_end_ts=int(unknown_after[-1][1]),
                                 )
 
+                                authoritative_start_ts = self._get_authoritative_start_ts(symbol)
+                                page_ms = self._ohlcv_page_capacity() * ONE_MIN_MS
+                                # Exempt a full rolling page of the open tail,
+                                # independent of the alignment of the last batch.
+                                retry_end = end_ts if historical else end_ts - page_ms
                                 for s2, e2 in self._historical_batches(
                                     unknown_after, strict_pages=max_age_ms == 0
                                 ):
@@ -10591,39 +10596,23 @@ class CandlestickManager:
                                             _persist_hist_batch(fetched)
                                     finally:
                                         _flush_hist_deferred_index()
-                            arr = load_query_rows()
-                            sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
-                            still_missing = self._missing_spans(sub, start_ts, end_ts)
-                            # Re-fetch authoritative lower bound after archive prefetch.
-                            authoritative_start_ts = self._get_authoritative_start_ts(symbol)
-                            # Recheck proof from the returned pages. Stamp only
-                            # actual unresolved work, excluding deferred fragments.
-                            for s, e in fetchable_missing_spans(still_missing, batch=False):
-                                if not historical and e == end_ts:
-                                    # A live endpoint is still awaiting publication.
-                                    continue
-                                # Only mark pre_inception when we know a real authoritative
-                                # lower bound for exchange-available history.
-                                if (
-                                    authoritative_start_ts is not None
-                                    and e < authoritative_start_ts
-                                ):
-                                    self._add_known_gap(
-                                        symbol,
-                                        s,
-                                        e,
-                                        reason="pre_inception",
-                                        retry_count=_GAP_MAX_RETRIES,  # Persistent immediately
-                                    )
-                                else:
-                                    # Normal gap - will retry and eventually warn
-                                    self._add_known_gap(
-                                        symbol,
-                                        s,
-                                        e,
-                                        reason=GAP_REASON_FETCH_FAILED,
-                                        increment_retry=True,
-                                    )
+                                    # A later timeout must not erase completed work.
+                                    # A strict multi-page audit can return empty on its
+                                    # first request, without probing the rest of the day.
+                                    attempted_end = min(e2, retry_end)
+                                    if not fetched.size:
+                                        attempted_end = min(attempted_end, s2 + page_ms - ONE_MIN_MS)
+                                    if s2 <= attempted_end:
+                                        if authoritative_start_ts is not None and fetched.size:
+                                            # Earlier observed rows can correct the lower bound.
+                                            authoritative_start_ts = self._get_authoritative_start_ts(symbol)
+                                        self._stamp_unresolved_gap_attempts(
+                                            symbol, [(s2, attempted_end)], fetched,
+                                            query_rows=sub,
+                                            authoritative_start_ts=authoritative_start_ts,
+                                        )
+                                arr = load_query_rows()
+                                sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
         elif self.exchange is not None and allow_fetch_present:
             # Range touches present (end at or beyond current minute); fetch up to current minute inclusive
             end_current = _floor_minute(now)
@@ -10931,6 +10920,14 @@ class CandlestickManager:
                         checked_gaps = current_gap_index()
                     contextual_bounds = kucoin_verification_bounds(sub, s, e, checked_gaps)
                     if contextual_bounds is None:
+                        # Historical batches and present completion already own
+                        # ordinary attempts. Repeating them here could extend an
+                        # old failure into minutes still awaiting publication.
+                        if (
+                            fetch_historical_gaps and not skip_historical_gap_fill
+                            and max_age_ms != 0
+                        ):
+                            continue
                         adjusted_gap_start = (
                             self._fetch_start_after_deferred_gap_prefix(
                                 symbol,

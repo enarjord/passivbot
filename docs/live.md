@@ -44,7 +44,9 @@ which held symbol gets the first hourly request on subsequent passes.
 On exchanges with request spacing, each held symbol that needs the latest hour
 gets a turn for one page before deeper history repair, while the shared request
 budget lasts. Minute repairs batch nearby gaps without expanding a small gap
-to the whole UTC day.
+to the whole UTC day. A timeout preserves progress on earlier empty pages so
+unavailable history need not consume the budget every cycle. The latest page
+of minutes stays eligible for late publication.
 
 When Forager selects a new symbol for normal trading, warmup refreshes its
 one-minute candles. If the strategy needs hourly candles, warmup reuses

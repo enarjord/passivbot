@@ -180,3 +180,132 @@ async def test_history_does_not_spend_a_page_on_context_or_restamp_deferred_minu
             (g["start_ts"] // M, g["end_ts"] // M, g["reason"])
             for g in cm._get_known_gaps_enhanced("X")
         ] == [(130, 328, "fetch_failed"), (329, 334, "no_trades"), (335, 339, "fetch_failed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [1, 80, 199])
+async def test_long_empty_live_history_keeps_a_rolling_page_for_late_rows(tmp_path, extra):
+    calls = []
+    end = 8000
+    published_from = end
+
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            calls.append(first)
+            return rows(max(first, published_from), min(first + limit, end)).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: end * M
+        capacity = cm._ohlcv_page_capacity()
+        width = 17 * capacity + extra
+        for attempt in range(5):
+            calls.clear()
+            published_from = end if attempt < 4 else end - 75
+            result = await cm.get_candles("X", start_ts=(end - width) * M, standardize=False)
+            gaps = cm._get_known_gaps_enhanced("X")
+            assert gaps and max(g["end_ts"] for g in gaps) < (end - capacity) * M
+            if attempt == 3:
+                assert len(calls) <= 2
+            if attempt < 4:
+                assert not result.size
+            else:
+                np.testing.assert_array_equal(result, rows(published_from, end))
+            end += 1
+
+
+@pytest.mark.asyncio
+async def test_successful_empty_pages_survive_later_timeout_and_restart(tmp_path):
+    class Exchange:
+        id = "test"
+
+    async def fetch(symbol, since, until, **kwargs):
+        if since >= 2100 * M:
+            raise TimeoutError
+        return rows(0, 0) if since == 100 * M else rows(1500, 1510)
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 6000 * M
+        cm._fetch_ohlcv_paginated = fetch
+        cm._set_authoritative_start_ts("X", 1100 * M, source="test")
+        with pytest.raises(TimeoutError):
+            await cm.get_candles("X", start_ts=100 * M, end_ts=4000 * M, standardize=False)
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 6000 * M
+        assert [
+            (g["start_ts"] // M, g["end_ts"] // M, g["reason"], g["retry_count"])
+            for g in cm._get_known_gaps_enhanced("X")
+        ] == [(100, 1099, "pre_inception", 3), (1100, 1499, "fetch_failed", 1),
+              (1510, 2099, "fetch_failed", 1)]
+        stored = await cm.get_candles(
+            "X", start_ts=100 * M, end_ts=4000 * M, allow_remote_fetch=False, standardize=False
+        )
+        np.testing.assert_array_equal(stored, rows(1500, 1510))
+
+
+@pytest.mark.asyncio
+async def test_empty_histories_stop_starving_a_later_ema_under_one_deadline(tmp_path):
+    calls = []
+    end = 8000
+
+    class Exchange:
+        id = "test"
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: end * M
+        cm._cache["C"] = rows(end - 3400, end - 1)
+
+        async def fetch(symbol, since, until, **kwargs):
+            # Deterministic transport budget shared across all three symbols.
+            if len(calls) == 5:
+                cm._remote_fetch_deadline.set(0.0)
+            cm._remote_fetch_time_remaining()
+            calls.append(symbol)
+            return rows(since // M, until // M) if symbol == "C" else rows(0, 0)
+
+        cm._fetch_ohlcv_paginated = fetch
+        for cycle in range(10):
+            calls.clear()
+            with cm.remote_fetch_budget(10.0):
+                for symbol in ("A", "B", "C"):
+                    try:
+                        result = await cm.get_latest_ema_metric_spans(
+                            symbol, {"close": [1700.0]}, timeframe="1m"
+                        )
+                    except TimeoutError:
+                        assert cycle < 9
+                        continue
+                    value = result["close"][1700.0]
+                    if symbol == "C":
+                        assert cycle > 0
+                        assert value == pytest.approx(11)
+                    else:
+                        assert np.isnan(value)
+            if cycle == 0:
+                assert "C" not in calls
+            if cycle == 9:
+                assert calls[-1] == "C"
+            end += 1
+
+
+@pytest.mark.asyncio
+async def test_history_evidence_can_move_the_authoritative_start_earlier(tmp_path):
+    class Exchange:
+        id = "test"
+
+    async def fetch(symbol, since, until, **kwargs):
+        return rows(200, 201)
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 6000 * M
+        cm._fetch_ohlcv_paginated = fetch
+        cm._set_authoritative_start_ts("X", 500 * M, source="test")
+        await cm.get_candles("X", start_ts=100 * M, end_ts=400 * M, standardize=False)
+        assert cm._get_authoritative_start_ts("X") == 200 * M
+        assert [
+            (g["start_ts"] // M, g["end_ts"] // M, g["reason"])
+            for g in cm._get_known_gaps_enhanced("X")
+        ] == [(100, 199, "pre_inception"), (201, 400, "fetch_failed")]

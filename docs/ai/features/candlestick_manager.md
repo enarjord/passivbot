@@ -283,8 +283,12 @@ results and cancellation propagate.
    retryable intervals before batching. Combine nearby work within a page, including across UTC
    midnight, and keep real neighbours for sparse payload proof. No batch may consist solely of
    cached rows between deferred gaps. Bound ordinary historical requests to one page of
-   timestamps so an empty page cannot strand later work. Forced audits retain terminal-page
-   errors. The still-open live suffix does not earn historical failure stamps.
+   timestamps so an empty page cannot strand later work. Record each successful batch's
+   unresolved minutes, including empty responses, before the next request. Later timeout or
+   cancellation preserves those retries. Exclude covered rows, deferred gaps and unprobed
+   minutes. In a live window keep the newest page of minutes eligible for delayed publication
+   regardless of batch alignment. Contextual proof remains independent. Forced audits retain
+   terminal-page errors.
    Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into
    gap repair. A terminal empty page, or a successful refresh which leaves an empty or unchanged
