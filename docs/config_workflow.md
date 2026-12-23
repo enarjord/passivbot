@@ -60,6 +60,10 @@ Inputs stay untouched by default; replacement requires `--in-place`. See
 [Config cleanup and formatting](tools.md#config-cleanup-and-formatting) for bulk depth, HJSON,
 dry-run/check modes and migration boundaries.
 
+To extract a v9 Pareto candidate, run `passivbot tool clean-config pareto.json config.json`.
+If the candidate omits `live`, the full export uses schema defaults. Review the account alias
+and approved coins before live use. Using `--in-place` removes the original result metadata.
+
 Backtests accept saved optimizer and backtest result files directly, including records
 with a nested `config` object and known result metadata. Only known result metadata is
 removed before strict validation. Recorded dataset membership is provenance;
