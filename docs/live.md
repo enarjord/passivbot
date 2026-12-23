@@ -41,6 +41,10 @@ disk coverage warnings. Startup gives held positions first access to the hourly
 request budget, ahead of flat symbols with resting orders. Warmup can finish
 before all inputs are available. Planning checks the actual values and rotates
 which held symbol gets the first hourly request on subsequent passes.
+On exchanges with request spacing, each held symbol that needs the latest hour
+gets a turn for one page before deeper history repair, while the shared request
+budget lasts. Minute repairs batch nearby gaps without expanding a small gap
+to the whole UTC day.
 
 When Forager selects a new symbol for normal trading, warmup refreshes its
 one-minute candles. If the strategy needs hourly candles, warmup reuses

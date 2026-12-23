@@ -1,0 +1,182 @@
+"""Offline request and persistence checks for sparse historical minute repairs."""
+
+import numpy as np
+import pytest
+
+from candlestick_manager import CANDLE_DTYPE, ONE_MIN_MS as M, CandlestickManager
+
+
+def rows(lo, hi, absent=()):
+    return np.array(
+        [(i * M, 10, 12, 9, 11, 1) for i in range(lo, hi) if i not in absent],
+        dtype=CANDLE_DTYPE,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [2700, 3300])
+async def test_present_sparse_tail_never_replays_populated_islands(tmp_path, size):
+    end = 3900
+    published = False
+    gaps = {2950, 3120, 3500, 3770}
+    calls = []
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M + 1
+            calls.append(first)
+            return rows(first, min(first + limit, end if published else end - 3), gaps).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: end * M + 5000
+        cm._cache["X"] = rows(end - size, end - 3, gaps)
+        for i in gaps:
+            cm._record_verified_gap("X", i * M, i * M)
+
+        async def read():
+            return await cm.get_candles(
+                "X", start_ts=(end - size) * M, end_ts=(end - 1) * M, max_age_ms=60_000,
+                fill_trailing_gaps=False, allow_provisional_internal_gaps=True,
+            )
+
+        partial = await read()
+        assert partial["ts"][-1] == (end - 4) * M
+        assert calls and min(calls) >= end - 60
+        assert cm._observed_hour_tail("X", (end - 60) * M) is None
+        assert all(gap["end_ts"] < (end - 3) * M for gap in cm._get_known_gaps_enhanced("X"))
+        published = True
+        cm._now_ms_callback = lambda: (end + 2) * M
+        assert (await read())["ts"][-1] == (end - 1) * M
+        assert cm._observed_hour_tail("X", (end - 60) * M) is not None
+        assert min(calls) >= end - 60
+
+
+@pytest.mark.asyncio
+async def test_sparse_history_batches_only_due_work_and_resumes_after_timeout(tmp_path):
+    class Exchange:
+        id = "bitunix"
+
+    calls = []
+    deferred = {1450, 1455, 1470}
+    due = {1439, 1440, 1445, 1500, 1800}
+
+    async def fetch(symbol, since, until, *, on_batch, **kwargs):
+        lo, hi = since // M, until // M
+        calls.append((lo, hi))
+        batch = rows(lo, hi)
+        on_batch(batch)
+        if len(calls) == 2:
+            raise TimeoutError
+        return batch
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 2000 * M
+        cm._fetch_ohlcv_paginated = fetch
+        cm._cache["X"] = rows(1400, 1900, deferred | due)
+        for i in deferred:
+            cm._record_verified_gap("X", i * M, i * M)
+
+        async def read():
+            return await cm.get_candles("X", start_ts=1400 * M, end_ts=1899 * M, standardize=False)
+
+        with pytest.raises(TimeoutError):
+            await read()
+        assert calls == [(1439, 1446), (1500, 1501)]
+        np.testing.assert_array_equal(await read(), rows(1400, 1900, deferred))
+        assert calls[2:] == [(1800, 1801)]
+
+
+@pytest.mark.asyncio
+async def test_sparse_history_keeps_real_context_across_midnight(tmp_path):
+    calls = []
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            calls.append(since // M)
+            return rows(since // M + 1, 1500, {1439, 1440}).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 1600 * M
+        cm._cache["X"] = rows(1400, 1500, {1439, 1440})
+        result = await cm.get_candles("X", start_ts=1400 * M, end_ts=1499 * M)
+        assert calls == [1437]
+        assert result.size == 100
+        assert cm._get_known_gaps_enhanced("X")[0]["reason"] == "no_trades"
+
+
+@pytest.mark.asyncio
+async def test_empty_leading_day_does_not_strand_later_minutes_or_forced_retry(tmp_path):
+    class Exchange:
+        id = "test"
+
+    calls = []
+
+    async def fetch(symbol, since, until, *, raise_on_partial_empty_page, **kwargs):
+        assert raise_on_partial_empty_page
+        lo, hi = since // M, until // M
+        calls.append((lo, hi))
+        return rows(lo, hi) if lo >= 1440 else rows(0, 0)
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 2500 * M
+        cm._fetch_ohlcv_paginated = fetch
+        cm._record_verified_gap("X", 1500 * M, 1500 * M)
+        result = await cm.get_candles(
+            "X", start_ts=100 * M, end_ts=1800 * M, standardize=False,
+            max_age_ms=0, force_refetch_gaps=True,
+        )
+        assert calls == [(100, 1440), (1440, 1801)]
+        np.testing.assert_array_equal(result, rows(1440, 1801))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True])
+async def test_fixed_page_outage_keeps_newer_rows_reachable(tmp_path, live):
+    absent = range(2920, 3350)
+    end = 3830
+    calls = []
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            calls.append(first)
+            return rows(first, min(first + limit, end), absent).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: (end if live else end + 50) * M
+        result = await cm.get_candles("X", start_ts=100 * M, end_ts=(end - 1) * M, standardize=False)
+        np.testing.assert_array_equal(result, rows(100, end, absent))
+        assert len(calls) < 30
+        for gap in cm._get_known_gaps_enhanced("X"):
+            assert gap["reason"] != "no_trades"
+            assert absent.start * M <= gap["start_ts"] <= gap["end_ts"] < absent.stop * M
+
+
+@pytest.mark.asyncio
+async def test_history_does_not_spend_a_page_on_context_or_restamp_deferred_minutes(tmp_path):
+    class Exchange:
+        id = "kucoinfutures"
+
+    calls = []
+
+    async def fetch(symbol, since, until, **kwargs):
+        calls.append((since // M, until // M))
+        return rows(0, 0)
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 1000 * M
+        cm._fetch_ohlcv_paginated = fetch
+        cm._cache["X"] = rows(100, 500, range(130, 340))
+        cm._record_verified_gap("X", 329 * M, 334 * M)
+        await cm.get_candles("X", start_ts=100 * M, end_ts=499 * M, standardize=False)
+        assert calls == [(130, 329), (335, 341)]
+        assert [
+            (g["start_ts"] // M, g["end_ts"] // M, g["reason"])
+            for g in cm._get_known_gaps_enhanced("X")
+        ] == [(130, 328, "fetch_failed"), (329, 334, "no_trades"), (335, 339, "fetch_failed")]

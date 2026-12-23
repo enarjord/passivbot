@@ -7907,3 +7907,119 @@ async def test_paced_hourly_preparation_rotates_held_fetches_without_losing_symb
         assert attempts == [first]
         assert set(result[3]) == set(symbols)
         assert all(math.isfinite(result[3][s][4.0]) for s in ("B", "C"))
+
+
+@pytest.mark.asyncio
+async def test_paced_held_tails_share_one_turn_before_history(held_hour_bundle, monkeypatch):
+    from passivbot import Passivbot
+
+    bot, native, _, _ = held_hour_bundle
+    cm = bot.cm
+    cm.exchange = object()
+    symbols = ["A", "B", "C", "D"]
+    bot.positions = {s: {"long": {"size": 1.0}, "short": {"size": 0.0}} for s in symbols}
+    bot.has_position = Passivbot.has_position.__get__(bot)
+    bot.open_orders = {}
+    bot.PB_modes = {"long": dict.fromkeys(symbols, "normal"), "short": {}}
+    bot.config["bot"]["short"]["enabled"] = False
+    bot._get_fetch_delay_seconds = lambda: 0.2
+    for s in symbols:
+        cm._cache[s] = cm._cache[bot.symbol].copy()
+        cm._persist_batch(s, native[2:-1], timeframe="1h")
+    cm._cache["C"] = np.delete(cm._cache["C"], 7)
+    cm._record_verified_gap("C", 9 * ONE_HOUR_MS + 7 * ONE_MIN_MS, 9 * ONE_HOUR_MS + 7 * ONE_MIN_MS)
+    calls, reads, deadlines = [], [], []
+    original_read = cm.get_candles
+    published = False
+
+    async def read(symbol, **kwargs):
+        if kwargs["timeframe"] == "1h":
+            reads.append(symbol)
+            return await original_read(symbol, **kwargs)
+        if symbol == "A" and not published and "repair" not in calls:
+            calls.append("repair")
+            cm._remote_fetch_deadline.set(0.0)
+        return cm._cache[symbol].copy()
+
+    async def fetch(symbol, since, until, *, timeframe, single_page, **kwargs):
+        assert timeframe == "1h" and single_page
+        assert (since, until) == (8 * ONE_HOUR_MS, 10 * ONE_HOUR_MS)
+        calls.append(symbol)
+        deadlines.append(cm._remote_fetch_deadline.get())
+        return native[-2:] if published or symbol in ("A", "B") else native[-2:-1]
+
+    monkeypatch.setattr(cm, "get_candles", read)
+    monkeypatch.setattr(cm, "_fetch_ohlcv_paginated", fetch)
+    result = await Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+    assert calls == [*symbols, "repair"]
+    assert reads == symbols
+    assert len(set(deadlines)) == 1 and deadlines[0] is not None
+    assert result[3]["C"] == {}
+    assert bot._held_hour_rollup_counts == {"D": (9 * ONE_HOUR_MS, 1)}
+    for symbol in ("A", "B", "D"):
+        assert result[3][symbol][4.0] == pytest.approx(result[3]["A"][4.0])
+    assert all(result[0][s] for s in symbols)
+    published = True
+    calls.clear()
+    recovered = await Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+    assert calls == ["C", "D"]
+    assert recovered[3]["C"] == pytest.approx(result[3]["A"])
+    assert not bot._held_hour_rollup_counts
+
+
+@pytest.mark.asyncio
+async def test_paced_held_tail_defers_older_holes_without_repeating_empty_tail(
+    held_hour_bundle, monkeypatch
+):
+    from passivbot import Passivbot
+
+    bot, native, _, _ = held_hour_bundle
+    symbol, cm = bot.symbol, bot.cm
+    cm.exchange = object()
+    cm._persist_batch(symbol, native[5:-1], timeframe="1h")
+    bot._get_fetch_delay_seconds = lambda: 0.2
+    calls = []
+
+    async def fetch(sym, since, until, *, single_page=False, **kwargs):
+        calls.append((since // ONE_HOUR_MS, until // ONE_HOUR_MS, single_page))
+        return native[-2:-1] if single_page else native[2:6]
+
+    original = cm.get_candles
+
+    async def read(sym, **kwargs):
+        if kwargs["timeframe"] == "1h":
+            return await original(sym, **kwargs)
+        return cm._cache[symbol].copy()
+
+    monkeypatch.setattr(cm, "_fetch_ohlcv_paginated", fetch)
+    monkeypatch.setattr(cm, "get_candles", read)
+    result = await Passivbot._load_orchestrator_ema_bundle(bot, [symbol], bot.PB_modes)
+    assert calls == [(8, 10, True), (2, 6, False)]
+    assert math.isfinite(result[3][symbol][4.0])
+    assert bot._held_hour_rollup_counts == {symbol: (9 * ONE_HOUR_MS, 1)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rollover", "correction"])
+async def test_held_turn_rechecks_hour_and_native_corrections(held_hour_bundle, monkeypatch, change):
+    bot, native, _, _ = held_hour_bundle
+    cm = bot.cm
+    reads = []
+
+    async def read(symbol, **kwargs):
+        reads.append(kwargs["end_ts"])
+        if len(reads) == 1:
+            return native.copy()
+        return native[:0]
+
+    monkeypatch.setattr(cm, "get_candles", read)
+    turn = await cm.prepare_held_hour(bot.symbol, 4.0, max_age_ms=600_000)
+    if change == "rollover":
+        cm._now_ms = lambda: 11 * ONE_HOUR_MS
+    else:
+        cm._invalidate_ema_cache(bot.symbol, timeframe="1h")
+    result = await cm.get_latest_ema_metric_spans(
+        bot.symbol, {"log_range": [4.0]}, timeframe="1h", held_hour_turn=turn
+    )
+    assert math.isnan(result["log_range"][4.0])
+    assert len(reads) == 2

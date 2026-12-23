@@ -41,6 +41,7 @@ from cli_utils import (
 )
 from candlestick_manager import (
     CandlestickManager,
+    HeldHourTurn,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
     OhlcvFetchError,
@@ -16173,13 +16174,28 @@ class Passivbot:
 
         held_hour_rollups: dict[str, tuple[int, int]] = {}
         hourly_acquisition_errors = (TimeoutError, OhlcvFetchError, NetworkError)
+        held_hour_turns: dict[str, HeldHourTurn | Exception] = {}
+
+        async def prepare_held_hour(symbol: str) -> None:
+            Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
+            try:
+                self.cm._remote_fetch_time_remaining()
+                held_hour_turns[symbol] = await self.cm.prepare_held_hour(
+                    symbol, max(need_h1_lr_spans[symbol]), max_age_ms=h1_max_age_by_symbol[symbol]
+                )
+            except hourly_acquisition_errors as exc:
+                # The ordinary held reader owns local recovery and narrower retries.
+                held_hour_turns[symbol] = exc
 
         async def fetch_held_hour_spans(
             symbol: str, spans: list[float], *, remote: bool
         ) -> dict[float, float]:
             """Keep the same native-first reader for the batch and narrower retries."""
             Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
-            if remote:
+            turn = held_hour_turns.pop(symbol, None)
+            if isinstance(turn, Exception):
+                raise turn
+            if remote and turn is None:
                 self.cm._remote_fetch_time_remaining()
             values = await self.cm.get_latest_ema_metric_spans(
                 symbol,
@@ -16188,6 +16204,7 @@ class Passivbot:
                 max_age_ms=h1_max_age_by_symbol[symbol],
                 allow_remote_fetch=remote,
                 allow_local_hour_preview=not remote,
+                held_hour_turn=turn,
                 held_hour_rollups=held_hour_rollups if self.has_position(symbol=symbol) else None,
                 allow_provisional_internal_gaps=True,
             )
@@ -17238,6 +17255,14 @@ class Passivbot:
             fetch_delay_s = float(Passivbot._get_fetch_delay_seconds(self))
         else:
             fetch_delay_s = 0.0
+
+        if fetch_delay_s > 0 and held_hours and isinstance(self.cm, CandlestickManager):
+            # One serial turn per held tail before a symbol can spend the shared
+            # deadline paging through old history. Keep the existing rotation.
+            for sym in symbols_with_pos:
+                if need_h1_lr_spans[sym] and sym not in cache_only_symbols and self.has_position(symbol=sym):
+                    await ema_timings.run_symbol(sym, prepare_held_hour, partial=True)
+                    await asyncio.sleep(0)
 
         async def run_symbol_phase(phase_symbols: list[str]) -> list:
             if not phase_symbols:

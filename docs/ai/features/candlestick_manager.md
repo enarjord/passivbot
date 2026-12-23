@@ -279,8 +279,13 @@ results and cancellation propagate.
    while every fetch path excludes the deferred prefix. Unknown `auto_detected` and
    `fetch_failed` rows remain absent until authoritative candles replace them, including when a
    retry is due or the current request disallows remote fetching, and must not become synthetic
-   zero-volume continuity candles. Day-coalesced historical fetches split around deferred ranges
-   rather than contacting the venue for them. Forced 1m and native higher-timeframe candidate
+   zero-volume continuity candles. Historical 1m REST requests intersect physical holes with
+   retryable intervals before batching. Combine nearby work within a page, including across UTC
+   midnight, and keep real neighbours for sparse payload proof. No batch may consist solely of
+   cached rows between deferred gaps. Bound ordinary historical requests to one page of
+   timestamps so an empty page cannot strand later work. Forced audits retain terminal-page
+   errors. The still-open live suffix does not earn historical failure stamps.
+   Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into
    gap repair. A terminal empty page, or a successful refresh which leaves an empty or unchanged
    open tail, applies a bounded per-surface retry delay; these expected background outcomes are
@@ -733,9 +738,13 @@ boundary polls recheck the checkpoint under the fetch lock. A completed poll wit
 returns to the regular retry policy. Cache-only reads and older gaps retain their existing policy.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
-loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep
-after preparing each symbol, but yields to other tasks without delay. Cache-only preparation
-incurs no artificial per-symbol pause.
+loading when it is zero. After urgent active-minute refresh, paced preparation gives each held
+hourly consumer in rotation at most one page for its missing native tail before per-symbol
+history and ranking work. Lock waits, pacing and transport share the original bundle deadline.
+One slow request can exhaust it. Use the same rows for the per-symbol read unless the window
+or native generation changed or older repair remains. Exclude an already attempted suffix from
+that repair. Check minute preview eligibility after the current close read. Both stages count
+as one symbol for timing. Serial preparation yields without adding a delay between symbols.
 
 Concurrent reads, including startup warmup, share one manager's CCXT OHLCV pacing.
 Acquire any configured request slot before spacing starts on the monotonic clock.
