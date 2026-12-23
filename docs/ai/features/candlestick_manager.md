@@ -281,15 +281,16 @@ results and cancellation propagate.
    retry is due or the current request disallows remote fetching, and must not become synthetic
    zero-volume continuity candles. Historical 1m REST requests intersect physical holes with
    retryable intervals before batching. Combine nearby work within a page, including across UTC
-   midnight, and keep real neighbours for sparse payload proof. No batch may consist solely of
-   cached rows between deferred gaps. Bound ordinary historical requests to one page of
-   timestamps so an empty page cannot strand later work. For sparse responses, keep the
-   last real candle as context for the next page within the same due range. Only a single
-   response containing both bounds can prove an omission. Record unresolved minutes after
-   each completed batch, including successful empty responses. A timeout or cancellation
-   in a later batch preserves those retries. Exclude covered rows, deferred gaps and unprobed
-   minutes. In a live window keep up to one page of the open suffix eligible for delayed
-   publication regardless of batch alignment. As each page arrives, apply normal retry
+   midnight. Retain eligible real neighbours on both edges of sparse holes even when
+   the hole spans multiple pages. Never request a page solely for cached context during
+   ordinary repair. Limit each batch to a page so an empty response cannot strand later
+   work. In a sparse response, retain the last real candle as context for the next page
+   within the same due range. Proof of an omission requires both bounds in the same response.
+   Record unresolved minutes after each completed batch, including successful empty
+   responses. A timeout or cancellation in a later batch preserves those retries.
+   Exclude covered rows, deferred gaps and unprobed minutes. In a live window keep up to
+   one page of the open suffix eligible for delayed publication regardless of batch alignment.
+   As each page arrives, apply normal retry
    limits to gaps bounded by newer rows. When historical repair is active, the same planner
    splits even a single-page live tail around deferred gaps. The normal completion pass
    must not repeat this work. Contextual proof remains independent. Forced

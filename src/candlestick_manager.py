@@ -6051,8 +6051,8 @@ class CandlestickManager:
                     day_ms = 1440 * ONE_MIN_MS
                     lo = max(window_start, lo // day_ms * day_ms)
                     hi = min(window_end, (hi // day_ms + 1) * day_ms - period_ms)
-                elif overlap and (page_ms is None or hi - lo + 2 * period_ms < page_ms):
-                    # Only include neighbours for no-tick proof when they fit.
+                elif overlap:
+                    # Either edge can prove an omission even when the hole spans pages.
                     lo = max(window_start, lo - period_ms)
                     hi = min(window_end, hi + period_ms)
                 if len(spans) > first_span and (
@@ -10604,13 +10604,21 @@ class CandlestickManager:
                                     # first request, without probing the rest of the day.
                                     if not fetched.size:
                                         span_end_excl = min(span_end_excl, s2 + page_ms)
-                                    elif sparse_page and int(fetched[-1]["ts"]) > s2:
-                                        # Repeat the last real row for same-response proof.
-                                        # An empty or stalled page still advances by capacity.
-                                        last = int(fetched[-1]["ts"])
-                                        span_end_excl = last if last < window_end else last + ONE_MIN_MS
+                                    next_start = span_end_excl
+                                    if sparse_page and fetched.size and int(fetched[-1]["ts"]) > s2:
+                                        # Keep the last real row as overlap on the next page.
+                                        next_start = int(fetched[-1]["ts"])
+                                        span_end_excl = next_start + ONE_MIN_MS
                                     if span_end_excl <= window_end:
-                                        batches.appendleft((span_end_excl, window_end))
+                                        # The only row left may be the cached right neighbour.
+                                        context_only = (
+                                            sparse_page and span_end_excl == window_end
+                                            and self._slice_ts_range(
+                                                sub, window_end, window_end, assume_sorted=True
+                                            ).size
+                                        )
+                                        if not context_only:
+                                            batches.appendleft((next_start, window_end))
                                     attempted_end = span_end_excl - ONE_MIN_MS
                                     if fetched.size:
                                         if authoritative_start_ts is not None:

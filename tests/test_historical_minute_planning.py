@@ -175,7 +175,9 @@ async def test_history_does_not_spend_a_page_on_context_or_restamp_deferred_minu
         cm._cache["X"] = rows(100, 500, range(130, 340))
         cm._record_verified_gap("X", 329 * M, 334 * M)
         await cm.get_candles("X", start_ts=100 * M, end_ts=499 * M, standardize=False)
-        assert calls == [(130, 329), (335, 341)]
+        # The first page includes 129 for proof. An empty response can
+        # account for only 199 buckets, so 328 still needs its own attempt.
+        assert calls == [(129, 329), (328, 329), (335, 341)]
         assert [
             (g["start_ts"] // M, g["end_ts"] // M, g["reason"])
             for g in cm._get_known_gaps_enhanced("X")
@@ -512,9 +514,17 @@ async def test_long_read_respects_fresh_single_minute_tail(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("holes", [{297}, {298}, {299}, {297, 298, 299, 300}])
+@pytest.mark.parametrize(
+    "width, holes",
+    [
+        (None, {297}), (None, {298}), (None, {299}), (None, {297, 298, 299, 300}),
+        (197, {297}), (198, {101}), (198, {298}), (199, {101}), (200, {300}),
+        (300, {400}), (397, {497}), (500, set(range(101, 106))), (500, set(range(596, 601))),
+    ],
+)
 @pytest.mark.parametrize("exclusive", [True, False])
-async def test_sparse_history_keeps_same_response_proof_at_page_edge(tmp_path, holes, exclusive):
+async def test_sparse_history_keeps_same_response_proof_at_page_edge(tmp_path, width, holes, exclusive):
+    end = 600 if width is None else 700
     calls = []
 
     class Exchange:
@@ -532,19 +542,31 @@ async def test_sparse_history_keeps_same_response_proof_at_page_edge(tmp_path, h
     with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
         cm._now_ms_callback = lambda: 1000 * M
 
+        if width is not None:
+            cm._persist_batch("X", rows(100, end, range(101, 101 + width)), timeframe="1m")
+
         async def read():
-            return await cm.get_candles("X", start_ts=100 * M, end_ts=599 * M)
+            return await cm.get_candles("X", start_ts=100 * M, end_ts=(end - 1) * M)
 
         published = False
         for _ in range(2):
-            assert not (await read()).size
+            calls.clear()
+            partial = await read()
+            assert partial.size == (0 if width is None else end - 100 - width)
+            # Include the cached left bound, but never start a new page
+            # solely to re-read the cached right bound.
+            through_hole = 500 if width is None else width + 1
+            assert len(calls) == len(range(0, through_hole, cm._ohlcv_page_capacity()))
         published = True
         calls.clear()
         data = await read()
-        np.testing.assert_array_equal(data["ts"], np.arange(100, 600) * M)
-        assert len(calls) == 3
-        assert [(g["start_ts"] // M, g["end_ts"] // M, g["reason"])
-                for g in cm._get_known_gaps_enhanced("X")] == [(min(holes), max(holes), "no_trades")]
+        np.testing.assert_array_equal(data["ts"], np.arange(100, end) * M)
+        if width is None:
+            assert len(calls) == 3
+        assert [
+            (g["start_ts"] // M, g["end_ts"] // M, g["reason"])
+            for g in cm._get_known_gaps_enhanced("X")
+        ] == [(min(holes), max(holes), "no_trades")]
         calls.clear()
         np.testing.assert_array_equal(await read(), data)
         assert not calls
