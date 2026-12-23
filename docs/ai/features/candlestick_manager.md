@@ -288,7 +288,9 @@ results and cancellation propagate.
    cancellation preserves those retries. Exclude covered rows, deferred gaps and unprobed
    minutes. In a live window keep up to one page of the open suffix eligible for delayed
    publication regardless of batch alignment. As each page arrives, apply normal retry
-   limits to gaps bounded by newer rows. Contextual proof remains independent. Forced
+   limits to gaps bounded by newer rows. When historical repair is active, the same planner
+   splits even a single-page live tail around deferred gaps. The normal completion pass
+   must not repeat this work. Contextual proof remains independent. Forced
    audits keep their UTC-day boundaries and terminal-page errors. After an empty first
    page, continue at the next page before recording retries for the remainder.
    Forced 1m and native higher-timeframe candidate

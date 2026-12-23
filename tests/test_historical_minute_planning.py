@@ -443,3 +443,69 @@ async def test_empty_audit_page_does_not_defer_an_interrupted_remainder(tmp_path
         assert [(g["start_ts"], g["end_ts"]) for g in cm._get_known_gaps_enhanced("X")] == [
             (100 * M, 299 * M)
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [0, 2, 3])
+@pytest.mark.parametrize("late", [0, 2])
+async def test_short_live_suffix_uses_due_spans_and_counts_bounded_holes(tmp_path, failures, late):
+    calls = []
+    published = 5000 - late
+
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            stop = min(first + limit, (params["until"] + 1) // M)
+            calls.append((first, stop))
+            return rows(first, min(stop, published), {4900}).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        now = 5000 * M + 3000
+        cm._now_ms_callback = lambda: now
+        cm._cache["X"] = rows(1900, 4800)
+        for minute, count in [(4800, 3), (4900, failures)]:
+            for _ in range(count):
+                cm._add_known_gap("X", minute * M, minute * M, reason="fetch_failed")
+
+        async def read():
+            return await cm.get_candles("X", start_ts=1900 * M, max_age_ms=60_000)
+
+        initial = await read()
+        np.testing.assert_array_equal(initial, rows(1900, published, {4800, 4900}))
+        expected = [(4801, 4900), (4901, 5000)] if failures == 3 else [(4801, 5000)]
+        if late:
+            # Pagination checks for the unpublished remainder once.
+            expected.append((published, 5000))
+        assert calls == expected
+        assert [
+            (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+            for g in cm._get_known_gaps_enhanced("X")
+        ] == [(4800, 4800, 3), (4900, 4900, min(3, failures + 1))]
+        calls.clear()
+        now += 3000
+        published = 5000
+        recovered = await read()
+        np.testing.assert_array_equal(recovered, rows(1900, published, {4800, 4900}))
+        if failures >= 2:
+            assert all(not first <= 4900 < stop for first, stop in calls)
+            if not late:
+                assert not calls
+
+
+@pytest.mark.asyncio
+async def test_long_read_respects_fresh_single_minute_tail(tmp_path):
+    class Exchange:
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, *args, **kwargs):
+            pytest.fail("fresh one-minute tail should wait for TTL")
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        now = 5000 * M
+        cm._now_ms_callback = lambda: now
+        cm._cache["X"] = rows(1900, 4999)
+        cm._ensure_symbol_index("X")["meta"]["last_refresh_ms"] = now - 100
+        result = await cm.get_candles("X", start_ts=1900 * M, max_age_ms=60_000)
+        np.testing.assert_array_equal(result, rows(1900, 4999))

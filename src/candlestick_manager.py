@@ -10402,33 +10402,21 @@ class CandlestickManager:
         # for trailing synthesis purposes.  Large warmup windows may still need historical
         # gap fetches, but that must not grant permission to synthesize an unbounded tail.
         historical = end_ts < end_finalized
-        fetch_historical_gaps = historical
-        if (
-            not historical
-            and span_minutes > large_span_threshold
-            and not fully_covered
-            and self.exchange is not None
-            and allow_remote_fetch
-        ):
-            self._log(
-                "debug",
-                "large_span_needs_gap_fill",
-                symbol=symbol,
-                span_minutes=int(span_minutes),
-                fully_covered=fully_covered,
-            )
-            fetch_historical_gaps = True
-        if (
-            allow_remote_fetch
-            and self.exchange is not None
-            and fetch_historical_gaps
-            and not skip_historical_gap_fill
-        ):
-            # If the requested historical window is not fully covered in memory,
-            # attempt to fetch unknown missing spans, regardless of shard presence.
-            # Skip this if skip_historical_gap_fill is set (e.g., live warmup where
-            # we only need recent data and old gaps don't matter).
+        # In long live reads the same planner owns every due interval,
+        # including a short tail. Respect the one-minute freshness decision.
+        plan_gaps = not skip_historical_gap_fill and (
+            historical or (allow_fetch_present and span_minutes > large_span_threshold)
+        )
+        if allow_remote_fetch and self.exchange is not None and plan_gaps:
             if not fully_covered:
+                if not historical:
+                    self._log(
+                        "debug",
+                        "large_span_needs_gap_fill",
+                        symbol=symbol,
+                        span_minutes=int(span_minutes),
+                        fully_covered=fully_covered,
+                    )
                 # Hyperliquid special case: cap lookback to last 5000 minutes
                 try:
                     exid = (self._ex_id or "").lower() if isinstance(self._ex_id, str) else ""
@@ -10472,14 +10460,6 @@ class CandlestickManager:
                 missing_before = self._missing_spans(sub, start_ts, end_ts)
 
                 def fetchable_missing_spans(spans):
-                    # Present completion owns a short open suffix with a cached
-                    # basis. Cold windows still need forward historical progress.
-                    if (
-                        not historical and max_age_ms != 0 and spans and spans[-1][1] == end_ts
-                        and spans[-1][0] > start_ts
-                        and end_ts - spans[-1][0] < self._ohlcv_page_capacity() * ONE_MIN_MS
-                    ):
-                        spans = spans[:-1]
                     if not spans:
                         return []
                     deferred = (
@@ -10759,11 +10739,10 @@ class CandlestickManager:
                         arr = load_query_rows()
                         sub = self._slice_ts_range(arr, start_ts, end_ts) if arr.size else arr
 
-        # Best-effort tail completion (present-only): if we still miss trailing
-        # minutes within the requested window, attempt one more fetch from the
-        # last available ts. Skip for historical ranges to avoid redundant calls
-        # when exchanges have permanent holes.
-        if self.exchange is not None and allow_fetch_present and not historical:
+        # Ordinary planned reads have already attempted their live tail.
+        # Forced audits retain the separate completion and verification passes.
+        planned_repair = plan_gaps and max_age_ms != 0
+        if self.exchange is not None and allow_fetch_present and not historical and not planned_repair:
             end_current = _floor_minute(now)
             end_excl_range = (
                 end_ts + ONE_MIN_MS
@@ -10938,13 +10917,8 @@ class CandlestickManager:
                         checked_gaps = current_gap_index()
                     contextual_bounds = kucoin_verification_bounds(sub, s, e, checked_gaps)
                     if contextual_bounds is None:
-                        # Historical batches and present completion already own
-                        # ordinary attempts. Repeating them here could extend an
-                        # old failure into minutes still awaiting publication.
-                        if (
-                            fetch_historical_gaps and not skip_historical_gap_fill
-                            and max_age_ms != 0
-                        ):
+                        # Only contextual proof needs another request after planned repair.
+                        if planned_repair:
                             continue
                         adjusted_gap_start = (
                             self._fetch_start_after_deferred_gap_prefix(
