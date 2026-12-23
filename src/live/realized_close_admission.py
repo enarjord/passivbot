@@ -623,6 +623,16 @@ def _attempt_is_working(bot, attempt):
     )
 
 
+def has_unresolved_close(bot, symbol, pside):
+    """Working attempts already count against the resting position budget."""
+    attempts = getattr(getattr(bot, "_create_failure_guard", None), "realized_close_attempts", {})
+    return any(
+        attempt.symbol == symbol and attempt.pside == pside
+        and _working_attempt_order(bot, attempt) is None
+        for attempt in attempts.values()
+    )
+
+
 def matches_tracked_unstuck(bot, order):
     """Return True when ``order`` matches an active tracked unstuck submission."""
     if not isinstance(order, dict):
@@ -1107,6 +1117,11 @@ def proven_profitable_passive_close(bot, order):
         or not post_only(order)
     ):
         return False
+    return profitable_limit_price(bot, order)
+
+
+def profitable_limit_price(bot, order):
+    """Check price and direction only. This grants no loss-gate exemption."""
     try:
         symbol, pside = order["symbol"], order["position_side"]
         if pside not in {"long", "short"} or order["side"] != (

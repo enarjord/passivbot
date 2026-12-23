@@ -25,6 +25,14 @@ backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses
 but queued requests still wait for the next permitted start. Queue time counts
 toward the candle acquisition budget.
 
+## Checking candle gaps on disk
+
+In `candle.coverage_checked` events, `raw_missing_candles` counts absent rows on disk.
+Subtract `verified_no_trade_missing_candles` to get `missing_candles`, the unresolved
+count behind the warning. A missing tail still warns even with a no-trade marker.
+Tail slack skips the newest buckets without extending the required history.
+This audit does not change order eligibility.
+
 ## Hourly strategy inputs
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
@@ -120,6 +128,20 @@ If you see this stop condition, first check for:
 - another Passivbot process on the same machine (`tmux`, `screen`, background shell, `systemd`, etc.)
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
+
+## Take-profit grid updates
+
+When the bot redistributes a profitable grid across nearby prices, it can replace
+one level at a time. Each resting level must correspond to exactly one current grid
+price within `order_match_tolerance_fraction`. The bot starts with the largest
+quantity reduction, checks exchange orders again and refills the missing level
+before retiring another. A distinct price tick or quantity lot no longer triggers
+the 15-second duplicate delay against a confirmed, unfilled strategy close.
+
+This can take more refreshes to finish. Other levels can remain available while an
+update waits for confirmation. A fill, changed strategy, ambiguous pairing or risk
+action can change the next plan. A single level can still leave a gap between
+cancellation and replacement.
 
 ## Cancellation updates
 

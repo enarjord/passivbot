@@ -237,6 +237,7 @@ def order_matches_recent_execution(bot, order, max_age_ms=180_000) -> bool:
 # A create stays in flight from transport admission until its reply is classified.
 # An acknowledged create stays until its execution batch records it as a recent
 # execution, which closes the gap while sibling creates are still awaited.
+RECENT_CREATE_MAX_AGE_MS = 15_000
 INFLIGHT_CREATE_MAX_AGE_MS = 60_000
 INFLIGHT_CREATE_MAX_ENTRIES = 256
 
@@ -607,14 +608,108 @@ def local_writes_lack_fill_proof(bot) -> bool:
     return unproven
 
 
-def order_was_recently_updated(bot, order, max_age_ms=15_000) -> float:
-    """Return throttle delay if the order was placed within `max_age_ms`."""
-    age_limit = _utc_ms() - max_age_ms
-    bot.recent_order_executions = [
-        x for x in bot.recent_order_executions if x["execution_timestamp"] > age_limit
+def ordinary_create_recovery_blocks(bot, order) -> bool:
+    recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
+    blocks_order = getattr(recovery, "blocks_order", None)
+    if callable(blocks_order):
+        return blocks_order(order)
+    pending = getattr(bot, "_ordinary_create_recovery_pending", None)
+    return callable(pending) and pending()
+
+
+def close_snapshot_blocker(bot, snapshot, *, require_fill_confirmation=True):
+    """Share the account proof for close sequencing and uncovered-close priority."""
+    def blocked(reason, *, surface=None):
+        proof = {"reason": reason}
+        if surface is not None:
+            proof["surface"] = surface
+        return proof
+
+    if snapshot is None:
+        return blocked("planning_snapshot_missing")
+    generation = getattr(snapshot, "account_invalidation_generation", None)
+    if generation is None:
+        return blocked("account_generation_missing")
+    if generation != getattr(bot, "_account_invalidation_generation", 0):
+        return blocked("account_generation_changed")
+
+    surfaces = ("positions", "open_orders")
+    stamps = {stamp.name: stamp for stamp in getattr(snapshot, "surfaces", ())}
+    if any(name not in stamps for name in surfaces):
+        return blocked("missing_snapshot_surfaces")
+    ledger = bot._ensure_freshness_ledger()
+    if ledger.epoch != getattr(snapshot, "epoch", None):
+        return blocked("account_epoch_changed")
+    pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
+    for name, epoch in pending.items():
+        if name == "fills" and not require_fill_confirmation:
+            continue
+        if ledger.surface_epoch(name) < epoch:
+            return blocked(
+                "authoritative_confirmation_pending",
+                surface=name if name in ACCOUNT_SURFACES else "other",
+            )
+    for name in surfaces:
+        stamp = stamps[name]
+        if stamp.updated_ms <= 0 or stamp.epoch < max(1, stamp.min_epoch):
+            return blocked("snapshot_surface_unconfirmed", surface=name)
+        if ledger.surface_epoch(name) != stamp.epoch:
+            return blocked("surface_epoch_changed", surface=name)
+        if getattr(bot, "exchange", None) == "hyperliquid" and stamp.signature is None:
+            return blocked("surface_signature_missing", surface=name)
+        if ledger.surface_signature(name) != stamp.signature:
+            return blocked("surface_signature_changed", surface=name)
+
+    return None
+
+
+def _confirmed_recent_close(bot, recent):
+    """Only a unique, unfilled venue row can relax duplicate suppression."""
+    identity = _write_identity(recent, None, "create")
+    if not identity[0] or close_snapshot_blocker(
+        bot, getattr(bot, "_current_planning_snapshot", None)
+    ):
+        return False
+    matches = [
+        row for row in getattr(bot, "fetched_open_orders", ()) or ()
+        if isinstance(row, dict) and row.get("symbol") == recent["symbol"]
+        and _row_identity_state(identity, row) != "none"
     ]
-    if matching := _pb_attr("order_has_match")(order, bot.recent_order_executions):
-        return max(0.0, (matching["execution_timestamp"] + max_age_ms) - _utc_ms())
+    return (
+        len(matches) == 1
+        and matches[0].get("position_side") == recent["position_side"]
+        and local_write_echo_matches(matches[0], recent, require_identity=True)
+        and order_zero_fill(matches[0]) is True
+    )
+
+
+def _distinct_close_level(bot, order, recent):
+    from live.realized_close_admission import is_strategy_take_profit
+
+    if not all(
+        row.get("reduce_only") is True and row.get("type") == "limit"
+        and row.get("execution_priority", "ordinary") == "ordinary"
+        and "residual_order_ref" not in row and is_strategy_take_profit(row)
+        for row in (order, recent)
+    ):
+        return False
+    for field, steps in (("price", "price_steps"), ("qty", "qty_steps")):
+        step = _exact_number(getattr(bot, steps, {}).get(order["symbol"]))
+        if step and step > 0 and round(order[field] / step) != round(recent[field] / step):
+            return _confirmed_recent_close(bot, recent)
+    return False
+
+
+def order_was_recently_updated(bot, order, max_age_ms=RECENT_CREATE_MAX_AGE_MS) -> float:
+    """Keep the fuzzy retry guard unless a distinct strategy level is proven."""
+    now = _utc_ms()
+    bot.recent_order_executions = [
+        x for x in bot.recent_order_executions if x["execution_timestamp"] > now - max_age_ms
+    ]
+    matches = _pb_attr("orders_matching")
+    for recent in bot.recent_order_executions:
+        if matches(order, recent) and not _distinct_close_level(bot, order, recent):
+            return recent["execution_timestamp"] + max_age_ms - now
     return 0.0
 
 
@@ -4330,14 +4425,21 @@ async def calc_orders_to_cancel_and_create_from_ideal(
                 if pside in ("long", "short"):
                     preserved_psides.add(pside)
         preserved_psides.update(preserve.get("degraded_unstuck_psides", ()))
-        if preserved_psides:
+        grid_psides = set()
+        if apply_mode_filters and connector_supports_order_churn_gate(bot) and create_:
+            counts = Counter(
+                row["position_side"] for row in ideal_list
+                if row.get("pb_order_type", "").startswith("close_grid_")
+            )
+            grid_psides = {side for side, n in counts.items() if n > 1} - preserved_psides
+        if preserved_psides or grid_psides:
             remaining_close_budgets = _remaining_close_budgets_by_pair(
                 bot,
                 symbol,
                 symbol_orders,
                 [*cancel_, *forced],
                 create_,
-                psides=preserved_psides,
+                psides=preserved_psides | grid_psides,
             )
             cancel_, create_, skipped = bot._apply_order_match_tolerance(
                 cancel_,
@@ -4353,6 +4455,9 @@ async def calc_orders_to_cancel_and_create_from_ideal(
             "record_satisfied_orders",
             _orders_removed_by_identity(before_tolerance_create, create_),
             "order_match_tolerance",
+        )
+        cancel_, create_ = _stage_grid_changes(
+            bot, symbol, symbol_orders, ideal_list, cancel_, create_, grid_psides
         )
         plan_summaries.append(
             (symbol, pre_cancel, len(cancel_), pre_create, len(create_), skipped)
@@ -4902,6 +5007,137 @@ def _signed_close_preservation_budget(
             return None
         budget -= Decimal(str(qty))
     return budget
+
+
+def _pending_grid_write(bot, order):
+    """Treat an unresolved close as occupying the slot until its existing guard clears."""
+    from live.realized_close_admission import has_unresolved_close
+
+    symbol, pside = order["symbol"], order["position_side"]
+    if ordinary_create_recovery_blocks(bot, order) or has_unresolved_close(bot, symbol, pside):
+        return True
+    now = _utc_ms()
+    if any(
+        item["admitted_ms"] > now - INFLIGHT_CREATE_MAX_AGE_MS
+        and item["symbol"] == symbol and item["position_side"] == pside
+        and item["side"] == order["side"]
+        for item in (getattr(bot, "_inflight_order_creates", {}) or {}).values()
+    ):
+        return True
+    # Ambiguous requests enter the recent-execution list without a venue id.
+    return any(
+        row["execution_timestamp"] > now - RECENT_CREATE_MAX_AGE_MS
+        and row.get("symbol") == symbol and row.get("position_side") == pside
+        and row.get("side") == order["side"] and not extract_order_exchange_id(row)
+        for row in getattr(bot, "recent_order_executions", ())
+    )
+
+
+def _grid_step(bot, symbol, pside, resting, targets, cancels, creates):
+    """Select one change from the current plan. None leaves normal reconciliation intact."""
+    from live import realized_close_admission as admission
+
+    if not resting or len(targets) < 2 or len(targets) - len(resting) not in (0, 1):
+        return None
+    if any(
+        row.get("pb_order_type") != f"close_grid_{pside}"
+        or row.get("_working_partial")
+        or "keep_order_ref" in row or "residual_order_ref" in row
+        or row.get("execution_priority", "ordinary") != "ordinary"
+        or row.get("type") != "limit" or row.get("reduce_only") is not True
+        or not admission.profitable_limit_price(bot, row)
+        for row in (*resting, *targets)
+    ):
+        return None
+    if bot._loss_gate_enabled() and (
+        any(admission.spends_headroom(bot, row, resting=True) for row in resting)
+        or any(admission.spends_headroom(bot, row) for row in targets)
+    ):
+        return None
+
+    # A missing level can be the result of the last cancellation. Never use
+    # diagnostic delta annotations or nearest-price guesses to reconstruct it.
+    tolerance = float(bot.live_value("order_match_tolerance_fraction"))
+    paired = {}
+    for old in resting:
+        matches = [
+            new for new in targets
+            if abs(old["price"] - new["price"]) <= tolerance * new["price"]
+        ]
+        if len(matches) != 1 or id(matches[0]) in paired:
+            return None
+        paired[id(matches[0])] = old
+    if {id(row) for row in cancels} != {
+        id(paired[id(row)]) for row in creates if id(row) in paired
+    }:
+        return None
+
+    free = _signed_close_preservation_budget(bot, symbol, pside, resting, set(), [])
+    final = _signed_close_preservation_budget(
+        bot, symbol, pside, resting, {id(row) for row in cancels}, creates
+    )
+    if free is None or free < 0 or final is None or final < 0:
+        return None
+
+    # Never release the next slot while a previous submission can still claim it.
+    if _pending_grid_write(bot, creates[0]):
+        return set()
+    for new in creates:
+        if id(new) not in paired:
+            if Decimal(str(new["qty"])) <= free:
+                return {id(new)}
+            # Changed quantities no longer describe a funded replacement.
+            return None
+
+    # Largest reduction first ensures that the following replacement fits.
+    # A stable plan then converges even when every level changes quantity.
+    next_level = min(
+        creates,
+        key=lambda new: (
+            Decimal(str(new["qty"])) - Decimal(str(paired[id(new)]["qty"])),
+            new["price"],
+        ),
+    )
+    return {id(paired[id(next_level)])}
+
+
+def _stage_grid_changes(bot, symbol, actual, ideal, cancels, creates, psides):
+    """Filter only proven ordinary grids, leaving entries and other sides untouched."""
+    # Match ordinary planning. Waiting on background fills here would fall
+    # through to bulk cancellation even with confirmed positions and orders.
+    if not psides or not creates or close_snapshot_blocker(
+        bot, getattr(bot, "_current_planning_snapshot", None), require_fill_confirmation=False
+    ):
+        return cancels, creates
+    fetched = getattr(bot, "fetched_open_orders", None)
+    if not isinstance(fetched, list):
+        return cancels, creates
+    rows = [row for row in fetched if isinstance(row, dict) and row.get("symbol") == symbol]
+    if rows != bot.open_orders.get(symbol, []):
+        return cancels, creates
+
+    deferred = set()
+    for pside in sorted(psides):
+        def closes(orders):
+            return [o for o in orders if o["position_side"] == pside and o["reduce_only"]]
+
+        old, new = closes(cancels), closes(creates)
+        if not new:
+            continue
+        resting = closes(actual)
+        ids = {o["id"] for o in resting}
+        if len(ids) != len(resting) or any(
+            order_zero_fill(row) is not True
+            for row in rows if extract_order_exchange_id(row) in ids
+        ):
+            continue
+        step = _grid_step(bot, symbol, pside, resting, closes(ideal), old, new)
+        if step is not None:
+            deferred.update(id(o) for o in (*old, *new) if id(o) not in step)
+    return (
+        [o for o in cancels if id(o) not in deferred],
+        [o for o in creates if id(o) not in deferred],
+    )
 
 
 def _remaining_close_budgets_by_pair(

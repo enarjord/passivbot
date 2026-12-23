@@ -134,7 +134,15 @@
    inception metadata, and deferred index writes retain bounded exception type instead of exception
    text, repr, or exception-value traceback. Redaction must not alter cache contents, migration and
    cleanup behavior, lock handling, retries, fallbacks, or exception propagation.
-   The periodic disk-coverage audit stamps its check timestamp before auditing, deduplicates
+   The periodic disk-coverage audit uses the required health windows. For N completed buckets
+   it starts N−1 steps before the latest completed bucket. Tail slack trims only the end,
+   rounded down to a bucket boundary. Skip empty windows. Inspect disk rows without merging
+   runtime candles. Only explicit 1m `no_trades` proof with a disk predecessor and a later
+   disk row through the audited end explains an absence. Unknown gaps remain unresolved even
+   during retry cooldown. If compressed proof is unreadable, log its error type, leave
+   the absences unresolved and continue the audit without rewriting the index.
+   This diagnostic leaves raw health and live readiness unchanged.
+   The audit stamps its check timestamp before auditing, deduplicates
    unchanged persistent historical gaps per `(symbol, timeframe)` (see `live_events/market_data.md`),
    and an audit failure is type-only and does not prevent the regular market refresh or normal cycle
    sleep.
