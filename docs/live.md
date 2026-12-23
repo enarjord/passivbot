@@ -35,6 +35,13 @@ This audit does not change order eligibility.
 
 ## Hourly strategy inputs
 
+A disabled side only needs hourly strategy candles while it holds a position on
+that symbol. Its inherited settings alone no longer trigger hourly downloads or
+disk coverage warnings. Startup gives held positions first access to the hourly
+request budget, ahead of flat symbols with resting orders. Warmup can finish
+before all inputs are available. Planning checks the actual values and rotates
+which held symbol gets the first hourly request on subsequent passes.
+
 When Forager selects a new symbol for normal trading, warmup refreshes its
 one-minute candles. If the strategy needs hourly candles, warmup reuses
 complete local history and requests missing hours with adjacent candles

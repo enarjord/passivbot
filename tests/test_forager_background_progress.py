@@ -20,7 +20,6 @@ async def test_candidate_native_surfaces_recover_without_admitted_ordinary_plan(
     monkeypatch.setattr(pb, 'compute_live_warmup_windows', lambda *a, **k: (
         {symbol: 6 for symbol in symbols}, {symbol: 4 for symbol in symbols}, {}
     ))
-    monkeypatch.setattr(pb.Passivbot, '_live_required_h1_log_range_span', lambda *a: 2.0)
 
     class PublicFixture:
         id = 'fixture'

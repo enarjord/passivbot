@@ -7870,3 +7870,40 @@ async def test_held_hour_recovery_propagates_errors(held_hour_bundle, case):
     with pytest.raises(asyncio.CancelledError if case in {"cancel", "shutdown"} else ValueError):
         await bundle(hourly)
     assert len(reads) == {"bad_local": 2, "bad_retry": 3}.get(case, 1)
+
+
+@pytest.mark.asyncio
+async def test_paced_hourly_preparation_rotates_held_fetches_without_losing_symbols(
+    held_hour_bundle, monkeypatch
+):
+    from passivbot import Passivbot
+
+    bot, native, _, _ = held_hour_bundle
+    symbols = ["A", "B", "C"]
+    bot._get_fetch_delay_seconds = lambda: 0.1
+    bot.positions = {
+        s: {"long": {"size": float(s != "A")}, "short": {"size": 0.0}} for s in symbols
+    }
+    bot.has_position = Passivbot.has_position.__get__(bot)
+    bot.open_orders = {"A": [{"position_side": "long", "reduce_only": False}]}
+    bot.PB_modes = {"long": dict.fromkeys(symbols, "normal"), "short": {}}
+    bot.config["bot"]["short"]["enabled"] = False
+    attempts = []
+
+    async def read(symbol, *, timeframe, allow_remote_fetch, **kwargs):
+        if timeframe != "1h":
+            return bot.cm._cache[bot.symbol].copy()
+        if allow_remote_fetch:
+            bot.cm._remote_fetch_time_remaining()
+            attempts.append(symbol)
+            bot.cm._remote_fetch_deadline.set(0.0)
+            raise TimeoutError
+        return native.copy()
+
+    monkeypatch.setattr(bot.cm, "get_candles", read)
+    for first in ("B", "C", "B"):
+        attempts.clear()
+        result = await Passivbot._load_orchestrator_ema_bundle(bot, symbols, bot.PB_modes)
+        assert attempts == [first]
+        assert set(result[3]) == set(symbols)
+        assert all(math.isfinite(result[3][s][4.0]) for s in ("B", "C"))
