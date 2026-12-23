@@ -35,6 +35,14 @@ This audit does not change order eligibility.
 
 ## Hourly strategy inputs
 
+When Forager selects a new symbol for normal trading, warmup refreshes its
+one-minute candles. If the strategy needs hourly candles, warmup reuses
+complete local history and requests missing hours with adjacent candles
+for overlap. If the exchange previously returned only newer history,
+the bot can wait up to 24 hours before retrying the missing start of
+the window. It still checks for newly closed hours and unrelated gaps.
+The missing hours do not count toward required EMA coverage.
+
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.
 If the hourly request times out, the bot checks local history once without extending

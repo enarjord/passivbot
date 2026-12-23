@@ -5,7 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Speed up same-minute replanning after [close cancellations](docs/live.md#take-profit-grid-updates) by reusing validated one-minute EMAs when the completed candles are unchanged. Replacements still require confirmation and a fresh plan.
+- Reduce CPU work during same-minute replanning after [close cancellations](docs/live.md#take-profit-grid-updates) by reusing validated one-minute EMAs when the completed candles are unchanged. Replacements still require confirmation and a fresh plan.
+
+- Reuse complete [hourly candle history](docs/live.md#hourly-strategy-inputs) when Forager selects a symbol for normal trading. Warmup still refreshes one-minute candles and requests missing hours with neighboring candles, subject to the existing retry delay for missing older history.
 
 - Fix false [candle disk coverage warnings](docs/live.md#checking-candle-gaps-on-disk) from extra history and verified no-trade intervals. The audit now checks disk rows independently of memory and still warns on unresolved gaps and missing tails.
 
