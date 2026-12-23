@@ -115,3 +115,15 @@ def extract_result_config(source: dict, *, allow_unmarked_wrapper: bool = False)
             for key in RESULT_RUNTIME_BACKTEST_KEYS:
                 payload["backtest"].pop(key, None)
     return payload
+
+
+def extract_cleanup_config(source: dict) -> dict:
+    """Unwrap one config without silently discarding unrelated wrapper fields."""
+    payload = extract_result_config(source, allow_unmarked_wrapper=True)
+    if RESULT_VERSION_KEY not in source and "config" in source:
+        unexpected = source.keys() - RESULT_METADATA_KEYS - {"config", "provenance", "timestamp"}
+        if unexpected:
+            raise ValueError(f"unknown config wrapper fields: {', '.join(sorted(unexpected))}")
+    if "config" in payload:
+        raise ValueError("nested config wrappers are not supported")
+    return payload
