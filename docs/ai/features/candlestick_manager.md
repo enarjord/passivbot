@@ -907,6 +907,13 @@ separate initializer. Quote and unknown-tail projections use a temporary copy an
 committed state. Cache loss or restart uses the available completed bootstrap window; equality to
 an unknown infinite past is neither required nor claimed.
 
+On same-minute replans the batched reader still loads candles and checks coverage for each
+requested span. When the complete 1m window matches the retained rows and end time exactly,
+it can return the finite scalar without rebuilding arrays. This requires known, empty synthesis
+metadata and any required bias state. Corrections invalidate affected history as usual. The
+planner evaluates cache-only Forager readiness, projections and fallback deadlines on each
+new pass. No strategy bundle, account receipt, quote or order permission travels with the scalar.
+
 CPU backtests initialize each coin at its first usable planning boundary, after the global warmup
 and requested-start guards and once the coin is tradeable. Selection and order construction run
 after that initializer. Bootstrap includes completed candle `k` and its preceding bounded warmup,

@@ -201,6 +201,98 @@ async def test_fake_ordinary_execution_settles_first_bar(tmp_path, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_confirmed_trailing_reprice_reuses_rows_and_replans(tmp_path, monkeypatch):
+    import passivbot_rust as rust
+    from passivbot import type_token
+
+    cfg = generated_template(mutable_runtime_fixture(load_fake_hsl_config()), "portfolio")
+    cfg["bot"]["portfolio"]["risk"]["hsl"].update(enabled=True, drawdown_threshold_fraction=0.5)
+    set_risk_memory_spans(cfg, 288.0)
+    for side in ("long", "short"):
+        cfg["bot"][side]["risk"]["unstuck"]["enabled"] = False
+        cfg["bot"][side]["entry_cooldown"]["base_duration_minutes"] = 0.0
+    cfg["bot"]["long"]["universe"]["approved_coins"] = ["BTC"]
+    cfg["bot"]["long"]["strategy"]["trailing_martingale"]["close"].update(
+        retracement_base=0.01, threshold_base=0.05
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({k: v for k, v in cfg.items() if not k.startswith("_")}))
+    scenario = hjson.loads(
+        (REPO_ROOT / "scenarios/fake_live/hsl_long_red_restart.hjson").read_text()
+    )
+    scenario.pop("assertions", None)
+    scenario.update(boot_index=5, run_initial_cycle=True)
+    symbol = "BTC/USDT:USDT"
+    token = type_token(rust.order_type_snake_to_id("close_trailing_long"), with_marker=True)
+    scenario["account"]["open_orders"] = [
+        dict(
+            symbol=symbol, id="91", side="sell", amount=5.0, price=115.0,
+            reduce_only=True, clientOrderId=token + "abcd",
+        )
+    ]
+    candles = scenario["replay"]["symbols"][symbol]["candles"]
+    for row in candles[2:5]:
+        row[1:5] = [110.0, 112.0, 107.0, 110.0]
+    candles[5][1:5] = [101.0, 102.0, 100.0, 101.0]
+    scenario_path = tmp_path / "scenario.hjson"
+    scenario_path.write_text(hjson.dumps(scenario))
+    user = f"fake_hsl_reprice_{tmp_path.name}"
+    cycle = runner._run_fake_cycle
+
+    async def observe_cycle(bot):
+        calls = bot.cca.request_log
+        quotes = bot._get_ordinary_market_snapshots
+        compute = rust.compute_ideal_orders_json
+        reads, plans = [], []
+
+        async def observe_quotes(*args, **kwargs):
+            result = await quotes(*args, **kwargs)
+            reads.append((len(calls), bot.cm._ema_inputs[symbol]["close", 2.0, "60000"]))
+            return result
+
+        def observe_native(payload):
+            result = compute(payload)
+            plans.extend(
+                (len(calls), order["price"])
+                for order in json.loads(result)["orders"]
+                if order["order_type"] == "close_trailing_long"
+            )
+            return result
+
+        monkeypatch.setattr(bot, "_get_ordinary_market_snapshots", observe_quotes)
+        monkeypatch.setattr(rust, "compute_ideal_orders_json", observe_native)
+        result = await cycle(bot)
+        methods = [row["method"] for row in calls]
+        cancel = methods.index("cancel_order")
+        create = methods.index("create_order")
+        assert calls[cancel]["order_id"] == "91" and calls[cancel]["found"]
+        assert calls[create]["reduce_only"] and calls[create]["client_order_id"].startswith(token)
+        assert calls[create]["amount"] == 5.0 and calls[create]["price"] < 115.0
+        confirm = methods.index("fetch_open_orders", cancel + 1, create)
+        assert calls[confirm]["rows"] == 0
+        assert {"fetch_positions", "fetch_balance"} <= set(methods[cancel + 1:create])
+        before = [rows for index, rows in reads if index <= cancel]
+        after = [(index, rows) for index, rows in reads if confirm < index <= create]
+        assert before and after and before[-1] is after[0][1]
+        assert any(index <= cancel for index, _ in plans)
+        assert any(
+            after[0][0] <= index <= create and price == calls[create]["price"]
+            for index, price in plans
+        )
+        return result
+
+    monkeypatch.setattr(runner, "_run_fake_cycle", observe_cycle)
+    _cleanup_fake_user_state(user)
+    try:
+        await runner._run_fake_case(
+            config_path=str(config_path), scenario_path=str(scenario_path), user=user,
+            max_steps=1, output_dir=tmp_path / "run", log_level=1, snapshot_each_step=False,
+        )
+    finally:
+        _cleanup_fake_user_state(user)
+
+
+@pytest.mark.asyncio
 async def test_fake_cycle_returns_bounded_pending_while_protection_keeps_running():
     import asyncio
     from types import SimpleNamespace
