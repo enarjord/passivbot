@@ -5147,22 +5147,7 @@ class Passivbot:
                         )
 
         with budget(45.0 if background_context else 10.0) if callable(budget) else nullcontext():
-            priority = sorted(held_hours)
-            for start in range(0, len(priority), concurrency):
-                # Share remaining time across waves. Nested deadlines never
-                # renew the outer budget; fast waves leave their time available.
-                waves = math.ceil((len(priority) - start) / concurrency)
-                wave_budget = nullcontext()
-                if waves > 1 and callable(budget):
-                    try:
-                        remaining = self.cm._remote_fetch_time_remaining()
-                    except TimeoutError:
-                        remaining = None  # outer deadline still permits local reads
-                    if remaining is not None:
-                        wave_budget = budget(remaining / waves)
-                with wave_budget:
-                    wave = priority[start : start + concurrency]
-                    await asyncio.gather(*(warm_hour(s) for s in wave))
+            await asyncio.gather(*(warm_hour(s) for s in sorted(held_hours)))
             await asyncio.gather(*(warm_hour(s) for s in other_hours))
 
         # Flush batched zero-candle synthesis warnings

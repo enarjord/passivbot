@@ -7369,13 +7369,15 @@ async def test_background_forager_refresh_scheduled_after_expired_bundle_budget_
 async def test_hourly_warmup_shares_deadline_between_held_sides_before_flat_orders(
     tmp_path, monkeypatch, background
 ):
-    from types import SimpleNamespace
+    from unittest.mock import Mock
     import candlestick_manager as candles
     from passivbot import Passivbot
 
-    # Exercise the manager's actual nested deadlines without sleeping or making requests.
+    # Exercise the manager's actual shared deadline without sleeping or making requests.
     now = 0.0
-    monkeypatch.setattr(candles, "time", SimpleNamespace(monotonic=lambda: now))
+    clock = Mock(wraps=candles.time)
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(candles, "time", clock)
     calls = []
     bot = Passivbot.__new__(Passivbot)
     bot.config = {
@@ -7422,10 +7424,13 @@ async def test_hourly_warmup_shares_deadline_between_held_sides_before_flat_orde
         nonlocal now
         if kwargs.get("timeframe") == "1h":
             remaining = bot.cm._remote_fetch_time_remaining()
-            calls.append((symbol, kwargs["max_lookback_candles"], remaining))
+            # The first held request takes more than half the budget, but both fit.
             if symbol == "B":
-                now += remaining
-                bot.cm._remote_fetch_time_remaining()
+                now += budget * 0.75
+            elif symbol == "C":
+                now += budget * 0.125
+            bot.cm._remote_fetch_time_remaining()
+            calls.append((symbol, kwargs["max_lookback_candles"], remaining))
         return []
 
     async def no_sleep(*args, **kwargs):
@@ -7445,5 +7450,5 @@ async def test_hourly_warmup_shares_deadline_between_held_sides_before_flat_orde
             await bot.warmup_candles_staggered(context="background warmup", skip_jitter=True)
         else:
             await bot.warmup_trading_ready_candles()
-        assert calls == [("B", 9, budget / 2), ("C", 91, budget / 2), ("A", 9, budget / 2)]
+        assert calls == [("B", 9, budget), ("C", 91, budget / 4), ("A", 9, budget / 8)]
         assert cm._remote_fetch_time_remaining() is None

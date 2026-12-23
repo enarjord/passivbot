@@ -683,11 +683,11 @@ handling. Complete cache reads remain available after expiry; a missing member
 stays in the planning cohort with explicit missing inputs for Rust's consumer and
 ranking policy. No neutral value, partial ranking universe, or candle is invented.
 
-Hourly warmup gives held consumers first access to the shared deadline. Each group
-of up to the configured concurrency receives an equal share of the remaining remote
-time across pending held groups. Other symbols can use the time left over. During
-ordinary preparation, rotate the first held hourly consumer between bundles. This
-in-memory scheduling offset can reset at restart and grants no input readiness.
+Hourly warmup gives held consumers first access to one shared deadline. A slow
+read can use all remaining remote time. Local reads remain available after expiry.
+Ordinary preparation rotates the first held hourly consumer between bundles so
+later symbols get a turn even when warmup stalls. This in-memory scheduling offset
+can reset at restart and grants no input readiness.
 
 Pages persisted before timeout remain useful to later reads. File-lock acquisition
 and release are nonblocking operations in the owning task, with no worker-thread
