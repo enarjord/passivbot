@@ -1782,6 +1782,12 @@ def _quarantine_root_level_timeframe_debris(cache_base: str) -> int:
     return moved
 
 
+def completed_candle_window(now_ms: int, step_ms: int, candles: int) -> tuple[int, int]:
+    """Inclusive bounds of the last N completed buckets, before any audit slack."""
+    latest = (now_ms // step_ms - 1) * step_ms
+    return max(0, latest - (candles - 1) * step_ms), latest
+
+
 # Parse timeframe string like '1m','5m','1h','1d' to milliseconds.
 # Falls back to ONE_MIN_MS on invalid input. Seconds are rounded down to minutes.
 def _tf_to_ms(s: Optional[str]) -> int:
@@ -4852,6 +4858,7 @@ class CandlestickManager:
         timeframe: str,
         index: Optional[dict] = None,
         disk_rows: Optional[np.ndarray] = None,
+        include_runtime: bool = True,
     ) -> Optional[int]:
         """Return latest known cached candle timestamp before `before_ts` without remote fetch."""
         tf_norm = self._normalize_timeframe_arg(timeframe, None)
@@ -4863,7 +4870,8 @@ class CandlestickManager:
             prior = int(np.searchsorted(disk_rows["ts"], threshold))
             if prior:
                 best = int(disk_rows["ts"][prior - 1])
-        if tf_norm == "1m":
+        loaded_prior = best
+        if include_runtime and tf_norm == "1m":
             try:
                 cached = self._cache.get(symbol)
                 if cached is not None and cached.size:
@@ -4880,7 +4888,7 @@ class CandlestickManager:
                 self._ensure_symbol_index(symbol, timeframe=tf_norm) if index is None else index
             )
             meta_last = idx.get("meta", {}).get("last_final_ts")
-            if meta_last is not None:
+            if include_runtime and meta_last is not None:
                 meta_i = int(meta_last)
                 if 0 < meta_i < threshold:
                     best = meta_i if best is None else max(best, meta_i)
@@ -4897,6 +4905,13 @@ class CandlestickManager:
                         best = max_i if best is None else max(best, max_i)
         except Exception:
             pass
+        if not include_runtime and best != loaded_prior:
+            # The index locates an earlier shard but cannot prove it is readable.
+            rows = self._load_from_disk(
+                symbol, best, best, timeframe=tf_norm, merge_memory_cache=False
+            )
+            if rows is None or not np.any(rows["ts"] == best):
+                return loaded_prior
         return best
 
     # ----- Known gap helpers -----
@@ -6017,6 +6032,47 @@ class CandlestickManager:
                     spans.append((lo, hi))
         return spans
 
+    def _verified_no_trade_masks(
+        self,
+        symbol: str,
+        start_ts: int,
+        end_ts: int,
+        rows: np.ndarray,
+        *,
+        index: dict,
+        disk_rows: Optional[np.ndarray],
+        known_gaps: list[GapEntry],
+        include_runtime: bool,
+        exclude_verified_no_trade_from_repair: bool = False,
+    ) -> list[tuple[int, int]]:
+        """Select explicit 1m proof bounded by prices from the inspected sources."""
+        timestamps = rows["ts"]
+        masks = []
+        for gap in known_gaps:
+            if gap["reason"] != GAP_REASON_NO_TRADES:
+                continue
+            lo, hi = int(gap["start_ts"]), int(gap["end_ts"])
+            if hi < start_ts or lo > end_ts or hi < lo:
+                continue
+            # RMS repair handles its own price seed. Ordinary health and disk
+            # audits require a predecessor and a successor within the cutoff.
+            if not exclude_verified_no_trade_from_repair:
+                if not timestamps.size or int(timestamps[-1]) <= hi:
+                    continue
+                if int(timestamps[0]) >= lo:
+                    prior = self._latest_cached_ts_before(
+                        symbol,
+                        lo,
+                        timeframe="1m",
+                        index=index,
+                        disk_rows=disk_rows,
+                        include_runtime=include_runtime,
+                    )
+                    if prior is None:
+                        continue
+            masks.append((max(lo, start_ts), min(hi, end_ts)))
+        return masks
+
     def check_disk_coverage(
         self,
         symbol: str,
@@ -6028,42 +6084,58 @@ class CandlestickManager:
         log_level: str = "info",
         max_span_log: int = 3,
     ) -> Dict[str, Any]:
-        """Check whether disk cache fully covers [start_ts, end_ts] for a symbol.
-
-        Returns a dict with:
-            ok, missing_spans, missing_candles, loaded_rows, timeframe.
-        """
+        """Report unresolved disk gaps separately from raw absences and verified no-trades."""
         tf_norm = self._normalize_timeframe_arg(timeframe, tf)
         step_ms = _tf_to_ms(tf_norm)
         if step_ms <= 0:
             step_ms = ONE_MIN_MS
         s_ts = (int(start_ts) // step_ms) * step_ms
         e_ts = (int(end_ts) // step_ms) * step_ms
-        if s_ts > e_ts:
-            return {
-                "ok": True,
-                "missing_spans": [],
-                "missing_candles": 0,
-                "loaded_rows": 0,
-                "timeframe": tf_norm,
-            }
-
-        arr = self._load_from_disk(symbol, s_ts, e_ts, timeframe=tf_norm)
-        if arr is None or arr.size == 0:
-            missing = [(s_ts, e_ts)]
-            loaded_rows = 0
-        else:
-            sub = self._slice_ts_range(arr, s_ts, e_ts)
-            missing = (
-                self._missing_spans(sub, s_ts, e_ts)
-                if step_ms == ONE_MIN_MS
-                else self._missing_spans_step(sub, s_ts, e_ts, step_ms)
+        arr = None
+        if s_ts <= e_ts:
+            arr = self._load_from_disk(
+                symbol, s_ts, e_ts, timeframe=tf_norm, merge_memory_cache=False
             )
-            loaded_rows = int(sub.shape[0]) if sub is not None else 0
+        sub = (
+            self._slice_ts_range(arr, s_ts, e_ts)
+            if arr is not None
+            else np.empty(0, dtype=CANDLE_DTYPE)
+        )
+        missing = (
+            self._missing_spans(sub, s_ts, e_ts)
+            if step_ms == ONE_MIN_MS
+            else self._missing_spans_step(sub, s_ts, e_ts, step_ms)
+        )
+        raw_missing_candles = sum((e - s) // step_ms + 1 for s, e in missing)
+        raw_missing_span_count = len(missing)
+        if missing and tf_norm == "1m" and sub.size:
+            try:
+                index = self._ensure_symbol_index(symbol)
+            except CandleIndexError as exc:
+                # A damaged index cannot explain any gaps. Keep the raw spans
+                # and continue auditing other symbols without repairing the file.
+                self._log(
+                    "warning",
+                    "index_load_failed",
+                    symbol=symbol,
+                    timeframe=tf_norm,
+                    error_type=bounded_exception_type(exc),
+                )
+            else:
+                masks = self._verified_no_trade_masks(
+                    symbol,
+                    s_ts,
+                    e_ts,
+                    sub,
+                    index=index,
+                    disk_rows=arr,
+                    known_gaps=self._get_known_gaps_in_range(symbol, s_ts, e_ts, index=index),
+                    include_runtime=False,
+                )
+                missing = self._subtract_minute_spans(missing, sorted(masks))
 
-        missing_candles = 0
+        missing_candles = sum((e - s) // step_ms + 1 for s, e in missing)
         if missing:
-            missing_candles = int(sum((e - s) // step_ms + 1 for s, e in missing))
             top_parts = []
             for s, e in missing[: max(1, int(max_span_log))]:
                 top_parts.append(f"{self._fmt_ts(int(s))} to {self._fmt_ts(int(e))}")
@@ -6085,7 +6157,10 @@ class CandlestickManager:
             "ok": len(missing) == 0,
             "missing_spans": missing,
             "missing_candles": missing_candles,
-            "loaded_rows": loaded_rows,
+            "raw_missing_candles": raw_missing_candles,
+            "raw_missing_span_count": raw_missing_span_count,
+            "verified_no_trade_missing_candles": raw_missing_candles - missing_candles,
+            "loaded_rows": int(sub.size),
             "timeframe": tf_norm,
         }
 
@@ -6133,13 +6208,8 @@ class CandlestickManager:
             step_ms = _tf_to_ms(tf_norm)
             if step_ms <= 0:
                 step_ms = ONE_MIN_MS
-            latest_expected = (ts_now // step_ms) * step_ms - step_ms
-            if latest_expected < 0:
-                start_ts = 0
-                end_ts = -1
-            else:
-                end_ts = int(latest_expected)
-                start_ts = int(max(0, end_ts - (required_candles - 1) * step_ms))
+            start_ts, latest_expected = completed_candle_window(ts_now, step_ms, required_candles)
+            end_ts = max(-1, latest_expected)
 
             disk_rows = None
             disk_arr = np.empty((0,), dtype=CANDLE_DTYPE)
@@ -6198,9 +6268,7 @@ class CandlestickManager:
             # The next health read still checks the disk and prunes deleted shards.
             index = self._ensure_symbol_index(symbol) if step_ms == ONE_MIN_MS else None
             if index is not None and missing:
-                known_gaps = self._normalize_gap_entries(
-                    self._gap_records_in_range(index, start_ts, end_ts)
-                )
+                known_gaps = self._get_known_gaps_in_range(symbol, start_ts, end_ts, index=index)
 
                 def merge_spans(
                     spans: Iterable[Tuple[int, int]],
@@ -6242,46 +6310,18 @@ class CandlestickManager:
                             mask_index += 1
                     return intersections
 
-                def subtract_spans(
-                    source: Iterable[Tuple[int, int]],
-                    masks: Iterable[Tuple[int, int]],
-                ) -> List[Tuple[int, int]]:
-                    source_sorted = merge_spans(source)
-                    masks_sorted = merge_spans(masks)
-                    remaining: List[Tuple[int, int]] = []
-                    mask_index = 0
-                    for span_start, span_end in source_sorted:
-                        while (
-                            mask_index < len(masks_sorted)
-                            and masks_sorted[mask_index][1] < span_start
-                        ):
-                            mask_index += 1
-                        cursor = span_start
-                        scan_index = mask_index
-                        while (
-                            scan_index < len(masks_sorted)
-                            and masks_sorted[scan_index][0] <= span_end
-                        ):
-                            mask_start, mask_end = masks_sorted[scan_index]
-                            if mask_end < cursor:
-                                scan_index += 1
-                                continue
-                            if mask_start > cursor:
-                                remaining.append(
-                                    (cursor, min(span_end, mask_start - ONE_MIN_MS))
-                                )
-                            cursor = max(cursor, mask_end + ONE_MIN_MS)
-                            if cursor > span_end:
-                                break
-                            scan_index += 1
-                        if cursor <= span_end:
-                            remaining.append((cursor, span_end))
-                        mask_index = scan_index
-                    return remaining
-
-                verified_masks: List[Tuple[int, int]] = []
+                verified_masks = self._verified_no_trade_masks(
+                    symbol,
+                    start_ts,
+                    end_ts,
+                    combined,
+                    index=index,
+                    disk_rows=disk_rows,
+                    known_gaps=known_gaps,
+                    include_runtime=True,
+                    exclude_verified_no_trade_from_repair=exclude_verified_no_trade_from_repair,
+                )
                 deferred_masks: List[Tuple[int, int]] = []
-                combined_ts = combined["ts"].astype(np.int64, copy=False)
                 for gap in known_gaps:
                     gap_start = int(gap["start_ts"])
                     gap_end = int(gap["end_ts"])
@@ -6290,30 +6330,7 @@ class CandlestickManager:
                     clipped_gap = (max(gap_start, start_ts), min(gap_end, end_ts))
                     reason = str(gap.get("reason", GAP_REASON_AUTO))
                     if reason == GAP_REASON_NO_TRADES:
-                        if exclude_verified_no_trade_from_repair:
-                            verified_masks.append(clipped_gap)
-                            continue
-                        # A continuity candle needs real price on both sides.
-                        # Open tails remain unavailable so a delayed exchange
-                        # candle can replace them authoritatively.
-                        if gap_end >= end_ts:
-                            continue
-                        prior_index = int(
-                            np.searchsorted(combined_ts, gap_start, side="left")
-                        )
-                        if prior_index == 0:
-                            prior_ts = self._latest_cached_ts_before(
-                                symbol, gap_start, timeframe=tf_norm, index=index, disk_rows=disk_rows
-                            )
-                            if prior_ts is None:
-                                continue
-                        successor_index = int(
-                            np.searchsorted(combined_ts, gap_end, side="right")
-                        )
-                        if successor_index < combined_ts.size:
-                            verified_masks.append(clipped_gap)
                         continue
-
                     retry_due = self._should_retry_gap(gap, now_ms=ts_now)
                     if (
                         not retry_due
@@ -6328,9 +6345,8 @@ class CandlestickManager:
 
                 verified_no_trade_spans = intersect_missing(verified_masks)
                 deferred_missing_spans = intersect_missing(deferred_masks)
-                refreshable_missing_spans = subtract_spans(
-                    missing,
-                    [*verified_no_trade_spans, *deferred_missing_spans],
+                refreshable_missing_spans = self._subtract_minute_spans(
+                    missing, merge_spans([*verified_no_trade_spans, *deferred_missing_spans])
                 )
 
             def span_candle_count(spans: Iterable[Tuple[int, int]]) -> int:

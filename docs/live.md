@@ -25,6 +25,14 @@ backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses
 but queued requests still wait for the next permitted start. Queue time counts
 toward the candle acquisition budget.
 
+## Checking candle gaps on disk
+
+In `candle.coverage_checked` events, `raw_missing_candles` counts absent rows on disk.
+Subtract `verified_no_trade_missing_candles` to get `missing_candles`, the unresolved
+count behind the warning. A missing tail still warns even with a no-trade marker.
+Tail slack skips the newest buckets without extending the required history.
+This audit does not change order eligibility.
+
 ## Hourly strategy inputs
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed

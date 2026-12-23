@@ -410,7 +410,9 @@ def _candle_debug_payload(
     if isinstance(report, dict):
         raw_spans = report.get("missing_spans") or []
         try:
-            debug["raw_missing_span_count"] = len(raw_spans)
+            debug["raw_missing_span_count"] = _safe_int(
+                report.get("raw_missing_span_count", len(raw_spans))
+            )
         except TypeError:
             debug["raw_missing_span_count"] = 0
     return debug
@@ -3600,6 +3602,8 @@ def _emit_candle_coverage_checked_event_unchecked(
     for key, value in (
         ("start_ts", start_ts),
         ("end_ts", end_ts),
+        ("raw_missing_candles", report_in.get("raw_missing_candles")),
+        ("verified_no_trade_missing_candles", report_in.get("verified_no_trade_missing_candles")),
         ("missing_candles", report_in.get("missing_candles")),
         ("loaded_rows", report_in.get("loaded_rows")),
     ):

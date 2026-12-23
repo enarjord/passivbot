@@ -45,6 +45,7 @@ from candlestick_manager import (
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
     OhlcvFetchError,
     OhlcvTerminalEmptyPage,
+    completed_candle_window,
     fetch_candles_with_resolution_ladder,
 )
 from bitget_fill_history import BITGET_UTA_RETENTION_MS
@@ -5693,11 +5694,8 @@ class Passivbot:
     async def audit_required_candle_disk_coverage(
         self, symbols: Optional[Iterable[str]] = None
     ) -> None:
-        """Check disk coverage for required candle ranges and log missing spans."""
-        try:
-            if self.cm is None:
-                return
-        except Exception:
+        """Audit only the required part of each completed window on disk."""
+        if getattr(self, "cm", None) is None:
             return
 
         unhealthy_state = getattr(self, "_candle_disk_coverage_unhealthy_state", None)
@@ -5705,144 +5703,37 @@ class Passivbot:
             unhealthy_state = {}
             self._candle_disk_coverage_unhealthy_state = unhealthy_state
 
-        # Only log for symbols that are actively relevant to the live bot.
-        def _should_log_symbol(sym: str) -> bool:
-            try:
-                if sym in getattr(self, "active_symbols", []):
-                    return True
-            except Exception:
-                pass
-            try:
-                if sym in getattr(self, "open_orders", {}) and self.open_orders.get(
-                    sym
-                ):
-                    return True
-            except Exception:
-                pass
-            try:
-                return bool(self.has_position(sym))
-            except Exception:
-                return False
-
-        symbol_filter = set(symbols) if symbols is not None else None
-        symbols_by_side: Dict[str, set] = {}
-        forager_needed = {"long": False, "short": False}
-        for pside in ("long", "short"):
-            try:
-                max_n = int(self.get_max_n_positions(pside))
-            except Exception:
-                max_n = 0
-            try:
-                current_n = int(self.get_current_n_positions(pside))
-            except Exception:
-                current_n = len(self.get_symbols_with_pos(pside))
-            slots_open = max_n > current_n
-            forager_needed[pside] = bool(self.is_forager_mode(pside) and slots_open)
-            try:
-                if slots_open:
-                    syms = set(self.get_symbols_approved_or_has_pos(pside))
-                else:
-                    syms = set(self.get_symbols_with_pos(pside))
-            except Exception:
-                syms = set()
-            if symbol_filter is not None:
-                syms = syms & symbol_filter
-            symbols_by_side[pside] = syms
-        symbol_list = sorted(set().union(*symbols_by_side.values()))
-        if not symbol_list:
-            if symbol_filter is None:
-                unhealthy_state.clear()
-            return
-
-        forager_enabled = {
-            "long": bool(forager_needed.get("long")),
-            "short": bool(forager_needed.get("short")),
-        }
-
-        try:
-            activation_span_fraction = float(
-                get_optional_config_value(self.config, 'bot.portfolio.warmup.activation_span_fraction', 0.0)
-            )
-        except Exception:
-            activation_span_fraction = 0.0
-        max_warmup_minutes = live_warmup_cap_minutes(self.config)
-
-        per_symbol_win, per_symbol_h1_hours, _ = compute_live_warmup_windows(
-            symbols_by_side,
-            lambda pside, key, sym: self.bp(pside, key, sym),
-            unstuck_eligible_lookup=lambda pside, sym: Passivbot._unstuck_ema_required(
-                self,
-                pside,
-                sym,
-                (getattr(self, "PB_modes", {}).get(pside, {}) or {}).get(sym),
-            ),
-            forager_enabled=forager_enabled,
-            strategy_lookup=Passivbot._live_strategy_warmup_lookup(self),
-            forager_lookup=lambda pside, key, sym: Passivbot._live_forager_warmup_value(
-                self, pside, key, sym
-            ),
-            activation_span_fraction=activation_span_fraction,
-            max_warmup_minutes=max_warmup_minutes,
+        windows = self._required_candle_windows_by_symbol(symbols)
+        now = self._completed_candle_health_now_ms()
+        audit_settings = (
+            ("1m", ONE_MIN_MS, getattr(self, "candle_disk_check_tail_slack_ms", 0)),
+            ("1h", 60 * ONE_MIN_MS, getattr(self, "candle_disk_check_tail_slack_hour_ms", 0)),
         )
-
-        now = utc_ms()
-        end_final = (now // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
-        end_final_hour = (now // (60 * ONE_MIN_MS)) * (
-            60 * ONE_MIN_MS
-        ) - 60 * ONE_MIN_MS
-        tail_slack_ms = int(getattr(self, "candle_disk_check_tail_slack_ms", 0) or 0)
-        tail_slack_hour_ms = int(
-            getattr(self, "candle_disk_check_tail_slack_hour_ms", 0) or 0
-        )
-        end_final = max(0, int(end_final) - tail_slack_ms)
-        end_final_hour = max(0, int(end_final_hour) - tail_slack_hour_ms)
         audited_scopes: set[tuple[str, str]] = set()
-
-        for sym in symbol_list:
-            win = int(per_symbol_win.get(sym, 0) or 0)
-            if win > 0 and end_final > 0:
-                start_ts = max(0, int(end_final - win * ONE_MIN_MS))
-                log_level = "debug"
+        for sym, specs in windows.items():
+            for timeframe, step_ms, slack_ms in audit_settings:
+                spec = specs.get(timeframe)
+                if not spec or not spec["required"]:
+                    continue
+                start_ts, latest = completed_candle_window(now, step_ms, spec["candles"])
+                end_ts = ((latest - int(slack_ms or 0)) // step_ms) * step_ms
+                if end_ts < start_ts:
+                    continue
                 report = self.cm.check_disk_coverage(
-                    sym,
-                    start_ts,
-                    int(end_final),
-                    timeframe="1m",
-                    log_level=log_level,
+                    sym, start_ts, end_ts, timeframe=timeframe, log_level="debug"
                 )
                 self._emit_candle_coverage_audit_result(
                     symbol=sym,
-                    timeframe="1m",
-                    step_ms=ONE_MIN_MS,
+                    timeframe=timeframe,
+                    step_ms=step_ms,
                     start_ts=start_ts,
-                    end_ts=int(end_final),
-                    report=report,
-                    unhealthy_state=unhealthy_state,
-                    audited_scopes=audited_scopes,
-                )
-            warm_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
-            if warm_hours > 0 and end_final_hour > 0:
-                start_ts = max(0, int(end_final_hour - warm_hours * 60 * ONE_MIN_MS))
-                log_level = "debug"
-                report = self.cm.check_disk_coverage(
-                    sym,
-                    start_ts,
-                    int(end_final_hour),
-                    timeframe="1h",
-                    log_level=log_level,
-                )
-                self._emit_candle_coverage_audit_result(
-                    symbol=sym,
-                    timeframe="1h",
-                    step_ms=60 * ONE_MIN_MS,
-                    start_ts=start_ts,
-                    end_ts=int(end_final_hour),
+                    end_ts=end_ts,
                     report=report,
                     unhealthy_state=unhealthy_state,
                     audited_scopes=audited_scopes,
                 )
 
-        if symbol_filter is None:
+        if symbols is None:
             for stale_key in list(unhealthy_state):
                 if stale_key not in audited_scopes:
                     unhealthy_state.pop(stale_key, None)
