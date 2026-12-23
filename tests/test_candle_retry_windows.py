@@ -560,3 +560,103 @@ async def test_held_hour_page_edge_gets_one_repair_with_overlap(tmp_path, warm, 
         now += 10_000
         await read()
         assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["bitunix", "bybit", "hyperliquid"])
+async def test_refresh_counts_newly_bounded_hole_before_poll_reuse(tmp_path, venue):
+    class Market(Source):
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append(since)
+            return [
+                row(i * M) for i in range(since // M, min(4322, since // M + limit))
+                if i != 4320
+            ]
+
+    source = Market()
+    source.id = venue
+    now = 4325 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._cache[SYMBOL] = np.array([row(n * M) for n in range(100, 4320)], dtype=CANDLE_DTYPE)
+        for _ in range(2):
+            data = await cm.get_candles(SYMBOL, start_ts=100 * M, standardize=False, max_age_ms=1)
+            assert data["ts"][-1] == 4321 * M
+            assert [
+                (g["start_ts"], g["end_ts"], g["retry_count"])
+                for g in cm._get_known_gaps_enhanced(SYMBOL)
+            ] == [(4320 * M, 4320 * M, 1)]
+        # A deferred Hyperliquid gap splits correction overlap from the tail.
+        assert source.calls.count(4322 * M) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [1, 2])
+async def test_empty_held_page_contradicting_cached_hours_retries_promptly(tmp_path, cached):
+    class Market(Source):
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append(since)
+            if len(self.calls) == 1:
+                return []
+            return [row(i * H) for i in range(since // H, 1000)]
+
+    source = Market()
+    now = 1000 * H + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(
+            SYMBOL, np.array([row(i * H) for i in range(999 - cached, 999)], dtype=CANDLE_DTYPE),
+            timeframe="1h",
+        )
+
+        async def read():
+            turn = await cm.prepare_held_hour(SYMBOL, 48.0, max_age_ms=600_000)
+            values = await cm.get_latest_ema_metric_spans(
+                SYMBOL, {"log_range": [48.0]}, timeframe="1h", max_age_ms=600_000,
+                held_hour_turn=turn,
+            )
+            return values["log_range"][48.0]
+
+        assert np.isnan(await read())
+        now += M
+        assert np.isnan(await read())
+        now += 4 * M
+        assert np.isfinite(await read())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tf,step", [("1m", M), ("1h", H)])
+async def test_checked_tail_only_delays_background_until_next_bucket_or_deadline(tmp_path, tf, step):
+    source = Source()
+    now = 100 * step + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(98 * step)], dtype=CANDLE_DTYPE), timeframe=tf)
+        await cm.get_candles(SYMBOL, start_ts=98 * step, timeframe=tf)
+
+        def health():
+            return cm.get_completed_candle_health(SYMBOL, {tf: 2}, now_ms=now)["timeframes"][tf]
+
+        now += 3000
+        assert health()["refresh_needed"]
+        assert not health()["candidate_refresh_needed"]
+        now = min(101 * step, 100 * step + 5000 + 15 * M)
+        assert health()["candidate_refresh_needed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [199, 300])
+async def test_empty_prefix_delay_depends_on_cached_row_in_attempted_page(tmp_path, cached):
+    source = Source()
+    source.id = "bitunix"
+    now = 301 * H
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(cached * H)], dtype=CANDLE_DTYPE), timeframe="1h")
+        await cm.get_candles(SYMBOL, start_ts=0, end_ts=cached * H, timeframe="1h")
+        assert len(source.calls) == 1
+        now += 5 * M
+        await cm.get_candles(SYMBOL, start_ts=0, end_ts=cached * H, timeframe="1h")
+        assert source.calls[1][1] == (0 if cached == 199 else 200 * H)

@@ -42,6 +42,7 @@ from cli_utils import (
 from candlestick_manager import (
     CandlestickManager,
     HeldHourTurn,
+    FORAGER_EMPTY_RETRY_MS,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
     OhlcvFetchError,
@@ -635,7 +636,6 @@ from pure_funcs import (
 )
 
 ONE_MIN_MS = 60_000
-_FORAGER_TERMINAL_EMPTY_RETRY_MS = 15 * ONE_MIN_MS
 _FORAGER_TRANSIENT_FAILURE_RETRY_MS = ONE_MIN_MS
 _COMPLETED_CANDLE_SYMBOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._-]{0,159}")
 bot = None
@@ -8101,13 +8101,12 @@ class Passivbot:
                 no_basis = loaded_rows <= 0 or last_cached_ts is None
                 missing_candles = int(report.get("missing_candles", 0) or 0)
                 tail_gap_candles = int(report.get("tail_gap_candles", 0) or 0)
-                due = report.get("refreshable_missing_spans", [])
                 return {
                     "coverage_ok": bool(report.get("coverage_ok")),
                     "refresh_needed": bool(
                         report.get(
-                            "refresh_needed",
-                            not bool(report.get("coverage_ok")),
+                            "candidate_refresh_needed",
+                            report.get("refresh_needed", not report.get("coverage_ok")),
                         )
                     ),
                     "age_ms": (
@@ -8133,10 +8132,6 @@ class Passivbot:
                     "tail_only": bool(report.get("open_tail_gap"))
                     and missing_candles > 0
                     and missing_candles == tail_gap_candles,
-                    "only_tail_due": bool(
-                        report.get("open_tail_gap") and due and last_cached_ts is not None
-                        and all(lo > last_cached_ts for lo, _ in due)
-                    ),
                     "no_basis": no_basis,
                     "last_refresh_ms": int(report.get("last_refresh_ms", 0) or 0),
                     "last_ws_final_ts": report.get("last_ws_final_ts"),
@@ -20488,7 +20483,7 @@ class Passivbot:
                     if supplement_coarse:
                         if not refreshed:
                             surface_failure_retry_after[surface_key] = (
-                                int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                                int(utc_ms()) + FORAGER_EMPTY_RETRY_MS
                             )
                         else:
                             surface_failure_retry_after.pop(surface_key, None)
@@ -20500,7 +20495,7 @@ class Passivbot:
                     elif repair_history:
                         if not refreshed:
                             surface_failure_retry_after[surface_key] = (
-                                int(utc_ms()) + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                                int(utc_ms()) + FORAGER_EMPTY_RETRY_MS
                             )
                         else:
                             surface_failure_retry_after.pop(surface_key, None)
@@ -20509,7 +20504,7 @@ class Passivbot:
                             "[candle] RMS history repair | symbol=%s start=%d end=%d rows=%d required=%d",
                             Passivbot._log_symbol(sym), start_ts, end_ts, refreshed, required_candles,
                         )
-                    else:
+                    elif timeframe == "1m":
                         post_health = Passivbot._candidate_candle_surface_health(
                             self,
                             sym,
@@ -20517,27 +20512,12 @@ class Passivbot:
                             required_candles,
                             now_ms=utc_ms(),
                         )
-                        pre_last = pre_health.get("last_cached_ts")
-                        post_last = post_health.get("last_cached_ts")
-                        no_progress = post_last is None or (
-                            pre_last is not None and int(post_last) <= int(pre_last)
-                        )
-                        # Native history retries belong to the manager. A cold
-                        # page can leave newer, unprobed pages due immediately.
-                        empty_or_unchanged_tail = (
-                            not post_health.get("coverage_ok")
-                            and no_progress
-                            and (
-                                (timeframe == "1m" and post_health.get("no_basis"))
-                                or post_health.get("only_tail_due")
-                                or (post_health.get("tail_only") and not post_health.get("no_basis"))
+                        # A completely empty minute series still needs a bounded
+                        # backoff. The manager schedules checked tails and gaps.
+                        if post_health.get("last_cached_ts") is None and not post_health.get("coverage_ok"):
+                            surface_failure_retry_after[surface_key] = (
+                                int(utc_ms()) + FORAGER_EMPTY_RETRY_MS
                             )
-                        )
-                        if empty_or_unchanged_tail:
-                            deadline = int(utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS)
-                            if post_last is not None:
-                                deadline = min(deadline, end_ts + 2 * period_ms)
-                            surface_failure_retry_after[surface_key] = deadline
                             logging.debug(
                                 "[candle] forager refresh made no tail progress | "
                                 "symbol=%s timeframe=%s action=defer_surface_retry",
@@ -20618,7 +20598,7 @@ class Passivbot:
                     error_type = bounded_exception_type(exc)
                     if isinstance(exc, OhlcvFetchError):
                         if isinstance(exc, OhlcvTerminalEmptyPage):
-                            delay_ms = _FORAGER_TERMINAL_EMPTY_RETRY_MS
+                            delay_ms = FORAGER_EMPTY_RETRY_MS
                             state = "reached terminal empty page"
                         else:
                             delay_ms = _FORAGER_TRANSIENT_FAILURE_RETRY_MS

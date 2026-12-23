@@ -195,9 +195,10 @@ reads because file change times do not detect all in-place corrections there.
 
 Ordinary native reads defer only unresolved buckets on attempted pages per symbol and
 timeframe. A later-starting response reaching the requested end, or an empty prefix with
-a later cached basis, can defer the probed prefix for 24 hours. Internal gaps, empty
-pages without a basis, incomplete results and cold OKX tail acquisition use a five-minute
-retry. A valid page reaching or passing the requested end, up to the current forming
+a later cached basis outside the attempted page, can defer the probed prefix for 24 hours.
+An empty page that covers a cached row contradicts that history and gets a five-minute
+retry. The same short delay applies to internal gaps, empty pages without a basis,
+incomplete results and cold OKX tail acquisition. A valid page reaching or passing the requested end, up to the current forming
 bucket, counts as a probe within the page limit. Discard out-of-range candles. A
 malformed page establishes no retry interval. Keep the
 latest finalized bucket immediately eligible when earlier history exists, even outside
@@ -407,10 +408,11 @@ results and cancellation propagate.
    ordinary 1m and required native 1h surfaces refreshed in the background. Historical
    RMS pages share the fetch budget without extending the freshness target. Coverage
    inspections keep long disk windows out of the runtime candle cache. Forager uses the
-   manager's native retry intervals without imposing another prefix delay. An unchanged
-   open tail with a cached basis can defer candidate refresh until the earlier of the next
-   bucket or the normal empty-result deadline, including when other missing intervals
-   are already deferred. Leave independently due history eligible. Dense post-listing history
+   manager's current `candidate_refresh_needed` on every scan. With a cached basis,
+   only a checked tail can defer candidate refresh, until the next bucket or 15 minutes,
+   whichever comes first. Unprobed pages and independently due gaps remain eligible.
+   Ordinary strategy reads retain their own latest-bucket eligibility. Transport failures
+   and completely empty minute series retain a separate bounded scheduler backoff. Dense post-listing history
    shorter than the configured 1h warmup remains unavailable until enough real buckets exist.
    Pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are
@@ -760,7 +762,9 @@ successful poll for two seconds when it checked the whole requested suffix and f
 candle at the same finalized endpoint. Persist valid overlap corrections. An empty page,
 a valid page reaching the forming minute, or a short overlap repeating the previous tail can
 finish the poll. Rejected rows prevent sharing.
-This in-memory observation grants no continuity proof and does not renew itself on reuse.
+The refresh that performed the poll records newly bounded internal gaps within the
+attempted pages, excluding covered and deferred minutes. Reusing the result advances
+neither retry counts nor freshness checkpoints. No missing minute earns continuity proof.
 New minutes, urgent boundary polls, strict or forced reads and integrity audits bypass reuse.
 A stalled ordinary read spanning more than one page may probe the newest page once so a
 quiet interval cannot strand newer rows. Do not infer continuity across the skipped range.

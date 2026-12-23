@@ -5377,18 +5377,15 @@ async def test_refresh_stamps_due_gap_remainder_before_targeted_repair(
     cm._save_known_gaps_enhanced(symbol, gaps)
     calls = []
 
-    async def fetch_paginated(_symbol, since, end_exclusive, **_kwargs):
-        calls.append((since, end_exclusive))
-        return np.array(
-            [
-                (ts, 2.0, 2.0, 2.0, 2.0, 1.0)
-                for ts in range(since, end_exclusive, ONE_MIN_MS)
-                if ts != missing
-            ],
-            dtype=CANDLE_DTYPE,
-        )
+    async def fetch_page(_symbol, since, limit, *, end_exclusive_ms, tf):
+        calls.append((since, end_exclusive_ms))
+        return [
+            (ts, 2.0, 2.0, 2.0, 2.0, 1.0)
+            for ts in range(since, end_exclusive_ms, ONE_MIN_MS)
+            if ts != missing
+        ]
 
-    cm._fetch_ohlcv_paginated = fetch_paginated
+    cm._ccxt_fetch_ohlcv_once = fetch_page
 
     result = await cm.get_candles(
         symbol,
