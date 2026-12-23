@@ -488,14 +488,13 @@ results and cancellation propagate.
     retains its proportional approximation. This bridges retention-boundary seams without allowing
     coarse data to conceal an internal exact-era gap.
 
-    Trailing still requires a nonempty exact 1m suffix and its existing dense post-fill coverage
-    and bounded open-tail checks. The first post-fill minute remains the exact reset boundary;
+    Trailing uses available finalized rows under the [live fallback contract](../error_contract.md).
+    The first whole minute after the anchor remains the reset boundary. The
     deterministic expansion may clip the beginning of a coarse bucket there but never emits an
     earlier timestamp. Coarse OHLC preserves the old prefix's highs and lows, while the dependent
     `min_since_max` and `max_since_min` values are explicitly approximate because a higher-timeframe
-    candle cannot prove whether its high or low occurred first. Failure to obtain the exact suffix
-    keeps the affected position side unavailable rather than treating an entirely coarse window as
-    current trailing state.
+    candle cannot prove whether its high or low occurred first. A window with no exact 1m
+    suffix can still supply approximate extrema.
 11. Quote-volume EMA is derived from normalized CCXT base volume and typical price
     (`base_volume * (high + low + close) / 3`). It is an approximation when an exchange, including
     WEEX, does not expose raw quote turnover through unified OHLCV.
@@ -718,11 +717,10 @@ remains authoritative and skips publication cleanly, and sustained lock contenti
 throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
 
-Trailing reconstruction still requires a completed candle beginning strictly after
-the latest fill minute. Before that first source candle finalizes, a one-to-two
-minute wait can be intrinsic to the completed-bar contract. Missing that reset
-boundary must not be bridged by a projected candle; retrieval delay after finalization
-is a separate availability problem.
+Trailing reconstruction excludes the anchor minute. A live last price can seed the
+window before the first eligible candle finalizes. Do not project across a missing
+reset boundary. Report gaps, use available finalized rows and continue repair.
+Without either rows or a live price, the affected side is unavailable.
 
 ## Live EMA preparation pacing
 

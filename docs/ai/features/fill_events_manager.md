@@ -53,9 +53,29 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    post-snapshot fill refresh. Its latest positive fill timestamp confirms the trailing anchor
    when the reconstructed size matches within quantity tolerance. A price discrepancy over one
    executable tick emits an accounting diagnostic. Rust prices orders from the exchange position.
+   A price correction with unchanged size requires a new receipt but can confirm the same
+   execution. It does not move the recovery boundary or permit a rewind past a confirmed fill.
+   A size change or flat interval ends that continuity. Do not renew a pending wait on further
+   changes.
    After 15 seconds, use the latest of the first observation, exchange position timestamp and
-   available fill timestamp. Log the degraded anchor and retain it until a newer matching fill
-   advances it or the position changes. A restart with unconfirmed history starts a new window.
+   available fill timestamp. Log this provisional anchor and continue normal refresh scheduling.
+   A subsequent successful fetch started after the observation can confirm the latest matching
+   fill even when it adds no executions. A newer fill advances the anchor. Only a provisional
+   anchor can be replaced by an older or equal fill timestamp.
+
+   To expand the provisional window, require a unique terminal fill, structural coverage from
+   the fill and no unresolved partial-order progress. Reject fills before an explicit position
+   opening, the execution known at fallback or the last applied snapshot with different size
+   (including flat). Snapshot application can lag acquisition, so this conservative boundary
+   can exclude a fill during that interval. A generic position update time alone does not
+   establish a fill. A prompt matching refresh after a size change still uses the normal size
+   test and can temporarily see an earlier equal-size execution until the new fill arrives.
+
+   Preload the working window and any plausible matching fill or earlier partial-order
+   reference in one request per symbol. Check coverage and partial progress at consumption
+   so proof arriving during the read can use the earlier candles immediately. A fill first
+   seen during the read may require another pass for its full window. A restart with
+   unconfirmed history starts a new wait. No working order is carried forward by this rule.
 10. A degraded synthetic PnL row inside the configured live risk lookback is not
     authoritative merely because cache metadata proves time coverage. Refetch bounded
     windows around each such row, preserving the pre-repair incremental checkpoint and
