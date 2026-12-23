@@ -16,6 +16,7 @@ import pytest
 from config.hsl import generated_template
 from config.load import prepare_config
 from config.project import project_config
+from config.result_records import build_result_record
 from config.schema import CONFIG_SCHEMA_VERSION, get_expanded_config_prototype, get_template_config
 from config_utils import sanitize_prepared_config_for_dump
 from json_utils import json_dumps_streamlined, reformat_json_text
@@ -41,6 +42,111 @@ def write_config(path, cfg=None):
         json.dumps(get_template_config() if cfg is None else cfg), encoding="utf-8"
     )
     return path
+
+
+def pareto_record():
+    config = {
+        "config_version": CONFIG_SCHEMA_VERSION,
+        "bot": {
+            "long": {
+                "enabled": True,
+                "risk": {"max_positions": 3, "total_wallet_exposure_limit_ratio": 1.25},
+                "strategy": {"trailing_martingale": {"entry": {"ema_span_0_minutes": 423.5}}},
+            },
+        },
+        "coin_overrides": {
+            "ETH": {"bot": {"long": {"risk": {"unstuck": {"ema_span_0_minutes": 790.0}}}}},
+        },
+        "backtest": {
+            "scenarios": [{
+                "label": "base", "coins": ["BTC"],
+                "overrides": {"bot.long.risk.unstuck.loss_allowance_fraction": 0.12},
+            }],
+        },
+        "optimize": {
+            "bounds": {"long": {"risk": {"unstuck": {"ema_span_0_minutes": [17.5, 35.0]}}}},
+            "scoring": [{"metric": "cagr_fraction_strategy_equity", "goal": "max"}],
+        },
+    }
+    return build_result_record(
+        config, metrics={"objectives": {}}, suite_metrics={"base": {}},
+        provenance={"backtest_coins": {"combined": ["SOL"]}},
+    )
+
+
+@pytest.mark.parametrize("mode", ["full", "live", "backtest", "optimize", "compact", "resolved"])
+def test_pareto_without_live_in_place_roundtrip(tmp_path, mode):
+    record = pareto_record()
+    cfg = record["config"]
+    path = write_config(tmp_path / "pareto.json", record)
+    args = ["tool", "clean-config", str(path)]
+    if mode != "full":
+        args.extend(["--mode", mode])
+    assert cli_main([*args, "--in-place"]) == 0
+    result = json.loads(path.read_text())
+    assert result.keys().isdisjoint(record)
+    assert result["bot"]["long"] == cfg["bot"]["long"]
+    assert result["coin_overrides"] == cfg["coin_overrides"]
+    if mode == "compact":
+        assert "live" not in result
+    else:
+        assert result["live"]["account"] == get_template_config()["live"]["account"]
+    if mode != "live":
+        assert result["backtest"]["scenarios"] == cfg["backtest"]["scenarios"]
+    else:
+        assert "backtest" not in result
+    if mode in {"live", "backtest"}:
+        assert "optimize" not in result
+    else:
+        for field in ("bounds", "scoring"):
+            assert result["optimize"][field] == cfg["optimize"][field]
+    prepared = prepare_config(result, live_only=True, verbose=False)
+    assert prepared["bot"]["short"]["enabled"] is False
+    assert prepared["bot"]["long"]["universe"]["approved_coins"] == []
+    assert cli_main([*args, "--check"]) == 0
+
+
+def test_missing_live_matches_empty_live_across_config_and_result_forms():
+    cfg = pareto_record()["config"]
+    cfg["bot"]["global"] = {"universe": {"approved_coins": ["BTC"]}}
+    expected = cleanup_config({**cfg, "live": {}})
+    assert expected["bot"]["global"]["universe"]["approved_coins"] == ["BTC"]
+    for source in (cfg, {"config": cfg}, {**cfg, "metrics": {}}, {"config": cfg, "analysis": {}}):
+        assert cleanup_config(source) == expected
+    assert "live" not in cfg
+
+
+@pytest.mark.parametrize("patch", [
+    {"result_version": 2}, {"provenance": None}, {"unexpected": True},
+    {"config": {"config_version": CONFIG_SCHEMA_VERSION}},
+    {"config": {"bot": {}}},
+    {"config": {"config_version": CONFIG_SCHEMA_VERSION, "bot": []}},
+    {"config": {"config_version": CONFIG_SCHEMA_VERSION, "bot": {}, "live": None}},
+    {"config": {"config_version": CONFIG_SCHEMA_VERSION, "bot": {}, "optimize": {"typo": 1}}},
+])
+def test_invalid_pareto_prevents_in_place_batch_replacement(tmp_path, patch):
+    good = write_config(tmp_path / "a.json", pareto_record())
+    bad = write_config(tmp_path / "b.json", {**pareto_record(), **patch})
+    before = good.read_bytes(), bad.read_bytes()
+    assert cli_main(["tool", "clean-config", str(tmp_path), "--in-place"]) == 2
+    assert (good.read_bytes(), bad.read_bytes()) == before
+
+
+@pytest.mark.parametrize("mode", ["full", "compact", "resolved"])
+@pytest.mark.parametrize("extra", [{"live": {"account": {"user": "example"}}}, {"unrelated": 1}])
+def test_unmarked_wrapper_cannot_discard_sibling_data(tmp_path, mode, extra):
+    source = {"config": pareto_record()["config"], **extra}
+    path = write_config(tmp_path / "mixed.json", source)
+    original = path.read_bytes()
+    with pytest.raises(SystemExit):
+        main([str(path), "--in-place", "--mode", mode])
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["full", "compact", "resolved"])
+def test_cleanup_rejects_nested_wrappers(mode):
+    with pytest.raises(ValueError, match="nested config"):
+        cleanup_config({"config": pareto_record()}, mode=mode)
 
 
 @pytest.mark.parametrize("source", EXAMPLE_CONFIGS, ids=lambda path: path.name)

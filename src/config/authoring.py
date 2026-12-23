@@ -14,7 +14,7 @@ from .field_spec import NO_DEFAULT
 from .load import prepare_config
 from .overrides import parse_overrides, normalize_coin_override_keys
 from .param_paths import resolve_dotted_config_path
-from .result_records import extract_result_config
+from .result_records import extract_cleanup_config
 from .scenario_overrides import normalize_scenario_overrides
 from .universe import COIN_SOURCE_FIELDS
 
@@ -78,8 +78,7 @@ def _authored(source, base_config_path):
 
     from .universe import universe_source_view
     from .activation import activation_source_view
-    payload = universe_source_view(activation_source_view(
-        extract_result_config(source, allow_unmarked_wrapper=True)))
+    payload = universe_source_view(activation_source_view(extract_cleanup_config(source)))
     # Validate the complete input before stripping metadata or pruning defaults.
     full = cleanup_config(payload, base_config_path=base_config_path, _allow_sparse=True)
     payload = strip_config_metadata(payload)
