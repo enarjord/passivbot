@@ -11,7 +11,7 @@ its own version heading. See [release status](docs/releases.md).
 
 - Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
 
-- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence.
+- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence. After new fills are appended, a fresh confirmation that finds only duplicates can skip another full replay.
 
 - Fix unnecessary five-minute waits after cancelling unfilled Bitget UTA futures entries. Passivbot now checks the order size and cumulative fills separately from the quote amount before [confirming cancellation](docs/live.md#missing-entry-orders).
 

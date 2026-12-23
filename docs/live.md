@@ -151,6 +151,13 @@ cancellation, the bot can continue independent writes while it waits for the nex
 open-order snapshot to confirm removal. A partial fill, conflicting quantities or
 uncertain identity still trigger a full account and fill refresh.
 
+## Fill confirmation
+
+Passivbot still fetches fresh fills after a position change. When new fills follow the
+known history and the next fetch only repeats them, the bot can reuse the position and
+PnL calculations. A correction to an earlier fill, including its fee or realized PnL,
+triggers reconstruction.
+
 ## Missing entry orders
 
 An exchange can acknowledge an entry and then omit it from open orders before its fill and
