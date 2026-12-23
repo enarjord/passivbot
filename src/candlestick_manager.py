@@ -209,6 +209,13 @@ class HeldHourTurn:
     attempted_start: Optional[int] = None
 
 
+class _NativeGapRetry(NamedTuple):
+    start: int
+    end: int
+    retry_at: int
+    prefix_retry_at: int = 0
+
+
 class _NativeRangeMemo(NamedTuple):
     rows: np.ndarray
     signature: Optional[tuple]
@@ -2005,7 +2012,7 @@ class CandlestickManager:
         self._tf_range_cache: Dict[str, OrderedDict[Tuple[str, int, int], _NativeRangeMemo]] = {}
         self._tf_range_cache_cap = 8
         self._empty_minute_polls: Dict[str, Tuple[int, int, int]] = {}
-        self._native_gap_retries: Dict[Tuple[str, str], List[Tuple[int, int, int]]] = {}
+        self._native_gap_retries: Dict[Tuple[str, str], List[_NativeGapRetry]] = {}
         self._projected_open_tail_ema_cache: Dict[
             str,
             OrderedDict[
@@ -6025,13 +6032,21 @@ class CandlestickManager:
         return latest - step if first is not None and first < latest else latest
 
     def _native_deferred_spans(
-        self, symbol: str, timeframe: str, now_ms: int, through: int,
+        self, symbol: str, timeframe: str, now_ms: int, first: Optional[int], latest: int, step: int,
     ) -> list[Tuple[int, int]]:
-        return sorted(
-            (lo, min(hi, through))
-            for lo, hi, retry_at in self._native_gap_retries.get((symbol, timeframe), ())
-            if now_ms < retry_at and lo <= through
-        )
+        through = self._native_retry_end(first, latest, step)
+        deferred = []
+        for gap in self._native_gap_retries.get((symbol, timeframe), ()):
+            end = min(gap.end, through)
+            if now_ms >= gap.retry_at:
+                # A backfill can split a leading gap. Only the part still
+                # before the earliest observation keeps the longer delay.
+                if first is None or now_ms >= gap.prefix_retry_at:
+                    continue
+                end = min(end, first - step)
+            if gap.start <= end:
+                deferred.append((gap.start, end))
+        return sorted(deferred)
 
     @staticmethod
     def _missing_fetch_spans(
@@ -6413,7 +6428,7 @@ class CandlestickManager:
             elif missing:
                 first = self._earliest_native_candle(symbol, tf_norm, combined)
                 deferred = self._native_deferred_spans(
-                    symbol, tf_norm, ts_now, self._native_retry_end(first, latest_expected, step_ms)
+                    symbol, tf_norm, ts_now, first, latest_expected, step_ms
                 )
                 refreshable_missing_spans = self._subtract_spans(missing, deferred, step_ms)
                 deferred_missing_spans = self._subtract_spans(
@@ -6517,8 +6532,8 @@ class CandlestickManager:
                             candidate_refresh_needed = False
                 elif first_due == latest_expected:
                     candidate_refresh_needed = not any(
-                        lo <= latest_expected <= hi and ts_now < retry_at
-                        for lo, hi, retry_at in self._native_gap_retries.get((symbol, tf_norm), ())
+                        gap.start <= latest_expected <= gap.end and ts_now < gap.retry_at
+                        for gap in self._native_gap_retries.get((symbol, tf_norm), ())
                     )
             overall_ok = overall_ok and (coverage_ok or not required)
             tf_reports[tf_norm] = {
@@ -7245,6 +7260,8 @@ class CandlestickManager:
                         limit=request_limit,
                         params=params,
                     )
+                if not isinstance(res, (list, tuple)):
+                    raise ValueError("Invalid OHLCV response, expected a sequence of rows")
                 first_ts = None
                 last_ts = None
                 if res:
@@ -8232,8 +8249,6 @@ class CandlestickManager:
                 **({} if retry else {"retry": False}),
                 **({"retry_pending": True} if retry_pending else {}),
             )
-            if not isinstance(page, (list, tuple)):
-                raise ValueError("Invalid OHLCV response, expected a sequence of rows")
             if not page:
                 record_page(page_limit, end_excl - period_ms)
             return page
@@ -10063,8 +10078,7 @@ class CandlestickManager:
                         return [(start_ts, end_ts)]
                     deferred = [] if strict or force_refetch_gaps else (
                         self._native_deferred_spans(
-                            symbol, out_tf, self._now_ms(),
-                            self._native_retry_end(first, finalized_end, period_ms),
+                            symbol, out_tf, self._now_ms(), first, finalized_end, period_ms,
                         )
                     )
                     if _held_hour_turn is not None:
@@ -10189,8 +10203,8 @@ class CandlestickManager:
                                 rows = self._merge_overwrite(rows, batch)
                             now_ms = self._now_ms()
                             active = [
-                                entry for entry in self._native_gap_retries.get(retry_key, ())
-                                if entry[2] > now_ms
+                                gap for gap in self._native_gap_retries.get(retry_key, ())
+                                if max(gap.retry_at, gap.prefix_retry_at) > now_ms
                             ]
                             through = self._native_retry_end(first, finalized_end, period_ms)
                             for lo, hi in attempted_pages:
@@ -10212,18 +10226,23 @@ class CandlestickManager:
                                     # The latest missing hour can wait for a candidate
                                     # scan, but stays eligible for a held position.
                                     if b == finalized_end and b > through:
-                                        if not any(x <= b <= y for x, y, _ in active):
+                                        if not any(
+                                            g.start <= b <= g.end and now_ms < g.retry_at
+                                            for g in active
+                                        ):
                                             deadline = min(now_ms + FORAGER_EMPTY_RETRY_MS, b + 2 * period_ms)
-                                            active.append((b, b, deadline))
+                                            active.append(_NativeGapRetry(b, b, deadline))
                                         b = through
                                         if b < a:
                                             continue
-                                    delay = (
-                                        _NATIVE_PREFIX_RETRY_MS
-                                        if credible_prefix and b < first
-                                        else _NATIVE_GAP_RETRY_MS
+                                    prefix_retry_at = (
+                                        now_ms + _NATIVE_PREFIX_RETRY_MS if credible_prefix and b < first else 0
                                     )
-                                    active.append((a, b, now_ms + delay))
+                                    active.append(
+                                        _NativeGapRetry(
+                                            a, b, now_ms + _NATIVE_GAP_RETRY_MS, prefix_retry_at
+                                        )
+                                    )
                             self._native_gap_retries[retry_key] = active[-_NATIVE_GAP_RETRY_CAP:]
                     fetched = (
                         np.concatenate(fetched_ranges)
@@ -10292,12 +10311,18 @@ class CandlestickManager:
         if start_ts > end_ts:
             return np.empty((0,), dtype=CANDLE_DTYPE)
 
+        span_minutes = (end_ts - start_ts) // ONE_MIN_MS
+        large_span_threshold = 2 * 24 * 60
+        latest_finalized = _floor_minute(now) - ONE_MIN_MS
+        historical = end_ts < latest_finalized
+        repair_history = not skip_historical_gap_fill and (
+            historical or span_minutes > large_span_threshold
+        )
         coalesce_empty = not (strict or force_refetch_gaps or max_age_ms == 0)
         # Optionally refresh if range touches the latest finalized minute
         allow_fetch_present = True
         skip_present_fetch_due_to_ttl = False
         skip_initial_refresh_due_to_deferred_prefix = False
-        latest_finalized = _floor_minute(now) - ONE_MIN_MS
         if not allow_remote_fetch:
             allow_fetch_present = False
         if allow_fetch_present and end_ts >= latest_finalized and self.exchange is not None:
@@ -10396,7 +10421,8 @@ class CandlestickManager:
                         )
                 if need_refresh and not boundary_refresh:
                     await self.refresh(
-                        symbol, through_ts=end_ts, coalesce_empty=coalesce_empty
+                        symbol, through_ts=end_ts, coalesce_empty=coalesce_empty,
+                        repair_start_ts=start_ts if repair_history and coalesce_empty else None,
                     )
                 else:
                     # A boundary poll already attempted the missing tail. Keep
@@ -10496,8 +10522,6 @@ class CandlestickManager:
         # covered, trigger archive prefetch for the historical portion even if end_ts
         # touches the present. This fixes warmup requests that span 31 days but were
         # previously skipping archive fetch because end_ts == latest_finalized.
-        span_minutes = (end_ts - start_ts) // ONE_MIN_MS
-        large_span_threshold = 2 * 24 * 60  # 2 days in minutes
         archive_supported = self._archive_supported()
         if not fully_covered and span_minutes > large_span_threshold:
             self._log(
@@ -10558,15 +10582,8 @@ class CandlestickManager:
                 gap_metadata = metadata
             return gap_index
 
-        # Treat ranges ending exactly at the latest finalized minute as present-touching
-        # for trailing synthesis purposes.  Large warmup windows may still need historical
-        # gap fetches, but that must not grant permission to synthesize an unbounded tail.
-        historical = end_ts < end_finalized
-        # In long live reads the same planner owns every due interval,
-        # including a short tail. Respect the one-minute freshness decision.
-        plan_gaps = not skip_historical_gap_fill and (
-            historical or (allow_fetch_present and span_minutes > large_span_threshold)
-        )
+        # Historical repair owns the whole live tail, subject to the TTL decision.
+        plan_gaps = repair_history and (historical or allow_fetch_present)
         if allow_remote_fetch and self.exchange is not None and plan_gaps:
             if not fully_covered:
                 if not historical:
@@ -14260,6 +14277,7 @@ class CandlestickManager:
         force_overlap: bool = False,
         skip_if_refreshed_since_ms: Optional[int] = None,
         coalesce_empty: bool = True,
+        repair_start_ts: Optional[int] = None,
     ) -> None:
         """Fetch new candles and merge into cache.
 
@@ -14269,6 +14287,8 @@ class CandlestickManager:
         - ``force_overlap`` performs the overlap fetch even when the cached tail
           is already current; this is used for periodic REST integrity audits.
         - ``coalesce_empty`` permits brief reuse of successful empty tail pages.
+        - ``repair_start_ts`` bounds historical repair when this poll also serves
+          the gap planner. Routine corrections retry only previously recorded gaps.
         - ``skip_if_refreshed_since_ms`` coalesces concurrent live boundary polls,
           including a poll that completed with no new candle.
         """
@@ -14396,7 +14416,7 @@ class CandlestickManager:
                     now_ms=now,
                 )
             )
-            attempted_unknown_gaps: List[Tuple[int, int]] = []
+            attempted_pages: List[Tuple[int, int]] = []
             fetched_parts: List[np.ndarray] = []
             attempted = False
             for fetch_start, fetch_end in fetch_ranges:
@@ -14417,18 +14437,7 @@ class CandlestickManager:
                 if fetched is None:
                     continue
                 attempted = True
-                # This poll may have bounded a new hole. A later reader can
-                # reuse its result without making another attempt.
-                for lo, hi in pages:
-                    due = self._due_unverified_gap_ranges(symbol, lo, hi, now_ms=now)
-                    attempted_unknown_gaps.extend(due)
-                    if fetched.size:
-                        left = int(fetched[0]["ts"])
-                        if existing.size:
-                            left = min(left, int(existing[0]["ts"]))
-                        bounded = (max(lo, left), min(hi, int(fetched[-1]["ts"])))
-                        if bounded[0] <= bounded[1]:
-                            attempted_unknown_gaps.extend(self._subtract_spans([bounded], due))
+                attempted_pages.extend(pages)
                 if fetched.size:
                     fetched_parts.append(_ensure_dtype(fetched))
             if not attempted:
@@ -14439,11 +14448,20 @@ class CandlestickManager:
                 else np.empty((0,), dtype=CANDLE_DTYPE)
             )
             new_arr = self._slice_ts_range(_ensure_dtype(new_arr), since, end_exclusive - ONE_MIN_MS)
+            # Routine overlap must stay open to late publications. Only a
+            # historical repair can discover new gaps on a shared poll.
+            bounds = [rows for rows in (existing, new_arr) if rows.size]
+            attempted_unknown_gaps = []
+            for lo, hi in attempted_pages:
+                due = self._due_unverified_gap_ranges(symbol, lo, hi, now_ms=now)
+                attempted_unknown_gaps.extend(due)
+                if repair_start_ts is not None and bounds:
+                    left = max(lo, repair_start_ts, min(int(rows[0]["ts"]) for rows in bounds))
+                    right = min(hi, max(int(rows[-1]["ts"]) for rows in bounds))
+                    if left <= right:
+                        attempted_unknown_gaps.extend(self._subtract_spans([(left, right)], due))
             self._stamp_unresolved_gap_attempts(
-                symbol,
-                attempted_unknown_gaps,
-                new_arr,
-                query_rows=existing,
+                symbol, attempted_unknown_gaps, new_arr, query_rows=existing,
             )
             if new_arr.size == 0:
                 # A missing open-ended tail is not synthesized. Record the successful

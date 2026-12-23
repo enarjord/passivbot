@@ -10,6 +10,7 @@ from candlestick_manager import (
     CandlestickManager,
     GAP_REASON_FETCH_FAILED,
     ONE_MIN_MS,
+    OhlcvFetchError,
     _GAP_MAX_RETRIES,
     _GAP_PERSISTENT_RETRY_MS,
 )
@@ -660,3 +661,130 @@ async def test_empty_prefix_delay_depends_on_cached_row_in_attempted_page(tmp_pa
         now += 5 * M
         await cm.get_candles(SYMBOL, start_ts=0, end_ts=cached * H, timeframe="1h")
         assert source.calls[1][1] == (0 if cached == 199 else 200 * H)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["fetch", "partial", "sibling", "none"])
+async def test_backfill_reclassifies_only_the_internal_part_of_a_prefix(tmp_path, earlier):
+    source = Source()
+    source.id = "bitunix"
+    now = 101 * H + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+
+        async def read(lo, hi):
+            rows = await cm.get_candles(SYMBOL, start_ts=lo * H, end_ts=hi * H, timeframe="1h")
+            return (rows["ts"] // H).tolist()
+
+        def health():
+            return cm.get_completed_candle_health(SYMBOL, {"1h": 11}, now_ms=now)["timeframes"]["1h"]
+
+        source.rows = [row(100 * H)]
+        assert await read(90, 100) == [100]
+        now += 2 * M
+        if earlier == "fetch":
+            source.rows = [row(n * H) for n in range(80, 90)]
+            assert await read(80, 89) == list(range(80, 90))
+        elif earlier == "partial":
+            cm._persist_batch(SYMBOL, np.array([row(95 * H)], dtype=CANDLE_DTYPE), timeframe="1h")
+        elif earlier == "sibling":
+            with CandlestickManager(exchange=source, cache_dir=str(tmp_path)) as writer:
+                writer._persist_batch(
+                    SYMBOL, np.array([row(60 * H)], dtype=CANDLE_DTYPE), timeframe="1h"
+                )
+
+        source.calls.clear()
+        start = 95 if earlier == "partial" else 90
+        source.rows = [row(n * H) for n in range(start, 101)]
+        now += 3 * M - 1
+        assert not health()["refreshable_missing_spans"]
+        assert await read(90, 100) == ([95, 100] if earlier == "partial" else [100])
+        assert not source.calls
+
+        # Five minutes from the original probe, including time before the backfill.
+        now += 1
+        report = health()
+        if earlier == "none":
+            assert not report["candidate_refresh_needed"]
+            assert await read(90, 100) == [100]
+            assert not source.calls
+        else:
+            first_due = 96 if earlier == "partial" else 90
+            assert report["refreshable_missing_spans"] == [(first_due * H, 99 * H)]
+            assert report["candidate_refresh_needed"]
+            assert await read(90, 100) == list(range(start, 101))
+            assert [since for _, since, _ in source.calls] == [start * H]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["bitunix", "bybit", "hyperliquid"])
+async def test_empty_refresh_counts_a_cached_hole_once_on_the_attempted_page(tmp_path, venue):
+    source = Source()
+    source.id = venue
+    now = 4325 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        rows = [row(n * M) for n in range(100, 4320) if n != 4318]
+        cm._persist_batch(SYMBOL, np.array(rows, dtype=CANDLE_DTYPE), timeframe="1m", merge_cache=True)
+        for _ in range(2):
+            data = await cm.get_candles(SYMBOL, start_ts=100 * M, standardize=False, max_age_ms=1)
+            assert data["ts"][-1] == 4319 * M
+            assert [
+                (g["start_ts"], g["end_ts"], g["retry_count"])
+                for g in cm._get_known_gaps_enhanced(SYMBOL)
+            ] == [(4318 * M, 4318 * M, 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["bybit", "bitunix", "hyperliquid"])
+@pytest.mark.parametrize("window", [120, 3000])
+async def test_correction_overlap_recovers_late_minutes_after_restart(tmp_path, venue, window):
+    class Market(Source):
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            return [
+                row(n * M) for n in range(since // M, min(since // M + limit, now // M))
+                if n < 4320 or n >= 4332 or elapsed >= 150
+            ]
+
+    source = Market()
+    source.id = venue
+    now = 4333 * M + 5000
+    for times in (range(0, 140, 10), (140, 150)):
+        with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+            cm._now_ms_callback = lambda: now
+            if times[0] == 0:
+                rows = np.array([row(n * M) for n in range(1300, 4320)], dtype=CANDLE_DTYPE)
+                cm._persist_batch(SYMBOL, rows, timeframe="1m", merge_cache=True)
+            for elapsed in times:
+                now = 4333 * M + 5000 + elapsed * 1000
+                data = await cm.get_candles(
+                    SYMBOL, start_ts=(now // M - window) * M, max_age_ms=M, standardize=False,
+                    skip_historical_gap_fill=window > 120,
+                )
+                late = data[(data["ts"] >= 4320 * M) & (data["ts"] < 4332 * M)]
+                assert late.size == (12 if elapsed >= 150 else 0)
+                assert not cm._get_known_gaps_enhanced(SYMBOL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contextual", [False, True])
+async def test_invalid_page_uses_fetch_failure_policy_without_gap_evidence(tmp_path, contextual):
+    source = Source()
+    source.id = "kucoinfutures"
+    source.rows = None
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 101 * M
+        pages = []
+        with pytest.raises(OhlcvFetchError) as error:
+            if contextual:
+                await cm._fetch_kucoin_contextual_gap_page(
+                    SYMBOL, left_boundary_ts=98 * M, right_boundary_ts=100 * M,
+                    gap_start_ts=99 * M, gap_end_ts=99 * M, retry=False,
+                )
+            else:
+                await cm._fetch_ohlcv_paginated(
+                    SYMBOL, 98 * M, 101 * M, single_page=True, attempted_pages=pages
+                )
+        assert isinstance(error.value.__cause__, ValueError)
+        assert not pages
+        assert not cm._get_known_gaps_enhanced(SYMBOL)

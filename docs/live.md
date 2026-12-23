@@ -58,7 +58,9 @@ one-minute candles. If the strategy needs hourly candles, warmup reuses
 complete local history and requests missing hours with adjacent candles
 for overlap. If the exchange previously returned only newer history,
 the bot can wait up to 24 hours before retrying the missing start of
-the window. It retries unresolved internal gaps after five minutes. It also
+the window. If earlier candles arrive, any part of that gap now between
+observed candles becomes eligible five minutes after the original request.
+The bot retries other internal gaps after five minutes. It also
 uses five minutes if an empty response covers an hour already in the cache.
 Forager can wait up to 15 minutes for a missing latest hour it checked,
 while continuing to request other hours as they become due. The bot can still
@@ -74,8 +76,10 @@ The missing hours do not count toward required EMA coverage.
 When a successful poll finds no candle for the latest closed minute,
 ordinary reads can share that result for two seconds. The bot still
 saves corrections to earlier candles. A new minute or an urgent
-boundary poll can trigger another request sooner. The original poll counts
-new gaps bounded by observed candles. Sharing it uses no additional retries.
+boundary poll can trigger another request sooner. Routine overlap lets
+the bot pick up late candles. During historical repair, the original
+poll counts gaps it checked between observed candles, even if both were
+already cached. Sharing it uses no additional retries.
 A missing minute supplies no price or volume.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed

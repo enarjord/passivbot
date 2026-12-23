@@ -196,6 +196,8 @@ reads because file change times do not detect all in-place corrections there.
 Ordinary native reads defer only unresolved buckets on attempted pages per symbol and
 timeframe. A later-starting response reaching the requested end, or an empty prefix with
 a later cached basis outside the attempted page, can defer the probed prefix for 24 hours.
+Apply that delay only to buckets still before the earliest known candle. When earlier history
+arrives, the newly internal portion is eligible five minutes after the original probe.
 An empty page that covers a cached row contradicts that history and gets a five-minute
 retry. The same short delay applies to internal gaps, empty pages without a basis,
 incomplete results and cold OKX tail acquisition. A valid page reaching or passing the requested end, up to the current forming
@@ -761,9 +763,13 @@ returns to the regular retry policy. Under the fetch lock, ordinary reads can sh
 successful poll for two seconds when it checked the whole requested suffix and found no
 candle at the same finalized endpoint. Persist valid overlap corrections. An empty page,
 a valid page reaching the forming minute, or a short overlap repeating the previous tail can
-finish the poll. Rejected rows prevent sharing.
-The refresh that performed the poll records newly bounded internal gaps within the
-attempted pages, excluding covered and deferred minutes. Reusing the result advances
+finish the poll. Rejected rows prevent sharing. A non-sequence response follows the
+connector failure policy before pagination or contextual verification can use it.
+Routine overlap retries due gaps already on record. It keeps newly missing minutes
+eligible for late publication. When a long live read requests historical repair, its
+refresh also records internal gaps within attempted pages in the repair window,
+excluding covered and deferred minutes. Cached rows can bound a gap even on an
+empty response. Reusing the result advances
 neither retry counts nor freshness checkpoints. No missing minute earns continuity proof.
 New minutes, urgent boundary polls, strict or forced reads and integrity audits bypass reuse.
 A stalled ordinary read spanning more than one page may probe the newest page once so a
