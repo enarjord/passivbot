@@ -311,21 +311,48 @@ async def test_narrow_hour_poll_keeps_latest_hour_available_to_strategy(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_historical_request_end_is_not_the_latest_finalized_hour(tmp_path):
+@pytest.mark.parametrize("returned", [[], [158, 159], [151, 158, 159]])
+async def test_historical_request_end_is_not_the_latest_finalized_hour(tmp_path, returned):
     source = Source()
+    source.id = "bybit"
+    source.rows = [row(n * H) for n in returned]
     cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
     cm._now_ms_callback = lambda: 160 * H
     cm._persist_batch(
         SYMBOL, np.array([row(150 * H), row(158 * H)], dtype=CANDLE_DTYPE), timeframe="1h"
     )
-    for _ in range(3):
+    for attempt in range(3):
         data = await cm.get_candles(SYMBOL, start_ts=150 * H, end_ts=153 * H, timeframe="1h")
-        assert data["ts"].tolist() == [150 * H]
-    assert len(source.calls) == 1
+        assert data["ts"].tolist() == [150 * H] + [n * H for n in returned if n <= 153]
+        if attempt == 0:
+            initial_calls = len(source.calls)
+    assert len(source.calls) == initial_calls > 0
     report = cm.get_completed_candle_health(SYMBOL, {"1h": 10}, now_ms=160 * H)
     assert report["timeframes"]["1h"]["refreshable_missing_spans"] == [
         (154 * H, 157 * H), (159 * H, 159 * H)
     ]
+
+
+@pytest.mark.asyncio
+async def test_ladder_does_not_repeat_coarse_probe_past_historical_end(tmp_path):
+    class Market(Source):
+        id = "bybit"
+        timeframes = {"1m": "1m", "5m": "5m"}
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append((timeframe, since, limit))
+            step = M if timeframe == "1m" else 5 * M
+            return [row(t) for t in range(10 * H + 15 * M, 10 * H + 35 * M, step) if t >= since][:limit]
+
+    source = Market()
+    cm = CandlestickManager(exchange=source, cache_dir=str(tmp_path))
+    now = 10 * H + 35 * M
+    cm._now_ms_callback = lambda: now
+    for _ in range(3):
+        result = await cm.get_candles_with_resolution_ladder(SYMBOL, start_ts=10 * H + 4 * M)
+        assert result.source_counts == {"1m": 20}
+        now += 5_000
+    assert sum(tf == "5m" for tf, _, _ in source.calls) == 1
 
 
 @pytest.mark.asyncio

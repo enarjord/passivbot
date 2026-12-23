@@ -8093,8 +8093,8 @@ class CandlestickManager:
 
         Uses ccxt pagination via since+limit. Returns CANDLE_DTYPE array.
         Optional attempted_pages receives inclusive retry intervals, bounded by
-        each page limit. Empty pages and valid responses reaching the forming
-        bucket can account for an absent finalized suffix.
+        each page limit. Empty pages and valid responses reaching the exclusive
+        end can account for an absent finalized suffix.
         These intervals are scheduling hints only and never establish coverage.
         """
         if self.exchange is None:
@@ -8274,11 +8274,13 @@ class CandlestickManager:
                 int(arr["ts"][-1])
                 if attempted_pages is not None and raw_arr_size == len(page) else None
             )
-            if raw_arr_size == 1 and last_raw_ts == end_excl:
-                # A forming-only response at the current boundary is a
-                # successful poll, never evidence of a finalized candle.
-                if end_excl == (self._now_ms() // period_ms) * period_ms:
-                    record_page(use_limit, end_excl - period_ms)
+            if (
+                last_raw_ts is not None
+                and end_excl <= last_raw_ts <= (self._now_ms() // period_ms) * period_ms
+            ):
+                # A venue may ignore the upper bound. Account for the attempted
+                # range before dropping out-of-window rows, including a forming bar.
+                record_page(use_limit, end_excl - period_ms)
             arr = self._synthesize_verified_sparse_payload_gaps(
                 arr,
                 period_ms=period_ms,
@@ -8427,14 +8429,14 @@ class CandlestickManager:
                         },
                     )
                     break
-            if last_raw_ts is not None:
+            if last_raw_ts is not None and last_raw_ts < end_excl:
                 # Use only finalized rows inside the requested end. An
                 # intentional, short overlap repeating the previous tail
                 # also completes a live poll without supplying a new minute.
                 repeated_overlap = (
                     tf_norm == "1m" and self._ccxt_page_overlap_candles > 0
                     and response_last_ts == prev_last_ts and int(arr["ts"][0]) >= since
-                    and raw_arr_size < use_limit and last_raw_ts <= end_excl
+                    and raw_arr_size < use_limit
                 )
                 record_page(use_limit, end_excl - period_ms if repeated_overlap else response_last_ts)
             if response_stalled:

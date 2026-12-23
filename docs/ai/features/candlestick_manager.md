@@ -197,8 +197,9 @@ Ordinary native reads defer only unresolved buckets on attempted pages per symbo
 timeframe. A later-starting response reaching the requested end, or an empty prefix with
 a later cached basis, can defer the probed prefix for 24 hours. Internal gaps, empty
 pages without a basis, incomplete results and cold OKX tail acquisition use a five-minute
-retry. A valid response containing just the current forming bucket counts as an empty
-probe up to the page limit. A malformed page establishes no retry interval. Keep the
+retry. A valid page reaching or passing the requested end, up to the current forming
+bucket, counts as a probe within the page limit. Discard out-of-range candles. A
+malformed page establishes no retry interval. Keep the
 latest finalized bucket immediately eligible when earlier history exists, even outside
 the requested range or added during a cooldown. This exception does not apply to the
 end of a historical query. Unprobed pages and newly finalized suffixes remain eligible.
@@ -739,7 +740,7 @@ boundary polls recheck the checkpoint under the fetch lock. A completed poll wit
 returns to the regular retry policy. Under the fetch lock, ordinary reads can share a
 successful poll for two seconds when it checked the whole requested suffix and found no
 candle at the same finalized endpoint. Persist valid overlap corrections. An empty page,
-the forming minute alone, or a short intentional overlap repeating the previous tail can
+a valid page reaching the forming minute, or a short overlap repeating the previous tail can
 finish the poll. Rejected rows prevent sharing.
 This in-memory observation grants no continuity proof and does not renew itself on reuse.
 New minutes, urgent boundary polls, strict or forced reads and integrity audits bypass reuse.
