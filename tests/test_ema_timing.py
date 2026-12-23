@@ -122,3 +122,23 @@ async def test_real_candle_stages_and_pacing_are_observed(tmp_path, monkeypatch)
     assert totals["remote_spacing_sleep_calls"] == 1
     assert totals["remote_spacing_sleep_requested_ms"] > 0
     assert totals["remote_spacing_sleep_ms"] > 0
+
+
+@pytest.mark.asyncio
+async def test_held_turn_accumulates_once_without_charging_intervening_work(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(ema_timing, "perf_counter", lambda: clock[0])
+    timings = ema_timing.EmaBundleTimings()
+
+    async def load(symbol):
+        with ema_timing.measure("candles"):
+            clock[0] += 0.001
+
+    await timings.run_symbol("A", load, partial=True)
+    await timings.run_symbol("B", load)
+    await timings.run_symbol("A", load)
+    summary = timings.summary()
+    assert summary["symbol_count"] == 2
+    assert summary["symbol_elapsed_ms"] == pytest.approx(3.0)
+    assert summary["stage_totals"]["candles_calls"] == 3
+    assert summary["slowest_symbols"][0]["candles_calls"] == 2

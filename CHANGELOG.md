@@ -12,7 +12,7 @@ its own version heading. See [release status](docs/releases.md).
 - Reduce CPU work during same-minute replanning after [close cancellations](docs/live.md#take-profit-grid-updates) by reusing validated one-minute EMAs when the completed candles are unchanged. Replacements still require confirmation and a fresh plan.
 
 - Reuse complete [hourly candle history](docs/live.md#hourly-strategy-inputs) when Forager selects a symbol for normal trading. Warmup still refreshes one-minute candles and requests missing hours with neighboring candles, subject to the existing retry delay for missing older history.
-  Skip hourly requests for disabled sides without a position on the symbol. Give held positions priority during hourly warmup and rotate fetch order across planning passes.
+  Skip hourly requests for disabled sides without a position on the symbol. Give held positions priority during hourly warmup and rotate fetch order across planning passes. On paced exchanges, check missing held hours before deep history repair. Batch nearby minute gaps without refetching whole days. Keep retry progress across timeouts so empty history does not repeatedly delay other symbols.
 
 - Fix false [candle disk coverage warnings](docs/live.md#checking-candle-gaps-on-disk) from extra history and verified no-trade intervals. The audit now checks disk rows independently of memory and still warns on unresolved gaps and missing tails.
 

@@ -79,9 +79,11 @@ class EmaBundleTimings:
         self.symbol_elapsed_ms = 0.0
         self.stage_totals = {}
         self.slowest = []
+        self._partial = {}
 
-    async def run_symbol(self, symbol, load):
-        row = {"active": True, "values": {}}
+    async def run_symbol(self, symbol, load, *, partial=False):
+        prior_ms, values = self._partial.pop(symbol, (0.0, {}))
+        row = {"active": True, "values": values}
         token = _current.set(row)
         started = perf_counter()
         try:
@@ -89,14 +91,20 @@ class EmaBundleTimings:
         finally:
             row["active"] = False
             _current.reset(token)
-            elapsed_ms = (perf_counter() - started) * 1000.0
-            self.symbol_count += 1
-            self.symbol_elapsed_ms += elapsed_ms
-            for key, value in row["values"].items():
-                self.stage_totals[key] = self.stage_totals.get(key, 0) + value
-            self.slowest.append({"symbol": symbol, "elapsed_ms": elapsed_ms, **row["values"]})
-            self.slowest.sort(key=lambda item: (-item["elapsed_ms"], item["symbol"]))
-            del self.slowest[_SAMPLE_LIMIT:]
+            elapsed_ms = prior_ms + (perf_counter() - started) * 1000.0
+            if partial:
+                self._partial[symbol] = (elapsed_ms, values)
+            else:
+                self._record(symbol, elapsed_ms, values)
+
+    def _record(self, symbol, elapsed_ms, values):
+        self.symbol_count += 1
+        self.symbol_elapsed_ms += elapsed_ms
+        for key, value in values.items():
+            self.stage_totals[key] = self.stage_totals.get(key, 0) + value
+        self.slowest.append({"symbol": symbol, "elapsed_ms": elapsed_ms, **values})
+        self.slowest.sort(key=lambda item: (-item["elapsed_ms"], item["symbol"]))
+        del self.slowest[_SAMPLE_LIMIT:]
 
     def summary(self):
         return {

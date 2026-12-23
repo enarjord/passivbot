@@ -279,8 +279,24 @@ results and cancellation propagate.
    while every fetch path excludes the deferred prefix. Unknown `auto_detected` and
    `fetch_failed` rows remain absent until authoritative candles replace them, including when a
    retry is due or the current request disallows remote fetching, and must not become synthetic
-   zero-volume continuity candles. Day-coalesced historical fetches split around deferred ranges
-   rather than contacting the venue for them. Forced 1m and native higher-timeframe candidate
+   zero-volume continuity candles. Historical 1m REST requests intersect physical holes with
+   retryable intervals before batching. Combine nearby work within a page, including across UTC
+   midnight. Retain eligible real neighbours on both edges of sparse holes even when
+   the hole spans multiple pages. Never request a page solely for cached context during
+   ordinary repair. Limit each batch to a page so an empty response cannot strand later
+   work. In a sparse response, retain the last real candle as context for the next page
+   within the same due range. Proof of an omission requires both bounds in the same response.
+   Record unresolved minutes after each completed batch, including successful empty
+   responses. A timeout or cancellation in a later batch preserves those retries.
+   Exclude covered rows, deferred gaps and unprobed minutes. In a live window keep up to
+   one page of the open suffix eligible for delayed publication regardless of batch alignment.
+   As each page arrives, apply normal retry
+   limits to gaps bounded by newer rows. When historical repair is active, the same planner
+   splits even a single-page live tail around deferred gaps. The normal completion pass
+   must not repeat this work. Contextual proof remains independent. Forced
+   audits keep their UTC-day boundaries and terminal-page errors. After an empty first
+   page, continue at the next page before recording retries for the remainder.
+   Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into
    gap repair. A terminal empty page, or a successful refresh which leaves an empty or unchanged
    open tail, applies a bounded per-surface retry delay; these expected background outcomes are
@@ -731,9 +747,15 @@ boundary polls recheck the checkpoint under the fetch lock. A completed poll wit
 returns to the regular retry policy. Cache-only reads and older gaps retain their existing policy.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
-loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep
-after preparing each symbol, but yields to other tasks without delay. Cache-only preparation
-incurs no artificial per-symbol pause.
+loading when it is zero. After urgent active-minute refresh, paced preparation gives each held
+hourly consumer in rotation at most one page for its missing native tail before per-symbol
+history and ranking work. Lock waits, pacing and transport share the original bundle deadline.
+One slow request can exhaust it. A failed first turn leaves retries to the ordinary
+held reader after the other turns. While budget remains, that attempt alone cannot
+start the overlapping-range failure cooldown. Global backoff still applies immediately.
+At consumption the native reader revalidates shared file identities. Exclude the attempted suffix from deeper repair unless the hour window or
+local generation changed. Check minute preview eligibility after the current close read. Both stages count
+as one symbol for timing. Serial preparation yields without adding a delay between symbols.
 
 Concurrent reads, including startup warmup, share one manager's CCXT OHLCV pacing.
 Acquire any configured request slot before spacing starts on the monotonic clock.
