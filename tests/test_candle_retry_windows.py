@@ -463,3 +463,100 @@ async def test_native_prefix_progress_when_provider_ignores_upper_bound(tmp_path
         data = await cm.get_candles(SYMBOL, start_ts=8 * H, timeframe="1h")
         assert data["ts"].tolist() == [n * H for n in range(16, 20)]
     assert source.calls == [("1h", 8 * H, 4), ("1h", 12 * H, 4)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("polls", ["shared", "concurrent", "separate"])
+@pytest.mark.parametrize("interior_gap", [False, True])
+async def test_long_window_counts_only_real_polls(tmp_path, polls, interior_gap):
+    source = Source()
+    source.id = "bitunix"
+    midnight = 3 * 1440
+    now = (midnight + 3) * M + 1_000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        hole = midnight - 2
+        cm._cache[SYMBOL] = np.array(
+            [row(n * M) for n in range(100, midnight) if not interior_gap or n != hole],
+            dtype=CANDLE_DTYPE,
+        )
+
+        def retries():
+            return [
+                (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+                for g in cm._get_known_gaps_enhanced(SYMBOL)
+            ]
+
+        async def read():
+            return await cm.get_candles(SYMBOL, start_ts=100 * M, standardize=False)
+
+        # The window includes historical repair, but its final UTC day is still open.
+        if polls == "concurrent":
+            results = await asyncio.gather(read(), read(), read())
+        else:
+            results = []
+            for _ in range(3):
+                if polls == "separate":
+                    now += 2_000
+                results.append(await read())
+        assert all(data["ts"][-1] == (midnight - 1) * M for data in results)
+        requests = 3 if polls == "separate" else 1
+        assert len(source.calls) == requests
+        assert retries() == ([(hole, hole, requests)] if interior_gap else [])
+        source.rows = [row(n * M) for n in range(midnight, midnight + 3)]
+        now += 2_000
+        recovered = await read()
+        np.testing.assert_array_equal(recovered[-3:], np.array(source.rows, dtype=CANDLE_DTYPE))
+        assert len(source.calls) == requests + 1
+        assert retries() == ([(hole, hole, min(requests + 1, 3))] if interior_gap else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("missing", [1, 3])
+async def test_held_hour_page_edge_gets_one_repair_with_overlap(tmp_path, warm, missing):
+    calls = []
+
+    class Venue:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            start = since // H + 1
+            calls.append(start)
+            return [
+                row(i * H) for i in range(start, min(start + limit, 1000))
+                if i not in range(801, 801 + missing)
+            ]
+
+    now = 1000 * H + 10_000
+    with CandlestickManager(
+        exchange=Venue(), cache_dir=str(tmp_path), archive_enabled=False,
+        gap_tolerance_ohlcvs_minutes=120,
+    ) as cm:
+        cm._now_ms_callback = lambda: now
+        if warm:
+            cm._persist_batch(
+                SYMBOL, np.array([row(i * H) for i in range(500, 801)], dtype=CANDLE_DTYPE),
+                timeframe="1h",
+            )
+
+        async def read():
+            turn = await cm.prepare_held_hour(SYMBOL, 250.0, max_age_ms=600_000)
+            values = await cm.get_latest_ema_metric_spans(
+                SYMBOL, {"log_range": [250.0]}, timeframe="1h",
+                max_age_ms=600_000, held_hour_turn=turn,
+            )
+            return values["log_range"][250.0]
+
+        # Hour 800 is outside the first page. Cached rows alone cannot prove a gap.
+        assert np.isnan(await read())
+        assert calls[0] == 801 and calls.count(801) == 1
+        calls.clear()
+        now += 10_000
+        value = await read()
+        assert calls == [800]
+        assert np.isfinite(value) if missing == 1 else np.isnan(value)
+        calls.clear()
+        now += 10_000
+        await read()
+        assert not calls

@@ -3229,6 +3229,11 @@ async def test_large_present_touching_warmup_does_not_synthesize_open_tail(
 
     class _Ex:
         id = "kucoinfutures"
+        fetches = 0
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.fetches += 1
+            return []
 
     cm = CandlestickManager(
         exchange=_Ex(), exchange_name="kucoin", cache_dir=str(tmp_path / "caches")
@@ -3241,14 +3246,6 @@ async def test_large_present_touching_warmup_does_not_synthesize_open_tail(
     cm._persist_batch(symbol, seed, timeframe="1m", merge_cache=True)
     cm._cache.pop(symbol, None)
 
-    calls = {"fetches": 0}
-
-    async def fake_fetch(symbol_, since_ms, end_exclusive_ms, *, timeframe=None, on_batch=None):
-        calls["fetches"] += 1
-        return np.empty((0,), dtype=CANDLE_DTYPE)
-
-    monkeypatch.setattr(cm, "_fetch_ohlcv_paginated", fake_fetch)
-
     out = await cm.get_candles(
         symbol,
         start_ts=start_ts,
@@ -3257,7 +3254,7 @@ async def test_large_present_touching_warmup_does_not_synthesize_open_tail(
         strict=False,
     )
 
-    assert calls["fetches"] >= 1
+    assert cm.exchange.fetches >= 1
     assert out.size == 1
     assert int(out[0]["ts"]) == start_ts
     assert float(out[0]["c"]) == pytest.approx(close)

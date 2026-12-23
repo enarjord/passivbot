@@ -41,6 +41,17 @@ disk coverage warnings. Startup gives held positions first access to the hourly
 request budget, ahead of flat symbols with resting orders. Warmup can finish
 before all inputs are available. Planning checks the actual values and rotates
 which held symbol gets the first hourly request on subsequent passes.
+On exchanges with request spacing, each held symbol that needs the latest hour
+gets a turn for one page before deeper history repair, while the shared request
+budget lasts. If the first request fails, the bot can retry after the other
+symbols get a turn. Exchange rate limits still apply. The bot checks for
+corrections to shared hourly files before using them.
+
+Ordinary minute repairs batch nearby gaps without expanding a small gap
+to the whole UTC day. A timeout preserves progress on earlier empty pages so
+unavailable history need not consume the budget every cycle. Up to one page
+of missing minutes after the last observation stays eligible for late publication.
+Older gaps still follow the usual retry limits.
 
 When Forager selects a new symbol for normal trading, warmup refreshes its
 one-minute candles. If the strategy needs hourly candles, warmup reuses
@@ -52,6 +63,10 @@ These delays apply only to hours already checked. The bot can still
 request newer pages and newly closed hours. If earlier hourly history exists,
 the bot can retry the latest closed hour immediately, even when the previous
 request covered only that hour.
+For held positions, the first hourly request can start partway through
+the window. If that page starts with missing hours and returns later candles,
+the next pass can request the gap with an earlier candle to check for a
+no-trade interval before applying the retry delay.
 The missing hours do not count toward required EMA coverage.
 
 When a successful poll finds no candle for the latest closed minute,
@@ -188,6 +203,18 @@ Passivbot still fetches fresh fills after a position change. When new fills foll
 known history and the next fetch only repeats them, the bot can reuse the position and
 PnL calculations. A correction to an earlier fill, including its fee or realized PnL,
 triggers reconstruction.
+
+### Trailing after a delayed fill refresh
+
+When Passivbot first sees a held position or its size or entry price changes, it
+waits up to 15 seconds for fill confirmation. It then uses a provisional start
+time for trailing extrema. A later refresh can confirm a cached execution even
+if it finds no new fills. A correction to the entry price alone can still
+confirm the same fill. When the evidence matches the same position, the bot
+rebuilds extrema from the first whole minute after the fill, including earlier
+highs and lows that the provisional window skipped. Missing candles can still
+make the result approximate. Orders follow the current strategy and risk checks
+throughout, so a resting order can change before confirmation.
 
 ## Missing entry orders
 

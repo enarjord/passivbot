@@ -60,13 +60,11 @@ from `known_gaps` as soon as the authoritative row is persisted.
 
 Hyperliquid's `candleSnapshot` endpoint exposes only the most recent 5,000
 candles. A trailing position whose latest fill predates that 1m window therefore
-cannot reconstruct its extrema from a fresh host. Preserve and transfer the
-existing 1m candle cache when migrating such a live position. Passivbot must
-keep trailing state unavailable if the exact range from the first whole minute
-after the fill is not locally present; wider-timeframe candles or an
-earliest-available reset are not parity-safe substitutes. Once that range is
-dense, only the bounded non-persistent open-tail projection described in the
-candlestick-manager contract may bridge delayed current candles.
+may lack exact history on a fresh host. Preserve the existing 1m candle cache
+when migrating such a position. The [resolution ladder](../candlestick_manager.md)
+can supply an approximate older prefix. With incomplete history the
+[live fallback](../../error_contract.md) uses available finalized rows and the live
+last price. Missing candles can change extrema even after the fill is confirmed.
 
 ## Create batch capacity
 

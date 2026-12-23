@@ -203,6 +203,10 @@ malformed page establishes no retry interval. Keep the
 latest finalized bucket immediately eligible when earlier history exists, even outside
 the requested range or added during a cooldown. This exception does not apply to the
 end of a historical query. Unprobed pages and newly finalized suffixes remain eligible.
+When a held position's first hourly request covers only the end of the window
+and returns later rows, leave any leading gap on that page eligible for normal
+repair on the next pass. The overlap can supply both neighbors in one response.
+Apply the usual retry intervals to any gaps left after that repair.
 Retry intervals are bounded in memory and disappear on restart.
 Strict reads and `force_refetch_gaps=True` bypass them. `max_age_ms=0` refetches the full
 requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
@@ -285,8 +289,24 @@ results and cancellation propagate.
    while every fetch path excludes the deferred prefix. Unknown `auto_detected` and
    `fetch_failed` rows remain absent until authoritative candles replace them, including when a
    retry is due or the current request disallows remote fetching, and must not become synthetic
-   zero-volume continuity candles. Day-coalesced historical fetches split around deferred ranges
-   rather than contacting the venue for them. Forced 1m and native higher-timeframe candidate
+   zero-volume continuity candles. Historical 1m REST requests intersect physical holes with
+   retryable intervals before batching. Combine nearby work within a page, including across UTC
+   midnight. Retain eligible real neighbours on both edges of sparse holes even when
+   the hole spans multiple pages. Never request a page solely for cached context during
+   ordinary repair. Limit each batch to a page so an empty response cannot strand later
+   work. In a sparse response, retain the last real candle as context for the next page
+   within the same due range. Proof of an omission requires both bounds in the same response.
+   Record unresolved minutes after each completed batch, including successful empty
+   responses. A timeout or cancellation in a later batch preserves those retries.
+   Exclude covered rows, deferred gaps and unprobed minutes. In a live window keep up to
+   one page of the open suffix eligible for delayed publication regardless of batch alignment.
+   As each page arrives, apply normal retry
+   limits to gaps bounded by newer rows. When historical repair is active, the same planner
+   splits even a single-page live tail around deferred gaps. The normal completion pass
+   must not repeat this work. Contextual proof remains independent. Forced
+   audits keep their UTC-day boundaries and terminal-page errors. After an empty first
+   page, continue at the next page before recording retries for the remainder.
+   Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into
    gap repair. A terminal empty page, or a successful refresh which leaves an empty or unchanged
    open tail, applies a bounded per-surface retry delay; these expected background outcomes are
@@ -494,14 +514,13 @@ results and cancellation propagate.
     retains its proportional approximation. This bridges retention-boundary seams without allowing
     coarse data to conceal an internal exact-era gap.
 
-    Trailing still requires a nonempty exact 1m suffix and its existing dense post-fill coverage
-    and bounded open-tail checks. The first post-fill minute remains the exact reset boundary;
+    Trailing uses available finalized rows under the [live fallback contract](../error_contract.md).
+    The first whole minute after the anchor remains the reset boundary. The
     deterministic expansion may clip the beginning of a coarse bucket there but never emits an
     earlier timestamp. Coarse OHLC preserves the old prefix's highs and lows, while the dependent
     `min_since_max` and `max_since_min` values are explicitly approximate because a higher-timeframe
-    candle cannot prove whether its high or low occurred first. Failure to obtain the exact suffix
-    keeps the affected position side unavailable rather than treating an entirely coarse window as
-    current trailing state.
+    candle cannot prove whether its high or low occurred first. A window with no exact 1m
+    suffix can still supply approximate extrema.
 11. Quote-volume EMA is derived from normalized CCXT base volume and typical price
     (`base_volume * (high + low + close) / 3`). It is an approximation when an exchange, including
     WEEX, does not expose raw quote turnover through unified OHLCV.
@@ -725,11 +744,10 @@ remains authoritative and skips publication cleanly, and sustained lock contenti
 throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
 
-Trailing reconstruction still requires a completed candle beginning strictly after
-the latest fill minute. Before that first source candle finalizes, a one-to-two
-minute wait can be intrinsic to the completed-bar contract. Missing that reset
-boundary must not be bridged by a projected candle; retrieval delay after finalization
-is a separate availability problem.
+Trailing reconstruction excludes the anchor minute. A live last price can seed the
+window before the first eligible candle finalizes. Do not project across a missing
+reset boundary. Report gaps, use available finalized rows and continue repair.
+Without either rows or a live price, the affected side is unavailable.
 
 ## Live EMA preparation pacing
 
@@ -748,9 +766,15 @@ A stalled ordinary read spanning more than one page may probe the newest page on
 quiet interval cannot strand newer rows. Do not infer continuity across the skipped range.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
-loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep
-after preparing each symbol, but yields to other tasks without delay. Cache-only preparation
-incurs no artificial per-symbol pause.
+loading when it is zero. After urgent active-minute refresh, paced preparation gives each held
+hourly consumer in rotation at most one page for its missing native tail before per-symbol
+history and ranking work. Lock waits, pacing and transport share the original bundle deadline.
+One slow request can exhaust it. A failed first turn leaves retries to the ordinary
+held reader after the other turns. While budget remains, that attempt alone cannot
+start the overlapping-range failure cooldown. Global backoff still applies immediately.
+At consumption the native reader revalidates shared file identities. Exclude the attempted suffix from deeper repair unless the hour window or
+local generation changed. Check minute preview eligibility after the current close read. Both stages count
+as one symbol for timing. Serial preparation yields without adding a delay between symbols.
 
 Concurrent reads, including startup warmup, share one manager's CCXT OHLCV pacing.
 Acquire any configured request slot before spacing starts on the monotonic clock.

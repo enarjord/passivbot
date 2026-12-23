@@ -41,6 +41,7 @@ from cli_utils import (
 )
 from candlestick_manager import (
     CandlestickManager,
+    HeldHourTurn,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
     OhlcvFetchError,
@@ -290,6 +291,28 @@ class _TrailingAnchor:
     minimum_generation: int
     timestamp: int | None = None
     degraded: dict | None = None
+    recovery_floor_ms: int = 0
+    confirmed_ms: int = 0
+
+    def candidate_ms(self, bot, symbol, pside, fill):
+        """Select a possible reset without consuming a refresh or changing readiness."""
+        if not fill or not fill["epoch"].startswith("fill:"):
+            return None
+        ts = fill["timestamp"]
+        if ts <= 0 or ts < self.confirmed_ms:
+            return None
+        if self.degraded is None and ts <= (self.timestamp or 0):
+            return None
+        if not bot._fill_anchor_matches_size(symbol, self.position[0], fill):
+            return None
+        if self.degraded is not None and ts <= self.timestamp:
+            if (
+                ts < self.recovery_floor_ms
+                or ts < (bot._position_open_timestamp_from_row(bot.positions[symbol][pside]) or 0)
+                or fill.get("ambiguous")
+            ):
+                return None
+        return ts
 
 
 class PendingRealizedPnl(RuntimeError):
@@ -8616,6 +8639,8 @@ class Passivbot:
                     event, fallback_occurrence_by_index.get(index, 0)
                 ),
             }
+            if terminal is None:
+                anchor["ambiguous"] = True
             for field in ("psize", "pprice"):
                 try:
                     value = float(getattr(event, field))
@@ -8700,6 +8725,8 @@ class Passivbot:
             first_wait = (
                 state.wait_started_monotonic if state and state.timestamp is None else sync.clock()
             )
+            # A basis correction requires a fresh receipt, but does not prove a fill.
+            same_size = state is not None and state.position[0] == position[0]
             state = _TrailingAnchor(
                 position,
                 self._completed_candle_health_now_ms(),
@@ -8709,6 +8736,12 @@ class Passivbot:
                     getattr(self, "_trailing_fill_fetch_generation", 0),
                 )
                 + 1,
+                confirmed_ms=state.confirmed_ms if same_size else 0,
+                recovery_floor_ms=(
+                    state.recovery_floor_ms
+                    if same_size
+                    else getattr(self, "_trailing_previous_snapshot_ms", 0)
+                ),
             )
             if not hasattr(self, "trailing_prices"):
                 self.trailing_prices = {}
@@ -8723,13 +8756,24 @@ class Passivbot:
         state = self._observe_trailing_position(
             (symbol, pside), (position["size"], position["price"])
         )
-        refreshed = getattr(self, "_trailing_fill_fetch_generation", 0) >= state.minimum_generation
+        completed = getattr(self, "_trailing_fill_fetch_generation", 0)
+        refreshed = completed >= state.minimum_generation
+        if state.degraded is not None:
+            # An unfinished or failed refresh can already have edited the cache.
+            refreshed = refreshed and completed >= getattr(
+                self, "_trailing_fill_refresh_started_generation", 0
+            )
         fill_ts = fill["timestamp"] if fill and fill["epoch"].startswith("fill:") else 0
-        if (
-            refreshed
-            and fill_ts > (state.timestamp or 0)
-            and self._fill_anchor_matches_size(symbol, position["size"], fill)
-        ):
+        candidate = state.candidate_ms(self, symbol, pside, fill)
+        if candidate is not None and refreshed:
+            if state.degraded is not None and candidate <= state.timestamp:
+                # Coverage and partial progress can change during candle acquisition.
+                # Only consumption needs their proof to expand the working window.
+                pending = position_fill_sync.state(self).pending.get((symbol, pside))
+                if (pending and (pending.order_only or pending.awaiting_position)) or not (
+                    self._fill_history_coverage_status(start_ms=candidate).get("ready")
+                ):
+                    return state.timestamp, state.degraded
             fill_price = fill.get("pprice")
             if fill_price is not None and not self._within_absolute_tolerance(
                 fill_price,
@@ -8743,7 +8787,12 @@ class Passivbot:
                     logging.INFO,
                     dict(exchange_price=position["price"], fill_price=fill_price),
                 )
-            state.timestamp = fill_ts
+            if state.degraded is not None:
+                self._report_trailing_observation(
+                    symbol, pside, "anchor_recovered", logging.INFO,
+                    dict(previous_anchor_ts=state.timestamp, anchor_ts=candidate),
+                )
+            state.confirmed_ms = state.timestamp = candidate
             state.degraded = None
         if state.timestamp is not None:
             return state.timestamp, state.degraded
@@ -8751,6 +8800,8 @@ class Passivbot:
             reason = "post_snapshot_fill_refresh_pending"
         elif fill_ts <= 0:
             reason = "missing_fill_anchor"
+        elif fill_ts < state.confirmed_ms:
+            reason = "fill_before_confirmed_anchor"
         else:
             reason = "fill_size_mismatch"
         wait_s = position_fill_sync.state(self).clock() - state.wait_started_monotonic
@@ -8769,6 +8820,10 @@ class Passivbot:
             key=lambda item: item[1],
         )
         state.timestamp = timestamp
+        # A cache edit alone cannot repair failed confirmation. A fetch already
+        # in flight after observation may still finish with no new executions.
+        state.minimum_generation = max(state.minimum_generation, completed + 1)
+        state.recovery_floor_ms = max(state.recovery_floor_ms, fill_ts)
         state.degraded = dict(
             reason=reason,
             anchor_source=source,
@@ -8921,12 +8976,13 @@ class Passivbot:
             for pside, anchor in sides.items():
                 timestamp = anchor["timestamp"]
                 state = getattr(self, "_trailing_anchors", {}).get((symbol, pside))
-                if state and state.timestamp:
-                    # Include the working window in case the latest fill cannot confirm.
-                    timestamp = state.timestamp
-                elif state and not self._fill_anchor_matches_size(symbol, state.position[0], anchor):
-                    # Truncated history cannot confirm this fill. Load the fallback window.
-                    timestamp = state.first_observed_ms
+                if state:
+                    # The receipt may arrive during acquisition. Cover both possible
+                    # windows and recheck the current facts after the await.
+                    candidate = state.candidate_ms(self, symbol, pside, anchor)
+                    timestamp = state.timestamp or state.first_observed_ms
+                    if candidate is not None:
+                        timestamp = min(timestamp, candidate)
                 starts.append((timestamp // ONE_MIN_MS + 1) * ONE_MIN_MS)
             if symbol in earlier:
                 starts.append((earlier[symbol] // ONE_MIN_MS + 1) * ONE_MIN_MS)
@@ -14046,6 +14102,7 @@ class Passivbot:
         for key in held:
             position = positions_new[key[0]][key[1]]
             self._observe_trailing_position(key, (position["size"], position["price"]))
+        self._trailing_previous_snapshot_ms = self._completed_candle_health_now_ms()
         return fetched_positions_old, self.fetched_positions
 
     def _normalize_balance_diagnostics(self, _raw_balance) -> dict:
@@ -16164,13 +16221,28 @@ class Passivbot:
 
         held_hour_rollups: dict[str, tuple[int, int]] = {}
         hourly_acquisition_errors = (TimeoutError, OhlcvFetchError, NetworkError)
+        held_hour_turns: dict[str, HeldHourTurn | Exception] = {}
+
+        async def prepare_held_hour(symbol: str) -> None:
+            Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
+            try:
+                self.cm._remote_fetch_time_remaining()
+                held_hour_turns[symbol] = await self.cm.prepare_held_hour(
+                    symbol, max(need_h1_lr_spans[symbol]), max_age_ms=h1_max_age_by_symbol[symbol]
+                )
+            except hourly_acquisition_errors as exc:
+                # The ordinary held reader owns local recovery and narrower retries.
+                held_hour_turns[symbol] = exc
 
         async def fetch_held_hour_spans(
             symbol: str, spans: list[float], *, remote: bool
         ) -> dict[float, float]:
             """Keep the same native-first reader for the batch and narrower retries."""
             Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
-            if remote:
+            turn = held_hour_turns.pop(symbol, None)
+            if isinstance(turn, Exception):
+                raise turn
+            if remote and turn is None:
                 self.cm._remote_fetch_time_remaining()
             values = await self.cm.get_latest_ema_metric_spans(
                 symbol,
@@ -16179,6 +16251,7 @@ class Passivbot:
                 max_age_ms=h1_max_age_by_symbol[symbol],
                 allow_remote_fetch=remote,
                 allow_local_hour_preview=not remote,
+                held_hour_turn=turn,
                 held_hour_rollups=held_hour_rollups if self.has_position(symbol=symbol) else None,
                 allow_provisional_internal_gaps=True,
             )
@@ -17229,6 +17302,14 @@ class Passivbot:
             fetch_delay_s = float(Passivbot._get_fetch_delay_seconds(self))
         else:
             fetch_delay_s = 0.0
+
+        if fetch_delay_s > 0 and held_hours and isinstance(self.cm, CandlestickManager):
+            # One serial turn per held tail before a symbol can spend the shared
+            # deadline paging through old history. Keep the existing rotation.
+            for sym in symbols_with_pos:
+                if need_h1_lr_spans[sym] and sym not in cache_only_symbols and self.has_position(symbol=sym):
+                    await ema_timings.run_symbol(sym, prepare_held_hour, partial=True)
+                    await asyncio.sleep(0)
 
         async def run_symbol_phase(phase_symbols: list[str]) -> list:
             if not phase_symbols:
