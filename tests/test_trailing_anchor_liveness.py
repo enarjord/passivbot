@@ -8,7 +8,13 @@ from candlestick_manager import CandleResolutionResult
 from live.market_snapshot import MarketSnapshot
 from live.position_fill_sync import PositionFillSync
 from passivbot import _orchestrator_trailing_input
-from test_orchestrator_json_api import adaptive_strategy_params, compute, make_input, make_symbol
+from test_orchestrator_json_api import (
+    adaptive_strategy_params,
+    bot_params_pair,
+    compute,
+    make_input,
+    make_symbol,
+)
 from test_unstucking_safeguards import (
     _DummyFillEvent,
     _DummyPnlsManager,
@@ -58,18 +64,26 @@ async def derive(bot, symbol, *, rows=(), mark=100.0):
     return _orchestrator_trailing_input(bot, symbol, "long")
 
 
-def orders(bundle, mark):
+def orders(bundle, mark, *, pside="long", basis=100.0):
     import passivbot_rust as native
 
     assert not getattr(native, "__is_stub__", False)
     strategy = adaptive_strategy_params(
         entry={"retracement_base": 0.01}, close={"retracement_base": 0.01}
     )
+    global_bp = bot_params_pair()
+    if pside == "short":
+        global_bp["long"], global_bp["short"] = global_bp["short"], global_bp["long"]
     symbol = make_symbol(
-        0, bid=mark, ask=mark, long_pos_size=1.0, long_pos_price=100.0, long_strategy=strategy
+        0, bid=mark, ask=mark, long_bp=global_bp["long"], short_bp=global_bp["short"]
     )
-    symbol["long"].update(trailing=bundle, trailing_available=True)
-    return compute(native, make_input(balance=1000.0, symbols=[symbol]))["orders"]
+    symbol[pside].update(
+        position={"size": 1.0 if pside == "long" else -1.0, "price": basis},
+        strategy_params=strategy,
+        trailing=bundle,
+        trailing_available=True,
+    )
+    return compute(native, make_input(balance=1000.0, symbols=[symbol], global_bp=global_bp))["orders"]
 
 
 @pytest.mark.asyncio
@@ -177,8 +191,9 @@ async def test_preload_and_derivation_recover_the_same_window(pside, delay):
     bundle, available = _orchestrator_trailing_input(bot, symbol, pside)
     assert available and state.timestamp == anchor and state.degraded is None
     assert bundle["max_since_open"] == 112.0 and bundle["min_since_open"] == 88.0
-    if pside == "long":
-        assert any(o["order_type"] == "close_trailing_long" for o in orders(bundle, 100.0))
+    assert any(
+        o["order_type"] == f"close_trailing_{pside}" for o in orders(bundle, 100.0, pside=pside)
+    )
     bot._pnls_manager._events.pop()
     bot._pnls_manager._events[0].psize = 1.0
     bot._trailing_fill_fetch_generation += 1
@@ -272,7 +287,54 @@ async def test_contract_quantity_and_refresh_wait_are_scoped_by_side(caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["basis", "round_trip", "reopen"])
+@pytest.mark.parametrize("pside", ["long", "short"])
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_basis_correction_reconfirms_same_fill_without_losing_extrema(pside, delayed):
+    anchor = NOW - 180_000
+    rows = [
+        (NOW - 120_000, 100.0, 112.0, 88.0, 100.0, 1.0),
+        (NOW - 60_000, 100.0, 106.0, 94.0, 100.0, 1.0),
+    ]
+    bot, symbol, clock = setup_bot(events=[(anchor, 1.0, 100.0)], side=pside)
+    bot._trailing_fill_fetch_generation = 1
+    await derive(bot, symbol, rows=rows)
+    control, available = _orchestrator_trailing_input(bot, symbol, pside)
+    assert available
+    basis = 100.000001
+    expected = orders(control, 100.0, pside=pside, basis=basis)
+    assert any(o["order_type"] == f"close_trailing_{pside}" for o in expected)
+
+    # A price correction needs a new receipt, but adds no execution to the ledger.
+    clock[0] = 2.0
+    bot._trailing_fill_refresh_started_generation = 2
+    bot._apply_positions_snapshot([{**bot.fetched_positions[0], "price": basis}])
+    bot._trailing_fill_fetch_generation = 2
+    await derive(bot, symbol, rows=rows)
+    assert not _orchestrator_trailing_input(bot, symbol, pside)[1]
+    if delayed:
+        clock[0] += 15.0
+        await derive(bot, symbol, rows=rows)
+        assert bot._trailing_anchors[symbol, pside].degraded
+    clock[0] += 1.0
+    bot._trailing_fill_fetch_generation = 3
+    await derive(bot, symbol, rows=rows)
+    state = bot._trailing_anchors[symbol, pside]
+    assert state.timestamp == anchor and state.degraded is None
+    actual, available = _orchestrator_trailing_input(bot, symbol, pside)
+    assert available and actual == control
+    assert orders(actual, 100.0, pside=pside, basis=basis) == expected
+
+    # A newly reported execution still resets this side.
+    bot._pnls_manager._events.append(
+        _DummyFillEvent(symbol, pside, NOW, "next", psize=1.0)
+    )
+    bot._trailing_fill_fetch_generation += 1
+    await derive(bot, symbol, rows=rows)
+    assert state.timestamp == NOW
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["round_trip", "reopen"])
 @pytest.mark.parametrize("previous_confirmed", [True, False])
 async def test_late_refresh_cannot_reuse_previous_position(change, previous_confirmed):
     bot, symbol, clock = setup_bot(events=[(NOW - 180_000, 1.0, 100.0)])
@@ -289,21 +351,22 @@ async def test_late_refresh_cannot_reuse_previous_position(change, previous_conf
         bot._apply_positions_snapshot([{**initial[0], "size": 2.0}])
     clock[0] = 25.0
     bot._trailing_fill_refresh_started_generation = 2
-    bot._apply_positions_snapshot([{**initial[0], "price": 101.0}] if change == "basis" else initial)
-    bot._trailing_fill_fetch_generation = 3
+    bot._apply_positions_snapshot(initial)
+    # A receipt from before this exposure change cannot prevent fallback.
+    bot._trailing_fill_fetch_generation = 2
     assert not (await derive(bot, symbol))[1]
     clock[0] = 40.0
     await derive(bot, symbol)
     state = bot._trailing_anchors[symbol, "long"]
     assert state.degraded and state.timestamp == NOW + 25_000
-    bot._trailing_fill_fetch_generation = 4
+    bot._trailing_fill_fetch_generation = 3
     await derive(bot, symbol)
     assert state.degraded and state.timestamp == NOW + 25_000
     # The actual fill came between the last different and first current snapshot.
     bot._pnls_manager._events.append(
         _DummyFillEvent(symbol, "long", NOW + 24_000, "current", psize=1.0)
     )
-    bot._trailing_fill_fetch_generation = 5
+    bot._trailing_fill_fetch_generation = 4
     await derive(bot, symbol)
     assert not state.degraded and state.timestamp == NOW + 24_000
 
@@ -418,3 +481,58 @@ async def test_provisional_window_respects_opening_but_not_generic_update():
     bot._trailing_fill_fetch_generation += 1
     await derive(bot, symbol)
     assert not state.degraded and state.timestamp == timestamp + 1
+
+
+@pytest.mark.asyncio
+async def test_recovery_proof_arriving_during_preload_uses_full_window_immediately():
+    anchor = NOW - 120_000
+    bot, symbol, clock = setup_bot(events=[(anchor, 1.0, 100.0)])
+    clock[0] = 15.0
+    await derive(bot, symbol)
+    covered = False
+    bot._pnls_manager.get_coverage_status = lambda **kwargs: {"ready": covered}
+    sync = bot._position_fill_sync
+    sync.defer_partial((symbol, "long", "partial"), 0.5)
+    bot._apply_positions_snapshot(bot.fetched_positions)
+    clock[0] += 5.0
+    receipt = sync.begin_fetch()
+    starts = []
+
+    async def read(sym, *, start_ts, **kwargs):
+        nonlocal covered
+        starts.append(start_ts)
+        covered = True
+        sync.finish_fetch(receipt)
+        bot._trailing_fill_fetch_generation = 1
+        rows = [(NOW - 60_000, 100.0, 112.0, 98.0, 100.0, 1.0)]
+        selected = [r for r in rows if r[0] >= start_ts]
+        return CandleResolutionResult(_make_candles(selected), {"1m": len(selected)}, {})
+
+    bot.cm.get_candles_with_resolution_ladder = read
+    await bot.update_trailing_data(allow_remote_fetch=False)
+    assert starts == [anchor + 60_000]
+    assert bot._trailing_anchors[symbol, "long"].timestamp == anchor
+    assert bot.trailing_prices[symbol]["long"]["max_since_open"] == 112.0
+
+
+@pytest.mark.asyncio
+async def test_basis_correction_cannot_rewind_past_a_confirmed_execution():
+    anchor = NOW - 60_000
+    bot, symbol, clock = setup_bot(events=[(anchor - 60_000, 1.0, 100.0), (anchor, 1.0, 100.0)])
+    bot._trailing_fill_fetch_generation = 1
+    await derive(bot, symbol)
+    bot._apply_positions_snapshot([{**bot.fetched_positions[0], "price": 101.0}])
+    missing = bot._pnls_manager._events.pop()
+    bot._trailing_fill_fetch_generation = 2
+    assert not (await derive(bot, symbol))[1]
+    clock[0] = 15.0
+    assert (await derive(bot, symbol))[1]
+    state = bot._trailing_anchors[symbol, "long"]
+    assert state.degraded["reason"] == "fill_before_confirmed_anchor"
+    bot._trailing_fill_fetch_generation = 3
+    await derive(bot, symbol)
+    assert state.degraded
+    bot._pnls_manager._events.append(missing)
+    bot._trailing_fill_fetch_generation = 4
+    await derive(bot, symbol)
+    assert not state.degraded and state.timestamp == anchor

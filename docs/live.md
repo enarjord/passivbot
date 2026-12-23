@@ -184,7 +184,8 @@ triggers reconstruction.
 When Passivbot first sees a held position or its size or entry price changes, it
 waits up to 15 seconds for fill confirmation. It then uses a provisional start
 time for trailing extrema. A later refresh can confirm a cached execution even
-if it finds no new fills. When the evidence matches the same position, the bot
+if it finds no new fills. A correction to the entry price alone can still
+confirm the same fill. When the evidence matches the same position, the bot
 rebuilds extrema from the first whole minute after the fill, including earlier
 highs and lows that the provisional window skipped. Missing candles can still
 make the result approximate. Orders follow the current strategy and risk checks
