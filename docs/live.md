@@ -179,6 +179,17 @@ known history and the next fetch only repeats them, the bot can reuse the positi
 PnL calculations. A correction to an earlier fill, including its fee or realized PnL,
 triggers reconstruction.
 
+### Trailing after a delayed fill refresh
+
+When Passivbot first sees a held position or its size or entry price changes, it
+waits up to 15 seconds for fill confirmation. It then uses a provisional start
+time for trailing extrema. A later refresh can confirm a cached execution even
+if it finds no new fills. When the evidence matches the same position, the bot
+rebuilds extrema from the first whole minute after the fill, including earlier
+highs and lows that the provisional window skipped. Missing candles can still
+make the result approximate. Orders follow the current strategy and risk checks
+throughout, so a resting order can change before confirmation.
+
 ## Missing entry orders
 
 An exchange can acknowledge an entry and then omit it from open orders before its fill and

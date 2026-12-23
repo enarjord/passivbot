@@ -53,9 +53,22 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    post-snapshot fill refresh. Its latest positive fill timestamp confirms the trailing anchor
    when the reconstructed size matches within quantity tolerance. A price discrepancy over one
    executable tick emits an accounting diagnostic. Rust prices orders from the exchange position.
+   A changed or reopened position cannot reuse a fill at or before the last matching execution
+   used for confirmation or observed at fallback on the prior position. Keep that timestamp
+   only in memory per symbol and side. Do not renew a pending wait on further changes.
    After 15 seconds, use the latest of the first observation, exchange position timestamp and
-   available fill timestamp. Log the degraded anchor and retain it until a newer matching fill
-   advances it or the position changes. A restart with unconfirmed history starts a new window.
+   available fill timestamp. Log this provisional anchor and continue normal refresh scheduling.
+   A subsequent successful fetch started after the observation can confirm the latest matching
+   fill even when it adds no executions. A newer fill advances the anchor. Only a provisional
+   anchor can be replaced by an older or equal fill timestamp.
+
+   To expand that window, require a unique terminal fill, structural coverage from the fill,
+   and no unresolved partial-order progress. Reject fills before the last different position
+   snapshot (including flat), an explicit position opening, or the execution known at fallback.
+   A generic position update time alone does not establish a fill. Preload both possible windows
+   in one request per symbol, including any earlier partial-order reference. Recheck current
+   facts after acquisition before committing the reset. A restart with unconfirmed history
+   starts a new wait. No working order is carried forward by this rule.
 10. A degraded synthetic PnL row inside the configured live risk lookback is not
     authoritative merely because cache metadata proves time coverage. Refetch bounded
     windows around each such row, preserving the pre-repair incremental checkpoint and

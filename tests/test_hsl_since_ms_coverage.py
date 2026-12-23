@@ -2101,3 +2101,38 @@ def test_periodic_history_idle_returns_false_without_fill_manager():
     )
     owner = hsl_live.Owner(bot)
     assert owner._periodic_history_idle(100.0) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hsl_enabled", [False, True])
+async def test_empty_tail_fetch_confirms_cached_fill_after_trailing_fallback(tmp_path, hsl_enabled):
+    from live import position_fill_sync
+
+    timestamp = NOW_MS - 180_000
+    fetcher = _StubFetcher(events=[_raw_fill("opening", timestamp)])
+    manager = FillEventsManager(
+        exchange="binance", user="fixture", fetcher=fetcher, cache_path=tmp_path
+    )
+    await manager.refresh_for_lookback(NOW_MS - DAY)
+    manager.set_history_scope("window")
+    before = manager.get_events()
+    fetcher.events.clear()
+    fetcher.calls.clear()
+
+    bot = _make_hsl_bot(manager, hsl_enabled=hsl_enabled, cooldown_minutes=15.0)
+    bot.is_trailing = lambda symbol, pside: pside == "long"
+    bot.qty_steps = {SYMBOL: 0.01}
+    bot._ensure_freshness_ledger().begin_epoch()
+    clock = [0.0]
+    position_fill_sync.state(bot).clock = lambda: clock[0]
+    bot._apply_positions_snapshot(
+        [dict(symbol=SYMBOL, position_side="long", size=1.0, price=100.0)]
+    )
+    clock[0] = 15.0
+    fill = bot._get_last_position_change_anchors()[SYMBOL]["long"]
+    assert bot._resolve_trailing_anchor(SYMBOL, "long", fill)[0] == NOW_MS
+    assert await bot.update_pnls(source="hsl", since_ms=NOW_MS - 3_600_000)
+    assert fetcher.calls and manager.get_events() == before
+    assert bot._trailing_fill_fetch_generation == 1
+    refreshed = bot._get_last_position_change_anchors()[SYMBOL]["long"]
+    assert bot._resolve_trailing_anchor(SYMBOL, "long", refreshed) == (timestamp, None)

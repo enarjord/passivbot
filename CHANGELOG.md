@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Restore [trailing highs and lows](docs/live.md#trailing-after-a-delayed-fill-refresh) when a delayed fill refresh confirms the position after the 15-second fallback, even if the refresh finds no new fills.
+
 - [Clean v9 configs and Pareto results](docs/tools.md#config-cleanup-and-formatting) that omit `live` using the normal schema defaults. Cleanup rejects nested wrappers and unrelated fields alongside `config` to prevent silent data loss.
 
 - Reduce CPU work during same-minute replanning after [close cancellations](docs/live.md#take-profit-grid-updates) by reusing validated one-minute EMAs when the completed candles are unchanged. Replacements still require confirmation and a fresh plan.

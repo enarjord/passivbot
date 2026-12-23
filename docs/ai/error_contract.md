@@ -436,6 +436,8 @@ degraded tier, or a fatal failure. A structurally invalid open order in a known 
 the scoped deferral and watchdog contract above. Trailing anchor confirmation waits at most
 15 seconds for a post-snapshot fill refresh and matching position size. At expiry use the
 latest available fill, exchange position or first-observation timestamp and report degradation.
+This anchor stays provisional until [fill confirmation](features/fill_events_manager.md)
+can restore the actual reset, even if it predates the fallback. Confirmed anchors never rewind.
 The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available
 finalized post-anchor rows and the live last price. The price alone seeds a fresh window.
 Report incomplete coverage and continue candle repair. Without either input the side is unavailable.
