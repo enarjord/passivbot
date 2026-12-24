@@ -242,11 +242,7 @@ async def test_exclusive_cursor_does_not_charge_overlapping_tail_twice(tmp_path)
         ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ttl", [None, 1])
-async def test_partial_tail_and_targeted_repair_share_one_retry(cm, ttl):
-    seed(cm, first=4994, stop=4996)
-    cm._add_known_gap("X", 4996 * M, 4997 * M)
+def bounded_market(cm):
     source = cm.exchange
 
     async def bounded(symbol, timeframe, since, limit, params):
@@ -254,6 +250,16 @@ async def test_partial_tail_and_targeted_repair_share_one_retry(cm, ttl):
         return [r for r in source.rows if since <= r[0] < since + limit * M]
 
     source.fetch_ohlcv = bounded
+    return source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [None, 1])
+async def test_partial_tail_and_targeted_repair_share_one_retry(cm, ttl):
+    seed(cm, first=4994, stop=4996)
+    cm._add_known_gap("X", 4996 * M, 4997 * M)
+    source = bounded_market(cm)
+
     source.rows = [row(4998)]
     await cm.get_candles("X", start_ts=4994 * M, max_age_ms=ttl, standardize=False)
     assert [(g["start_ts"], g["end_ts"], g["retry_count"])
@@ -271,13 +277,7 @@ async def test_partial_tail_and_targeted_repair_share_one_retry(cm, ttl):
 @pytest.mark.parametrize("overlap_row", [False, True])
 async def test_long_read_does_not_recharge_the_overlap_while_repairing_older_holes(cm, overlap_row):
     seed(cm, first=1000, stop=4999, omit={4992, 4996})
-    source = cm.exchange
-
-    async def bounded(symbol, timeframe, since, limit, params):
-        source.calls.append(since // M)
-        return [r for r in source.rows if since <= r[0] < since + limit * M]
-
-    source.fetch_ohlcv = bounded
+    source = bounded_market(cm)
 
     async def read():
         return await cm.get_candles("X", start_ts=1000 * M, max_age_ms=1, standardize=False)
@@ -294,3 +294,84 @@ async def test_long_read_does_not_recharge_the_overlap_while_repairing_older_hol
     cm._urgent_1m_symbols_provider = lambda: ["X"]
     assert (await read()).size == 4000
     assert not cm._get_known_gaps_enhanced("X")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [1000, 4994])
+@pytest.mark.parametrize("mode", ["ordinary", "urgent", "forced", "strict", "repair"])
+async def test_refresh_and_repair_share_retries_even_when_poll_reuse_is_bypassed(cm, start, mode):
+    seed(cm, first=start, stop=4999, omit={4996})
+    cm._add_known_gap("X", 4996 * M, 4996 * M)
+    source = bounded_market(cm)
+    source.now += 1  # The urgent boundary grace has elapsed.
+    if mode == "urgent":
+        cm._urgent_1m_symbols_provider = lambda: ["X"]
+
+    await cm.get_candles(
+        "X", start_ts=start * M, max_age_ms=0 if mode == "forced" else 1,
+        strict=mode == "strict", force_refetch_gaps=mode == "repair", standardize=False,
+    )
+    assert source.calls[0] == 4996
+    counts = [
+        gap["retry_count"] for gap in cm._get_known_gaps_enhanced("X")
+        if gap["start_ts"] <= 4996 * M <= gap["end_ts"]
+    ]
+    if mode == "repair":
+        # Explicit gap refetch clears prior evidence. Only the historical
+        # planner creates a new record for an unknown hole on an empty page.
+        assert counts == ([1] if start == 1000 else [])
+    else:
+        assert counts == [2]
+
+    source.now += 5000
+    source.rows = [row(4996), row(4999)]
+    cm._urgent_1m_symbols_provider = lambda: ["X"]
+    rows = await cm.get_candles("X", start_ts=start * M, max_age_ms=1, standardize=False)
+    assert rows.size == 5000 - start
+    assert not cm._get_known_gaps_enhanced("X")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["invalid", "stale", "duplicate"])
+@pytest.mark.parametrize("long_read", [False, True])
+async def test_rejected_repairs_yield_to_other_missing_minutes(cm, bad, long_read):
+    source = cm.exchange
+    start = 1000 if long_read else 4700
+    holes = [4800, 4810, 4820, 4830] if not long_read else [1100, 2100, 3100, 4100]
+    seed(cm, first=start, stop=5000, omit=holes)
+    for n in holes:
+        cm._add_known_gap("X", n * M, n * M)
+
+    async def fetch(symbol, timeframe, since, limit, params):
+        n = since // M
+        source.calls.append(n)
+        if n == holes[-1]:
+            return [row(n)]
+        if bad == "duplicate":
+            return [row(n - 1), row(n - 1)]
+        return [row(n, -1) if bad == "invalid" else row(n - 1)]
+
+    source.fetch_ohlcv = fetch
+    for _ in range(4):
+        rows = await cm.get_candles("X", start_ts=start * M, standardize=False)
+        source.now += 5000
+    assert holes[-1] * M in rows["ts"]
+    assert source.calls == (holes if long_read else holes[:-1]) + holes[:-1] + (
+        [] if long_read else [holes[-1]]
+    )
+    assert [g["retry_count"] for g in cm._get_known_gaps_enhanced("X")] == [3, 3, 3]
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_charges_only_the_attempted_page(cm):
+    seed(cm, first=4499, stop=4500)
+    for n in (4510, 4710, 4910):
+        cm._add_known_gap("X", n * M, n * M)
+    cm.exchange.rows = [row(4510, -1)]
+    checkpoint = cm.get_last_refresh_ms("X")
+    await cm.refresh("X")
+    assert len(cm.exchange.calls) == 1
+    assert [g["retry_count"] for g in cm._get_known_gaps_enhanced("X")] == [2, 1, 1]
+    assert cm.get_last_refresh_ms("X") == checkpoint
+    await cm.refresh("X")
+    assert len(cm.exchange.calls) == 2

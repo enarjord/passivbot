@@ -743,7 +743,10 @@ A hit neither extends the interval nor advances a checkpoint, retry count or
 coverage. Keep older repair work eligible. Within one read, share retry accounting
 across overlap refresh, tail completion and targeted repair. Count an
 unresolved minute once, including gaps already recorded between KuCoin
-pages. Never infer no-trade proof from an empty poll.
+pages. An invalid, duplicate or stale response still counts as a repair
+attempt within its page bounds. It cannot certify an empty poll, advance an
+empty-refresh checkpoint or defer an unrequested suffix. Never infer
+no-trade proof from an empty poll.
 
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index

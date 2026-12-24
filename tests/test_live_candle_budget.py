@@ -2824,7 +2824,7 @@ async def test_forager_warmup_refreshes_minutes_and_repairs_native_hours(
             assert await bot._warmup_new_forager_normal_symbols([symbol]) == {symbol}
 
         cm.refresh.assert_awaited_once_with(
-            symbol=symbol, through_ts=now - ONE_MIN_MS, raise_on_partial_empty_page=True
+            symbol=symbol, through_ts=now - ONE_MIN_MS, raise_on_partial_empty_page=True, _charged=[]
         )
         assert [(tf, lo, hi) for tf, lo, hi, _ in requests] == [
             ("1h", start + lo * hour, start + hi * hour) for lo, hi in expected_spans
