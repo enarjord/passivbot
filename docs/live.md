@@ -33,7 +33,8 @@ this wait. Sharing a poll does not fill a gap, update freshness or spend a
 retry. The usual refresh settings and exchange rate limits still apply.
 
 Forager spends a refresh token when it starts the first REST request for a
-candidate and timeframe. If a stale candidate has no new rows, Forager can
+candidate and timeframe. A cache hit still gives the next candidate its turn.
+If a stale candidate has no new rows, Forager can
 wait up to 15 minutes before checking the same tail again. This also applies
 to rejected responses, which cannot establish candle coverage. A candidate still
 within its freshness target keeps its usual schedule. Missing pages that the

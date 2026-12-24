@@ -527,7 +527,8 @@ async def test_stale_candidate_attempts_leave_unprobed_hours_eligible(tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_rms_keeps_verified_part_of_contextual_proof_window(tmp_path):
+@pytest.mark.parametrize("retries", [1, 2, _GAP_MAX_RETRIES])
+async def test_rms_keeps_verified_part_of_contextual_proof_window(tmp_path, retries):
     source = Source()
     source.id = "kucoinfutures"
     source.rows = [row(3879 * M), row(3999 * M)]
@@ -537,9 +538,95 @@ async def test_rms_keeps_verified_part_of_contextual_proof_window(tmp_path):
         cm._persist_batch(SYMBOL, np.array(source.rows, dtype=CANDLE_DTYPE),
                           timeframe="1m", merge_cache=True)
         cm._record_verified_gap(SYMBOL, 3880 * M, 3900 * M)
-        cm._add_known_gap(SYMBOL, 3901 * M, 3998 * M, retry_count=_GAP_MAX_RETRIES)
+        cm._add_known_gap(SYMBOL, 3901 * M, 3998 * M, retry_count=retries)
         plan = cm.plan_rms_history_repair(SYMBOL, 6, now_ms=now)
         assert plan == (3880 * M, 3998 * M)
         await cm.repair_completed_minute_page(SYMBOL, *plan)
         assert len(source.calls) == 1
         assert cm.plan_rms_history_repair(SYMBOL, 6, now_ms=now) is None
+
+
+@pytest.mark.asyncio
+async def test_forward_jump_does_not_defer_skipped_native_hours(tmp_path):
+    class Jump(Source):
+        id = "bitunix"
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append((since // H, limit))
+            return [row(500 * H)] if len(self.calls) == 1 else []
+
+    source = Jump()
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        now = 1000 * H + 5000
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(0), row(999 * H)], dtype=CANDLE_DTYPE), timeframe="1h")
+        probe = CandidateProbe(lambda: None)
+        await cm.probe_candidate(probe, cm.get_candles(SYMBOL, start_ts=0, timeframe="1h", max_age_ms=1))
+        assert source.calls == [(0, 200), (501, 200)]
+        assert probe.attempted_ranges == [(0, 199 * H), (501 * H, 700 * H)]
+        report = cm.get_completed_candle_health(SYMBOL, {"1h": 1000}, now_ms=now)
+        due = report["timeframes"]["1h"]["refreshable_missing_spans"]
+        assert any(lo <= 200 * H and hi >= 499 * H for lo, hi in due)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["cache_only", "proof", "mixed_proof"])
+async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, case):
+    import passivbot as pb
+
+    now = 5000 * M + 5000
+    other = "ZZZ/USDT:USDT"
+    calls = []
+
+    class Market:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            first = since // M + 1
+            calls.append((now, symbol, first))
+            if symbol == other:
+                return [row(n * M) for n in range(first, min(first + limit, now // M))]
+            if first > 4944:
+                return []
+            if now < 5003 * M:
+                return [row(4939 * M), row(4943 * M, -1), row(4945 * M)]
+            return [row(n * M) for n in range(4939, 4946) if n >= first]
+
+    bot = candidate_bot(pb)
+    monkeypatch.setitem(bot.config["live"]["candles"], "max_ohlcv_fetches_per_minute", 4)
+    bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL, other}, "short": set()}
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(pb, "compute_live_warmup_windows",
+                        lambda *a, **k: ({SYMBOL: 120, other: 120}, {}, {}))
+    monkeypatch.setattr(pb.Passivbot, "_urgent_active_candle_symbols", lambda self: [])
+    with CandlestickManager(exchange=Market(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        bot.cm = cm
+
+        def seed(symbol, minutes):
+            cm._persist_batch(symbol, np.array([row(n * M) for n in minutes], dtype=CANDLE_DTYPE),
+                              timeframe="1m", merge_cache=True, last_refresh_ms=now)
+
+        if case == "cache_only":
+            seed(SYMBOL, range(4901, 5000))
+            cm._record_verified_gap(SYMBOL, 4880 * M, 4900 * M)
+            seed(other, [n for n in range(4880, 5000) if not 4940 <= n < 4950])
+        else:
+            seed(SYMBOL, [n for n in range(4870, 4989) if not 4940 <= n <= 4944])
+            if case == "mixed_proof":
+                cm._record_verified_gap(SYMBOL, 4940 * M, 4941 * M)
+            start = 4942 if case == "mixed_proof" else 4940
+            cm._add_known_gap(SYMBOL, start * M, 4944 * M, retry_count=_GAP_MAX_RETRIES)
+            seed(other, range(4870, 4990))
+
+        for _ in range(2 if case == "cache_only" else 24):
+            await pb.Passivbot._refresh_forager_candidate_candles(bot)
+            now += 15_000
+        assert any(sym == other for _, sym, _ in calls)
+        assert "long" in bot._forager_startup_ready_sides
+        if case == "cache_only":
+            assert all(sym == other for _, sym, _ in calls)
+        else:
+            proofs = [t for t, sym, first in calls if sym == SYMBOL and first == 4939]
+            assert len(proofs) == 2 and proofs[1] - proofs[0] == 5 * M
+            assert cm._cached_minute(SYMBOL, 4943 * M).size == 1

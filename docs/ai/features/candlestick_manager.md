@@ -398,8 +398,9 @@ results and cancellation propagate.
    RMS pages share the fetch budget without extending the freshness target. Coverage
    inspections keep long disk windows out of the runtime candle cache. Charge one
    candidate turn at its first REST request. A cache hit or reused poll costs no
-   token. The manager reports attempted ranges across the turn, including page
-   limits and overlap, before the scheduler decides whether a tail advanced.
+   token but still yields the next turn to other candidates. The manager reports
+   each bounded page separately. A forward jump leaves the skipped range
+   eligible and ends the contiguous checked prefix.
    Never infer an attempted range from the number of merged rows. The manager can
    defer checked native holes for five minutes for candidate reads. Apply the
    longer prefix delay above only to the part still preceding the earliest real
@@ -409,7 +410,9 @@ results and cancellation propagate.
    result, coverage or native gap proof. Keep fresh tails on their staleness target and unprobed ranges eligible.
    KuCoin health, live reads and RMS repair require the same real neighbours and a
    single bounded page for contextual proof. Preserve the full proof window when
-   only part of a gap is already verified. Never infer no trades from a rejected row.
+   only part of a gap is already verified. A due contextual repair uses its
+   own clock even during a quiet tail wait or before ordinary retries run out.
+   Never infer no trades from a rejected row.
    Dense post-listing history which is shorter than the configured 1h
    warmup remains unavailable until enough real buckets exist; pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are

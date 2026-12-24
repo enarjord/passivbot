@@ -8168,6 +8168,7 @@ class Passivbot:
                         report.get("refreshable_missing_candles", missing_candles) or 0
                     ),
                     "refreshable_missing_spans": due,
+                    "contextual_repairs": report.get("contextual_repairs", []),
                     "last_due_gap_end": report.get("last_due_gap_end", -1),
                     "tail_gap_candles": tail_gap_candles,
                     "tail_only": bool(report.get("open_tail_gap"))
@@ -20331,7 +20332,14 @@ class Passivbot:
                         attempted_surfaces.add(surface_key)
                         continue
                     if pending != due and (timeframe == "1m" or tail_only or no_basis):
-                        surface_health["probe_window"] = pending[0]
+                        # A clipped historical read cannot prove a sparse gap.
+                        # Retain the full omission, including verified fragments.
+                        for lo, hi in surface_health.get("contextual_repairs", ()):
+                            if lo <= pending[0][0] <= hi:
+                                surface_health["contextual_page"] = (lo, hi)
+                                break
+                        else:
+                            surface_health["probe_window"] = pending[0]
             priority = (
                 last_attempt_ms,
                 0 if no_basis else 1,
@@ -20452,6 +20460,12 @@ class Passivbot:
                     )
                     break
 
+                def record_turn():
+                    # Cache-only turns rotate too, without consuming REST budget.
+                    surface_attempts[surface_key] = int(utc_ms())
+                    attempted_surfaces.add(surface_key)
+                    Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
+
                 def charge():
                     nonlocal attempted_tokens
                     if self._forager_refresh_budget(
@@ -20459,9 +20473,7 @@ class Passivbot:
                     ) <= 0:
                         raise CandidateBudgetExhausted()
                     attempted_tokens += 1
-                    surface_attempts[surface_key] = int(utc_ms())
-                    attempted_surfaces.add(surface_key)
-                    Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
+                    record_turn()
 
                 probe = CandidateProbe(charge)
                 observe = getattr(self.cm, "probe_candidate", None)
@@ -20484,6 +20496,8 @@ class Passivbot:
                         )
                     elif repair_history:
                         candle_task = self.cm.repair_completed_minute_page(sym, start_ts, end_ts)
+                    elif "contextual_page" in pre_health:
+                        candle_task = self.cm.repair_completed_minute_page(sym, *pre_health["contextual_page"])
                     elif Passivbot._forager_ws_rest_audit_due(
                         self,
                         timeframe,
@@ -20603,10 +20617,7 @@ class Passivbot:
                                 utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
                             )
                     if observe is not None and not probe.attempted:
-                        attempted_surfaces.add(surface_key)
-                        Passivbot._record_forager_startup_refresh(
-                            self, required_by_side, attempted_surfaces
-                        )
+                        record_turn()
                     refreshed_count += 1
                     if fetch_delay_s > 0:
                         sleep_s = fetch_delay_s

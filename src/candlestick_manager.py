@@ -6471,7 +6471,7 @@ class CandlestickManager:
 
                 verified_no_trade_spans = intersect_missing(verified_masks)
                 deferred_missing_spans = intersect_missing(deferred_masks)
-                if deferred_missing_spans and self._record_payload_gaps_as_known:
+                if known_gaps and self._record_payload_gaps_as_known:
                     checked = _KnownGapIndex(known_gaps)
                     contextual_repairs = [
                         (lo, hi) for lo, hi in missing
@@ -8323,6 +8323,7 @@ class CandlestickManager:
             overlap_ms = period_ms * int(self._ccxt_page_overlap_candles)
             since = max(0, since - overlap_ms)
         valid_poll = poll
+        probe = self._candidate_probe.get()
         all_rows = []
         pages = 0
         prev_last_ts: Optional[int] = None
@@ -8377,7 +8378,7 @@ class CandlestickManager:
                 **({"retry": False} if single_page and not retry_single_page else {}),
                 **({"retry_pending": True} if retry_pending else {}),
             )
-            if valid_poll is not None:
+            if poll is not None:
                 # A quiet first page says nothing about minutes beyond its limit.
                 page_limit = min(use_limit, self._ccxt_limit_default)
                 if "weex" in str(self._ex_id).lower():
@@ -8385,6 +8386,14 @@ class CandlestickManager:
                         since_ms=since, end_exclusive_ms=end_excl, timeframe=tf_norm
                     )
                 page_end = min(end_excl, since + page_limit * period_ms)
+                page_start = max(poll.start, since)
+                if probe is not None and page_start < page_end:
+                    probe.attempted_ranges.append((page_start, page_end - period_ms))
+                # A sparse response can jump beyond the requested page.
+                # Only a contiguous prefix can establish reusable evidence.
+                if poll.attempted_until is not None and since > poll.attempted_until:
+                    valid_poll = None
+            if valid_poll is not None:
                 valid_poll.attempted_until = page_end
                 if not valid_poll.rejected:
                     valid_poll.checked_until = page_end
@@ -8408,6 +8417,8 @@ class CandlestickManager:
                         symbol, since, tail_limit, end_exclusive_ms=end_excl,
                         tf=tf_norm, retry=False,
                     )
+                    if probe is not None:
+                        probe.attempted_ranges.append((tail_since, end_excl - period_ms))
             if not page:
                 if (
                     raise_on_partial_empty_page
@@ -8712,10 +8723,6 @@ class CandlestickManager:
             tf=tf_norm,
             rows=sum(a.shape[0] for a in all_rows) if all_rows else 0,
         )
-        probe = self._candidate_probe.get()
-        if probe is not None and poll is not None and poll.attempted_until is not None:
-            if poll.start < poll.attempted_until:
-                probe.attempted_ranges.append((poll.start, poll.attempted_until - period_ms))
         if not all_rows:
             return np.empty((0,), dtype=CANDLE_DTYPE)
         return _partial_rows()
