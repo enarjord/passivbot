@@ -20,6 +20,7 @@ _REPLAY_SAMPLES = ContextVar("gpu_tuning_replay_samples", default=None)
 _COMPILATION_EVIDENCE = ContextVar("gpu_compilation_evidence", default=None)
 DESKTOP_REPLAY_TARGET_SECONDS = 0.05
 MAX_REPLAY_TARGET_SECONDS = 1.0
+CUDA_GROWTH_RESOLUTION = 256
 DESKTOP_INITIAL_REPLAY_BARS = 8
 
 
@@ -131,13 +132,14 @@ def is_auto(value):
 class BatchController:
     """Bounded hill climbing over completed work, with median smoothing.
 
-    An optional ``growth_limit`` callback caps the next doubled trial. It does
+    An optional ``growth_limit`` callback caps the next growth trial. It does
     not replace the physical ceiling or the no-argument ``can_grow`` guard.
     A long window can finish with fewer sustained, expensive observations;
     callers that omit it retain the normal sample and duration requirements.
     Largest-count comparisons require a measured change in dispatch capacity
     before accepting a new width. Repeatable-width trials require at least two
-    warm observations at their proposed width.
+    warm observations at their proposed width unless CUDA max qualifies a single
+    full replay meeting the duration floor.
     """
 
     def __init__(
@@ -159,6 +161,7 @@ class BatchController:
         growth_min_rate_ratio=1.05,
         require_repeatable_width=False,
         probe_inner_growth=False,
+        cuda_max_growth=False,
     ):
         window_samples = WINDOW if window_samples is None else window_samples
         min_seconds = MIN_SECONDS if min_seconds is None else min_seconds
@@ -195,11 +198,14 @@ class BatchController:
         self.growth_limit = growth_limit
         self.can_trial = can_trial
         self.allow_partial_batches = allow_partial_batches
+        self.cuda_max_growth = cuda_max_growth
+        self.cuda_upper = None
         self.window_samples = window_samples
         self.min_seconds = min_seconds
         self.rate_aggregation = rate_aggregation
         self.require_repeatable_width = require_repeatable_width
         self.probe_inner_growth = probe_inner_growth
+        self.single_full_window = False
         self.shrink_min_rate_ratio = float(shrink_min_rate_ratio)
         self.growth_min_rate_ratio = float(growth_min_rate_ratio)
         self.long_window_samples = long_window_samples
@@ -234,6 +240,39 @@ class BatchController:
             f"{prefix}comparison_frequency={self.last_comparison_frequency}",
         ]
 
+    @property
+    def full_width_evidence(self):
+        return self.last_comparison_count == self.width and (
+            self.single_full_window or self.last_comparison_frequency >= 2
+        )
+
+    def _bounded_growth(self, trial):
+        if self.growth_limit is None:
+            return trial
+        limit = self.growth_limit()
+        if type(limit) is not int or limit < 1:
+            raise ValueError("batch growth limit must be a positive integer")
+        return max(self.width, min(trial, limit))
+
+    def refine_cuda(self, best, upper):
+        """Use the accepted baseline's admission budget, never a failed trial's rate."""
+        rollback = self.width > best[0]
+        self.width, rate = best
+        self.baseline = None
+        self._retry_growth_width = None
+        self.cuda_upper = upper
+        trial = (self.width + upper) // 2
+        # On rollback the same baseline already admitted the larger endpoint.
+        # A newly accepted or remeasured baseline needs a fresh producer limit.
+        if not rollback:
+            trial = self._bounded_growth(trial)
+        if upper - self.width <= CUDA_GROWTH_RESOLUTION or trial == self.width:
+            self.cuda_upper = None
+            self.direction = -1
+            self.cooldown = 3
+        elif self.can_trial() and self.can_grow():
+            self._start_trial(trial, rate)
+
     def observe(self, count, seconds, *, evidence_seconds=None, cold=None):
         """Return true when a complete evidence window has been consumed."""
         # Callers can require full batches. The async service learns actual
@@ -267,7 +306,11 @@ class BatchController:
                          # fast workload consume its smoothing window early.
                          and statistics.median(self._replay_durations)
                          >= self.long_window_seconds / self.long_window_samples)
-        if not (complete or long_complete):
+        # Keep the stock smoothing and repeatability checks for mixed/partial windows.
+        single_full = (self.cuda_max_growth and count == self.width
+                       and len(self.samples) == 1 and self.seconds >= self.min_seconds)
+        self.single_full_window = single_full
+        if not (single_full or complete or long_complete):
             return
         if self.rate_aggregation in {"per_count", "largest_count"}:
             candidates = sum(count * frequency for count, frequency in self._count_frequencies.items())
@@ -305,11 +348,11 @@ class BatchController:
             # generic tuning retains its legacy plateau/growth thresholds.
             ratio = self.shrink_min_rate_ratio if shrinking else self.growth_min_rate_ratio
             effective = True
-            # Metal's intermediate probe gets one evidence window before
+            # An intermediate probe gets one evidence window before
             # reversing on failure, even if it did not fill its width.
             final_growth_probe = self.probe_inner_growth and self._trial_is_growth_retry
             if self.require_repeatable_width:
-                effective = count_frequencies.get(self.width, 0) >= 2
+                effective = single_full or count_frequencies.get(self.width, 0) >= 2
                 if not effective and not shrinking and not final_growth_probe:
                     # An underfilled trial can identify a feasible intermediate
                     # probe. Accept it only after it has its own warm window.
@@ -333,6 +376,9 @@ class BatchController:
                     *self._comparison_tokens(),
                 ])
                 self.save(self.width, rate, evidence_seconds)
+                if self.cuda_upper is not None and not shrinking:
+                    self.refine_cuda((self.width, rate), self.cuda_upper)
+                    return True
                 self.cooldown = 1
             else:
                 log_tokens("GPU auto-tune retained |", [
@@ -341,6 +387,13 @@ class BatchController:
                     "reason=insufficient_gain" if effective else "reason=width_effect_unobserved",
                     *self._comparison_tokens("trial_"),
                 ])
+                if self.cuda_max_growth and not shrinking and effective:
+                    self.refine_cuda((old_width, old_rate), self.width)
+                    return True
+                if self.cuda_upper is not None and not effective:
+                    # A partial probe is not evidence against the wider batch.
+                    # Keep its observed demand bound, without retrying it forever.
+                    self.cuda_upper = None
                 midpoint = (old_width + self.width) // 2
                 if (self.probe_inner_growth and not final_growth_probe and effective and midpoint > old_width
                         and self.last_comparison_count == self.width):
@@ -351,13 +404,25 @@ class BatchController:
                 self.cooldown = 3
             return True
         self.save(self.width, rate, evidence_seconds)
+        if self.cuda_upper is not None:
+            # Give a deferred midpoint one complete baseline window to resume.
+            # Otherwise release peer suppression and try a smaller allocation.
+            if self.full_width_evidence:
+                self.refine_cuda((self.width, rate), self.cuda_upper)
+                if self.baseline is not None or self.cuda_upper is None:
+                    return True
+            self.cuda_upper = None
+            self.direction = -1
         if self.cooldown:
             self.cooldown -= 1
             return True
         if not self.can_trial():
             return True
+        growth = self.width * 2
+        if self.cuda_max_growth and self.width >= 4096:
+            growth = self.width + 2048
         trial = (
-            min(self.ceiling, self.width * 2) if self.direction > 0 else max(1, self.width // 2)
+            min(self.ceiling, growth) if self.direction > 0 else max(1, self.width // 2)
         )
         if trial > self.width and self._retry_growth_width is not None:
             trial = min(trial, self._retry_growth_width)
@@ -365,14 +430,8 @@ class BatchController:
             self.direction *= -1
             self.cooldown = 1
             return True
-        if trial > self.width and self.growth_limit is not None:
-            # A producer may have useful demand between the current width and
-            # its doubled target. Bound that trial without changing the physical
-            # ceiling or requiring a full doubled cohort to become available.
-            growth_limit = self.growth_limit()
-            if type(growth_limit) is not int or growth_limit < 1:
-                raise ValueError("batch growth limit must be a positive integer")
-            trial = max(self.width, min(trial, growth_limit))
+        if trial > self.width:
+            trial = self._bounded_growth(trial)
         if self.direction > 0 and (trial == self.width or not self.can_grow()):
             if not self.allow_partial_batches or self.width == 1:
                 self.cooldown = 1
@@ -386,6 +445,10 @@ class BatchController:
             # Below the ceiling, give returning demand a chance to grow.
             self.direction = 1 if self.width < self.ceiling else -1
             return True
+        self._start_trial(trial, rate)
+        return True
+
+    def _start_trial(self, trial, rate):
         self.direction = -1 if trial < self.width else 1
         self.baseline = (self.width, rate)
         self._trial_is_growth_retry = trial > self.width and self._retry_growth_width is not None
@@ -396,7 +459,6 @@ class BatchController:
             f"rolling_candidates/s={rate:.3f}", "reason=throughput_probe",
             *self._comparison_tokens("baseline_"),
         ])
-        return True
 
 
 class ReplayScratchLimit(MemoryError):
