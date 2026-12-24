@@ -412,7 +412,9 @@ It then halves the remaining interval until the last accepted and rejected
 widths are at most 256 candidates apart. If a full warm trial loses more than
 30% throughput, comparable scenarios finish the pending work in smaller batches.
 This affects dispatch sizes only. Every candidate still needs all scheduled evaluations.
-Shorter evidence windows can be more sensitive to transient load.
+Shorter evidence windows can be more sensitive to transient load. Once refinement
+ends, the tuner releases the temporary bound and resumes probing after three
+evidence windows.
 
 `"off"` fixes the batch width, request accumulation and temporal history-chunk
 policy, with a width ceiling of 64 when `batch_size` is automatic. CPU consumption

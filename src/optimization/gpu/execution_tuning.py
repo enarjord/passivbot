@@ -67,6 +67,12 @@ class ExecutionBatchTuner:
         return {name: dict(item) if isinstance(item, dict) else item
                 for name, item in value.items()}
 
+    def _evict(self, dataset_id):
+        self._demand.pop(dataset_id, None)
+        self._held_widths.pop(dataset_id, None)
+        self._slow_growth.pop(dataset_id, None)
+        return self.controllers.pop(dataset_id, None)
+
     def constrain(self, dataset_id, ceiling, *, split=False, transport=None):
         """Apply the prepared replay's dispatch bound on its owning worker."""
         transport_changed = self.enabled and transport is not None and (
@@ -75,11 +81,9 @@ class ExecutionBatchTuner:
         if self.enabled and transport is not None:
             self._transports[dataset_id] = transport
         if transport_changed or self._ceilings.get(dataset_id) != ceiling:
-            self._slow_growth.pop(dataset_id, None)
             # Preparation/retry may change capacity before this replay's
             # completion is observed. Its old allocation-shape evidence expires.
-            controller = self.controllers.pop(dataset_id, None)
-            self._demand.pop(dataset_id, None)
+            controller = self._evict(dataset_id)
             if controller is not None and (transport_changed or self._max_throughput):
                 self._restart_widths[dataset_id] = self._accepted_width(controller)
         self._ceilings[dataset_id] = ceiling
@@ -90,8 +94,7 @@ class ExecutionBatchTuner:
             for other_id, other in list(self.controllers.items()):
                 accepted = self._accepted_width(other)
                 if other.ceiling > ceiling_cap or max(other.width, accepted) > ceiling_cap:
-                    self.controllers.pop(other_id)
-                    self._demand.pop(other_id, None)
+                    self._evict(other_id)
                     self._restart_widths[other_id] = min(ceiling_cap, accepted)
             for other_id, restart_width in list(self._restart_widths.items()):
                 if restart_width > ceiling_cap:
@@ -135,12 +138,13 @@ class ExecutionBatchTuner:
 
     def _guard_cuda_growth(self, dataset_id, controller, previous, width):
         """Share only a severe rejection, never an acceptance or another dataset's rate."""
-        if previous and width > previous[0]:
+        if controller.cuda_upper is None:
+            self._slow_growth.pop(dataset_id, None)
+        elif previous and width > previous[0]:
             if (controller.single_full_window
                     and controller.last_window_rate < previous[1] * CUDA_SEVERE_RATE_RATIO):
                 self._slow_growth[dataset_id] = (previous[0], width, previous[1])
-            if controller.cuda_upper is not None:
-                self._held_widths[dataset_id] = self._accepted_width(controller)
+            self._held_widths[dataset_id] = self._accepted_width(controller)
 
         if not self._slow_growth:
             return
@@ -159,8 +163,7 @@ class ExecutionBatchTuner:
             peer.refine_cuda(peer.baseline, peer.width)
 
     def _growth_limit(self, dataset_id, controller):
-        full_width = (controller.last_comparison_count == controller.width
-                      and (controller.last_comparison_frequency >= 2 or controller.single_full_window))
+        full_width = controller.full_width_evidence
         limit = controller.ceiling if self._expandable_producer and full_width else self._demand[dataset_id]
         if self._host_preparation is None:
             return limit
@@ -181,8 +184,7 @@ class ExecutionBatchTuner:
             return min(self.initial, limit)
         controller = self.controllers.get(dataset_id)
         if controller is None or controller.ceiling != limit:
-            self._held_widths.pop(dataset_id, None)
-            self._slow_growth.pop(dataset_id, None)
+            self._evict(dataset_id)
             if controller is not None and self._max_throughput:
                 self._restart_widths[dataset_id] = min(limit, self._accepted_width(controller))
             self._demand[dataset_id] = 0

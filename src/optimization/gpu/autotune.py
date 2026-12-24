@@ -240,18 +240,38 @@ class BatchController:
             f"{prefix}comparison_frequency={self.last_comparison_frequency}",
         ]
 
+    @property
+    def full_width_evidence(self):
+        return self.last_comparison_count == self.width and (
+            self.single_full_window or self.last_comparison_frequency >= 2
+        )
+
+    def _bounded_growth(self, trial):
+        if self.growth_limit is None:
+            return trial
+        limit = self.growth_limit()
+        if type(limit) is not int or limit < 1:
+            raise ValueError("batch growth limit must be a positive integer")
+        return max(self.width, min(trial, limit))
+
     def refine_cuda(self, best, upper):
-        """Keep the confirmed rate as the lower endpoint, never a failed trial's rate."""
+        """Use the accepted baseline's admission budget, never a failed trial's rate."""
+        rollback = self.width > best[0]
         self.width, rate = best
         self.baseline = None
-        self.cuda_upper = upper
         self._retry_growth_width = None
-        self.direction = 1
-        self.cooldown = 0
-        if upper - self.width <= CUDA_GROWTH_RESOLUTION:
-            return
-        if self.can_trial() and self.can_grow():
-            self._start_trial((self.width + upper) // 2, rate)
+        self.cuda_upper = upper
+        trial = (self.width + upper) // 2
+        # On rollback the same baseline already admitted the larger endpoint.
+        # A newly accepted or remeasured baseline needs a fresh producer limit.
+        if not rollback:
+            trial = self._bounded_growth(trial)
+        if upper - self.width <= CUDA_GROWTH_RESOLUTION or trial == self.width:
+            self.cuda_upper = None
+            self.direction = -1
+            self.cooldown = 3
+        elif self.can_trial() and self.can_grow():
+            self._start_trial(trial, rate)
 
     def observe(self, count, seconds, *, evidence_seconds=None, cold=None):
         """Return true when a complete evidence window has been consumed."""
@@ -385,7 +405,7 @@ class BatchController:
             return True
         self.save(self.width, rate, evidence_seconds)
         if self.cuda_upper is not None:
-            if self.single_full_window:
+            if self.full_width_evidence:
                 self.refine_cuda((self.width, rate), self.cuda_upper)
             return True
         if self.cooldown:
@@ -405,14 +425,8 @@ class BatchController:
             self.direction *= -1
             self.cooldown = 1
             return True
-        if trial > self.width and self.growth_limit is not None:
-            # A producer may have useful demand between the current width and
-            # its growth target. Bound that trial without changing the physical
-            # ceiling or requiring a full doubled cohort to become available.
-            growth_limit = self.growth_limit()
-            if type(growth_limit) is not int or growth_limit < 1:
-                raise ValueError("batch growth limit must be a positive integer")
-            trial = max(self.width, min(trial, growth_limit))
+        if trial > self.width:
+            trial = self._bounded_growth(trial)
         if self.direction > 0 and (trial == self.width or not self.can_grow()):
             if not self.allow_partial_batches or self.width == 1:
                 self.cooldown = 1

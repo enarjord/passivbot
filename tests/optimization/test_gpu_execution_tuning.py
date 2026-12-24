@@ -778,7 +778,8 @@ def test_cuda_max_growth_refines_until_resolution():
     assert warm_width(policy, 230) == 6912
     assert policy.accepted_cohort_width == 6656
     assert warm_width(policy, 231) == 6656
-    assert [warm_width(policy, 230) for _ in range(6)] == [6656] * 6
+    assert [warm_width(policy, 230) for _ in range(3)] == [6656] * 3
+    assert warm_width(policy, 230) == 3328
 
 
 def test_cuda_max_growth_accepts_midpoint_and_respects_non_power_of_two_ceiling():
@@ -887,3 +888,49 @@ def test_cuda_max_growth_still_checks_headroom():
     """A warm full replay alone cannot override memory pressure."""
     policy = cuda_growth_policy(4096, headroom=lambda: False)
     assert warm_width(policy, 200) <= 4096
+
+
+def test_cuda_midpoint_rechecks_host_limit_after_gain():
+    policy = cuda_growth_policy(2048, host_preparation=(2048, 0.004))
+    assert warm_width(policy, 100) == 4096
+    assert warm_width(policy, 50) == 3072
+    # This accepted rate exceeds the host budget for another growth step.
+    assert warm_width(policy, 150) == 3072
+    assert policy.accepted_cohort_width == 3072
+
+
+def test_cuda_short_windows_resume_deferred_midpoint():
+    available = True
+    policy = cuda_growth_policy(2048, headroom=lambda: available)
+    for seconds, available, expected in [(1, True, 4096), (2.5, False, 2048), (1, True, 3072)]:
+        width = policy.width("a", 8192)
+        for _ in range(EVIDENCE_SAMPLES):
+            policy.observe("a", width, seconds, backlog=0, closing=False, cold=False)
+        assert policy.next_cohort_width() == expected
+
+
+def test_cuda_convergence_releases_peer_guard_and_allows_regrowth():
+    policy = cuda_growth_policy(2048)
+    assert warm_width(policy, 100) == 4096
+    assert warm_width(policy, 40) == 3072
+    assert warm_width(policy, 100) == 2560
+    assert warm_width(policy, 100) == 2304
+    assert warm_width(policy, 100) == 2048
+    for _ in range(12):
+        if warm_width(policy, 100 if policy.width("a", 8192) >= 2048 else 50) == 4096:
+            break
+    assert policy.width("a", 8192) == 4096
+    assert warm_width(policy, 150) == policy.accepted_cohort_width == 4096
+
+
+def test_cuda_shared_ceiling_evicts_suppression_before_peer_replay():
+    policy = cuda_growth_policy(2048)
+    assert warm_width(policy, 100) == 4096
+    policy.observe("a", 4096, 100, backlog=0, closing=False, cold=False)
+    assert policy.width("a", 8192) == 2048
+    policy.constrain("b", 5000)
+    assert "a" not in policy._held_widths
+    policy.constrain("c", 8192)
+    assert policy.width("c", 8192) == 2048
+    policy.observe("c", 2048, 20.48, backlog=0, closing=False, cold=False)
+    assert policy.width("c", 8192) == 4096

@@ -525,7 +525,12 @@ after cooldown. GPU `max` can use a repeatedly observed intermediate width for i
 Metal `max` can try one midpoint after a failed full growth trial before reversing direction.
 Expandable CUDA `max` instead bisects the interval between a confirmed width and a
 failed full growth trial. Each midpoint uses the last accepted rate for comparison.
-At a gap of 256 candidates or less the controller keeps the accepted width.
+A smaller retry after rollback fits the previously admitted growth step. A new
+baseline must pass the host preparation limit again. If headroom returns, either
+a long full replay or a repeatable full-width window can restart refinement.
+At a gap of 256 candidates or less, or when the producer cannot support growth,
+the controller clears the bound and its peer suppression. After three evidence
+windows it resumes normal tuning with a smaller trial.
 If a single full warm probe loses more than 30% throughput, the service suppresses
 the same growth step for pending or lagging datasets with matching exchange, coin
 columns, metrics, sides, transport and capacity. The slower baseline must also
