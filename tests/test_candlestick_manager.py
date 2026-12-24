@@ -4584,8 +4584,9 @@ async def test_partial_gap_recovery_defers_and_preserves_unresolved_minutes(
     cm._save_known_gaps_enhanced(symbol, gaps)
     calls = []
 
-    async def fetch_paginated(_symbol, since, end_exclusive, **_kwargs):
+    async def fetch_paginated(_symbol, since, end_exclusive, *, attempted_pages, **_kwargs):
         calls.append((since, end_exclusive))
+        attempted_pages.append((since, end_exclusive - ONE_MIN_MS))
         return np.array(
             [(recovered, 1.5, 1.5, 1.5, 1.5, 1.0)],
             dtype=CANDLE_DTYPE,

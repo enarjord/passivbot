@@ -629,7 +629,7 @@ async def test_empty_held_page_contradicting_cached_hours_retries_promptly(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tf,step", [("1m", M), ("1h", H)])
-async def test_checked_tail_only_delays_background_until_next_bucket_or_deadline(tmp_path, tf, step):
+async def test_checked_tail_delays_only_the_background_scan(tmp_path, tf, step):
     source = Source()
     now = 100 * step + 5000
     with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
@@ -638,12 +638,15 @@ async def test_checked_tail_only_delays_background_until_next_bucket_or_deadline
         await cm.get_candles(SYMBOL, start_ts=98 * step, timeframe=tf)
 
         def health():
-            return cm.get_completed_candle_health(SYMBOL, {tf: 2}, now_ms=now)["timeframes"][tf]
+            count = now // step - 98
+            return cm.get_completed_candle_health(SYMBOL, {tf: count}, now_ms=now)["timeframes"][tf]
 
         now += 3000
         assert health()["refresh_needed"]
         assert not health()["candidate_refresh_needed"]
-        now = min(101 * step, 100 * step + 5000 + 15 * M)
+        now = 100 * step + 5000 + 15 * M - 1
+        assert not health()["candidate_refresh_needed"]
+        now += 1
         assert health()["candidate_refresh_needed"]
 
 
@@ -787,4 +790,117 @@ async def test_invalid_page_uses_fetch_failure_policy_without_gap_evidence(tmp_p
                 )
         assert isinstance(error.value.__cause__, ValueError)
         assert not pages
+        assert not cm._get_known_gaps_enhanced(SYMBOL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue,prefix", [("bitunix", True), ("bitunix", False), ("hyperliquid", False)])
+async def test_present_completion_charges_only_existing_due_minutes(tmp_path, venue, prefix):
+    source = Source()
+    source.id = venue
+    now = 512 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        rows = [row(n * M) for n in range(390, 506 if prefix else 508)]
+        cm._persist_batch(SYMBOL, np.array(rows, dtype=CANDLE_DTYPE), timeframe="1m", merge_cache=True)
+        if prefix:
+            for _ in range(_GAP_MAX_RETRIES):
+                await cm.repair_completed_minute_page(SYMBOL, 506 * M, 507 * M)
+        plan = cm.plan_rms_history_repair(SYMBOL, 60.0, now_ms=now)
+        assert plan == (508 * M, 510 * M)
+        await cm.repair_completed_minute_page(SYMBOL, *plan)
+        if venue == "hyperliquid":
+            now += 5 * M
+
+        async def read(expected_calls, retry_count):
+            source.calls.clear()
+            await cm.get_candles(
+                SYMBOL, start_ts=(now // M - 120) * M, standardize=False,
+                max_age_ms=1 if prefix else None,
+            )
+            assert [since // M for _, since, _ in source.calls] == expected_calls
+            gaps = cm._get_known_gaps_enhanced(SYMBOL)
+            assert gaps[-1]["end_ts"] == 510 * M  # The open suffix has no retry record.
+            assert gaps[-1]["retry_count"] == retry_count
+
+        await read([508], 2)
+        await read([], 2)
+        now += 5000
+        if venue == "hyperliquid":
+            await read([511], 2)
+        else:
+            await read([508], 3)
+            now += 5000
+            await read([511], 3)
+
+
+@pytest.mark.asyncio
+async def test_empty_wide_tail_leaves_unprobed_due_minutes_unchanged(tmp_path):
+    source = Source()
+    source.id = "bitunix"
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: 1000 * M
+        cm._persist_batch(SYMBOL, np.array([row(499 * M)], dtype=CANDLE_DTYPE), timeframe="1m")
+        for start in (502, 702, 902):
+            await cm.repair_completed_minute_page(SYMBOL, start * M, (start + 2) * M)
+
+        source.calls.clear()
+        await cm.get_candles(SYMBOL, start_ts=499 * M, standardize=False)
+        assert [(since // M, limit) for _, since, limit in source.calls] == [(500, 200), (800, 200)]
+        assert [
+            (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+            for g in cm._get_known_gaps_enhanced(SYMBOL)
+        ] == [(502, 504, 2), (702, 704, 1), (902, 904, 2)]
+
+
+@pytest.mark.asyncio
+async def test_quiet_candidate_delay_yields_to_history_and_new_observations(tmp_path):
+    source = Source()
+    now = 100 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(98 * M)], dtype=CANDLE_DTYPE), timeframe="1m")
+        await cm.get_candles(SYMBOL, start_ts=98 * M)
+        now += 3 * M
+
+        def needed(length):
+            report = cm.get_completed_candle_health(SYMBOL, {"1m": length}, now_ms=now)
+            return report["timeframes"]["1m"]["candidate_refresh_needed"]
+
+        assert not needed(5)
+        assert needed(6)  # Minute 97 was never checked.
+        cm._add_known_gap(SYMBOL, 99 * M, 99 * M)
+        assert needed(5)  # A recorded gap is now due in the checked tail.
+        source.rows = [row(n * M) for n in (99, 100, 101)]
+        data = await cm.get_candles(SYMBOL, start_ts=98 * M)
+        assert data["ts"][-1] == 101 * M
+        assert len(source.calls) > 1
+        cm._persist_batch(SYMBOL, np.array([row(102 * M)], dtype=CANDLE_DTYPE), timeframe="1m")
+        now += M
+        assert needed(6)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["bybit", "bitunix"])
+async def test_history_planner_does_not_repeat_the_refresh_in_the_same_read(tmp_path, venue):
+    class Market(Source):
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            self.calls.append(since // M)
+            return [
+                row(n * M) for n in range(since // M, min(4333, since // M + limit))
+                if n < 4320 or n >= 4332 or elapsed >= 15
+            ]
+
+    source = Market()
+    source.id = venue
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        now = 4333 * M + 5000
+        cm._now_ms_callback = lambda: now
+        initial = np.array([row(n * M) for n in range(1300, 4320)], dtype=CANDLE_DTYPE)
+        cm._persist_batch(SYMBOL, initial, timeframe="1m", merge_cache=True)
+        for elapsed in (0, 10, 20):
+            now = 4333 * M + 5000 + elapsed * 1000
+            data = await cm.get_candles(SYMBOL, start_ts=1333 * M, standardize=False, max_age_ms=M)
+            assert data.size == (2988 if elapsed < 15 else 3000)
+        assert source.calls == [4289, 4320, 4320]
         assert not cm._get_known_gaps_enhanced(SYMBOL)

@@ -79,8 +79,13 @@ saves corrections to earlier candles. A new minute or an urgent
 boundary poll can trigger another request sooner. Routine overlap lets
 the bot pick up late candles. During historical repair, the original
 poll counts gaps it checked between observed candles, even if both were
-already cached. Sharing it uses no additional retries.
-A missing minute supplies no price or volume.
+already cached. The same read skips those gaps during the next repair step.
+Sharing a poll uses no additional retries.
+
+Forager can wait up to 15 minutes before checking a quiet candidate again
+if the first missing minute is still in the range it checked. Earlier missing
+history and recorded gaps due for retry can trigger a check sooner. This wait
+does not apply to held positions. A missing minute supplies no price or volume.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.

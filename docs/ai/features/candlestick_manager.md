@@ -411,8 +411,11 @@ results and cancellation propagate.
    RMS pages share the fetch budget without extending the freshness target. Coverage
    inspections keep long disk windows out of the runtime candle cache. Forager uses the
    manager's current `candidate_refresh_needed` on every scan. With a cached basis,
-   only a checked tail can defer candidate refresh, until the next bucket or 15 minutes,
-   whichever comes first. Unprobed pages and independently due gaps remain eligible.
+   a quiet 1m candidate can wait 15 minutes across minute boundaries while its first
+   missing minute remains inside the checked tail. Newly observed candles through
+   the checked endpoint, earlier unprobed history and due recorded gaps bypass the
+   wait. A checked 1h tail can wait until the next hour or 15 minutes, whichever
+   comes first.
    Ordinary strategy reads retain their own latest-bucket eligibility. Transport failures
    and completely empty minute series retain a separate bounded scheduler backoff. Dense post-listing history
    shorter than the configured 1h warmup remains unavailable until enough real buckets exist.
@@ -765,11 +768,12 @@ candle at the same finalized endpoint. Persist valid overlap corrections. An emp
 a valid page reaching the forming minute, or a short overlap repeating the previous tail can
 finish the poll. Rejected rows prevent sharing. A non-sequence response follows the
 connector failure policy before pagination or contextual verification can use it.
-Routine overlap retries due gaps already on record. It keeps newly missing minutes
-eligible for late publication. When a long live read requests historical repair, its
-refresh also records internal gaps within attempted pages in the repair window,
-excluding covered and deferred minutes. Cached rows can bound a gap even on an
-empty response. Reusing the result advances
+Routine overlap, live tail completion and targeted repair count existing due gaps
+on the pages actually probed. Keep newly missing minutes eligible for late publication.
+When a long live read requests historical repair, its refresh also records internal
+gaps within attempted pages in the repair window, excluding covered and deferred
+minutes. Cached rows can bound a gap even on an empty response. The historical
+planner skips those attempts for the rest of that read. Reusing the result advances
 neither retry counts nor freshness checkpoints. No missing minute earns continuity proof.
 New minutes, urgent boundary polls, strict or forced reads and integrity audits bypass reuse.
 A stalled ordinary read spanning more than one page may probe the newest page once so a
