@@ -265,3 +265,32 @@ async def test_partial_tail_and_targeted_repair_share_one_retry(cm, ttl):
     rows = await cm.get_candles("X", start_ts=4994 * M, max_age_ms=ttl, standardize=False)
     assert rows["ts"].tolist() == [n * M for n in range(4994, 5000)]
     assert not cm._get_known_gaps_enhanced("X")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap_row", [False, True])
+async def test_long_read_does_not_recharge_the_overlap_while_repairing_older_holes(cm, overlap_row):
+    seed(cm, first=1000, stop=4999, omit={4992, 4996})
+    source = cm.exchange
+
+    async def bounded(symbol, timeframe, since, limit, params):
+        source.calls.append(since // M)
+        return [r for r in source.rows if since <= r[0] < since + limit * M]
+
+    source.fetch_ohlcv = bounded
+
+    async def read():
+        return await cm.get_candles("X", start_ts=1000 * M, max_age_ms=1, standardize=False)
+
+    source.rows = [row(4998)] if overlap_row else []
+    for count in (1, 2):
+        await read()
+        assert {g["start_ts"] // M: g["retry_count"] for g in cm._get_known_gaps_enhanced("X")} == {
+            4992: count, 4996: count,
+        }
+        source.now += 5000
+        seed(cm, first=4999, stop=5000)
+    source.rows = [row(4992), row(4996)]
+    cm._urgent_1m_symbols_provider = lambda: ["X"]
+    assert (await read()).size == 4000
+    assert not cm._get_known_gaps_enhanced("X")

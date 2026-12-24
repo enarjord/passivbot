@@ -5747,12 +5747,21 @@ class CandlestickManager:
                 ranges.append((overlap_start, overlap_end))
         return ranges
 
+    def _charge_gap_once(
+        self, symbol: str, start: int, end: int, reason: str, charged: list[tuple[int, int]]
+    ) -> None:
+        """All pages and repair paths in one read share this list of actual debits."""
+        for lo, hi in self._subtract_minute_spans([(start, end)], sorted(charged)):
+            self._add_known_gap(symbol, lo, hi, reason=reason)
+            charged.append((lo, hi))
+
     def _stamp_unresolved_gap_attempts(
         self,
         symbol: str,
         attempted_ranges: List[Tuple[int, int]],
         fetched: np.ndarray,
         *,
+        charged: list[tuple[int, int]],
         query_rows: Optional[np.ndarray] = None,
         authoritative_start_ts: Optional[int] = None,
     ) -> None:
@@ -5775,7 +5784,7 @@ class CandlestickManager:
                             symbol, start, end, reason="pre_inception", retry_count=_GAP_MAX_RETRIES
                         )
                     else:
-                        self._add_known_gap(symbol, start, end, reason=GAP_REASON_FETCH_FAILED)
+                        self._charge_gap_once(symbol, start, end, GAP_REASON_FETCH_FAILED, charged)
 
     def _fetch_ranges_excluding_deferred_gaps(
         self,
@@ -8080,7 +8089,7 @@ class CandlestickManager:
         return provider is not None and symbol in provider()
 
     def _begin_minute_poll(
-        self, symbol: str, start: int, end_exclusive: int, *, ordinary: bool
+        self, symbol: str, start: int, end_exclusive: int, *, ordinary: bool, charged: list[tuple[int, int]],
     ) -> Optional[_MinutePoll]:
         """Under the fetch lock, return None only for a fully checked live range."""
         now = self._now_ms()
@@ -8096,7 +8105,7 @@ class CandlestickManager:
                 if lo <= start and end == end_exclusive and 0 <= now - at < _EMPTY_MINUTE_POLL_MS:
                     return None
             self._empty_minute_polls.pop(symbol, None)
-        return _MinutePoll(start, end_exclusive, ordinary)
+        return _MinutePoll(start, end_exclusive, ordinary, charged=charged)
 
     def _finish_minute_poll(self, symbol: str, poll: _MinutePoll) -> None:
         if poll.empty_at_ms is not None and poll.end_exclusive == _floor_minute(poll.empty_at_ms):
@@ -8105,14 +8114,8 @@ class CandlestickManager:
     def _stamp_minute_poll(
         self, symbol: str, poll: _MinutePoll, fetched: np.ndarray, existing: np.ndarray,
         *, repair_start: Optional[int] = None,
-        charged: Optional[list[tuple[int, int]]] = None,
     ) -> None:
-        """Charge checked minutes once, excluding holes recorded by pagination."""
-        # A partial tail can become an internal gap during this read. Keep
-        # pagination, overlap refresh and targeted repair on one retry count.
-        if charged is None:
-            charged = []
-        charged.extend(poll.charged)
+        """Stamp checked gaps, leaving the unpublished suffix open."""
         end = poll.checked_until if poll.checked_until is not None else poll.end_exclusive
         through = end - ONE_MIN_MS
         if through < poll.start:
@@ -8127,9 +8130,9 @@ class CandlestickManager:
                 hi = min(through, max(int(part[-1]["ts"]) for part in bounds))
                 if lo <= hi:
                     due = self._subtract_minute_spans(due, [(lo, hi)]) + [(lo, hi)]
-        pending = self._subtract_minute_spans(sorted(due), sorted(charged))
-        self._stamp_unresolved_gap_attempts(symbol, pending, fetched, query_rows=existing)
-        charged.extend(pending)
+        self._stamp_unresolved_gap_attempts(
+            symbol, due, fetched, query_rows=existing, charged=poll.charged,
+        )
 
     async def _fetch_minute_range(
         self, symbol: str, poll: _MinutePoll, on_batch: Callable[[np.ndarray], None],
@@ -8215,6 +8218,8 @@ class CandlestickManager:
                 end_excl - period_ms
             )
 
+        # Rejected rows invalidate reuse, but they still belong to this read.
+        charged = minute_poll.charged if minute_poll is not None else []
         while since < end_excl:
             self._raise_if_shutdown_requested("fetch_ohlcv_paginated")
             self._remote_fetch_time_remaining()
@@ -8439,24 +8444,16 @@ class CandlestickManager:
                             ):
                                 # An invalid supplied bucket is not an omitted
                                 # no-tick interval, even when valid rows bracket it.
-                                self._add_known_gap(
-                                    symbol, gap_start, gap_end,
-                                    reason=GAP_REASON_FETCH_FAILED,
+                                self._charge_gap_once(
+                                    symbol, gap_start, gap_end, GAP_REASON_FETCH_FAILED, charged
                                 )
                             else:
                                 self._record_verified_gap(symbol, gap_start, gap_end)
                     if prev_last_ts is not None and first_ts > prev_last_ts + period_ms:
-                        gap_start = int(prev_last_ts + period_ms)
-                        gap_end = int(first_ts - period_ms)
-                        self._add_known_gap(
-                            symbol,
-                            gap_start,
-                            gap_end,
-                            reason=GAP_REASON_AUTO,
-                            increment_retry=True,
+                        self._charge_gap_once(
+                            symbol, int(prev_last_ts + period_ms), int(first_ts - period_ms),
+                            GAP_REASON_AUTO, charged,
                         )
-                        if minute_poll is not None:
-                            minute_poll.charged.append((gap_start, gap_end))
                 except Exception:
                     pass
 
@@ -10713,6 +10710,7 @@ class CandlestickManager:
                                         symbol, s2,
                                         span_end_excl + ONE_MIN_MS if sparse_page else span_end_excl,
                                         ordinary=ordinary and not historical and not sparse_page,
+                                        charged=charged,
                                     )
                                     if poll is None:
                                         continue
@@ -10759,11 +10757,9 @@ class CandlestickManager:
                                     pending_tail.append((s2, attempted_end))
                                     if pending_tail[0][0] <= retry_end:
                                         self._stamp_unresolved_gap_attempts(
-                                            symbol, self._subtract_minute_spans(
-                                                [(lo, min(hi, retry_end)) for lo, hi in pending_tail],
-                                                poll.charged,
-                                            ),
-                                            fetched, query_rows=sub,
+                                            symbol,
+                                            [(lo, min(hi, retry_end)) for lo, hi in pending_tail],
+                                            fetched, query_rows=sub, charged=charged,
                                             authoritative_start_ts=authoritative_start_ts,
                                         )
                                         pending_tail = [
@@ -10804,7 +10800,7 @@ class CandlestickManager:
                     if first is None:
                         break
                     poll = self._begin_minute_poll(
-                        symbol, first, end_excl, ordinary=ordinary and not historical,
+                        symbol, first, end_excl, ordinary=ordinary and not historical, charged=charged,
                     )
                     if poll is None:
                         break
@@ -10825,7 +10821,7 @@ class CandlestickManager:
                     if fetched.size and not persisted_batches:
                         _persist_tail_batch(fetched)
                     if poll.ordinary:
-                        self._stamp_minute_poll(symbol, poll, fetched, sub, charged=charged)
+                        self._stamp_minute_poll(symbol, poll, fetched, sub)
                     self._finish_minute_poll(symbol, poll)
                     arr = load_query_rows()
                     sub = self._slice_ts_range(arr, start_ts, end_ts)
@@ -10990,7 +10986,7 @@ class CandlestickManager:
                                     last_refresh_ms=now,
                                 )
 
-                            poll = _MinutePoll(fetch_start, end_excl_gap, False)
+                            poll = _MinutePoll(fetch_start, end_excl_gap, False, charged=charged)
                             fetched = await self._fetch_minute_range(
                                 symbol, poll, _persist_gap_batch, strict=max_age_ms == 0,
                             )
@@ -11008,7 +11004,7 @@ class CandlestickManager:
                                 last_refresh_ms=now,
                             )
                         if contextual_bounds is None:
-                            self._stamp_minute_poll(symbol, poll, fetched, sub, charged=charged)
+                            self._stamp_minute_poll(symbol, poll, fetched, sub)
                         else:
                             if contextual_verified:
                                 self._record_verified_gap(
@@ -14318,9 +14314,10 @@ class CandlestickManager:
                 )
             )
             any_rows = False
+            charged = _charged if _charged is not None else []
             for fetch_start, fetch_end in fetch_ranges:
                 poll = self._begin_minute_poll(
-                    symbol, fetch_start, fetch_end + ONE_MIN_MS,
+                    symbol, fetch_start, fetch_end + ONE_MIN_MS, charged=charged,
                     ordinary=coalesce_empty and not (
                         force_overlap or raise_on_partial_empty_page
                         or skip_if_refreshed_since_ms is not None
@@ -14336,7 +14333,7 @@ class CandlestickManager:
                     _persist_refresh_batch(fetched)
                 any_rows |= persisted_batches
                 self._stamp_minute_poll(
-                    symbol, poll, fetched, existing, repair_start=repair_start, charged=_charged
+                    symbol, poll, fetched, existing, repair_start=repair_start
                 )
                 if (
                     not any_rows and poll.end_exclusive == end_exclusive
