@@ -8242,14 +8242,19 @@ class CandlestickManager:
 
     def _stamp_minute_poll(
         self, symbol: str, poll: _CandlePoll, fetched: np.ndarray, existing: np.ndarray,
-        *, repair_start: Optional[int] = None,
+        *, repair_start: Optional[int] = None, targeted: bool = False,
     ) -> None:
         """Charge due gaps within the attempted pages, even on a rejected response."""
         end = poll.attempted_until if poll.attempted_until is not None else poll.end_exclusive
         through = end - ONE_MIN_MS
         if through < poll.start:
             return
-        due = self._due_unverified_gap_ranges(symbol, poll.start, through)
+        # A targeted hole can have incomplete retry metadata. Charge its
+        # whole attempted interval, keeping an open live suffix eligible.
+        if targeted and existing.size and int(existing[-1]["ts"]) >= end:
+            due = [(poll.start, through)]
+        else:
+            due = self._due_unverified_gap_ranges(symbol, poll.start, through)
         if repair_start is not None and poll.empty_at_ms is not None:
             # The long-read planner may now skip this page. Include bounded
             # internal holes but leave the unpublished suffix open.
@@ -11126,7 +11131,7 @@ class CandlestickManager:
                                 last_refresh_ms=now,
                             )
                         if contextual_bounds is None:
-                            self._stamp_minute_poll(symbol, poll, fetched, sub)
+                            self._stamp_minute_poll(symbol, poll, fetched, sub, targeted=True)
                         else:
                             if contextual_verified:
                                 self._record_verified_gap(

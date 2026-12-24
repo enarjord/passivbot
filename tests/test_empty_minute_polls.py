@@ -317,9 +317,9 @@ async def test_refresh_and_repair_share_retries_even_when_poll_reuse_is_bypassed
         if gap["start_ts"] <= 4996 * M <= gap["end_ts"]
     ]
     if mode == "repair":
-        # Explicit gap refetch clears prior evidence. Only the historical
-        # planner creates a new record for an unknown hole on an empty page.
-        assert counts == ([1] if start == 1000 else [])
+        # Explicit gap refetch clears prior evidence. Both planners charge
+        # the new attempt once for the bounded hole.
+        assert counts == [1]
     else:
         assert counts == [2]
 
@@ -375,3 +375,29 @@ async def test_rejected_refresh_charges_only_the_attempted_page(cm):
     assert cm.get_last_refresh_ms("X") == checkpoint
     await cm.refresh("X")
     assert len(cm.exchange.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["empty", "invalid", "stale", "duplicate"])
+async def test_partly_recorded_repairs_yield_to_later_gaps(cm, bad):
+    holes = [4800, 4810, 4820]
+    seed(cm, first=4700, stop=5000, omit={4830, *holes, *(n + 1 for n in holes)})
+    for n in holes:
+        cm._add_known_gap("X", n * M, n * M)
+
+    async def fetch(symbol, timeframe, since, limit, params):
+        n = since // M
+        cm.exchange.calls.append(n)
+        if n == 4830:
+            return [row(n)]
+        return {
+            "empty": [], "invalid": [row(n, -1)], "stale": [row(n - 1)],
+            "duplicate": [row(n - 1), row(n - 1)],
+        }[bad]
+
+    cm.exchange.fetch_ohlcv = fetch
+    for _ in range(4):
+        rows = await cm.get_candles("X", start_ts=4700 * M, standardize=False)
+        cm.exchange.now += 2500
+    assert 4830 * M in rows["ts"], cm.exchange.calls
+    assert len(cm.exchange.calls) <= 10
