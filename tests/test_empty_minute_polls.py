@@ -378,20 +378,23 @@ async def test_rejected_refresh_charges_only_the_attempted_page(cm):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad", ["empty", "invalid", "stale", "duplicate"])
-async def test_partly_recorded_repairs_yield_to_later_gaps(cm, bad):
+@pytest.mark.parametrize("initial", [1, 3])
+async def test_partly_recorded_repairs_yield_to_later_gaps(cm, bad, initial):
     holes = [4800, 4810, 4820]
     seed(cm, first=4700, stop=5000, omit={4830, *holes, *(n + 1 for n in holes)})
     for n in holes:
-        cm._add_known_gap("X", n * M, n * M)
+        cm._add_known_gap("X", n * M, n * M, retry_count=initial)
 
     async def fetch(symbol, timeframe, since, limit, params):
         n = since // M
         cm.exchange.calls.append(n)
         if n == 4830:
             return [row(n)]
+        # Repeat the preceding real candle without filling the recorded prefix.
+        previous = row(n - 2 if initial == 3 else n - 1)
         return {
-            "empty": [], "invalid": [row(n, -1)], "stale": [row(n - 1)],
-            "duplicate": [row(n - 1), row(n - 1)],
+            "empty": [], "invalid": [row(n, -1)], "stale": [previous],
+            "duplicate": [previous, previous],
         }[bad]
 
     cm.exchange.fetch_ohlcv = fetch
