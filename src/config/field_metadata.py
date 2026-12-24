@@ -84,9 +84,9 @@ def enrich_fields(fields):
                                 denominator=("offspring candidates" if path[-1] == "mutation_probability" else
                                              "candidate coordinates conditional on mutation" if path[-1].startswith("mutation_") else
                                              "parent-pair coordinates conditional on crossover"),
-                                description=("Per-candidate polynomial-mutation gate; auto is 1 / max(1, vector length)."
+                                description=("Per-candidate polynomial-mutation gate. Auto is 0.9."
                                              if path[-1] == "mutation_probability" else
-                                             "Conditional per-variable polynomial-mutation gate; auto is min(0.5, 1 / max(1, vector length))."
+                                             "Conditional per-variable polynomial-mutation gate; auto is min(0.5, 1 / max(1, parameters whose bounds allow more than one value))."
                                              if path[-1].startswith("mutation_") else
                                              "Per-variable simulated-binary-crossover gate; external pymoo candidate crossover policy is unchanged."))
         elif path[:1] == ("live",):

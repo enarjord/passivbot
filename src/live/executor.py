@@ -627,44 +627,8 @@ def _confirmed_uncovered_close_groups(
 ) -> tuple[dict, dict, dict]:
     """Return uncovered groups, account proof and resting closes (None if ambiguous)."""
 
-    def blocked(reason, *, surface=None):
-        proof = {"reason": reason}
-        if surface is not None:
-            proof["surface"] = surface
-        return {}, proof, {}
-
-    if snapshot is None:
-        return blocked("planning_snapshot_missing")
-    generation = getattr(snapshot, "account_invalidation_generation", None)
-    if generation is None:
-        return blocked("account_generation_missing")
-    if generation != getattr(bot, "_account_invalidation_generation", 0):
-        return blocked("account_generation_changed")
-
-    surfaces = ("positions", "open_orders")
-    stamps = {stamp.name: stamp for stamp in getattr(snapshot, "surfaces", ())}
-    if any(name not in stamps for name in surfaces):
-        return blocked("missing_snapshot_surfaces")
-    ledger = bot._ensure_freshness_ledger()
-    if ledger.epoch != getattr(snapshot, "epoch", None):
-        return blocked("account_epoch_changed")
-    pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
-    for name, epoch in pending.items():
-        if ledger.surface_epoch(name) < epoch:
-            return blocked(
-                "authoritative_confirmation_pending",
-                surface=name if name in ACCOUNT_SURFACES else "other",
-            )
-    for name in surfaces:
-        stamp = stamps[name]
-        if stamp.updated_ms <= 0 or stamp.epoch < max(1, stamp.min_epoch):
-            return blocked("snapshot_surface_unconfirmed", surface=name)
-        if ledger.surface_epoch(name) != stamp.epoch:
-            return blocked("surface_epoch_changed", surface=name)
-        if getattr(bot, "exchange", None) == "hyperliquid" and stamp.signature is None:
-            return blocked("surface_signature_missing", surface=name)
-        if ledger.surface_signature(name) != stamp.signature:
-            return blocked("surface_signature_changed", surface=name)
+    if blocker := reconciler.close_snapshot_blocker(bot, snapshot):
+        return {}, blocker, {}
 
     by_scope = defaultdict(list)
     for order in orders:
@@ -682,13 +646,13 @@ def _confirmed_uncovered_close_groups(
         return by_scope, proof, coverage
     resting_orders = getattr(bot, "fetched_open_orders", None)
     if not isinstance(resting_orders, list):
-        return blocked("committed_open_orders_unavailable")
+        return {}, {"reason": "committed_open_orders_unavailable"}, {}
     for order in resting_orders:
         if not isinstance(order, dict):
-            return blocked("committed_open_order_malformed")
+            return {}, {"reason": "committed_open_order_malformed"}, {}
         symbol, pside, side = order.get("symbol"), order.get("position_side"), order.get("side")
         if not isinstance(symbol, str) or not symbol:
-            return blocked("committed_open_order_malformed")
+            return {}, {"reason": "committed_open_order_malformed"}, {}
         if not isinstance(pside, str) or pside not in _CLOSE_SIDES or side not in ("buy", "sell"):
             for possible_pside in ("long", "short", ""):
                 scope = (symbol, possible_pside)
@@ -728,15 +692,6 @@ def _uncovered_ids(bot, groups) -> set[int]:
         for order in closes
         if _is_ordinary_limit_close(order) and _order_scope_is_held(bot, order)
     }
-
-
-def _ordinary_create_recovery_blocks(bot, order) -> bool:
-    recovery = getattr(getattr(bot, "cca", None), "ordinary_create_recovery", None)
-    blocks_order = getattr(recovery, "blocks_order", None)
-    if callable(blocks_order):
-        return blocks_order(order)
-    pending = getattr(bot, "_ordinary_create_recovery_pending", None)
-    return callable(pending) and pending()
 
 
 def _sole_strategy_reprice(bot, old, resting, replacements) -> bool:
@@ -784,7 +739,7 @@ def _ordinary_close_priorities(bot, cancels, creates, snapshot):
         elif (
             id(order) in candidates
             and not _close_spends_loss_headroom(bot, order)
-            and not _ordinary_create_recovery_blocks(bot, order)
+            and not reconciler.ordinary_create_recovery_blocks(bot, order)
             and position_fill_sync.permits(bot, order, "create")
         ):
             if scope in scopes:
@@ -1629,7 +1584,7 @@ async def execute_order_plan(
                 protective_batch is None
                 or not protective_batch.contains(order, "create")
             )
-            and _ordinary_create_recovery_blocks(bot, order)
+            and reconciler.ordinary_create_recovery_blocks(bot, order)
         ]
         if blocked:
             to_create = _orders_removed_by_identity(to_create, blocked)

@@ -1601,6 +1601,57 @@ async def test_get_latest_ema_metric_spans_batches_and_matches_individual_helper
 
 
 @pytest.mark.asyncio
+async def test_same_minute_ema_reuses_only_identical_validated_windows(tmp_path, monkeypatch):
+    now = 1_800_000_000_000
+    symbol = "TEST/USDT"
+    with CandlestickManager(exchange=None, exchange_name="demo", cache_dir=str(tmp_path)) as cm:
+        cm._now_ms_callback = lambda: now
+        rows = _resolution_candles(*range(12))
+        rows["ts"] += now - len(rows) * ONE_MIN_MS
+        cm._cache[symbol] = rows
+        spans = {"close": [2.0, 5.0], "log_range": [3.0], "qv": [4.0], "forager_log_range": [3.0]}
+        original = cm._ema_metric_series
+        derived = []
+
+        def observe(metric, arr):
+            derived.append((metric, len(arr)))
+            return original(metric, arr)
+
+        monkeypatch.setattr(cm, "_ema_metric_series", observe)
+        read = cm.get_latest_ema_metric_spans
+        first = await read(symbol, spans)
+        assert len(derived) == 5
+        derived.clear()
+        now += 1_000
+        assert await read(symbol, spans) == first
+        assert not derived
+
+        # A bias-corrected scalar without its recurrence state must rebuild.
+        cm._ema_bias_state.clear()
+        assert await read(symbol, spans) == first
+        assert derived == [("log_range", 6)]
+        derived.clear()
+
+        # A same-end correction affects only the long close window.
+        cm._cache[symbol]["c"][-9] += 0.5
+        corrected = await read(symbol, spans)
+        assert derived == [("close", 10)]
+        assert corrected["close"][5.0] != first["close"][5.0]
+        assert corrected["close"][2.0] == first["close"][2.0]
+
+        # A history correction outside the visible window invalidates continuation.
+        cm._invalidate_ema_cache(symbol, timeframe="1m", changed_from_ts=int(rows[0]["ts"]))
+        derived.clear()
+        assert await read(symbol, spans) == corrected
+        assert len(derived) == 5
+
+        # The same scalar cannot stand in for a missing final candle.
+        now += ONE_MIN_MS
+        missing = await read(symbol, spans)
+        assert all(math.isnan(value) for metric in missing.values() for value in metric.values())
+
+
+@pytest.mark.asyncio
 async def test_latest_ema_helpers_reject_short_tail_without_caching(tmp_path, monkeypatch):
     cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path / "caches"))
     fixed_now_ms = 1725590400000
@@ -3450,6 +3501,81 @@ def test_completed_candle_health_non_required_window_does_not_fail_overall(tmp_p
     assert report["timeframes"]["15m"]["missing_candles"] == 1
 
 
+def test_disk_coverage_requires_disk_boundaries_and_keeps_open_tail(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "SPARSE/USDT:USDT"
+    step = ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(5), timeframe="1m")
+    cm._record_verified_gap(symbol, 3 * step, 4 * step, reason=GAP_REASON_NO_TRADES)
+    cm._cache[symbol] = _resolution_candles(2, 3, 4)
+    report = cm.check_disk_coverage(symbol, 3 * step, 5 * step)
+    assert not report["ok"]
+    assert report["loaded_rows"] == 1
+    assert report["missing_spans"] == [(3 * step, 4 * step)]
+    assert report["verified_no_trade_missing_candles"] == 0
+    assert cm._cache[symbol]["ts"].tolist() == [2 * step, 3 * step, 4 * step]
+
+    # The disk seed can precede the window. A successor outside the audited end
+    # cannot close the audited tail, even when present in the same shard.
+    cm._persist_batch(symbol, _resolution_candles(2), timeframe="1m")
+    tail = cm.check_disk_coverage(symbol, 2 * step, 4 * step)
+    assert not tail["ok"]
+    assert tail["missing_spans"] == [(3 * step, 4 * step)]
+    recovered = cm.check_disk_coverage(symbol, 3 * step, 5 * step)
+    assert recovered["ok"]
+    assert recovered["raw_missing_candles"] == recovered["verified_no_trade_missing_candles"] == 2
+    assert recovered["missing_candles"] == 0
+
+
+def test_disk_coverage_requires_readable_prior_shard_for_leading_gap(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "SPARSE/USDT:USDT"
+    start, end = 1440 * ONE_MIN_MS, 1442 * ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(1439, 1442))
+    cm._record_verified_gap(symbol, start, end - ONE_MIN_MS, reason=GAP_REASON_NO_TRADES)
+    assert cm.check_disk_coverage(symbol, start, end)["ok"]
+
+    # The index still advertises a predecessor but the price is no longer readable.
+    Path(cm._shard_path(symbol, "1970-01-01")).write_bytes(b"truncated")
+    report = cm.check_disk_coverage(symbol, start, end)
+    assert not report["ok"]
+    assert report["verified_no_trade_missing_candles"] == 0
+    assert report["missing_spans"] == [(start, end - ONE_MIN_MS)]
+
+
+def test_disk_coverage_splits_unresolved_minutes_and_rechecks_late_rows(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "MIXED/USDT:USDT"
+    step = ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(1, 5))
+    cm._record_verified_gap(symbol, 3 * step, 3 * step)
+    cm._record_verified_gap(symbol, 4 * step, 4 * step, reason=GAP_REASON_NO_ARCHIVE)
+    report = cm.check_disk_coverage(symbol, step, 5 * step)
+    assert not report["ok"]
+    assert report["raw_missing_candles"] == 3
+    assert report["verified_no_trade_missing_candles"] == 1
+    assert report["missing_spans"] == [(2 * step, 2 * step), (4 * step, 4 * step)]
+
+    cm._persist_batch(symbol, _resolution_candles(2, 3, 4))
+    recovered = cm.check_disk_coverage(symbol, step, 5 * step)
+    assert recovered["ok"]
+    assert recovered["loaded_rows"] == 5
+    assert recovered["raw_missing_candles"] == recovered["verified_no_trade_missing_candles"] == 0
+
+
+def test_disk_coverage_does_not_apply_minute_proof_to_hourly_gaps(tmp_path):
+    cm = CandlestickManager(exchange=None, exchange_name="ex", cache_dir=str(tmp_path))
+    symbol = "HOUR/USDT:USDT"
+    hour = 60 * ONE_MIN_MS
+    cm._persist_batch(symbol, _resolution_candles(60, 180), timeframe="1h")
+    cm._record_verified_gap(symbol, 2 * hour, 2 * hour, reason=GAP_REASON_NO_TRADES)
+    report = cm.check_disk_coverage(symbol, hour, 3 * hour, timeframe="1h")
+    assert not report["ok"]
+    assert report["missing_spans"] == [(2 * hour, 2 * hour)]
+    assert report["missing_candles"] == report["raw_missing_candles"] == 1
+    assert report["verified_no_trade_missing_candles"] == 0
+
+
 def test_completed_candle_health_distinguishes_verified_sparse_continuity(tmp_path):
     class _Ex:
         id = "kucoinfutures"
@@ -4594,6 +4720,12 @@ async def test_live_ema_provisionally_fills_bounded_unknown_gap_and_recomputes(
     assert np.array_equal(cm._cache[symbol], authoritative)
     assert missing in cm._synthetic_timestamps[symbol]
     assert ("close", 3.0, str(ONE_MIN_MS)) in cm._ema_cache[symbol]
+    # Even identical provisional rows must go through the gap policy again.
+    key = ("close", 3.0, str(ONE_MIN_MS))
+    source = cm._ema_inputs[symbol][key]
+    repeated = await cm.get_latest_ema_metric_spans(symbol, {"close": [3.0]}, allow_remote_fetch=False)
+    assert repeated["close"][3.0] == pytest.approx(provisional)
+    assert cm._ema_inputs[symbol][key] is not source
     strict_after_provisional = await cm.get_latest_ema_close(
         symbol,
         3.0,

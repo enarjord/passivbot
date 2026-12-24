@@ -5,11 +5,28 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
-
 - Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Growth doubles below 4,096 and adds 2,048 thereafter. The tuner narrows failed growth intervals by bisection and skips repeating severe throughput drops across comparable scenarios.
 
-- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence.
+- Automatic polynomial mutation now selects each offspring with probability 0.9 and scales the per-variable probability by the number of parameters that can actually vary. Explicit probabilities keep their meaning. See [optimizer settings](docs/optimizing.md#shared-pymoo-hyperparameters) for the previous rates.
+- Optimizer limit violations now use relative distances so a change of units does not dominate candidate ranking. Feasibility thresholds are unchanged. Earlier violation scores use a different scale. Start a new optimization after upgrading and use previous candidate configs as seeds if needed. Existing optimizer checkpoints are incompatible with the new evaluation contract.
+- The full install now requires pymoo 0.6.2 or newer. With pymoo 0.6.1.5, a resumed CPU optimizer run lost its random state and silently diverged from an uninterrupted run. Update existing environments by [refreshing the full install](docs/installation.md#6-keeping-it-up-to-date).
+
+- Restore [trailing highs and lows](docs/live.md#trailing-after-a-delayed-fill-refresh) when a delayed fill refresh confirms the position after the 15-second fallback, even if the refresh finds no new fills.
+
+- [Clean v9 configs and Pareto results](docs/tools.md#config-cleanup-and-formatting) that omit `live` using the normal schema defaults. Cleanup rejects nested wrappers and unrelated fields alongside `config` to prevent silent data loss.
+
+- Reduce CPU work during same-minute replanning after [close cancellations](docs/live.md#take-profit-grid-updates) by reusing validated one-minute EMAs when the completed candles are unchanged. Replacements still require confirmation and a fresh plan.
+
+- Reuse complete [hourly candle history](docs/live.md#hourly-strategy-inputs) when Forager selects a symbol for normal trading. Warmup still refreshes one-minute candles and requests missing hours with neighboring candles, subject to the existing retry delay for missing older history.
+  Skip hourly requests for disabled sides without a position on the symbol. Give held positions priority during hourly warmup and rotate fetch order across planning passes. On paced exchanges, check missing held hours before deep history repair. Batch nearby minute gaps without refetching whole days. Keep retry progress across timeouts so empty history does not repeatedly delay other symbols.
+
+- Fix false [candle disk coverage warnings](docs/live.md#checking-candle-gaps-on-disk) from extra history and verified no-trade intervals. The audit now checks disk rows independently of memory and still warns on unresolved gaps and missing tails.
+
+- [Replace confirmed take-profit grids one level at a time](docs/live.md#take-profit-grid-updates) when prices still pair uniquely and the position can fund the replacements. A confirmed unfilled strategy close no longer delays a nearby distinct level as a duplicate.
+
+- Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
+
+- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence. After new fills are appended, a fresh confirmation that finds only duplicates can skip another full replay.
 
 - Fix unnecessary five-minute waits after cancelling unfilled Bitget UTA futures entries. Passivbot now checks the order size and cumulative fills separately from the quote amount before [confirming cancellation](docs/live.md#missing-entry-orders).
 

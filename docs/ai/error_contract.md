@@ -124,6 +124,26 @@ cancellations may proceed from the same current plan when every priority close w
 submission or explicitly rejected. An acknowledged or uncertain submission retains the confirmation
 barrier.
 
+Before ranking cancellations, sequence ordinary multi-level `close_grid` replacements
+from the confirmed position and open orders. A pending background fills refresh
+alone must not disable sequencing. Keep fill-dependent admission, priority and
+duplicate checks intact. Require unfilled reduce-only limits on
+the correct side, profitable after fees and rounding, with no projected loss spending.
+Every resting level must map uniquely to a distinct current Rust level within the
+configured price tolerance. Charge tolerance substitutions against held size.
+When all levels are present, retire one changed level, largest reduction first.
+When exactly one is missing and fits beside all resting leaves, submit only that
+level for the grid. Recompute from scratch after each confirmation. Pending close
+writes reserve the slot under their existing recovery windows. Partial bindings,
+withdrawals, ambiguous mappings, unproven coverage, protective reducers and mode
+restrictions retain normal reconciliation. Never synthesize a replacement or
+carry one forward. All submission gates still apply.
+
+For ordinary strategy limit closes, a unique current zero-fill open order matching
+the acknowledged write by identity and terms cannot delay a distinct price tick
+or quantity lot under the recent-create guard. Retain the 15-second guard for
+duplicates and uncertain writes. Independent proof obligations still apply.
+
 Rank ordinary cancellations before selecting independent scopes and applying capacity.
 Keep priority for close withdrawals, size reductions, partial closes, unproven
 replacements and mode-required entry retirements (panic, active entry cancellation
@@ -416,6 +436,8 @@ degraded tier, or a fatal failure. A structurally invalid open order in a known 
 the scoped deferral and watchdog contract above. Trailing anchor confirmation waits at most
 15 seconds for a post-snapshot fill refresh and matching position size. At expiry use the
 latest available fill, exchange position or first-observation timestamp and report degradation.
+This anchor stays provisional until [fill confirmation](features/fill_events_manager.md)
+can restore the actual reset, even if it predates the fallback. Confirmed anchors never rewind.
 The fill's reconstructed entry price is diagnostic only. Compute trailing extrema over available
 finalized post-anchor rows and the live last price. The price alone seeds a fresh window.
 Report incomplete coverage and continue candle repair. Without either input the side is unavailable.

@@ -134,7 +134,15 @@
    inception metadata, and deferred index writes retain bounded exception type instead of exception
    text, repr, or exception-value traceback. Redaction must not alter cache contents, migration and
    cleanup behavior, lock handling, retries, fallbacks, or exception propagation.
-   The periodic disk-coverage audit stamps its check timestamp before auditing, deduplicates
+   The periodic disk-coverage audit uses the required health windows. For N completed buckets
+   it starts N−1 steps before the latest completed bucket. Tail slack trims only the end,
+   rounded down to a bucket boundary. Skip empty windows. Inspect disk rows without merging
+   runtime candles. Only explicit 1m `no_trades` proof with a disk predecessor and a later
+   disk row through the audited end explains an absence. Unknown gaps remain unresolved even
+   during retry cooldown. If compressed proof is unreadable, log its error type, leave
+   the absences unresolved and continue the audit without rewriting the index.
+   This diagnostic leaves raw health and live readiness unchanged.
+   The audit stamps its check timestamp before auditing, deduplicates
    unchanged persistent historical gaps per `(symbol, timeframe)` (see `live_events/market_data.md`),
    and an audit failure is type-only and does not prevent the regular market refresh or normal cycle
    sleep.
@@ -163,6 +171,14 @@ requests a coarser tier only while minutes remain missing, and returns each row'
 timeframe. Coarse-to-1m expansion is vectorized for buckets of four or more minutes and
 matches the scalar path row for row.
 
+For native hourly strategy log range, combine only the weighted spans of explicitly
+enabled sides and sides holding a position on that symbol. Apply the same rule to
+startup and broad warmup, current disk audit windows, candidate refresh and planning.
+A resting order alone does not activate a disabled side. Keep enabled candidates
+eligible for warmup independently of the previous Forager selection and temporary
+mode restrictions. Preserve distinct spans for planning, and size acquisition windows
+from their maximum. Price bands, ranking inputs and RMS supplementation remain separate.
+
 Ordinary native higher-timeframe reads reuse verified persisted rows and fetch only missing spans,
 with one source bucket of overlap on each side. Overlapping requests are coalesced; the overlap
 retains within-response evidence for KuCoin's no-tick gaps. Pages persisted before a deadline or
@@ -184,6 +200,9 @@ without a cached basis, an incomplete result, or the cold OKX tail acquisition u
 retry. These clocks are in memory. Newly finalized candles and unrelated gaps remain fetchable.
 `force_refetch_gaps=True` bypasses the cooldown for missing spans, and `max_age_ms=0` refetches the
 full requested range. Missing buckets remain unavailable and required EMA coverage is unchanged.
+
+Warmup for newly selected Forager symbols forces the 1m refresh and uses ordinary native
+reads for required 1h windows. An explicit warmup `ttl_ms=0` still forces both timeframes.
 
 For held positions, the batched live hourly log-range reader first requests native rows.
 If only the last required hour is absent, a contiguous observed in-memory minute window
@@ -260,8 +279,24 @@ results and cancellation propagate.
    while every fetch path excludes the deferred prefix. Unknown `auto_detected` and
    `fetch_failed` rows remain absent until authoritative candles replace them, including when a
    retry is due or the current request disallows remote fetching, and must not become synthetic
-   zero-volume continuity candles. Day-coalesced historical fetches split around deferred ranges
-   rather than contacting the venue for them. Forced 1m and native higher-timeframe candidate
+   zero-volume continuity candles. Historical 1m REST requests intersect physical holes with
+   retryable intervals before batching. Combine nearby work within a page, including across UTC
+   midnight. Retain eligible real neighbours on both edges of sparse holes even when
+   the hole spans multiple pages. Never request a page solely for cached context during
+   ordinary repair. Limit each batch to a page so an empty response cannot strand later
+   work. In a sparse response, retain the last real candle as context for the next page
+   within the same due range. Proof of an omission requires both bounds in the same response.
+   Record unresolved minutes after each completed batch, including successful empty
+   responses. A timeout or cancellation in a later batch preserves those retries.
+   Exclude covered rows, deferred gaps and unprobed minutes. In a live window keep up to
+   one page of the open suffix eligible for delayed publication regardless of batch alignment.
+   As each page arrives, apply normal retry
+   limits to gaps bounded by newer rows. When historical repair is active, the same planner
+   splits even a single-page live tail around deferred gaps. The normal completion pass
+   must not repeat this work. Contextual proof remains independent. Forced
+   audits keep their UTC-day boundaries and terminal-page errors. After an empty first
+   page, continue at the next page before recording retries for the remainder.
+   Forced 1m and native higher-timeframe candidate
    refreshes use best-effort stale reads so a successful partial sparse response can continue into
    gap repair. A terminal empty page, or a successful refresh which leaves an empty or unchanged
    open tail, applies a bounded per-surface retry delay; these expected background outcomes are
@@ -469,14 +504,13 @@ results and cancellation propagate.
     retains its proportional approximation. This bridges retention-boundary seams without allowing
     coarse data to conceal an internal exact-era gap.
 
-    Trailing still requires a nonempty exact 1m suffix and its existing dense post-fill coverage
-    and bounded open-tail checks. The first post-fill minute remains the exact reset boundary;
+    Trailing uses available finalized rows under the [live fallback contract](../error_contract.md).
+    The first whole minute after the anchor remains the reset boundary. The
     deterministic expansion may clip the beginning of a coarse bucket there but never emits an
     earlier timestamp. Coarse OHLC preserves the old prefix's highs and lows, while the dependent
     `min_since_max` and `max_since_min` values are explicitly approximate because a higher-timeframe
-    candle cannot prove whether its high or low occurred first. Failure to obtain the exact suffix
-    keeps the affected position side unavailable rather than treating an entirely coarse window as
-    current trailing state.
+    candle cannot prove whether its high or low occurred first. A window with no exact 1m
+    suffix can still supply approximate extrema.
 11. Quote-volume EMA is derived from normalized CCXT base volume and typical price
     (`base_volume * (high + low + close) / 3`). It is an approximation when an exchange, including
     WEEX, does not expose raw quote turnover through unified OHLCV.
@@ -664,6 +698,12 @@ handling. Complete cache reads remain available after expiry; a missing member
 stays in the planning cohort with explicit missing inputs for Rust's consumer and
 ranking policy. No neutral value, partial ranking universe, or candle is invented.
 
+Hourly warmup gives held consumers first access to one shared deadline. A slow
+read can use all remaining remote time. Local reads remain available after expiry.
+Ordinary preparation rotates the first held hourly consumer between bundles so
+later symbols get a turn even when warmup stalls. This in-memory scheduling offset
+can reset at restart and grants no input readiness.
+
 Pages persisted before timeout remain useful to later reads. File-lock acquisition
 and release are nonblocking operations in the owning task, with no worker-thread
 handoff that can complete acquisition after cancellation. Historical callers keep
@@ -693,11 +733,10 @@ remains authoritative and skips publication cleanly, and sustained lock contenti
 throttled `index_write_contended` warning rather than crashing the refresh. Gap repair
 and shard writes use their existing persistence paths.
 
-Trailing reconstruction still requires a completed candle beginning strictly after
-the latest fill minute. Before that first source candle finalizes, a one-to-two
-minute wait can be intrinsic to the completed-bar contract. Missing that reset
-boundary must not be bridged by a projected candle; retrieval delay after finalization
-is a separate availability problem.
+Trailing reconstruction excludes the anchor minute. A live last price can seed the
+window before the first eligible candle finalizes. Do not project across a missing
+reset boundary. Report gaps, use available finalized rows and continue repair.
+Without either rows or a live price, the affected side is unavailable.
 
 ## Live EMA preparation pacing
 
@@ -708,9 +747,15 @@ boundary polls recheck the checkpoint under the fetch lock. A completed poll wit
 returns to the regular retry policy. Cache-only reads and older gaps retain their existing policy.
 
 Live EMA preparation keeps serial symbol loading when candle fetch pacing is positive and parallel
-loading when it is zero. Position symbols remain first in the ordered list. It does not add a sleep
-after preparing each symbol, but yields to other tasks without delay. Cache-only preparation
-incurs no artificial per-symbol pause.
+loading when it is zero. After urgent active-minute refresh, paced preparation gives each held
+hourly consumer in rotation at most one page for its missing native tail before per-symbol
+history and ranking work. Lock waits, pacing and transport share the original bundle deadline.
+One slow request can exhaust it. A failed first turn leaves retries to the ordinary
+held reader after the other turns. While budget remains, that attempt alone cannot
+start the overlapping-range failure cooldown. Global backoff still applies immediately.
+At consumption the native reader revalidates shared file identities. Exclude the attempted suffix from deeper repair unless the hour window or
+local generation changed. Check minute preview eligibility after the current close read. Both stages count
+as one symbol for timing. Serial preparation yields without adding a delay between symbols.
 
 Concurrent reads, including startup warmup, share one manager's CCXT OHLCV pacing.
 Acquire any configured request slot before spacing starts on the monotonic clock.
@@ -881,6 +926,13 @@ canonical corrections older than the retained bootstrap window. A changed span/t
 separate initializer. Quote and unknown-tail projections use a temporary copy and cannot advance
 committed state. Cache loss or restart uses the available completed bootstrap window; equality to
 an unknown infinite past is neither required nor claimed.
+
+On same-minute replans the batched reader still loads candles and checks coverage for each
+requested span. When the complete 1m window matches the retained rows and end time exactly,
+it can return the finite scalar without rebuilding arrays. This requires known, empty synthesis
+metadata and any required bias state. Corrections invalidate affected history as usual. The
+planner evaluates cache-only Forager readiness, projections and fallback deadlines on each
+new pass. No strategy bundle, account receipt, quote or order permission travels with the scalar.
 
 CPU backtests initialize each coin at its first usable planning boundary, after the global warmup
 and requested-start guards and once the coin is tradeable. Selection and order construction run

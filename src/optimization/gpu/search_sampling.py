@@ -2,7 +2,7 @@
 
 from collections import deque
 
-from optimization.bounds import enforce_bounds
+from optimization.bounds import enforce_bounds, variable_bound_indices
 
 
 def _sample_gene(bound, random_state, *, old_value=None):
@@ -34,10 +34,9 @@ def max_starting_vectors(starts, *, bounds, sig_digits, width, random_state, pre
     if len(vectors) >= width:
         return vectors
     low = enforce_bounds([bound.low for bound in bounds], bounds, sig_digits)
-    high = enforce_bounds([bound.high for bound in bounds], bounds, sig_digits)
     seeded = bool(vectors)
     frozen = set(preserve_indices) if seeded else set()
-    mutable = [i for i, (lo, hi) in enumerate(zip(low, high, strict=True)) if lo != hi and i not in frozen]
+    mutable = [i for i in variable_bound_indices(bounds, sig_digits) if i not in frozen]
     if not mutable:
         return vectors or [low]
 

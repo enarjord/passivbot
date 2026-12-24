@@ -53,8 +53,11 @@ def test_evaluator_applies_limit_penalties():
         "omega_ratio_strategy_equity_mean": 1.2,
     }
     expected_modifier = (
-        (0.45 - 0.4) * 1e6 + (0.001 - 0.0008) * 1e6 + (0.55 - 0.5) * 1e6 + min(0.2, 0.3) * 1e6
-    )
+        (0.45 - 0.4) / 0.4
+        + (0.001 - 0.0008) / 0.1  # Signed metric floor near zero.
+        + (0.55 - 0.5) / 0.5
+        + min(0.2, 0.3) / 1.5  # Forbidden band uses the larger absolute edge.
+    ) * 1e6
 
     scores, penalty = evaluator.calc_fitness(stats)
     assert pytest.approx(scores[0]) == expected_modifier
@@ -97,7 +100,7 @@ def test_evaluator_can_score_one_metric_source_and_limit_another():
         limit_metrics=suite_limit_stats,
     )
 
-    expected_penalty = (0.45 - 0.4) * 1e6
+    expected_penalty = (0.45 - 0.4) / 0.4 * 1e6
     assert scores == pytest.approx((expected_penalty,))
     assert penalty == pytest.approx(expected_penalty)
 
@@ -120,8 +123,8 @@ def test_limit_penalty_applies_only_to_matching_objective():
     }
     scores, penalty = evaluator.calc_fitness(stats)
     assert pytest.approx(scores[0]) == -(2 / math.pi) * math.atan(.0015)  # unaffected objective
-    assert pytest.approx(scores[1]) == (0.6 - 0.5) * 1e6
-    assert pytest.approx(penalty) == (0.6 - 0.5) * 1e6
+    assert pytest.approx(scores[1]) == (0.6 - 0.5) / 0.5 * 1e6
+    assert pytest.approx(penalty) == (0.6 - 0.5) / 0.5 * 1e6
 
 
 def test_limit_penalty_remains_global_for_non_scoring_metric():
@@ -135,7 +138,7 @@ def test_limit_penalty_remains_global_for_non_scoring_metric():
         "loss_profit_ratio_mean": 0.3,
         "drawdown_max_fraction_strategy_equity_max": 0.6,
     }
-    expected_penalty = (0.6 - 0.4) * 1e6
+    expected_penalty = (0.6 - 0.4) / 0.4 * 1e6
     scores, penalty = evaluator.calc_fitness(stats)
     assert pytest.approx(scores[0]) == expected_penalty
     assert pytest.approx(scores[1]) == expected_penalty
@@ -195,8 +198,8 @@ def test_fill_gap_limit_uses_aggregate_default_stat():
 
     scores, penalty = evaluator.calc_fitness(stats)
 
-    assert pytest.approx(scores[0]) == (73.0 - 72.0) * 1e6
-    assert pytest.approx(penalty) == (73.0 - 72.0) * 1e6
+    assert pytest.approx(scores[0]) == (73.0 - 72.0) / 72.0 * 1e6
+    assert pytest.approx(penalty) == (73.0 - 72.0) / 72.0 * 1e6
 
 
 def test_fill_gap_limit_honors_explicit_max_stat():
@@ -218,8 +221,8 @@ def test_fill_gap_limit_honors_explicit_max_stat():
 
     scores, penalty = evaluator.calc_fitness(stats)
 
-    assert pytest.approx(scores[0]) == (73.0 - 72.0) * 1e6
-    assert pytest.approx(penalty) == (73.0 - 72.0) * 1e6
+    assert pytest.approx(scores[0]) == (73.0 - 72.0) / 72.0 * 1e6
+    assert pytest.approx(penalty) == (73.0 - 72.0) / 72.0 * 1e6
 
 
 def test_limit_can_use_median_stat_emitted_by_metric_schema():
@@ -245,8 +248,8 @@ def test_limit_can_use_median_stat_emitted_by_metric_schema():
     assert flat_stats["fills_gap_max_days_median"] == 5.0
     scores, penalty = Evaluator({}, {}, {}, cfg).calc_fitness(flat_stats)
 
-    assert pytest.approx(scores[0]) == (5.0 - 4.0) * 1e6
-    assert pytest.approx(penalty) == (5.0 - 4.0) * 1e6
+    assert pytest.approx(scores[0]) == (5.0 - 4.0) / 4.0 * 1e6
+    assert pytest.approx(penalty) == (5.0 - 4.0) / 4.0 * 1e6
 
 
 def test_evaluator_combines_scenario_specific_and_suite_stat_limit_penalties():
@@ -276,7 +279,7 @@ def test_evaluator_combines_scenario_specific_and_suite_stat_limit_penalties():
         },
     )
 
-    expected_penalty = ((0.6 - 0.5) + (0.8 - 0.7)) * 1e6
+    expected_penalty = ((0.6 - 0.5) / 0.5 + (0.8 - 0.7) / 0.7) * 1e6
     assert scores == pytest.approx((expected_penalty,))
     assert penalty == pytest.approx(expected_penalty)
 

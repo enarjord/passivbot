@@ -3000,7 +3000,8 @@ def test_ema_event_emission_failure_logs_type_only(caplog):
 
 
 @pytest.mark.asyncio
-async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
+@pytest.mark.parametrize("slack", [0, 1])
+async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch, slack):
     import passivbot as pb_mod
 
     sink = ListEventSink()
@@ -3048,6 +3049,8 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
     bot.user = "okx_01"
     bot.bot_id = "bot_1"
     bot.cm = FakeCandleManager()
+    bot.candle_disk_check_tail_slack_ms = slack * 60_000
+    bot.candle_disk_check_tail_slack_hour_ms = slack * 3_600_000
     bot.config = {"live": {}, "bot": {"portfolio": {"warmup": {"max_minutes": None}}}}
     bot.active_symbols = ["BTC/USDT:USDT"]
     bot.open_orders = {}
@@ -3066,13 +3069,13 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
     bot.is_forager_mode = lambda pside=None: False
     bot.has_position = lambda symbol: symbol == "BTC/USDT:USDT"
 
-    monkeypatch.setattr(pb_mod, "utc_ms", lambda: 7_500_000)
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: 14_700_000)
     monkeypatch.setattr(
         pb_mod,
         "compute_live_warmup_windows",
         lambda *args, **kwargs: (
             {"BTC/USDT:USDT": 2},
-            {"BTC/USDT:USDT": 1},
+            {"BTC/USDT:USDT": 2},
             {},
         ),
     )
@@ -3084,15 +3087,15 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
     assert bot.cm.calls == [
         {
             "symbol": "BTC/USDT:USDT",
-            "start_ts": 7_320_000,
-            "end_ts": 7_440_000,
+            "start_ts": 14_580_000,
+            "end_ts": 14_640_000 - slack * 60_000,
             "timeframe": "1m",
             "log_level": "debug",
         },
         {
             "symbol": "BTC/USDT:USDT",
-            "start_ts": 0,
-            "end_ts": 3_600_000,
+            "start_ts": 7_200_000,
+            "end_ts": 10_800_000 - slack * 3_600_000,
             "timeframe": "1h",
             "log_level": "debug",
         },
@@ -3116,6 +3119,92 @@ async def test_candle_disk_coverage_audit_emits_structured_events(monkeypatch):
     assert events[1].data["timeframe"] == "1h"
     assert events[1].data["coverage_ok"] is True
     assert "transition" not in events[1].data
+
+
+@pytest.mark.asyncio
+async def test_disk_audit_keeps_gaps_and_continues_after_corrupt_proof(tmp_path, caplog):
+    from pathlib import Path
+
+    import passivbot as pb
+    from candle_index import FORMAT, CandleIndexError
+
+    symbols = ("A/USDT:USDT", "B/USDT:USDT")
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.cm = pb.CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    bot.get_exchange_time = lambda: 4 * pb.ONE_MIN_MS
+    bot._required_candle_windows_by_symbol = lambda _: {
+        s: {"1m": {"candles": 3, "required": True}} for s in symbols
+    }
+    rows = np.array([(m * pb.ONE_MIN_MS, 10, 10, 10, 10, 1) for m in (1, 3)], dtype=pb.CANDLE_DTYPE)
+    for symbol in symbols:
+        bot.cm._persist_batch(symbol, rows)
+    path = Path(bot.cm._index_path(symbols[0]))
+    damaged = json.dumps({"meta": [FORMAT, {"known_gaps": "!!"}]})
+    path.write_text(damaged)
+    bot._emit_candle_coverage_audit_result = MagicMock()
+    with caplog.at_level(logging.WARNING):
+        await bot.audit_required_candle_disk_coverage()
+    reports = [c.kwargs for c in bot._emit_candle_coverage_audit_result.call_args_list]
+    assert [r["symbol"] for r in reports] == list(symbols)
+    assert all(r["report"]["missing_candles"] == 1 for r in reports)
+    assert any("index_load_failed" in line and "error_type=ValueError" in line for line in caplog.messages)
+    assert path.read_text() == damaged
+    with pytest.raises(CandleIndexError):
+        bot.cm._ensure_symbol_index(symbols[0])
+
+
+@pytest.mark.asyncio
+async def test_disk_audit_warns_on_unresolved_only_and_recovers_with_proof(tmp_path):
+    import passivbot as pb_mod
+    from candlestick_manager import GAP_REASON_AUTO, GAP_REASON_NO_TRADES
+
+    minute = 60_000
+    base = 3 * 3_600_000
+    symbol = "SPARSE/USDT:USDT"
+    bot = pb_mod.Passivbot.__new__(pb_mod.Passivbot)
+    bot.exchange = "fake"
+    bot.user = "example"
+    bot.bot_id = "bot_1"
+    bot.cm = pb_mod.CandlestickManager(exchange=None, exchange_name="fake", cache_dir=str(tmp_path))
+    bot.live_event_debug_profiles = ("candles",)
+    bot.get_exchange_time = lambda: base + 8 * minute
+    bot._required_candle_windows_by_symbol = lambda symbols: {
+        symbol: {
+            "1m": {"candles": 6, "required": True},
+            "15m": {"candles": 1, "required": False},
+            "1h": {"candles": 1, "required": True},
+        }
+    }
+    # Slack consumes the entire hourly window.
+    bot.candle_disk_check_tail_slack_hour_ms = 3_600_000
+    sink = ListEventSink()
+    bot._live_event_pipeline = LiveEventPipeline(structured_sinks=[sink], monitor_sinks=[])
+    rows = np.array(
+        [(base + m * minute, 10, 10, 10, 10, 1) for m in (2, 6, 7)], dtype=pb_mod.CANDLE_DTYPE
+    )
+    bot.cm._persist_batch(symbol, rows, timeframe="1m")
+    bot.cm._record_verified_gap(symbol, base + 3 * minute, base + 4 * minute)
+    gap = base + 5 * minute
+    bot.cm._add_known_gap(symbol, gap, gap, reason=GAP_REASON_AUTO)
+    await bot.audit_required_candle_disk_coverage()
+    bot.cm._record_verified_gap(symbol, gap, gap, reason=GAP_REASON_NO_TRADES)
+    await bot.audit_required_candle_disk_coverage()
+    assert bot._live_event_pipeline.close(timeout=2.0)
+    warning, recovery = [e for e in sink.events if e.event_type == EventTypes.CANDLE_COVERAGE_CHECKED]
+    assert (warning.level, warning.data["transition"]) == ("warning", "entered")
+    assert warning.data["raw_missing_candles"] == 3
+    assert warning.data["verified_no_trade_missing_candles"] == 2
+    assert warning.data["missing_candles"] == 1
+    assert warning.data["missing_spans_preview"] == [
+        {"start_ts": gap, "end_ts": gap, "candles": 1}
+    ]
+    assert (recovery.level, recovery.status) == ("info", "recovered")
+    assert recovery.data["raw_missing_candles"] == 3
+    assert recovery.data["verified_no_trade_missing_candles"] == 3
+    assert recovery.data["missing_candles"] == 0
+    assert recovery.data["missing_spans_preview"] == []
+    assert recovery.data["debug"]["raw_missing_span_count"] == 1
+    assert not bot._candle_disk_coverage_unhealthy_state
 
 
 @pytest.mark.asyncio

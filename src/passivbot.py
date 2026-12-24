@@ -41,10 +41,12 @@ from cli_utils import (
 )
 from candlestick_manager import (
     CandlestickManager,
+    HeldHourTurn,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
     OhlcvFetchError,
     OhlcvTerminalEmptyPage,
+    completed_candle_window,
     fetch_candles_with_resolution_ladder,
 )
 from bitget_fill_history import BITGET_UTA_RETENTION_MS
@@ -289,6 +291,28 @@ class _TrailingAnchor:
     minimum_generation: int
     timestamp: int | None = None
     degraded: dict | None = None
+    recovery_floor_ms: int = 0
+    confirmed_ms: int = 0
+
+    def candidate_ms(self, bot, symbol, pside, fill):
+        """Select a possible reset without consuming a refresh or changing readiness."""
+        if not fill or not fill["epoch"].startswith("fill:"):
+            return None
+        ts = fill["timestamp"]
+        if ts <= 0 or ts < self.confirmed_ms:
+            return None
+        if self.degraded is None and ts <= (self.timestamp or 0):
+            return None
+        if not bot._fill_anchor_matches_size(symbol, self.position[0], fill):
+            return None
+        if self.degraded is not None and ts <= self.timestamp:
+            if (
+                ts < self.recovery_floor_ms
+                or ts < (bot._position_open_timestamp_from_row(bot.positions[symbol][pside]) or 0)
+                or fill.get("ambiguous")
+            ):
+                return None
+        return ts
 
 
 class PendingRealizedPnl(RuntimeError):
@@ -4533,12 +4557,31 @@ class Passivbot:
         """
         return self.config_get(["bot", pside, key], symbol)
 
-    def _live_strategy_warmup_lookup(self):
+    def _live_h1_span(self, pside: str, symbol: str, span: float) -> float:
+        """Apply static side permission without using transient Forager selection."""
+        from config.activation import side_enabled
+
+        # A resting order is not a position. Disabling entries still leaves
+        # management of existing positions on that same side intact.
+        if span > 0.0 and (
+            side_enabled(self.config, pside) or self.has_position(pside=pside, symbol=symbol)
+        ):
+            return span
+        return 0.0
+
+    def _live_strategy_warmup_lookup(self, *, h1_consumers=None):
         """Resolve each strategy once within one synchronous warmup calculation."""
         strategy_cache = {}
-        return lambda pside, key, symbol: Passivbot._live_strategy_warmup_value(
-            self, pside, key, symbol, strategy_cache=strategy_cache
-        )
+
+        def lookup(pside, key, symbol):
+            span = Passivbot._live_strategy_warmup_value(
+                self, pside, key, symbol, strategy_cache=strategy_cache
+            )
+            if h1_consumers is not None and span > 0.0 and key in STRATEGY_WARMUP_H1_PROBE_KEYS:
+                h1_consumers.add((pside, symbol))
+            return span
+
+        return lookup
 
     def _live_strategy_warmup_value(
         self, pside: str, key: str, symbol: str, *, strategy_cache=None
@@ -4546,6 +4589,8 @@ class Passivbot:
         """Return strategy-scoped indicator spans for live candle warmup."""
         strategy_getter = getattr(self, "_strategy_params_to_rust_dict", None)
         if not callable(strategy_getter):
+            if key == "log_range_ema_span_1h_candles":
+                return Passivbot._live_required_h1_log_range_span(self, pside, symbol)
             try:
                 if key == "entry_log_range_ema_span_1h_candles":
                     raw = self.bp(pside, "entry_volatility_ema_span_hours", symbol)
@@ -4553,11 +4598,14 @@ class Passivbot:
                     raw = self.bp(pside, key, symbol)
             except KeyError:
                 return 0.0
-            return Passivbot._positive_finite_warmup_value(
+            span = Passivbot._positive_finite_warmup_value(
                 raw,
                 context=f"strategy {pside}.{key}",
                 symbol=symbol,
             )
+            if key in STRATEGY_WARMUP_H1_PROBE_KEYS:
+                return Passivbot._live_h1_span(self, pside, symbol, span)
+            return span
 
         cache_key = (pside, symbol)
         if strategy_cache is not None and cache_key in strategy_cache:
@@ -4582,9 +4630,9 @@ class Passivbot:
 
         if span > 0.0:
             if key in STRATEGY_WARMUP_H1_PROBE_KEYS:
-                if "volatility_ema_span_hours" in strategy_cfg.get("entry", {}):
-                    return span
-                return Passivbot._required_log_range_span(strategy_cfg, span, "1h", pside, symbol)
+                if "volatility_ema_span_hours" not in strategy_cfg.get("entry", {}):
+                    span = Passivbot._required_log_range_span(strategy_cfg, span, "1h", pside, symbol)
+                return Passivbot._live_h1_span(self, pside, symbol, span)
             if key in STRATEGY_WARMUP_M1_LOG_RANGE_PROBE_KEYS:
                 return Passivbot._required_log_range_span(strategy_cfg, span, "1m", pside, symbol)
         return span
@@ -4651,11 +4699,10 @@ class Passivbot:
                 close_m1_weight=legacy_value("close_log_range_1m_slope"),
                 close_h1_weight=legacy_value("close_log_range_1h_slope"),
             )
-        return Passivbot._required_h1_log_range_span_for_strategy(
-            strategy_params,
-            pside=pside,
-            symbol=symbol,
+        span = Passivbot._required_h1_log_range_span_for_strategy(
+            strategy_params, pside=pside, symbol=symbol
         )
+        return Passivbot._live_h1_span(self, pside, symbol, span)
 
     def _legacy_bp_warmup_value(self, pside: str, key: str, symbol: str) -> float:
         """Read one legacy ``bp`` strategy value; a missing key counts as disabled."""
@@ -4751,6 +4798,7 @@ class Passivbot:
         concurrency: int | None = None,
         window_candles: int | None = None,
         ttl_ms: int = 300_000,
+        force_1m_refresh: bool = False,
         symbols_override: Optional[Iterable[str]] = None,
         skip_jitter: bool = False,
         context: str = "warmup",
@@ -4759,7 +4807,8 @@ class Passivbot:
 
         - concurrency: max in-flight symbols; if None, uses config or exchange-specific default
         - window_candles: number of 1m candles to warm; defaults to CandlestickManager.default_window_candles
-        - ttl_ms: skip refresh if data newer than this TTL exists
+        - ttl_ms: refresh TTL for both timeframes (zero forces both refreshes)
+        - force_1m_refresh: force minute freshness without changing the hourly read policy
         - symbols_override: optional exact symbol set for minimal active-symbol warmup
 
         Logs a minimal countdown when warming >20 symbols.
@@ -4856,6 +4905,7 @@ class Passivbot:
                 await self._sleep_unless_shutdown(jitter, stage="warmup_jitter")
 
         n = len(symbols)
+        minute_ttl_ms = 0 if force_1m_refresh else ttl_ms
         now = utc_ms()
         end_final = (now // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
         # Determine window per symbol based on actual EMA needs (lazy & frugal).
@@ -4872,6 +4922,7 @@ class Passivbot:
             2 * 24 * 60
         )  # minutes; match CandlestickManager large-span logic
 
+        h1_consumers: set[tuple[str, str]] = set()
         per_symbol_win, per_symbol_h1_hours, per_symbol_skip_historical = (
             compute_live_warmup_windows(
                 symbols_by_side,
@@ -4883,7 +4934,9 @@ class Passivbot:
                     (getattr(self, "PB_modes", {}).get(pside, {}) or {}).get(sym),
                 ),
                 forager_enabled=forager_needed,
-                strategy_lookup=Passivbot._live_strategy_warmup_lookup(self),
+                strategy_lookup=Passivbot._live_strategy_warmup_lookup(
+                    self, h1_consumers=h1_consumers
+                ),
                 forager_lookup=lambda pside, key, sym: Passivbot._live_forager_warmup_value(
                     self, pside, key, sym
                 ),
@@ -4922,7 +4975,7 @@ class Passivbot:
                 (min(wmins), max(wmins)) if wmins else (default_win, default_win)
             )
             logging.debug(
-                f"[warmup] {context}: {n} symbols, concurrency={concurrency}, ttl={int(ttl_ms/1000)}s, window=[{wmin},{wmax}]m"
+                f"[warmup] {context}: {n} symbols, concurrency={concurrency}, ttl={int(minute_ttl_ms/1000)}s, window=[{wmin},{wmax}]m"
             )
             try:
                 longest_span = int(math.ceil(wmax / max(1.0, (1.0 + activation_span_fraction))))
@@ -5008,7 +5061,7 @@ class Passivbot:
                         sym,
                         timeframe="1m",
                         required_candles=win,
-                        ttl_ms=ttl_ms,
+                        ttl_ms=minute_ttl_ms,
                         now_ms=now,
                     )
                     if bool(decision.get("accepted")):
@@ -5022,7 +5075,7 @@ class Passivbot:
                         sym,
                         start_ts=start_ts,
                         end_ts=None,
-                        max_age_ms=ttl_ms,
+                        max_age_ms=minute_ttl_ms,
                         strict=False,
                         skip_historical_gap_fill=skip_hist,  # allow gap fill on large warmup spans
                         max_lookback_candles=win,
@@ -5082,19 +5135,20 @@ class Passivbot:
             reason_counts=cache_reason_counts,
             elapsed_ms=max(0, int(utc_ms() - started_ms)),
             concurrency=concurrency,
-            ttl_ms=ttl_ms,
+            ttl_ms=minute_ttl_ms,
             window_min_candles=wmin,
             window_max_candles=wmax,
         )
 
-        # Warm 1h candles for grid log-range EMAs
-        hour_sem = asyncio.Semaphore(max(1, int(concurrency)))
+        # Give held strategy inputs first use of the shared hourly deadline.
+        held_hours = {
+            sym for side, sym in h1_consumers if self.has_position(pside=side, symbol=sym)
+        }
+        other_hours = [s for s in symbols if per_symbol_h1_hours.get(s) and s not in held_hours]
 
         async def warm_hour(sym: str):
-            async with hour_sem:
-                warm_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
-                if warm_hours <= 0:
-                    return
+            async with sem:
+                warm_hours = per_symbol_h1_hours[sym]
                 start_ts = int(end_final_hour - warm_hours * 60 * ONE_MIN_MS)
                 try:
                     await self.cm.get_candles(
@@ -5116,7 +5170,8 @@ class Passivbot:
                         )
 
         with budget(45.0 if background_context else 10.0) if callable(budget) else nullcontext():
-            await asyncio.gather(*(warm_hour(s) for s in symbols))
+            await asyncio.gather(*(warm_hour(s) for s in sorted(held_hours)))
+            await asyncio.gather(*(warm_hour(s) for s in other_hours))
 
         # Flush batched zero-candle synthesis warnings
         self.cm.flush_synth_candle_batch()
@@ -5693,11 +5748,8 @@ class Passivbot:
     async def audit_required_candle_disk_coverage(
         self, symbols: Optional[Iterable[str]] = None
     ) -> None:
-        """Check disk coverage for required candle ranges and log missing spans."""
-        try:
-            if self.cm is None:
-                return
-        except Exception:
+        """Audit only the required part of each completed window on disk."""
+        if getattr(self, "cm", None) is None:
             return
 
         unhealthy_state = getattr(self, "_candle_disk_coverage_unhealthy_state", None)
@@ -5705,144 +5757,37 @@ class Passivbot:
             unhealthy_state = {}
             self._candle_disk_coverage_unhealthy_state = unhealthy_state
 
-        # Only log for symbols that are actively relevant to the live bot.
-        def _should_log_symbol(sym: str) -> bool:
-            try:
-                if sym in getattr(self, "active_symbols", []):
-                    return True
-            except Exception:
-                pass
-            try:
-                if sym in getattr(self, "open_orders", {}) and self.open_orders.get(
-                    sym
-                ):
-                    return True
-            except Exception:
-                pass
-            try:
-                return bool(self.has_position(sym))
-            except Exception:
-                return False
-
-        symbol_filter = set(symbols) if symbols is not None else None
-        symbols_by_side: Dict[str, set] = {}
-        forager_needed = {"long": False, "short": False}
-        for pside in ("long", "short"):
-            try:
-                max_n = int(self.get_max_n_positions(pside))
-            except Exception:
-                max_n = 0
-            try:
-                current_n = int(self.get_current_n_positions(pside))
-            except Exception:
-                current_n = len(self.get_symbols_with_pos(pside))
-            slots_open = max_n > current_n
-            forager_needed[pside] = bool(self.is_forager_mode(pside) and slots_open)
-            try:
-                if slots_open:
-                    syms = set(self.get_symbols_approved_or_has_pos(pside))
-                else:
-                    syms = set(self.get_symbols_with_pos(pside))
-            except Exception:
-                syms = set()
-            if symbol_filter is not None:
-                syms = syms & symbol_filter
-            symbols_by_side[pside] = syms
-        symbol_list = sorted(set().union(*symbols_by_side.values()))
-        if not symbol_list:
-            if symbol_filter is None:
-                unhealthy_state.clear()
-            return
-
-        forager_enabled = {
-            "long": bool(forager_needed.get("long")),
-            "short": bool(forager_needed.get("short")),
-        }
-
-        try:
-            activation_span_fraction = float(
-                get_optional_config_value(self.config, 'bot.portfolio.warmup.activation_span_fraction', 0.0)
-            )
-        except Exception:
-            activation_span_fraction = 0.0
-        max_warmup_minutes = live_warmup_cap_minutes(self.config)
-
-        per_symbol_win, per_symbol_h1_hours, _ = compute_live_warmup_windows(
-            symbols_by_side,
-            lambda pside, key, sym: self.bp(pside, key, sym),
-            unstuck_eligible_lookup=lambda pside, sym: Passivbot._unstuck_ema_required(
-                self,
-                pside,
-                sym,
-                (getattr(self, "PB_modes", {}).get(pside, {}) or {}).get(sym),
-            ),
-            forager_enabled=forager_enabled,
-            strategy_lookup=Passivbot._live_strategy_warmup_lookup(self),
-            forager_lookup=lambda pside, key, sym: Passivbot._live_forager_warmup_value(
-                self, pside, key, sym
-            ),
-            activation_span_fraction=activation_span_fraction,
-            max_warmup_minutes=max_warmup_minutes,
+        windows = self._required_candle_windows_by_symbol(symbols)
+        now = self._completed_candle_health_now_ms()
+        audit_settings = (
+            ("1m", ONE_MIN_MS, getattr(self, "candle_disk_check_tail_slack_ms", 0)),
+            ("1h", 60 * ONE_MIN_MS, getattr(self, "candle_disk_check_tail_slack_hour_ms", 0)),
         )
-
-        now = utc_ms()
-        end_final = (now // ONE_MIN_MS) * ONE_MIN_MS - ONE_MIN_MS
-        end_final_hour = (now // (60 * ONE_MIN_MS)) * (
-            60 * ONE_MIN_MS
-        ) - 60 * ONE_MIN_MS
-        tail_slack_ms = int(getattr(self, "candle_disk_check_tail_slack_ms", 0) or 0)
-        tail_slack_hour_ms = int(
-            getattr(self, "candle_disk_check_tail_slack_hour_ms", 0) or 0
-        )
-        end_final = max(0, int(end_final) - tail_slack_ms)
-        end_final_hour = max(0, int(end_final_hour) - tail_slack_hour_ms)
         audited_scopes: set[tuple[str, str]] = set()
-
-        for sym in symbol_list:
-            win = int(per_symbol_win.get(sym, 0) or 0)
-            if win > 0 and end_final > 0:
-                start_ts = max(0, int(end_final - win * ONE_MIN_MS))
-                log_level = "debug"
+        for sym, specs in windows.items():
+            for timeframe, step_ms, slack_ms in audit_settings:
+                spec = specs.get(timeframe)
+                if not spec or not spec["required"]:
+                    continue
+                start_ts, latest = completed_candle_window(now, step_ms, spec["candles"])
+                end_ts = ((latest - int(slack_ms or 0)) // step_ms) * step_ms
+                if end_ts < start_ts:
+                    continue
                 report = self.cm.check_disk_coverage(
-                    sym,
-                    start_ts,
-                    int(end_final),
-                    timeframe="1m",
-                    log_level=log_level,
+                    sym, start_ts, end_ts, timeframe=timeframe, log_level="debug"
                 )
                 self._emit_candle_coverage_audit_result(
                     symbol=sym,
-                    timeframe="1m",
-                    step_ms=ONE_MIN_MS,
+                    timeframe=timeframe,
+                    step_ms=step_ms,
                     start_ts=start_ts,
-                    end_ts=int(end_final),
-                    report=report,
-                    unhealthy_state=unhealthy_state,
-                    audited_scopes=audited_scopes,
-                )
-            warm_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
-            if warm_hours > 0 and end_final_hour > 0:
-                start_ts = max(0, int(end_final_hour - warm_hours * 60 * ONE_MIN_MS))
-                log_level = "debug"
-                report = self.cm.check_disk_coverage(
-                    sym,
-                    start_ts,
-                    int(end_final_hour),
-                    timeframe="1h",
-                    log_level=log_level,
-                )
-                self._emit_candle_coverage_audit_result(
-                    symbol=sym,
-                    timeframe="1h",
-                    step_ms=60 * ONE_MIN_MS,
-                    start_ts=start_ts,
-                    end_ts=int(end_final_hour),
+                    end_ts=end_ts,
                     report=report,
                     unhealthy_state=unhealthy_state,
                     audited_scopes=audited_scopes,
                 )
 
-        if symbol_filter is None:
+        if symbols is None:
             for stale_key in list(unhealthy_state):
                 if stale_key not in audited_scopes:
                     unhealthy_state.pop(stale_key, None)
@@ -8703,6 +8648,8 @@ class Passivbot:
                     event, fallback_occurrence_by_index.get(index, 0)
                 ),
             }
+            if terminal is None:
+                anchor["ambiguous"] = True
             for field in ("psize", "pprice"):
                 try:
                     value = float(getattr(event, field))
@@ -8787,6 +8734,8 @@ class Passivbot:
             first_wait = (
                 state.wait_started_monotonic if state and state.timestamp is None else sync.clock()
             )
+            # A basis correction requires a fresh receipt, but does not prove a fill.
+            same_size = state is not None and state.position[0] == position[0]
             state = _TrailingAnchor(
                 position,
                 self._completed_candle_health_now_ms(),
@@ -8796,6 +8745,12 @@ class Passivbot:
                     getattr(self, "_trailing_fill_fetch_generation", 0),
                 )
                 + 1,
+                confirmed_ms=state.confirmed_ms if same_size else 0,
+                recovery_floor_ms=(
+                    state.recovery_floor_ms
+                    if same_size
+                    else getattr(self, "_trailing_previous_snapshot_ms", 0)
+                ),
             )
             if not hasattr(self, "trailing_prices"):
                 self.trailing_prices = {}
@@ -8810,13 +8765,24 @@ class Passivbot:
         state = self._observe_trailing_position(
             (symbol, pside), (position["size"], position["price"])
         )
-        refreshed = getattr(self, "_trailing_fill_fetch_generation", 0) >= state.minimum_generation
+        completed = getattr(self, "_trailing_fill_fetch_generation", 0)
+        refreshed = completed >= state.minimum_generation
+        if state.degraded is not None:
+            # An unfinished or failed refresh can already have edited the cache.
+            refreshed = refreshed and completed >= getattr(
+                self, "_trailing_fill_refresh_started_generation", 0
+            )
         fill_ts = fill["timestamp"] if fill and fill["epoch"].startswith("fill:") else 0
-        if (
-            refreshed
-            and fill_ts > (state.timestamp or 0)
-            and self._fill_anchor_matches_size(symbol, position["size"], fill)
-        ):
+        candidate = state.candidate_ms(self, symbol, pside, fill)
+        if candidate is not None and refreshed:
+            if state.degraded is not None and candidate <= state.timestamp:
+                # Coverage and partial progress can change during candle acquisition.
+                # Only consumption needs their proof to expand the working window.
+                pending = position_fill_sync.state(self).pending.get((symbol, pside))
+                if (pending and (pending.order_only or pending.awaiting_position)) or not (
+                    self._fill_history_coverage_status(start_ms=candidate).get("ready")
+                ):
+                    return state.timestamp, state.degraded
             fill_price = fill.get("pprice")
             if fill_price is not None and not self._within_absolute_tolerance(
                 fill_price,
@@ -8830,7 +8796,12 @@ class Passivbot:
                     logging.INFO,
                     dict(exchange_price=position["price"], fill_price=fill_price),
                 )
-            state.timestamp = fill_ts
+            if state.degraded is not None:
+                self._report_trailing_observation(
+                    symbol, pside, "anchor_recovered", logging.INFO,
+                    dict(previous_anchor_ts=state.timestamp, anchor_ts=candidate),
+                )
+            state.confirmed_ms = state.timestamp = candidate
             state.degraded = None
         if state.timestamp is not None:
             return state.timestamp, state.degraded
@@ -8838,6 +8809,8 @@ class Passivbot:
             reason = "post_snapshot_fill_refresh_pending"
         elif fill_ts <= 0:
             reason = "missing_fill_anchor"
+        elif fill_ts < state.confirmed_ms:
+            reason = "fill_before_confirmed_anchor"
         else:
             reason = "fill_size_mismatch"
         wait_s = position_fill_sync.state(self).clock() - state.wait_started_monotonic
@@ -8856,6 +8829,10 @@ class Passivbot:
             key=lambda item: item[1],
         )
         state.timestamp = timestamp
+        # A cache edit alone cannot repair failed confirmation. A fetch already
+        # in flight after observation may still finish with no new executions.
+        state.minimum_generation = max(state.minimum_generation, completed + 1)
+        state.recovery_floor_ms = max(state.recovery_floor_ms, fill_ts)
         state.degraded = dict(
             reason=reason,
             anchor_source=source,
@@ -9008,12 +8985,13 @@ class Passivbot:
             for pside, anchor in sides.items():
                 timestamp = anchor["timestamp"]
                 state = getattr(self, "_trailing_anchors", {}).get((symbol, pside))
-                if state and state.timestamp:
-                    # Include the working window in case the latest fill cannot confirm.
-                    timestamp = state.timestamp
-                elif state and not self._fill_anchor_matches_size(symbol, state.position[0], anchor):
-                    # Truncated history cannot confirm this fill. Load the fallback window.
-                    timestamp = state.first_observed_ms
+                if state:
+                    # The receipt may arrive during acquisition. Cover both possible
+                    # windows and recheck the current facts after the await.
+                    candidate = state.candidate_ms(self, symbol, pside, anchor)
+                    timestamp = state.timestamp or state.first_observed_ms
+                    if candidate is not None:
+                        timestamp = min(timestamp, candidate)
                 starts.append((timestamp // ONE_MIN_MS + 1) * ONE_MIN_MS)
             if symbol in earlier:
                 starts.append((earlier[symbol] // ONE_MIN_MS + 1) * ONE_MIN_MS)
@@ -14133,6 +14111,7 @@ class Passivbot:
         for key in held:
             position = positions_new[key[0]][key[1]]
             self._observe_trailing_position(key, (position["size"], position["price"]))
+        self._trailing_previous_snapshot_ms = self._completed_candle_health_now_ms()
         return fetched_positions_old, self.fetched_positions
 
     def _normalize_balance_diagnostics(self, _raw_balance) -> dict:
@@ -14999,7 +14978,7 @@ class Passivbot:
         )
         await self.warmup_candles_staggered(
             symbols_override=due,
-            ttl_ms=0,
+            force_1m_refresh=True,
             skip_jitter=True,
             context="forager-selected warmup",
         )
@@ -15255,11 +15234,10 @@ class Passivbot:
                 )
                 if m1_lr_span > 0.0:
                     need_m1_lr_spans[symbol].add(m1_lr_span)
-                h1_span = Passivbot._required_h1_log_range_span_for_strategy(
-                    strategy_params,
-                    pside=pside,
-                    symbol=symbol,
+                h1_span = Passivbot._required_log_range_span(
+                    strategy_params, requirements.max_h1_span_hours, "1h", pside, symbol,
                 )
+                h1_span = Passivbot._live_h1_span(self, pside, symbol, h1_span)
                 if h1_span > 0.0 and math.isfinite(h1_span):
                     need_h1_lr_spans[symbol].add(h1_span)
 
@@ -16252,13 +16230,28 @@ class Passivbot:
 
         held_hour_rollups: dict[str, tuple[int, int]] = {}
         hourly_acquisition_errors = (TimeoutError, OhlcvFetchError, NetworkError)
+        held_hour_turns: dict[str, HeldHourTurn | Exception] = {}
+
+        async def prepare_held_hour(symbol: str) -> None:
+            Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
+            try:
+                self.cm._remote_fetch_time_remaining()
+                held_hour_turns[symbol] = await self.cm.prepare_held_hour(
+                    symbol, max(need_h1_lr_spans[symbol]), max_age_ms=h1_max_age_by_symbol[symbol]
+                )
+            except hourly_acquisition_errors as exc:
+                # The ordinary held reader owns local recovery and narrower retries.
+                held_hour_turns[symbol] = exc
 
         async def fetch_held_hour_spans(
             symbol: str, spans: list[float], *, remote: bool
         ) -> dict[float, float]:
             """Keep the same native-first reader for the batch and narrower retries."""
             Passivbot._raise_if_shutdown_requested(self, "required_ema_h1_log_range")
-            if remote:
+            turn = held_hour_turns.pop(symbol, None)
+            if isinstance(turn, Exception):
+                raise turn
+            if remote and turn is None:
                 self.cm._remote_fetch_time_remaining()
             values = await self.cm.get_latest_ema_metric_spans(
                 symbol,
@@ -16267,6 +16260,7 @@ class Passivbot:
                 max_age_ms=h1_max_age_by_symbol[symbol],
                 allow_remote_fetch=remote,
                 allow_local_hour_preview=not remote,
+                held_hour_turn=turn,
                 held_hour_rollups=held_hour_rollups if self.has_position(symbol=symbol) else None,
                 allow_provisional_internal_gaps=True,
             )
@@ -17274,6 +17268,16 @@ class Passivbot:
         # 3. Cache-only flat forager candidates run THIRD with
         #    allow_remote_fetch=False, never consuming the hot-path remote budget.
         symbols_with_pos = [s for s in symbols if has_position(s)]
+        # A paginated read can spend the entire bundle deadline on paced
+        # exchanges. Rotate the first held hourly consumer on each preparation.
+        held_hours = [s for s in symbols_with_pos if need_h1_lr_spans[s]]
+        if len(held_hours) > 1:
+            offset = getattr(self, "_held_hour_fetch_offset", 0) % len(held_hours)
+            self._held_hour_fetch_offset = offset + 1
+            rotated = iter(held_hours[offset:] + held_hours[:offset])
+            symbols_with_pos = [
+                next(rotated) if need_h1_lr_spans[s] else s for s in symbols_with_pos
+            ]
         symbols_with_pos_set = set(symbols_with_pos)
         symbols_with_oo_only = [
             s
@@ -17307,6 +17311,14 @@ class Passivbot:
             fetch_delay_s = float(Passivbot._get_fetch_delay_seconds(self))
         else:
             fetch_delay_s = 0.0
+
+        if fetch_delay_s > 0 and held_hours and isinstance(self.cm, CandlestickManager):
+            # One serial turn per held tail before a symbol can spend the shared
+            # deadline paging through old history. Keep the existing rotation.
+            for sym in symbols_with_pos:
+                if need_h1_lr_spans[sym] and sym not in cache_only_symbols and self.has_position(symbol=sym):
+                    await ema_timings.run_symbol(sym, prepare_held_hour, partial=True)
+                    await asyncio.sleep(0)
 
         async def run_symbol_phase(phase_symbols: list[str]) -> list:
             if not phase_symbols:
@@ -20112,21 +20124,13 @@ class Passivbot:
         if not isinstance(surface_failure_retry_after, dict):
             surface_failure_retry_after = {}
 
-        required_h1_symbols: set[str] = set()
-        for pside, symbols in refreshable_by_side.items():
-            for sym in symbols:
-                if int(per_symbol_h1_hours.get(sym, 0) or 0) <= 0:
-                    continue
-                if Passivbot._live_required_h1_log_range_span(self, pside, sym) > 0.0:
-                    required_h1_symbols.add(sym)
-
         surface_specs: List[Tuple[str, str, int]] = []
         for sym in candidates:
             surface_specs.append(
                 ("1m", sym, max(1, int(per_symbol_win.get(sym, default_win))))
             )
             h1_hours = int(per_symbol_h1_hours.get(sym, 0) or 0)
-            if h1_hours > 0 and sym in required_h1_symbols:
+            if h1_hours > 0:
                 surface_specs.append(("1h", sym, h1_hours))
         # Planning derives its age limit from the fresh candle surfaces.
         # Historical repair shares the fetch budget without delaying tail refreshes.

@@ -25,7 +25,41 @@ backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses
 but queued requests still wait for the next permitted start. Queue time counts
 toward the candle acquisition budget.
 
+## Checking candle gaps on disk
+
+In `candle.coverage_checked` events, `raw_missing_candles` counts absent rows on disk.
+Subtract `verified_no_trade_missing_candles` to get `missing_candles`, the unresolved
+count behind the warning. A missing tail still warns even with a no-trade marker.
+Tail slack skips the newest buckets without extending the required history.
+This audit does not change order eligibility.
+
 ## Hourly strategy inputs
+
+A disabled side only needs hourly strategy candles while it holds a position on
+that symbol. Its inherited settings alone no longer trigger hourly downloads or
+disk coverage warnings. Startup gives held positions first access to the hourly
+request budget, ahead of flat symbols with resting orders. Warmup can finish
+before all inputs are available. Planning checks the actual values and rotates
+which held symbol gets the first hourly request on subsequent passes.
+On exchanges with request spacing, each held symbol that needs the latest hour
+gets a turn for one page before deeper history repair, while the shared request
+budget lasts. If the first request fails, the bot can retry after the other
+symbols get a turn. Exchange rate limits still apply. The bot checks for
+corrections to shared hourly files before using them.
+
+Ordinary minute repairs batch nearby gaps without expanding a small gap
+to the whole UTC day. A timeout preserves progress on earlier empty pages so
+unavailable history need not consume the budget every cycle. Up to one page
+of missing minutes after the last observation stays eligible for late publication.
+Older gaps still follow the usual retry limits.
+
+When Forager selects a new symbol for normal trading, warmup refreshes its
+one-minute candles. If the strategy needs hourly candles, warmup reuses
+complete local history and requests missing hours with adjacent candles
+for overlap. If the exchange previously returned only newer history,
+the bot can wait up to 24 hours before retrying the missing start of
+the window. It still checks for newly closed hours and unrelated gaps.
+The missing hours do not count toward required EMA coverage.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.
@@ -121,6 +155,26 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Take-profit grid updates
+
+When the bot redistributes a profitable grid across nearby prices, it can replace
+one level at a time. Each resting level must correspond to exactly one current grid
+price within `order_match_tolerance_fraction`. The bot starts with the largest
+quantity reduction, checks exchange orders again and refills the missing level
+before retiring another. A distinct price tick or quantity lot no longer triggers
+the 15-second duplicate delay against a confirmed, unfilled strategy close.
+
+This can take more refreshes to finish. Other levels can remain available while an
+update waits for confirmation. A fill, changed strategy, ambiguous pairing or risk
+action can change the next plan. A single level can still leave a gap between
+cancellation and replacement.
+
+For a single trailing close, the bot confirms cancellation and checks the account
+before placing a replacement. Within the same minute it can reuse an EMA after
+checking the completed candles again. The bot requests current quotes and reruns
+the strategy and risk checks. A fill or a change in risk limits can change the
+replacement or rule it out.
+
 ## Cancellation updates
 
 An exchange can report zero remaining quantity when it cancels an unfilled order.
@@ -128,6 +182,25 @@ If the private order stream also reports zero filled and the update matches the 
 cancellation, the bot can continue independent writes while it waits for the next
 open-order snapshot to confirm removal. A partial fill, conflicting quantities or
 uncertain identity still trigger a full account and fill refresh.
+
+## Fill confirmation
+
+Passivbot still fetches fresh fills after a position change. When new fills follow the
+known history and the next fetch only repeats them, the bot can reuse the position and
+PnL calculations. A correction to an earlier fill, including its fee or realized PnL,
+triggers reconstruction.
+
+### Trailing after a delayed fill refresh
+
+When Passivbot first sees a held position or its size or entry price changes, it
+waits up to 15 seconds for fill confirmation. It then uses a provisional start
+time for trailing extrema. A later refresh can confirm a cached execution even
+if it finds no new fills. A correction to the entry price alone can still
+confirm the same fill. When the evidence matches the same position, the bot
+rebuilds extrema from the first whole minute after the fill, including earlier
+highs and lows that the provisional window skipped. Missing candles can still
+make the result approximate. Orders follow the current strategy and risk checks
+throughout, so a resting order can change before confirmation.
 
 ## Missing entry orders
 

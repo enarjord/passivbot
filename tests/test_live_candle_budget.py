@@ -2278,7 +2278,10 @@ def test_required_candle_health_windows_include_indicator_and_diagnostic_timefra
     class FakeBot:
         config = {
             "live": {},
-            "bot": {"portfolio": {"warmup": {"activation_span_fraction": 0.0, "max_minutes": None}}},
+            "bot": {
+                "long": {"enabled": True},
+                "portfolio": {"warmup": {"activation_span_fraction": 0.0, "max_minutes": None}},
+            },
         }
         cm = FakeCM()
         approved_coins_minus_ignored_coins = {
@@ -2750,6 +2753,90 @@ async def test_warmup_candles_reuses_fresh_1m_cache(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("missing_hours", "force_all", "expected_spans"),
+    [
+        pytest.param(set(), False, [], id="complete"),
+        pytest.param({11}, False, [(10, 12)], id="rollover"),
+        pytest.param({4, 8}, False, [(3, 6), (7, 10)], id="internal-gaps"),
+        pytest.param({0, 1}, False, [(0, 3)], id="missing-prefix"),
+        pytest.param(set(), True, [(0, 12)], id="explicit-force"),
+    ],
+)
+async def test_forager_warmup_refreshes_minutes_and_repairs_native_hours(
+    tmp_path, monkeypatch, missing_hours, force_all, expected_spans
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+    import passivbot as pb
+    from candlestick_manager import CANDLE_DTYPE, ONE_MIN_MS, CandlestickManager
+    from config.schema import get_expanded_config_prototype
+
+    symbol = "NEW/USDT:USDT"
+    hour = 60 * ONE_MIN_MS
+    start = 1_800_000_000_000
+    now = start + 12 * hour
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(
+        pb, "compute_live_warmup_windows",
+        lambda *args, **kwargs: ({symbol: 12}, {symbol: 12}, {}),
+    )
+    bot = pb.Passivbot.__new__(pb.Passivbot)
+    bot.exchange = "fake"
+    bot.config = get_expanded_config_prototype()
+    bot.approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
+    bot.get_current_n_positions = bot.get_max_n_positions = lambda pside: 0
+    bot.is_forager_mode = lambda pside: pside == "long"
+    bot._forager_new_normal_warmup_symbols = {symbol}
+    bot.stop_signal_received = False
+
+    def candles(timestamps):
+        return np.array([(ts, 1, 2, 1, 1, 1) for ts in timestamps], dtype=CANDLE_DTYPE)
+
+    requests = []
+    with CandlestickManager(
+        exchange=SimpleNamespace(id="fake"), cache_dir=str(tmp_path), archive_enabled=False
+    ) as cm:
+        bot.cm = cm
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(
+            symbol, candles(range(now - 12 * ONE_MIN_MS, now, ONE_MIN_MS)),
+            timeframe="1m", merge_cache=True, last_refresh_ms=now,
+        )
+        cm._persist_batch(
+            symbol, candles(start + i * hour for i in range(12) if i not in missing_hours),
+            timeframe="1h",
+        )
+        cm.refresh = AsyncMock()
+
+        async def fetch(symbol, since, until, *, timeframe, **kwargs):
+            requests.append((timeframe, since, until, cm._remote_fetch_time_remaining()))
+            return candles(range(since, until, hour))
+
+        cm._fetch_ohlcv_paginated = fetch
+        if force_all:
+            await bot.warmup_candles_staggered(
+                symbols_override=[symbol], skip_jitter=True, ttl_ms=0
+            )
+        else:
+            assert await bot._warmup_new_forager_normal_symbols([symbol]) == {symbol}
+
+        cm.refresh.assert_awaited_once_with(
+            symbol=symbol, through_ts=now - ONE_MIN_MS, raise_on_partial_empty_page=True
+        )
+        assert [(tf, lo, hi) for tf, lo, hi, _ in requests] == [
+            ("1h", start + lo * hour, start + hi * hour) for lo, hi in expected_spans
+        ]
+        assert all(0 < remaining <= 10 for *_, remaining in requests)
+        rows = await cm.get_candles(
+            symbol, start_ts=start, timeframe="1h", allow_remote_fetch=False
+        )
+        assert rows["ts"].tolist() == list(range(start, now, hour))
+
+
+@pytest.mark.asyncio
 async def test_newly_normal_forager_warmup_trigger_is_debug_only(monkeypatch, caplog):
     import passivbot as pb_mod
 
@@ -2777,7 +2864,7 @@ async def test_newly_normal_forager_warmup_trigger_is_debug_only(monkeypatch, ca
     assert bot.calls == [
         {
             "symbols_override": ["NEW/USDT:USDT"],
-            "ttl_ms": 0,
+            "force_1m_refresh": True,
             "skip_jitter": True,
             "context": "forager-selected warmup",
         }
@@ -3072,7 +3159,8 @@ async def test_forager_candidate_refresh_rotates_by_completed_candle_staleness(
 
 
 @pytest.mark.asyncio
-async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkeypatch):
+@pytest.mark.parametrize("long_slope", [0.0, 1.0])
+async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkeypatch, long_slope):
     import passivbot as pb_mod
 
     now_ms = 12 * 60 * 60_000
@@ -3120,10 +3208,14 @@ async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkey
 
     class FakeBot:
         config = {
-            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
+            "bot": {
+                "long": {"enabled": True}, "short": {"enabled": False},
+                "portfolio": {"warmup": {"max_minutes": None}},
+            },
             "live": {"candles": {"max_ohlcv_fetches_per_minute": 4}},
         }
-        approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
+        approved_coins_minus_ignored_coins = {"long": {symbol}, "short": {symbol}}
+        has_position = pb_mod.Passivbot.has_position
         active_symbols = []
         positions = {}
         open_orders = {}
@@ -3134,7 +3226,7 @@ async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkey
         cm = FakeCM()
 
         def is_forager_mode(self, pside=None):
-            return pside in (None, "long")
+            return True
 
         def get_max_n_positions(self, pside):
             return 2 if pside == "long" else 0
@@ -3147,9 +3239,9 @@ async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkey
 
         def bp(self, _pside, key, _symbol):
             if key == "log_range_ema_span_1h_candles":
-                return 784.0
+                return 784.0 if _pside == "long" else 1500.0
             if key == "entry_log_range_1h_slope":
-                return 1.0
+                return long_slope if _pside == "long" else 1.0
             if key in {
                 "ema_span_0_minutes",
                 "ema_span_1_minutes",
@@ -3167,6 +3259,10 @@ async def test_forager_candidate_refresh_warms_required_native_h1_surface(monkey
     bot = FakeBot()
     await pb_mod.Passivbot._refresh_forager_candidate_candles(bot)
 
+    if not long_slope:
+        assert bot.cm.calls == []
+        assert bot._forager_startup_ready_sides == {"long", "short"}
+        return
     assert len(bot.cm.calls) == 1
     called_symbol, kwargs = bot.cm.calls[0]
     assert called_symbol == symbol
@@ -3435,7 +3531,7 @@ async def test_forager_candidate_refresh_skips_unused_native_h1_surface(monkeypa
 
     class FakeBot:
         config = {
-            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
+            "bot": {"long": {"enabled": True}, "portfolio": {"warmup": {"max_minutes": None}}},
             "live": {"candles": {"max_ohlcv_fetches_per_minute": 4}},
         }
         approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
@@ -3850,7 +3946,7 @@ async def test_forager_candidate_refresh_prioritizes_cold_1m_before_1h(monkeypat
 
     class FakeBot:
         config = {
-            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
+            "bot": {"long": {"enabled": True}, "portfolio": {"warmup": {"max_minutes": None}}},
             "live": {"candles": {"max_ohlcv_fetches_per_minute": 1}},
         }
         approved_coins_minus_ignored_coins = {"long": symbols, "short": set()}
@@ -3946,7 +4042,7 @@ async def test_forager_candidate_refresh_interleaves_h1_health_scans(monkeypatch
 
     class FakeBot:
         config = {
-            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
+            "bot": {"long": {"enabled": True}, "portfolio": {"warmup": {"max_minutes": None}}},
             "live": {"candles": {"max_ohlcv_fetches_per_minute": 1}},
         }
         approved_coins_minus_ignored_coins = {"long": symbols, "short": set()}
@@ -4072,7 +4168,7 @@ async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeyp
 
     class FakeBot:
         config = {
-            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
+            "bot": {"long": {"enabled": True}, "portfolio": {"warmup": {"max_minutes": None}}},
             "live": {"candles": {"max_ohlcv_fetches_per_minute": 4}},
         }
         approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
@@ -4202,7 +4298,7 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
 
     class FakeBot:
         config = {
-            "bot": {"portfolio": {"warmup": {"max_minutes": None}}},
+            "bot": {"long": {"enabled": True}, "portfolio": {"warmup": {"max_minutes": None}}},
             "live": {"candles": {"max_ohlcv_fetches_per_minute": 4}},
         }
         approved_coins_minus_ignored_coins = {"long": {symbol}, "short": set()}
@@ -7266,3 +7362,93 @@ async def test_background_forager_refresh_scheduled_after_expired_bundle_budget_
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         cm.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_hourly_warmup_shares_deadline_between_held_sides_before_flat_orders(
+    tmp_path, monkeypatch, background
+):
+    from unittest.mock import Mock
+    import candlestick_manager as candles
+    from passivbot import Passivbot
+
+    # Exercise the manager's actual shared deadline without sleeping or making requests.
+    now = 0.0
+    clock = Mock(wraps=candles.time)
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(candles, "time", clock)
+    calls = []
+    bot = Passivbot.__new__(Passivbot)
+    bot.config = {
+        "bot": {
+            "long": {"enabled": True}, "short": {"enabled": False},
+            "portfolio": {"warmup": {"max_minutes": None}},
+        },
+        "live": {"startup": {"force_cold_startup": False}},
+    }
+    symbols = {"A", "B", "C", "D"}
+    bot.approved_coins_minus_ignored_coins = {"long": symbols, "short": symbols}
+    bot.positions = {
+        "B": {"long": {"size": 1.0}, "short": {"size": 0.0}},
+        "C": {"long": {"size": 0.0}, "short": {"size": -1.0}},
+        "D": {"long": {"size": 1.0}, "short": {"size": 0.0}},
+    }
+    bot.open_orders = {"A": [{"position_side": "long", "reduce_only": False}]}
+    bot.stop_signal_received = False
+    bot.get_max_n_positions = lambda side: 4
+    bot.get_current_n_positions = lambda side: len(bot.get_symbols_with_pos(side))
+    bot.is_forager_mode = lambda side=None: False
+    bot._get_fetch_delay_seconds = lambda: 0.0
+    bot._candle_fetch_concurrency = lambda **kwargs: 1
+    bot.bp = lambda *args: 0.0
+
+    kind = "trailing_martingale"
+    bot.config["bot"]["portfolio"]["strategy_kind"] = kind
+    for side, span in (("long", 8.5), ("short", 90.5)):
+        bot.config["bot"][side]["strategy"] = {kind: {
+            "log_range_ema_span_1h_candles": span,
+            "close": {"retracement_log_range_1h_slope": 1.0},
+        }}
+    no_hour = {
+        leg: {"threshold_log_range_1h_slope": 0.0, "retracement_log_range_1h_slope": 0.0}
+        for leg in ("entry", "close")
+    }
+    bot.coin_overrides = {
+        symbol: {"bot": {"long": {"strategy": {kind: no_hour}}}} for symbol in ("C", "D")
+    }
+    bot.get_symbols_approved_or_has_pos = lambda side: symbols
+    budget = 45.0 if background else 10.0
+
+    async def read(symbol, **kwargs):
+        nonlocal now
+        if kwargs.get("timeframe") == "1h":
+            remaining = bot.cm._remote_fetch_time_remaining()
+            # The first held request takes more than half the budget, but both fit.
+            if symbol == "B":
+                now += budget * 0.75
+            elif symbol == "C":
+                now += budget * 0.125
+            bot.cm._remote_fetch_time_remaining()
+            calls.append((symbol, kwargs["max_lookback_candles"], remaining))
+        return []
+
+    async def no_sleep(*args, **kwargs):
+        return None
+
+    bot._sleep_unless_shutdown = no_sleep
+    bot.rebuild_required_candle_indices = no_sleep
+    with candles.CandlestickManager(cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        bot.cm = cm
+        cm.get_candles = read
+        cm._throttled_warning = lambda *args, **kwargs: None
+        windows = bot._required_candle_windows_by_symbol()
+        assert {s: w["1h"]["candles"] for s, w in windows.items() if w["1h"]["required"]} == {
+            "A": 9, "B": 9, "C": 91,
+        }
+        if background:
+            await bot.warmup_candles_staggered(context="background warmup", skip_jitter=True)
+        else:
+            await bot.warmup_trading_ready_candles()
+        assert calls == [("B", 9, budget), ("C", 91, budget / 4), ("A", 9, budget / 8)]
+        assert cm._remote_fetch_time_remaining() is None

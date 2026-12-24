@@ -147,8 +147,11 @@ or trading decisions.
 ## Required Candle Disk-Coverage Audits
 
 Periodic `required_disk_audit` checks emit `candle.coverage_checked` per audited `(symbol, timeframe)`
-scope (`console=False`, `text=False`). Unhealthy states are deduplicated per `(symbol, timeframe)`
-using normalized missing spans:
+scope (`console=False`, `text=False`). `raw_missing_candles` counts absent disk rows, including
+`verified_no_trade_missing_candles` explained by [bounded proof](../candlestick_manager.md).
+`missing_candles`, `missing_span_count` and `missing_spans_preview` describe only unresolved
+absences. `coverage_ok` means no unresolved absences remain in the audited window.
+Unhealthy states are deduplicated per `(symbol, timeframe)` using normalized unresolved spans:
 
 - The first unhealthy observation (`transition=entered`), any new or expanded missing span
   (`transition=changed`), any missing span touching the audited window tail (`end_ts`), or an

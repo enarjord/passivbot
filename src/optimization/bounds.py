@@ -262,6 +262,13 @@ class Bound:
         raise Exception(f"malformed bound {key}: {val}")
 
 
+def variable_bound_indices(bounds: Sequence[Bound], sig_digits: int = None) -> List[int]:
+    """Return the positions whose repaired values can actually differ."""
+    low = enforce_bounds([bound.low for bound in bounds], bounds, sig_digits)
+    high = enforce_bounds([bound.high for bound in bounds], bounds, sig_digits)
+    return [index for index, (lo, hi) in enumerate(zip(low, high)) if lo != hi]
+
+
 def enforce_bounds(
     values: Sequence[float], bounds: Sequence[Bound], sig_digits: int = None
 ) -> List[float]:
