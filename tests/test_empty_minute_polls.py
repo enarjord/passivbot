@@ -439,3 +439,36 @@ async def test_leading_gap_only_retries_existing_evidence(cm, synthetic):
         (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
         for g in cm._get_known_gaps_enhanced("X")
     ] == [(4895, 4895, 2)]
+
+
+@pytest.mark.asyncio
+async def test_forward_jump_charges_both_pages_but_not_the_skipped_minutes(tmp_path):
+    class Jump(Market):
+        id = "bybit"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            self.calls.append((first, limit))
+            if first == 2500:
+                first = 3998 if turn == 0 else first
+                return [row(i) for i in range(first, first + limit)]
+            if turn == 3 and first == 3500:
+                return [row(i) for i in range(3500, 3998)]
+            return []
+
+    source = Jump()
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: source.now
+        seed(cm, first=2499, stop=2500)
+        seed(cm, first=4999, stop=5000)
+        for turn in range(4):
+            rows = await cm.get_candles("X", start_ts=2499 * M, standardize=False)
+            if turn == 0:
+                assert source.calls == [(2500, 1000), (4998, 1000)]
+                assert [
+                    (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+                    for g in cm._get_known_gaps_enhanced("X")
+                ] == [(2500, 3499, 1), (4998, 4998, 1)]
+            source.now += 5000
+        assert rows.size == 2500
+        assert source.calls[-1] == (3500, 1000)
