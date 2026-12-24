@@ -34,7 +34,8 @@ retry. The usual refresh settings and exchange rate limits still apply.
 
 Forager spends a refresh token when it starts the first REST request for a
 candidate and timeframe. If a stale candidate has no new rows, Forager can
-wait up to 15 minutes before checking the same tail again. A candidate still
+wait up to 15 minutes before checking the same tail again. This also applies
+to rejected responses, which cannot establish candle coverage. A candidate still
 within its freshness target keeps its usual schedule. Missing pages that the
 exchange has yet to check stay eligible for repair. When the bot holds a
 position, it can request missing hourly candles immediately even if Forager

@@ -371,6 +371,16 @@ class Bot:
         return 0.0
 
 
+def candidate_bot(pb):
+    class TestBot(Bot):
+        _forager_refresh_budget = pb.Passivbot._forager_refresh_budget
+        _token_bucket_budget = pb.Passivbot._token_bucket_budget
+        _forager_target_staleness_ms = pb.Passivbot._forager_target_staleness_ms
+        _shutdown_requested = pb.Passivbot._shutdown_requested
+
+    return TestBot()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["late", "middle", "hourly_overlap"])
 async def test_candidate_progress(tmp_path, monkeypatch, case):
@@ -392,13 +402,7 @@ async def test_candidate_progress(tmp_path, monkeypatch, case):
                 return [row(775 * M)] if since <= 775 * M < since + limit * M else []
             return [row(n * M) for n in range(since // M, min(since // M + limit, (now - 1500) // M))]
 
-    class TestBot(Bot):
-        _forager_refresh_budget = pb.Passivbot._forager_refresh_budget
-        _token_bucket_budget = pb.Passivbot._token_bucket_budget
-        _forager_target_staleness_ms = pb.Passivbot._forager_target_staleness_ms
-        _shutdown_requested = pb.Passivbot._shutdown_requested
-
-    bot = TestBot()
+    bot = candidate_bot(pb)
     monkeypatch.setattr(pb, "utc_ms", lambda: now)
     monkeypatch.setattr(pb, "compute_live_warmup_windows",
                         lambda *a, **k: ({SYMBOL: count}, {SYMBOL: hours}, {}))
@@ -472,3 +476,70 @@ async def test_probe_charges_only_the_first_actual_request_and_restores_context(
         assert charges == [1]
         assert len(source.calls) == 1
         assert cm._candidate_probe.get() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["rejected", "quiet", "inclusive", "exclusive"])
+async def test_stale_candidate_attempts_leave_unprobed_hours_eligible(tmp_path, monkeypatch, case):
+    import passivbot as pb
+
+    now = 1000 * H + 15 * M
+    wide = case in ("inclusive", "exclusive")
+    hours = 202 if wide else 10 if case == "quiet" else 0
+    visits = []
+
+    class Market:
+        id = "kucoinfutures" if wide else "bybit"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            if timeframe == "1m":
+                if hours:
+                    return [row(i * M) for i in range(since // M, min(since // M + limit, now // M))]
+                visits.append(now)
+                return [row(now // M * M - M, -1)]
+            visits.append(now)
+            start = since // H + int(case == "exclusive")
+            return [row(i * H) for i in (798, 999) if wide and start <= i < start + limit]
+
+    bot = candidate_bot(pb)
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(pb, "compute_live_warmup_windows",
+                        lambda *a, **k: ({SYMBOL: 120}, {SYMBOL: hours} if hours else {}, {}))
+    monkeypatch.setattr(pb.Passivbot, "_urgent_active_candle_symbols", lambda self: [])
+    with CandlestickManager(exchange=Market(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        bot.cm = cm
+        if hours:
+            seed = [row(i * H) for i in (range(798, 799) if wide else range(990, 998))]
+            cm._persist_batch(SYMBOL, np.array(seed, dtype=CANDLE_DTYPE), timeframe="1h")
+        end = now // M
+        seed = [row(i * M) for i in range(end - 120, end if hours else end - 12)]
+        cm._persist_batch(SYMBOL, np.array(seed, dtype=CANDLE_DTYPE), timeframe="1m", merge_cache=True)
+        for _ in range(8 if wide else 65):
+            await pb.Passivbot._refresh_forager_candidate_candles(bot)
+            now += 15_000
+        if wide:
+            report = cm.get_completed_candle_health(SYMBOL, {"1h": hours}, now_ms=now)
+            assert report["timeframes"]["1h"]["last_cached_ts"] == 999 * H
+            assert len(visits) <= 3
+        else:
+            assert sorted(set(visits)) == [1000 * H + n * M for n in (15, 30)]
+
+
+@pytest.mark.asyncio
+async def test_rms_keeps_verified_part_of_contextual_proof_window(tmp_path):
+    source = Source()
+    source.id = "kucoinfutures"
+    source.rows = [row(3879 * M), row(3999 * M)]
+    now = 4000 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array(source.rows, dtype=CANDLE_DTYPE),
+                          timeframe="1m", merge_cache=True)
+        cm._record_verified_gap(SYMBOL, 3880 * M, 3900 * M)
+        cm._add_known_gap(SYMBOL, 3901 * M, 3998 * M, retry_count=_GAP_MAX_RETRIES)
+        plan = cm.plan_rms_history_repair(SYMBOL, 6, now_ms=now)
+        assert plan == (3880 * M, 3998 * M)
+        await cm.repair_completed_minute_page(SYMBOL, *plan)
+        assert len(source.calls) == 1
+        assert cm.plan_rms_history_repair(SYMBOL, 6, now_ms=now) is None

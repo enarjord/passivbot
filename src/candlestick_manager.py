@@ -223,15 +223,13 @@ class _CandlePoll:
     start: int
     end_exclusive: int
     ordinary: bool
+    # A short response can cover less than the attempted page. Only the
+    # checked prefix can support reuse or a freshness checkpoint.
     attempted_until: Optional[int] = None
+    checked_until: Optional[int] = None
     rejected: bool = False
     empty_at_ms: Optional[int] = None
     charged: list[tuple[int, int]] = field(default_factory=list)
-
-    @property
-    def checked_until(self) -> Optional[int]:
-        """Only a clean response can establish a checked prefix."""
-        return None if self.rejected else self.attempted_until
 
 
 @dataclass
@@ -248,11 +246,11 @@ class HeldHourTurn:
 
 @dataclass
 class CandidateProbe:
-    """One surface turn. Checked intervals never imply candle coverage."""
+    """One surface turn. Attempted ranges pace work and never imply coverage."""
 
     charge: Callable[[], None]
     attempted: bool = False
-    checked: list[Tuple[int, int]] = field(default_factory=list)
+    attempted_ranges: list[Tuple[int, int]] = field(default_factory=list)
 
 
 class CandidateBudgetExhausted(Exception):
@@ -6412,6 +6410,7 @@ class CandlestickManager:
             missing_candles = int(sum((e - s) // step_ms + 1 for s, e in missing))
             verified_no_trade_spans: List[Tuple[int, int]] = []
             deferred_missing_spans: List[Tuple[int, int]] = []
+            contextual_repairs: List[Tuple[int, int]] = []
             refreshable_missing_spans: List[Tuple[int, int]] = list(missing)
             # Read refresh, gap and predecessor metadata from one validated index.
             # The next health read still checks the disk and prunes deleted shards.
@@ -6474,14 +6473,14 @@ class CandlestickManager:
                 deferred_missing_spans = intersect_missing(deferred_masks)
                 if deferred_missing_spans and self._record_payload_gaps_as_known:
                     checked = _KnownGapIndex(known_gaps)
-                    eligible = [
+                    contextual_repairs = [
                         (lo, hi) for lo, hi in missing
                         if self._kucoin_verification_bounds(
                             symbol, combined, lo, hi, checked, now_ms=ts_now
                         ) is not None
                     ]
                     deferred_missing_spans = self._subtract_spans(
-                        deferred_missing_spans, eligible
+                        deferred_missing_spans, contextual_repairs
                     )
                 refreshable_missing_spans = self._subtract_spans(
                     missing, merge_minute_spans([*verified_no_trade_spans, *deferred_missing_spans])
@@ -6606,6 +6605,7 @@ class CandlestickManager:
                     refreshable_missing_candles
                 ),
                 "refreshable_missing_spans": refreshable_missing_spans,
+                "contextual_repairs": contextual_repairs,
                 "refresh_needed": bool(refreshable_missing_candles > 0),
                 "last_due_gap_end": last_due_gap_end,
                 "open_tail_gap": bool(open_tail_gap),
@@ -8385,6 +8385,8 @@ class CandlestickManager:
                     )
                 page_end = min(end_excl, since + page_limit * period_ms)
                 valid_poll.attempted_until = page_end
+                if not valid_poll.rejected:
+                    valid_poll.checked_until = page_end
                 if not page and page_end == end_excl and valid_poll.ordinary:
                     valid_poll.empty_at_ms = self._now_ms()
             tail_probe = False
@@ -8426,10 +8428,11 @@ class CandlestickManager:
                 ):
                     valid_poll.ordinary = False
                     valid_poll.rejected = True
+                    valid_poll.checked_until = None
                     valid_poll.empty_at_ms = None
-                else:
+                elif not valid_poll.rejected:
                     raw_last = int(arr[-1]["ts"])
-                    valid_poll.attempted_until = min(page_end, raw_last + period_ms)
+                    valid_poll.checked_until = min(page_end, raw_last + period_ms)
                     if raw_last > page_end:
                         valid_poll.ordinary = False
                     if raw_last == end_excl and arr.size == 1 and valid_poll.ordinary:
@@ -8633,12 +8636,14 @@ class CandlestickManager:
                 valid_poll is not None and not valid_poll.rejected
                 and (valid_poll.ordinary or tf_norm != "1m")
                 and self._ccxt_page_overlap_candles and response_last_ts == prev_last_ts
-                and first_ts >= since and raw_arr_size < page_limit and page_end == end_excl
+                and first_ts >= since and raw_arr_size < page_limit
+                and (tf_norm != "1m" or page_end == end_excl)
             ):
                 # A short, intentional overlap can repeat only the last real
                 # candle. Persist corrections before sharing the empty suffix.
-                valid_poll.attempted_until = end_excl
-                valid_poll.empty_at_ms = self._now_ms()
+                valid_poll.checked_until = page_end
+                if valid_poll.ordinary and page_end == end_excl:
+                    valid_poll.empty_at_ms = self._now_ms()
             if response_stalled:
                 if raise_on_partial_empty_page and not _requested_end_is_covered():
                     _raise_terminal_empty_page(
@@ -8707,9 +8712,9 @@ class CandlestickManager:
             rows=sum(a.shape[0] for a in all_rows) if all_rows else 0,
         )
         probe = self._candidate_probe.get()
-        if probe is not None and poll is not None and poll.checked_until is not None:
-            if poll.start < poll.checked_until:
-                probe.checked.append((poll.start, poll.checked_until - period_ms))
+        if probe is not None and poll is not None and poll.attempted_until is not None:
+            if poll.start < poll.attempted_until:
+                probe.attempted_ranges.append((poll.start, poll.attempted_until - period_ms))
         if not all_rows:
             return np.empty((0,), dtype=CANDLE_DTYPE)
         return _partial_rows()
@@ -12963,7 +12968,12 @@ class CandlestickManager:
             earliest = history_end - (5000 - 2) * ONE_MIN_MS
         elif "gateio" in exid:
             earliest = history_end - (_GATEIO_RECENT_1M_LIMIT_CANDLES - 2) * ONE_MIN_MS
-        for gap_start, gap_end in reversed(report["refreshable_missing_spans"]):
+        # A proof page must retain both real neighbours even when part of
+        # the same omission already has no-trade evidence.
+        repairs = report["refreshable_missing_spans"]
+        if report["contextual_repairs"]:
+            repairs = merge_minute_spans([*repairs, *report["contextual_repairs"]])
+        for gap_start, gap_end in reversed(repairs):
             page_end = min(gap_end, history_end)
             page_start = max(gap_start, earliest, page_end - (capacity - 1) * ONE_MIN_MS)
             if page_start <= page_end:

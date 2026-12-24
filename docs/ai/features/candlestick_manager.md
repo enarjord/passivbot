@@ -398,16 +398,18 @@ results and cancellation propagate.
    RMS pages share the fetch budget without extending the freshness target. Coverage
    inspections keep long disk windows out of the runtime candle cache. Charge one
    candidate turn at its first REST request. A cache hit or reused poll costs no
-   token. The manager reports checked intervals across the turn, including page
+   token. The manager reports attempted ranges across the turn, including page
    limits and overlap, before the scheduler decides whether a tail advanced.
    Never infer an attempted range from the number of merged rows. The manager can
    defer checked native holes for five minutes for candidate reads. Apply the
    longer prefix delay above only to the part still preceding the earliest real
-   row. Candidate delays never gate held hourly reads. A checked stale tail that
+   row. Candidate delays never gate held hourly reads. A stale tail probe that
    makes no progress can wait up to 15 minutes, bounded by the next hourly rollover
-   for 1h. Keep fresh tails on their staleness target and unprobed ranges eligible.
+   for 1h. A rejected page can pace the candidate without establishing an empty
+   result, coverage or native gap proof. Keep fresh tails on their staleness target and unprobed ranges eligible.
    KuCoin health, live reads and RMS repair require the same real neighbours and a
-   single bounded page for contextual proof. Never infer no trades from a rejected row.
+   single bounded page for contextual proof. Preserve the full proof window when
+   only part of a gap is already verified. Never infer no trades from a rejected row.
    Dense post-listing history which is shorter than the configured 1h
    warmup remains unavailable until enough real buckets exist; pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are
@@ -743,8 +745,10 @@ A hit neither extends the interval nor advances a checkpoint, retry count or
 coverage. Keep older repair work eligible. Within one read, share retry accounting
 across overlap refresh, tail completion and targeted repair. Count an
 unresolved minute once, including gaps already recorded between KuCoin
-pages. An invalid, duplicate or stale response still counts as a repair
-attempt within its page bounds. It cannot certify an empty poll, advance an
+pages. Count the attempted part of a bounded hole even when it has only
+partial retry history or the response contains only the preceding candle.
+An invalid, duplicate or stale response still counts as a repair attempt
+within its page bounds. It cannot certify an empty poll, advance an
 empty-refresh checkpoint or defer an unrequested suffix. Never infer
 no-trade proof from an empty poll.
 

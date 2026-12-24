@@ -648,32 +648,33 @@ bot = None
 class _CandidateWait:
     retry_at: int
     last_cached_ts: int | None
-    checked: list[tuple[int, int]]
+    attempted_ranges: list[tuple[int, int]]
     horizon: int
 
     @classmethod
     def from_probe(cls, probe, prior, last, horizon, timeframe, now):
         retry_at = now + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+        pages = probe.attempted_ranges
         if timeframe == "1h":
-            # The manager schedules older hourly gaps independently.
-            if not any(lo <= horizon <= hi for lo, hi in probe.checked):
-                return None
-            retry_at = min(retry_at, horizon + 2 * 60 * ONE_MIN_MS)
-            pages = [(horizon, horizon)]
-        else:
-            pages = probe.checked
-            if prior and prior.last_cached_ts == last:
-                retry_at = min(retry_at, prior.retry_at)
-                pages = prior.checked + pages
-            pages = merge_minute_spans(pages)
+            # Older hourly holes have their own retry clock in the manager.
+            step = 60 * ONE_MIN_MS
+            retry_at = min(retry_at, horizon + 2 * step)
+            if last is not None:
+                pages = [(max(lo, last + step), hi) for lo, hi in pages if hi > last]
+        if not pages:
+            return None
+        if prior and prior.last_cached_ts == last:
+            retry_at = min(retry_at, prior.retry_at)
+            pages = prior.attempted_ranges + pages
+        pages = merge_minute_spans(pages)
         return cls(retry_at, last, pages[-128:], horizon)
 
     def pending(self, due, step, tail_only):
-        remaining = CandlestickManager._subtract_spans(due, self.checked, step)
+        remaining = CandlestickManager._subtract_spans(due, self.attempted_ranges, step)
         # A growing quiet tail can wait. A skipped middle page cannot.
         if (
             tail_only and remaining and remaining[0][0] > self.horizon
-            and due[0][0] <= self.checked[-1][1]
+            and due[0][0] <= self.attempted_ranges[-1][1]
         ):
             return []
         return remaining
@@ -20329,7 +20330,7 @@ class Passivbot:
                         surface_checks[surface_key] = checked_ms
                         attempted_surfaces.add(surface_key)
                         continue
-                    if timeframe == "1m" and pending != due:
+                    if pending != due and (timeframe == "1m" or tail_only or no_basis):
                         surface_health["probe_window"] = pending[0]
             priority = (
                 last_attempt_ms,
@@ -20589,7 +20590,7 @@ class Passivbot:
                         # never push the next probe past the ranking deadline.
                         if not no_progress:
                             quiet.pop(surface_key, None)
-                        elif probe.checked and pre_health.get("age_ms", 0) > target_age_ms:
+                        elif probe.attempted_ranges and pre_health.get("age_ms", 0) > target_age_ms:
                             wait = _CandidateWait.from_probe(
                                 probe, quiet.get(surface_key), pre_last,
                                 end_ts_by_timeframe[timeframe], timeframe, utc_ms(),
