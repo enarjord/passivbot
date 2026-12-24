@@ -554,7 +554,7 @@ async def test_independent_close_is_durable_and_old_scope_expires_after_three_cl
     monkeypatch,
 ):
     from live.event_bus import EventTypes
-    from live.executor import _ordinary_create_recovery_blocks
+    from live.reconciler import ordinary_create_recovery_blocks
 
     now = 100_000
     monkeypatch.setattr(recovery_module, "_utc_ms", lambda: now)
@@ -574,10 +574,10 @@ async def test_independent_close_is_durable_and_old_scope_expires_after_three_cl
     recovery = BitunixCreateRecovery(account, journal)
     account.cca = SimpleNamespace(ordinary_create_recovery=recovery)
     recovery.poll(unavailable)
-    assert _ordinary_create_recovery_blocks(
+    assert ordinary_create_recovery_blocks(
         account, dict(symbol="BTCUSDT", position_side="long", reduce_only=True)
     )
-    assert not _ordinary_create_recovery_blocks(
+    assert not ordinary_create_recovery_blocks(
         account, dict(symbol="ETHUSDT", position_side="long", reduce_only=True)
     )
     with pytest.raises(WriteDeferred):
@@ -607,7 +607,7 @@ async def test_independent_close_is_durable_and_old_scope_expires_after_three_cl
             assert journal.load() == (attempt,)
     assert journal.load() == ()
     assert not recovery.pending
-    assert not _ordinary_create_recovery_blocks(
+    assert not ordinary_create_recovery_blocks(
         account, dict(symbol="BTCUSDT", position_side="long", reduce_only=True)
     )
     [alarm] = [

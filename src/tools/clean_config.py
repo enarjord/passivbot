@@ -150,20 +150,16 @@ def cleanup_config(
     from config.project import project_config
     from config.schema import get_template_config
     from config.authored import validate_authored_config
-    from config.result_records import extract_result_config
+    from config.result_records import extract_cleanup_config
     from config.migrations.v9 import require_v9_runtime_config
     from config_utils import sanitize_prepared_config_for_dump
 
     if mode not in MODES[:-1]:
         raise ValueError(f"unsupported config cleanup mode: {mode}")
     from config.universe import universe_source_view
-    payload = universe_source_view(extract_result_config(source, allow_unmarked_wrapper=True))
-    if not _allow_sparse and (not isinstance(payload.get("bot"), dict) or not isinstance(
-        payload.get("live"), dict
-    )):
-        raise ValueError(
-            "expected a v9 config with bot and live objects (possibly inside config)"
-        )
+    payload = universe_source_view(extract_cleanup_config(source))
+    if not _allow_sparse and "bot" not in payload:
+        raise ValueError("expected a v9 config with a bot object (possibly inside config)")
     for key in ("_raw", "_raw_effective", "_transform_log", "_coins_sources"):
         payload.pop(key, None)
     for section, value in payload.items():

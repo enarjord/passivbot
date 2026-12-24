@@ -560,11 +560,22 @@ passivbot tool trailing-inspect configs/examples/default_trailing_martingale_lon
 `passivbot tool clean-config SRC DST` exports a clean config offline. The default `--mode full`
 uses the shared config normalization and schema cleaner: fill missing defaults, normalize supported
 values, remove recognized result/helper metadata and inactive strategy subtrees/bounds, then sort
-keys and write streamlined JSON. It accepts final canonical v9 configs and recognized result
-envelopes containing a `config` object with `bot` and `live` sections. A missing bot side
-stays disabled. The command preserves authored date tokens such as `"now"`, approved/ignored coin
+keys and write streamlined JSON. It accepts v9 configs and saved results, including Pareto files
+whose nested `config` omits `live`. The default and projected exports require a `bot` object.
+A missing bot side stays disabled. The command preserves authored date tokens such as `"now"`, approved/ignored coin
 lists and file references, sparse coin overrides, scenarios, reducers and optimizer runtime pins.
 It does not apply optimizer pins to bot values or flatten referenced override files.
+
+An omitted `live` section receives the usual schema defaults, including the default account
+alias. `compact` preserves the omission. An explicit `live` must be an object. Check
+`live.account.user` and approved coins before live use. Neither coin overrides nor recorded
+dataset membership grant approval.
+
+Use `passivbot tool clean-config pareto.json config.json` to keep the original result.
+`passivbot tool clean-config pareto.json --in-place` replaces it with the config alone,
+discarding metrics, suite metrics and provenance. Cleanup accepts one wrapper level and
+rejects unrelated fields alongside `config` to avoid discarding other settings.
+
 Cleanup modes standardize numeric output using declared field types: float settings use `0.0`
 and integer settings use `0`, including sparse coin patches, scenario overrides, runtime pins
 and optimizer bounds. Position counts use integers. Fractional values are never rounded to match

@@ -383,7 +383,8 @@ API-wallet rejection may stop on a create or a cancel with zero preceding create
 `trailing.status` records `fill_pprice_discrepancy` when the confirmed fill basis differs from
 the exchange entry price by more than one effective price tick. `degraded_anchor_fallback`
 records the elapsed wait, reason, anchor source and timestamp, expected size, and available fill
-size. `degraded_candle_extrema` records the affected anchor and missing-minute count. Each
+size. `anchor_recovered` records the provisional `previous_anchor_ts` and confirmed `anchor_ts`
+once on recovery. `degraded_candle_extrema` records the affected anchor and missing-minute count. Each
 observation identifies the symbol and position side.
 
 ## Eligibility And Market Compatibility

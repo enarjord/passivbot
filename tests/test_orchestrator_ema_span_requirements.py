@@ -79,6 +79,7 @@ class _StrategyBot:
         forager_spans=None,
         score_weights=None,
     ):
+        self.config = {"bot": {"long": {"enabled": True}, "short": {"enabled": True}}}
         self.strategies = strategies or {}
         self.bp_values = bp_values or {}
         self.positions = positions or set()
@@ -113,6 +114,7 @@ class _LegacyBpBot:
     """Stub exposing only legacy flat ``bp`` values (no strategy getter)."""
 
     def __init__(self, values):
+        self.config = {"bot": {"long": {"enabled": True}, "short": {"enabled": True}}}
         self.values = values
 
     def bp(self, pside, key, symbol=None):
@@ -405,3 +407,76 @@ def test_requirements_do_not_mutate_bot_state():
     _requirements(bot, ["BTC"])
 
     assert vars(bot) == before
+
+
+@pytest.mark.parametrize("enabled,disabled", [("long", "short"), ("short", "long")])
+def test_hourly_demand_is_side_specific_across_planner_and_warmup(enabled, disabled):
+    from passivbot import compute_live_warmup_windows
+
+    symbols = ["OVERRIDE", "CANDIDATE", "BOTH", "DISABLED_HELD"]
+    bot = _StrategyBot(
+        strategies={
+            **{(disabled, s): _strategy(h1_span=48.25, close_h1=-0.2) for s in symbols},
+            (enabled, "OVERRIDE"): _strategy(entry_m1=0.1),
+            (enabled, "CANDIDATE"): _strategy(h1_span=12.5, entry_h1=0.1),
+            (enabled, "BOTH"): _strategy(h1_span=12.5, close_h1=0.1),
+        },
+        positions={
+            (enabled, "OVERRIDE"), (enabled, "BOTH"), (disabled, "BOTH"),
+            (disabled, "DISABLED_HELD"),
+        },
+    )
+    bot.config["bot"][disabled]["enabled"] = False
+    bot.open_orders = {"OVERRIDE": [{"position_side": disabled, "reduce_only": False}]}
+    modes = {
+        disabled: {"OVERRIDE": "normal", "DISABLED_HELD": "tp_only"},
+        enabled: {"CANDIDATE": "graceful_stop"},
+    }
+    expected = {
+        "OVERRIDE": set(), "CANDIDATE": {12.5}, "BOTH": {12.5, 48.25},
+        "DISABLED_HELD": {48.25},
+    }
+    req = _requirements(bot, symbols, modes=modes)
+    assert req.need_h1_lr_spans == expected
+    assert req.need_m1_lr_spans["OVERRIDE"] == {60.0}
+    assert req.need_close_spans["OVERRIDE"] == {10.0, 20.0, 40.0}
+    assert Passivbot._live_required_h1_log_range_span(bot, disabled, "OVERRIDE") == 0
+    assert Passivbot._live_required_h1_log_range_span(bot, disabled, "DISABLED_HELD") == 48.25
+    _, hours, _ = compute_live_warmup_windows(
+        {side: set(symbols) for side in (enabled, disabled)}, bot.bp,
+        strategy_lookup=Passivbot._live_strategy_warmup_lookup(bot),
+    )
+    assert hours == {s: math.ceil(max(spans, default=0)) for s, spans in expected.items()}
+
+    # The next calculation sees the fill even if activation and modes did not change.
+    bot.positions.add((disabled, "OVERRIDE"))
+    assert _requirements(bot, symbols, modes=modes).need_h1_lr_spans["OVERRIDE"] == {48.25}
+    bot.config["bot"][disabled]["enabled"] = True
+    bot.strategies[disabled, "CANDIDATE"]["log_range_ema_span_1h_candles"] = 12.5
+    assert _requirements(bot, symbols).need_h1_lr_spans["CANDIDATE"] == {12.5}
+
+
+def test_ema_anchor_disabled_held_offset_survives_without_either_side_enabled():
+    from passivbot import compute_live_warmup_windows
+
+    bot = _StrategyBot(positions={("short", "HELD")})
+    bot.config["bot"]["portfolio"] = {"strategy_kind": "ema_anchor"}
+    bot._strategy_params_to_rust_dict = Passivbot._strategy_params_to_rust_dict.__get__(bot)
+    for side, span in (("long", 72.0), ("short", 16.25)):
+        bot.config["bot"][side] = {
+            "enabled": False,
+            "strategy": {
+                "ema_anchor": {
+                    "offset_log_range_ema_span_1h_candles": span,
+                    "offset_log_range_1h_slope": 0.1,
+                },
+            },
+        }
+    symbols = ["HELD", "FLAT"]
+    req = _requirements(bot, symbols, strategy_kind="ema_anchor")
+    assert req.need_h1_lr_spans == {"HELD": {16.25}, "FLAT": set()}
+    _, hours, _ = compute_live_warmup_windows(
+        {side: set(symbols) for side in ("long", "short")}, bot.bp,
+        strategy_lookup=Passivbot._live_strategy_warmup_lookup(bot),
+    )
+    assert hours == {"HELD": 17, "FLAT": 0}

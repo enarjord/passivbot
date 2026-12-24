@@ -53,9 +53,29 @@ strategy inputs; HSL still uses the Rust best-effort reconciler independently.
    post-snapshot fill refresh. Its latest positive fill timestamp confirms the trailing anchor
    when the reconstructed size matches within quantity tolerance. A price discrepancy over one
    executable tick emits an accounting diagnostic. Rust prices orders from the exchange position.
+   A price correction with unchanged size requires a new receipt but can confirm the same
+   execution. It does not move the recovery boundary or permit a rewind past a confirmed fill.
+   A size change or flat interval ends that continuity. Do not renew a pending wait on further
+   changes.
    After 15 seconds, use the latest of the first observation, exchange position timestamp and
-   available fill timestamp. Log the degraded anchor and retain it until a newer matching fill
-   advances it or the position changes. A restart with unconfirmed history starts a new window.
+   available fill timestamp. Log this provisional anchor and continue normal refresh scheduling.
+   A subsequent successful fetch started after the observation can confirm the latest matching
+   fill even when it adds no executions. A newer fill advances the anchor. Only a provisional
+   anchor can be replaced by an older or equal fill timestamp.
+
+   To expand the provisional window, require a unique terminal fill, structural coverage from
+   the fill and no unresolved partial-order progress. Reject fills before an explicit position
+   opening, the execution known at fallback or the last applied snapshot with different size
+   (including flat). Snapshot application can lag acquisition, so this conservative boundary
+   can exclude a fill during that interval. A generic position update time alone does not
+   establish a fill. A prompt matching refresh after a size change still uses the normal size
+   test and can temporarily see an earlier equal-size execution until the new fill arrives.
+
+   Preload the working window and any plausible matching fill or earlier partial-order
+   reference in one request per symbol. Check coverage and partial progress at consumption
+   so proof arriving during the read can use the earlier candles immediately. A fill first
+   seen during the read may require another pass for its full window. A restart with
+   unconfirmed history starts a new wait. No working order is carried forward by this rule.
 10. A degraded synthetic PnL row inside the configured live risk lookback is not
     authoritative merely because cache metadata proves time coverage. Refetch bounded
     windows around each such row, preserving the pre-repair incremental checkpoint and
@@ -195,18 +215,24 @@ the immutable bytes. This never authorizes skipping accounting or a confirmation
 Position replay rounds only the annotated size to 12 decimal places. Subsequent fills
 and the returned final state use the unrounded size.
 
-A successful empty or exact-duplicate-only fetch may skip reconstruction after a full replay proves
-the complete ordered history is unchanged under the same fee policy and Hyperliquid replay suffix. Check duplicate rows after
-normalization, fee enrichment, source-ID replacement, and provenance handling. Only omitted
-replay-derived position annotations may be copied from the matching cached row for comparison.
-Changes to facts, explicit annotations, raw evidence, fees, or any PnL observation take the full
-path. For encodable fills, the disposable proof retains a 32-byte SHA-256 digest of all fields
-in replay order. It hashes the event count and one length-framed, type-preserving event at a
-time, including source IDs, raw evidence, fees, and provenance (reusing precomputed digests
-for immutable compacted raw and runtime-snapshot payloads so unchanged proof checks do not
-decompress compacted raw payloads). The digest must match before and
-after replay. Evidence outside the supported encoding uses a deep copy and exact recursive
-comparison. NaN prevents proof reuse. The proof is saved only after successful publication.
+An empty or exact-duplicate-only fetch can reuse a proven replay under the same fee policy
+and Hyperliquid replay suffix. Check duplicate rows after normalization, fee enrichment,
+source-ID replacement and provenance handling. Only omitted position annotations may be
+copied from a matching cached row for comparison. An ordinary proof requires identical
+ordered inputs and outputs. The disposable SHA-256 digest covers every field of each
+length-framed event in order, followed by the event count. Immutable compact raw and runtime
+snapshots supply their own digests. Unsupported evidence uses a deep copy and exact recursive
+comparison. NaN prevents proof reuse.
+
+A strictly later append can extend an existing digest proof. Revalidate the old rows and
+replay positions over the entire history. Reuse the normalized prefix only if its ordered
+replay payloads remain byte-identical, including nested evidence. New rows must omit both
+position annotations and retain every other field in order. Extend the proof with the
+actual annotated rows, including both size and price. Pending PnL, PnL observations,
+corrections, source replacements, ignored overlaps and additions to an existing timestamp
+cohort take the ordinary path. The append itself always runs reconstruction and the usual
+day and checkpoint writes. Only a subsequent fresh fetch can report replay reuse.
+
 When `update_pnls` completes an unchanged `replay_reused` refresh with a matching proof digest,
 it may reuse the cached fill-surface signature and skip redundant new/enrichment full-tape scans.
 Duplicate days are verified once using final annotated rows, so a missing or partially published
