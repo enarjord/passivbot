@@ -5789,6 +5789,7 @@ class CandlestickManager:
         charged: list[tuple[int, int]],
         query_rows: Optional[np.ndarray] = None,
         authoritative_start_ts: Optional[int] = None,
+        require_record: bool = False,
     ) -> None:
         """Stamp only attempted minutes still absent after persistence and proof."""
         for start_ts, end_ts in attempted_ranges:
@@ -5803,6 +5804,13 @@ class CandlestickManager:
                         page = rows[left:right]
                         present = self._merge_overwrite(page, present) if present.size else page
             for lo, hi in self._missing_spans(present, start_ts, end_ts):
+                # Short repairs may extend an unverified record, but a transient
+                # omission on its own must not start a persistent retry clock.
+                if require_record and not any(
+                    gap.get("reason", GAP_REASON_AUTO) in {GAP_REASON_AUTO, GAP_REASON_FETCH_FAILED}
+                    for gap in self._get_known_gaps_in_range(symbol, lo, hi)
+                ):
+                    continue
                 for start, end in self._fetch_ranges_excluding_deferred_gaps(symbol, lo, hi):
                     if authoritative_start_ts is not None and end < authoritative_start_ts:
                         self._add_known_gap(
@@ -8138,7 +8146,7 @@ class CandlestickManager:
 
     def _stamp_minute_poll(
         self, symbol: str, poll: _MinutePoll, fetched: np.ndarray, existing: np.ndarray,
-        *, repair_start: Optional[int] = None,
+        *, repair_start: Optional[int] = None, require_record: bool = False,
     ) -> None:
         """Charge due gaps within the attempted pages, even on a rejected response."""
         through = poll.end_exclusive - ONE_MIN_MS
@@ -8162,7 +8170,7 @@ class CandlestickManager:
                     due = self._subtract_minute_spans(due, [(lo, hi)]) + [(lo, hi)]
         self._stamp_unresolved_gap_attempts(
             symbol, [part for lo, hi in due for part in poll.attempted_parts(lo, hi)],
-            fetched, query_rows=existing, charged=poll.charged,
+            fetched, query_rows=existing, charged=poll.charged, require_record=require_record,
         )
 
     async def _fetch_minute_range(
@@ -11039,7 +11047,9 @@ class CandlestickManager:
                                 last_refresh_ms=now,
                             )
                         if contextual_bounds is None:
-                            self._stamp_minute_poll(symbol, poll, fetched, sub, repair_start=fetch_start)
+                            self._stamp_minute_poll(
+                                symbol, poll, fetched, sub, repair_start=fetch_start, require_record=True,
+                            )
                         else:
                             if contextual_verified:
                                 self._record_verified_gap(
