@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Reduce duplicate [one-minute candle requests](docs/live.md#candle-request-pacing) when an exchange has no new finalized candle. Ordinary reads can share the same empty poll for two seconds. Missing candles remain unavailable.
+- Reduce duplicate [one-minute candle requests](docs/live.md#candle-request-pacing) when an exchange has no new finalized candle. Ordinary reads can share the same empty poll for two seconds. Forager leaves unchecked pages eligible and spends a refresh token only when a request starts. Its hourly retry delays no longer block a newly held position. Missing candles remain unavailable.
 
 - Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Growth doubles below 4,096 and adds 2,048 thereafter. The tuner narrows failed growth intervals by bisection and skips repeating severe throughput drops across comparable scenarios.
 

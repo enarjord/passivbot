@@ -41,6 +41,9 @@ from cli_utils import (
 )
 from candlestick_manager import (
     CandlestickManager,
+    CandidateProbe,
+    merge_minute_spans,
+    CandidateBudgetExhausted,
     HeldHourTurn,
     CANDLE_DTYPE,
     DEFAULT_NATIVE_SPARSE_GAP_TOLERANCE_MINUTES,
@@ -639,6 +642,42 @@ _FORAGER_TERMINAL_EMPTY_RETRY_MS = 15 * ONE_MIN_MS
 _FORAGER_TRANSIENT_FAILURE_RETRY_MS = ONE_MIN_MS
 _COMPLETED_CANDLE_SYMBOL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._-]{0,159}")
 bot = None
+
+
+@dataclass(frozen=True)
+class _CandidateWait:
+    retry_at: int
+    last_cached_ts: int | None
+    attempted_ranges: list[tuple[int, int]]
+    horizon: int
+
+    @classmethod
+    def from_probe(cls, probe, prior, last, horizon, timeframe, now):
+        retry_at = now + _FORAGER_TERMINAL_EMPTY_RETRY_MS
+        pages = probe.attempted_ranges
+        if timeframe == "1h":
+            # Older hourly holes have their own retry clock in the manager.
+            step = 60 * ONE_MIN_MS
+            retry_at = min(retry_at, horizon + 2 * step)
+            if last is not None:
+                pages = [(max(lo, last + step), hi) for lo, hi in pages if hi > last]
+        if not pages:
+            return None
+        if prior and prior.last_cached_ts == last:
+            retry_at = min(retry_at, prior.retry_at)
+            pages = prior.attempted_ranges + pages
+        pages = merge_minute_spans(pages)
+        return cls(retry_at, last, pages[-128:], horizon)
+
+    def pending(self, due, step, tail_only):
+        remaining = CandlestickManager._subtract_spans(due, self.attempted_ranges, step)
+        # A growing quiet tail can wait. A skipped middle page cannot.
+        if (
+            tail_only and remaining and remaining[0][0] > self.horizon
+            and due[0][0] <= self.attempted_ranges[-1][1]
+        ):
+            return []
+        return remaining
 
 
 def _force_exit_after_repeated_signal(sig):
@@ -8101,17 +8140,7 @@ class Passivbot:
                 no_basis = loaded_rows <= 0 or last_cached_ts is None
                 missing_candles = int(report.get("missing_candles", 0) or 0)
                 tail_gap_candles = int(report.get("tail_gap_candles", 0) or 0)
-                missing_spans = list(report.get("missing_spans", []) or [])
-                start_ts = report.get("start_ts")
-                leading_gap_only = bool(
-                    not report.get("open_tail_gap")
-                    and len(missing_spans) == 1
-                    and start_ts is not None
-                    and len(missing_spans[0]) >= 2
-                    and int(missing_spans[0][0]) <= int(start_ts)
-                    and last_cached_ts is not None
-                    and int(missing_spans[0][1]) < int(last_cached_ts)
-                )
+                due = report.get("refreshable_missing_spans", [])
                 return {
                     "coverage_ok": bool(report.get("coverage_ok")),
                     "refresh_needed": bool(
@@ -8138,12 +8167,16 @@ class Passivbot:
                     "refreshable_missing_candles": int(
                         report.get("refreshable_missing_candles", missing_candles) or 0
                     ),
-                    "refreshable_missing_spans": report.get("refreshable_missing_spans", []),
+                    "refreshable_missing_spans": due,
+                    "contextual_repairs": report.get("contextual_repairs", []),
+                    "last_due_gap_end": report.get("last_due_gap_end", -1),
                     "tail_gap_candles": tail_gap_candles,
                     "tail_only": bool(report.get("open_tail_gap"))
                     and missing_candles > 0
-                    and missing_candles == tail_gap_candles,
-                    "leading_gap_only": leading_gap_only,
+                    and (missing_candles == tail_gap_candles or bool(
+                        due and last_cached_ts is not None and due[0][0] > last_cached_ts
+                        and report.get("last_due_gap_end", -1) < due[0][0]
+                    )),
                     "no_basis": no_basis,
                     "last_refresh_ms": int(report.get("last_refresh_ms", 0) or 0),
                     "last_ws_final_ts": report.get("last_ws_final_ts"),
@@ -8163,7 +8196,6 @@ class Passivbot:
                     "missing_candles": max(1, int(required_candles)),
                     "tail_gap_candles": max(1, int(required_candles)),
                     "tail_only": False,
-                    "leading_gap_only": False,
                     "no_basis": True,
                     "last_cached_ts": None,
                 }
@@ -8175,7 +8207,6 @@ class Passivbot:
             "missing_candles": 0 if age_ms <= 0 else 1,
             "tail_gap_candles": 0 if age_ms <= 0 else 1,
             "tail_only": age_ms > 0,
-            "leading_gap_only": False,
             "no_basis": age_ms >= now,
             "last_cached_ts": None,
         }
@@ -20112,9 +20143,7 @@ class Passivbot:
         surface_attempts = getattr(self, "_forager_surface_attempt_ms", None)
         if not isinstance(surface_attempts, dict):
             surface_attempts = {}
-        surface_successes = getattr(self, "_forager_surface_success_ms", None)
-        if not isinstance(surface_successes, dict):
-            surface_successes = {}
+        quiet = getattr(self, "_forager_quiet_windows", {})
         surface_checks = getattr(self, "_forager_surface_check_ms", None)
         if not isinstance(surface_checks, dict):
             surface_checks = {}
@@ -20201,12 +20230,8 @@ class Passivbot:
             for key, value in surface_attempts.items()
             if key in eligible_surface_keys
         }
-        surface_successes = {
-            key: int(value)
-            for key, value in surface_successes.items()
-            if isinstance(key, tuple)
-            and len(key) == 3
-            and (key[0], key[1]) in eligible_surface_keys
+        quiet = self._forager_quiet_windows = {
+            k: v for k, v in quiet.items() if k in eligible_surface_keys and v.retry_at > now
         }
         surface_checks = {
             key: int(value)
@@ -20294,21 +20319,23 @@ class Passivbot:
                 attempted_surfaces.add(surface_key)
                 continue
             last_attempt_ms = int(surface_attempts.get(surface_key, 0) or 0)
-            surface_success_key = (sym, timeframe, int(required_candles))
-            last_success_ms = int(surface_successes.get(surface_success_key, 0) or 0)
-            if (
-                timeframe == "1h"
-                and bool(surface_health.get("leading_gap_only"))
-                and last_success_ms > 0
-                and now - last_success_ms < 24 * 60 * 60_000
-            ):
-                # A fresh native-1h tail with only a missing requested prefix is
-                # consistent with exchange history beginning after our warmup
-                # window. Keep the candidate unavailable, but do not spend REST
-                # budget retrying that unchanged prefix every refresh cycle.
-                surface_checks[surface_key] = checked_ms
-                attempted_surfaces.add(surface_key)
-                continue
+            wait = quiet.get(surface_key)
+            if wait and not ws_rest_audit_due:
+                due = surface_health.get("refreshable_missing_spans", [])
+                if wait.last_cached_ts != surface_health.get("last_cached_ts"):
+                    quiet.pop(surface_key)
+                elif surface_health.get("contextual_repairs"):
+                    # The manager's proof clock is independent of ordinary attempts.
+                    surface_health["contextual_page"] = surface_health["contextual_repairs"][0]
+                elif due and surface_health.get("last_due_gap_end", -1) < due[0][0]:
+                    step = ONE_MIN_MS if timeframe == "1m" else 60 * ONE_MIN_MS
+                    pending = wait.pending(due, step, tail_only or no_basis)
+                    if not pending:
+                        surface_checks[surface_key] = checked_ms
+                        attempted_surfaces.add(surface_key)
+                        continue
+                    if pending != due and (timeframe == "1m" or tail_only or no_basis):
+                        surface_health["probe_window"] = pending[0]
             priority = (
                 last_attempt_ms,
                 0 if no_basis else 1,
@@ -20325,7 +20352,6 @@ class Passivbot:
             side in ready_sides for side, req in required_by_side.items() if req
         )
         self._forager_surface_attempt_ms = surface_attempts
-        self._forager_surface_success_ms = surface_successes
         self._forager_surface_check_ms = surface_checks
         self._forager_surface_failure_retry_after_ms = surface_failure_retry_after
         if not stale and not (optional_coarse_specs and startup_ready and max_cycle_tokens > 0):
@@ -20429,16 +20455,21 @@ class Passivbot:
                         total_count=total_selected,
                     )
                     break
-                attempt_budget = self._forager_refresh_budget(
-                    max_calls,
-                    max_cycle_budget=1,
-                    initial_tokens=cycle_cap,
-                    consume=True,
-                )
-                if attempt_budget <= 0:
-                    break
-                attempted_tokens += 1
+
+                def charge():
+                    nonlocal attempted_tokens
+                    if self._forager_refresh_budget(
+                        max_calls, max_cycle_budget=1, initial_tokens=cycle_cap, consume=True,
+                    ) <= 0:
+                        raise CandidateBudgetExhausted()
+                    attempted_tokens += 1
+
+                turn_taken = True
+                probe = CandidateProbe(charge)
+                observe = getattr(self.cm, "probe_candidate", None)
                 try:
+                    if observe is None:
+                        charge()
                     if supplement_coarse:
                         timeframe, start_ts, end_ts = pre_health["coarse_supplement"]
                     elif repair_history:
@@ -20449,16 +20480,14 @@ class Passivbot:
                         start_ts = end_ts - period_ms * max(1, int(required_candles))
                     surface_checks[surface_key] = int(utc_ms())
                     self._forager_surface_check_ms = surface_checks
-                    surface_attempts[surface_key] = int(utc_ms())
-                    self._forager_surface_attempt_ms = surface_attempts
-                    attempted_surfaces.add(surface_key)
-                    Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
                     if supplement_coarse:
                         candle_task = self.cm.supplement_rms_coarse_history(
                             sym, timeframe, start_ts, end_ts
                         )
                     elif repair_history:
                         candle_task = self.cm.repair_completed_minute_page(sym, start_ts, end_ts)
+                    elif "contextual_page" in pre_health:
+                        candle_task = self.cm.repair_completed_minute_page(sym, *pre_health["contextual_page"])
                     elif Passivbot._forager_ws_rest_audit_due(
                         self,
                         timeframe,
@@ -20474,6 +20503,8 @@ class Passivbot:
                             force_overlap=True,
                         )
                     else:
+                        if "probe_window" in pre_health:
+                            start_ts, end_ts = pre_health["probe_window"]
                         candle_task = self.cm.get_candles(
                             sym,
                             start_ts=start_ts,
@@ -20487,6 +20518,8 @@ class Passivbot:
                             strict=False,
                             max_lookback_candles=int(required_candles),
                         )
+                    if observe is not None:
+                        candle_task = observe(probe, candle_task)
                     if max_refresh_ms > 0:
                         # Share the remaining cycle time across the remaining
                         # selected surfaces in this phase. A sparse market may
@@ -20557,40 +20590,22 @@ class Passivbot:
                         no_progress = post_last is None or (
                             pre_last is not None and int(post_last) <= int(pre_last)
                         )
-                        empty_or_unchanged_tail = bool(
-                            not post_health.get("coverage_ok")
-                            and no_progress
-                            and (post_health.get("no_basis") or post_health.get("tail_only"))
-                        )
-                        if empty_or_unchanged_tail:
+                        # A late publication on a still-fresh candidate must
+                        # never push the next probe past the ranking deadline.
+                        if not no_progress:
+                            quiet.pop(surface_key, None)
+                        elif probe.attempted_ranges and pre_health.get("age_ms", 0) > target_age_ms:
+                            wait = _CandidateWait.from_probe(
+                                probe, quiet.get(surface_key), pre_last,
+                                end_ts_by_timeframe[timeframe], timeframe, utc_ms(),
+                            )
+                            if wait is not None:
+                                quiet[surface_key] = wait
+                        elif observe is None and (post_health.get("no_basis") or post_health.get("tail_only")):
+                            logging.debug("[candle] forager refresh made no tail progress")
                             surface_failure_retry_after[surface_key] = int(
                                 utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
                             )
-                            logging.debug(
-                                "[candle] forager refresh made no tail progress | "
-                                "symbol=%s timeframe=%s action=defer_surface_retry",
-                                Passivbot._log_symbol(sym),
-                                timeframe,
-                            )
-                        else:
-                            surface_failure_retry_after.pop(surface_key, None)
-                        self._forager_surface_failure_retry_after_ms = (
-                            surface_failure_retry_after
-                        )
-                        if timeframe == "1h":
-                            try:
-                                refreshed_rows = int(refreshed.size)
-                            except (AttributeError, TypeError, ValueError):
-                                try:
-                                    refreshed_rows = len(refreshed)
-                                except (TypeError, ValueError):
-                                    refreshed_rows = 0
-                            success_key = (sym, timeframe, int(required_candles))
-                            if refreshed_rows > 0 and bool(post_health.get("leading_gap_only")):
-                                surface_successes[success_key] = int(utc_ms())
-                            else:
-                                surface_successes.pop(success_key, None)
-                        self._forager_surface_success_ms = surface_successes
                     refreshed_count += 1
                     if fetch_delay_s > 0:
                         sleep_s = fetch_delay_s
@@ -20620,6 +20635,12 @@ class Passivbot:
                             elapsed_s,
                         )
                         last_progress_ms = now_ms
+                except CandidateBudgetExhausted:
+                    turn_taken = False
+                    break
+                except asyncio.CancelledError:
+                    turn_taken = probe.attempted
+                    raise
                 except TimeoutError as exc:
                     surface_failure_retry_after[surface_key] = int(
                         utc_ms() + _FORAGER_TRANSIENT_FAILURE_RETRY_MS
@@ -20681,6 +20702,15 @@ class Passivbot:
                             "error refreshing forager candles for %s | error_type=%s",
                             Passivbot._log_symbol(sym),
                             error_type,
+                        )
+                finally:
+                    # Cache hits and handled local failures yield the turn even
+                    # when no REST request consumed a token.
+                    if turn_taken:
+                        surface_attempts[surface_key] = int(utc_ms())
+                        attempted_surfaces.add(surface_key)
+                        Passivbot._record_forager_startup_refresh(
+                            self, required_by_side, attempted_surfaces
                         )
             return False
 

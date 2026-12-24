@@ -396,12 +396,29 @@ results and cancellation propagate.
    never-attempted 1m fetches before native 1h backfills. Staleness targets count the
    ordinary 1m and required native 1h surfaces refreshed in the background. Historical
    RMS pages share the fetch budget without extending the freshness target. Coverage
-   inspections keep long disk windows out of the runtime candle cache. A native 1h
-   range with a fresh tail and only an
-   unavailable leading prefix remains nontradable and is retried at most once per 24 hours after a
-   successful nonempty fetch which still proves the same requested leading-prefix gap; changed
-   requirements, empty results, partial pagination failures, and other failed fetches remain
-   eligible for normal retry. Dense post-listing history which is shorter than the configured 1h
+   inspections keep long disk windows out of the runtime candle cache. Charge one
+   candidate turn at its first REST request. A cache hit, reused poll or handled
+   failure before REST costs no token but advances the startup sweep and rotation.
+   Cancellation before a request and budget refusal keep the turn pending.
+   No turn grants coverage. The manager reports
+   each bounded page separately. A forward jump leaves the skipped range
+   eligible and ends the contiguous checked prefix.
+   Never infer an attempted range from the number of merged rows. The manager can
+   defer checked native holes for five minutes for candidate reads. Apply the
+   longer prefix delay above only to the part still preceding the earliest real
+   row. On rejection, pace only the attempted pages for five minutes. If a real
+   row exists, limit that wait to the prefix before it. Rejection never supports
+   the longer delay. Candidate delays never gate held hourly reads. A stale tail probe that
+   makes no progress can wait up to 15 minutes, bounded by the next hourly rollover
+   for 1h. A rejected page can pace the candidate without establishing an empty
+   result, coverage or native gap proof. Keep fresh tails on their staleness target and unprobed ranges eligible.
+   KuCoin health, live reads and RMS repair require the same real neighbours and a
+   single bounded page for contextual proof. Preserve the full proof window when
+   only part of a gap is already verified. A due contextual repair uses its
+   own clock even during a quiet tail wait or before ordinary retries run out.
+   Offer untried proof pages first, then the least recently attempted page.
+   Never infer no trades from a rejected row.
+   Dense post-listing history which is shorter than the configured 1h
    warmup remains unavailable until enough real buckets exist; pre-listing hours are never
    synthesized. A zero OHLCV network budget disables candidate fetches even when entry slots are
    open.
