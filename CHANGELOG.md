@@ -7,6 +7,8 @@ its own version heading. See [release status](docs/releases.md).
 
 - Reduce duplicate [one-minute candle requests](docs/live.md#candle-request-pacing) when an exchange has no new finalized candle. Ordinary reads can share the same empty poll for two seconds. Missing candles remain unavailable.
 
+- Let CUDA `max` optimization with automatic expandable batches tune sooner on long full-width replays. Growth doubles below 4,096 and adds 2,048 thereafter. The tuner narrows failed growth intervals by bisection and skips repeating severe throughput drops across comparable scenarios.
+
 - Automatic polynomial mutation now selects each offspring with probability 0.9 and scales the per-variable probability by the number of parameters that can actually vary. Explicit probabilities keep their meaning. See [optimizer settings](docs/optimizing.md#shared-pymoo-hyperparameters) for the previous rates.
 - Optimizer limit violations now use relative distances so a change of units does not dominate candidate ranking. Feasibility thresholds are unchanged. Earlier violation scores use a different scale. Start a new optimization after upgrading and use previous candidate configs as seeds if needed. Existing optimizer checkpoints are incompatible with the new evaluation contract.
 - The full install now requires pymoo 0.6.2 or newer. With pymoo 0.6.1.5, a resumed CPU optimizer run lost its random state and silently diverged from an uninterrupted run. Update existing environments by [refreshing the full install](docs/installation.md#6-keeping-it-up-to-date).

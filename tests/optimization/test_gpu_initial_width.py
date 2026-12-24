@@ -187,6 +187,25 @@ def test_rocm_limits_are_selected_without_prior_torch_import(monkeypatch):
     assert observed == ['vendor']
 
 
+@pytest.mark.parametrize("vendor,cohort,enabled", [
+    ("nvidia", 1024, True), ("nvidia", None, False), ("amd", 1024, False),
+])
+def test_cuda_growth_is_limited_to_expandable_nvidia_cohorts(monkeypatch, vendor, cohort, enabled):
+    """ROCm also reports a CUDA device through torch."""
+    from contextlib import nullcontext
+    from optimization.gpu import residency, runtime
+
+    monkeypatch.setattr(runtime, "gpu_device", lambda: "cuda")
+    monkeypatch.setattr(runtime, "gpu_vendor", lambda: vendor)
+    monkeypatch.setattr(residency, "cuda_residency_scope", lambda **kwargs: nullcontext())
+    budget = residency.CudaInputMemoryBudget(1, 1, 3, True)
+    with NativeBacktestService(
+        tuning_mode="max", input_memory_budget=budget, max_cohort_width=cohort,
+    ) as service:
+        with service._worker_scope():
+            assert service._batch_tuner.cuda_max_growth is enabled
+
+
 def test_rocm_owner_clamps_provisional_service_capacity(monkeypatch):
     from optimization.gpu import residency, runtime
 

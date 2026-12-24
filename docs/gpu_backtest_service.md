@@ -479,7 +479,7 @@ without enabling profiling or adding synchronization. Callers without reported c
 evidence retain first-use rejection per count: an empty collector means unknown, not warm.
 Diagnostics distinguish reported compilation from count-history rejection with `cold_source`
 and keep compilation-evidence availability separate from controller readiness.
-A window requires six successful warm
+By default a window requires six successful warm
 observations and three seconds of completed work, or three observations totaling at least
 30 seconds with a median replay duration of at least ten seconds. The median requirement
 prevents an isolated stall from shortening a fast workload's smoothing window. Timing
@@ -507,19 +507,38 @@ recommended MPS working set. Both remaining margins must be positive. Missing or
 denies a growth trial without failing completed replay work.
 A growth trial normally uses the largest compatible demand observed in that evidence
 window, so it can try an intermediate width when demand is less than twice the current
-width. Repeated full-width warm observations in the GPU `max` optimizer can propose a wider
+width. Full-width warm evidence in the GPU `max` optimizer can propose a wider
 cohort to supply the next trial. Trials beyond the parallel preparation window require
-repeatable full-width observations and enough estimated serial preparation capacity to feed
+a qualified full-width window and enough estimated serial preparation capacity to feed
 twice the observed replay rate. The estimate times the candidate plan already used for
 startup validation. Growth in this mode requires a three-percent increase
 in measured replay throughput. The prepared physical ceiling
 still applies. The service probes a smaller width only after a warm batch exceeded the
 proposed width. The existing conservative evidence rule requires a smaller trial to fill
-its width or a larger trial to exceed the previous width. GPU `max` requires at least two
-warm completed replays at the trial width. An underfilled trial rolls back and can retry
+its width or a larger trial to exceed the previous width. GPU `max` normally requires at least two
+warm completed replays at the trial width. For an expandable NVIDIA CUDA `max` optimizer,
+a window consisting of a single full-width warm replay lasting at least three seconds
+also qualifies for baseline, growth and trial decisions. Mixed, partial and shorter
+windows still use the standard evidence rules. CUDA growth doubles below 4,096
+candidates and adds 2,048 from 4,096 onward, subject to the existing limits. An underfilled trial rolls back and can retry
 after cooldown. GPU `max` can use a repeatedly observed intermediate width for its next trial.
-Metal `max` can also try one midpoint after a fully supplied growth trial fails to improve
-throughput. If that midpoint fails, the next trial probes in the other direction.
+Metal `max` can try one midpoint after a failed full growth trial before reversing direction.
+Expandable CUDA `max` instead bisects the interval between a confirmed width and a
+failed full growth trial. Each midpoint uses the last accepted rate for comparison.
+A smaller retry after rollback fits the previously admitted growth step. A new
+baseline must pass the host preparation limit again. If headroom returns, either
+a long full replay or a repeatable full-width window can restart refinement.
+If the next complete window lacks full-width evidence or admission is still
+blocked, the tuner releases peer suppression and resumes ordinary shrink tuning.
+At a gap of 256 candidates or less, or when the producer cannot support growth,
+the controller clears the bound and its peer suppression. After three evidence
+windows it resumes normal tuning with a smaller trial.
+If a single full warm probe loses more than 30% throughput, the service suppresses
+the same growth step for pending or lagging datasets with matching exchange, coin
+columns, metrics, sides, transport and capacity. The slower baseline must also
+reach at least 70% of the faster one. Each retains its own baseline.
+Remaining work uses the confirmed width until the next population. No pending
+candidate is dropped. A new service starts without these transient bounds.
 Tuning uses completed production work and preserves simulation precision. GPU `max`
 can increase the initial and subsequent evaluation cohorts while preserving the selected
 parent population size. The optimizer checkpoints the pending population and the
