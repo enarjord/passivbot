@@ -4090,7 +4090,7 @@ async def test_forager_candidate_refresh_interleaves_h1_health_scans(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeypatch):
+async def test_forager_candidate_refresh_follows_manager_native_history_eligibility(monkeypatch):
     import passivbot as pb_mod
 
     now_holder = {"ms": 48 * 60 * 60_000}
@@ -4144,6 +4144,7 @@ async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeyp
                 "timeframes": {
                     timeframe: {
                         "coverage_ok": False,
+                        "refresh_needed": required > 10 or now_ms >= 72 * 60 * 60_000,
                         "loaded_rows": required - 5,
                         "start_ts": start_ts,
                         "last_cached_ts": last_cached_ts,
@@ -4243,58 +4244,37 @@ async def test_forager_candidate_refresh_backs_off_native_h1_leading_gap(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monkeypatch):
+@pytest.mark.parametrize("hours", [10, 500])
+async def test_forager_hourly_retry_leaves_other_work_eligible(monkeypatch, tmp_path, hours):
+    import numpy as np
     import passivbot as pb_mod
+    from candlestick_manager import CANDLE_DTYPE, ONE_MIN_MS, CandlestickManager
 
-    now_holder = {"ms": 48 * 60 * 60_000}
-    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now_holder["ms"])
-    symbol = "EMPTY-H1/USDT:USDT"
+    symbol = "TEST/USDT:USDT"
+    hour = 60 * ONE_MIN_MS
+    now = 1000 * hour + 5000
+    calls = []
+    monkeypatch.setattr(pb_mod, "utc_ms", lambda: now)
+    monkeypatch.setattr(
+        pb_mod, "compute_live_warmup_windows",
+        lambda *args, **kwargs: ({symbol: 5}, {symbol: hours}, {}),
+    )
 
-    class FakeCM:
-        default_window_candles = 120
+    def candle(ts):
+        return (ts, 100, 103, 99, 102, 1)
 
-        def __init__(self):
-            self.fetch_calls = []
+    class Venue:
+        id = "bitunix"
 
-        def get_completed_candle_health(self, _symbol, windows, now_ms=None):
-            timeframe = next(iter(windows))
-            required = int(windows[timeframe])
-            if timeframe == "1m":
-                return {
-                    "timeframes": {
-                        timeframe: {
-                            "coverage_ok": True,
-                            "loaded_rows": required,
-                            "last_cached_ts": now_ms - 60_000,
-                            "last_cached_age_ms": 0,
-                            "missing_candles": 0,
-                            "missing_spans": [],
-                            "tail_gap_candles": 0,
-                            "open_tail_gap": False,
-                        }
-                    }
-                }
-            start_ts = now_ms - required * 60 * 60_000
-            last_cached_ts = now_ms - 60 * 60_000
-            return {
-                "timeframes": {
-                    timeframe: {
-                        "coverage_ok": False,
-                        "loaded_rows": required - 5,
-                        "start_ts": start_ts,
-                        "last_cached_ts": last_cached_ts,
-                        "last_cached_age_ms": 0,
-                        "missing_candles": 5,
-                        "missing_spans": [(start_ts, start_ts + 4 * 60 * 60_000)],
-                        "tail_gap_candles": 0,
-                        "open_tail_gap": False,
-                    }
-                }
-            }
-
-        async def get_candles(self, symbol, **kwargs):
-            self.fetch_calls.append((symbol, kwargs))
-            return [] if len(self.fetch_calls) == 1 else [object()]
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            assert timeframe == "1h"
+            start = since // hour
+            calls.append(start)
+            if hours == 10 and now < 1000 * hour + 6 * ONE_MIN_MS:
+                return []
+            return [
+                candle(i * hour) for i in range(990, 1000) if start <= i < start + limit
+            ]
 
     class FakeBot:
         config = {
@@ -4308,7 +4288,6 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
         inactive_coin_candle_ttl_ms = 600_000
         stop_signal_received = False
         start_time_ms = 0
-        cm = FakeCM()
 
         def is_forager_mode(self, pside=None):
             return pside in (None, "long")
@@ -4322,16 +4301,7 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
         def _get_fetch_delay_seconds(self):
             return 0.0
 
-        def bp(self, _pside, key, _symbol):
-            if key == "log_range_ema_span_1h_candles":
-                return 10.0
-            if key == "entry_log_range_1h_slope":
-                return 1.0
-            if key in {
-                "forager_volume_ema_span_minutes",
-                "forager_log_range_ema_span_minutes",
-            }:
-                return 10.0
+        def bp(self, *_args):
             return 0.0
 
         _forager_refresh_budget = pb_mod.Passivbot._forager_refresh_budget
@@ -4340,13 +4310,40 @@ async def test_forager_candidate_refresh_does_not_back_off_empty_h1_result(monke
         _candle_staleness_ms = pb_mod.Passivbot._candle_staleness_ms
 
     bot = FakeBot()
-    await pb_mod.Passivbot._refresh_forager_candidate_candles(bot)
-    now_holder["ms"] += 60_000
-    await pb_mod.Passivbot._refresh_forager_candidate_candles(bot)
-    now_holder["ms"] += 60_000
-    await pb_mod.Passivbot._refresh_forager_candidate_candles(bot)
+    with CandlestickManager(exchange=Venue(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        bot.cm = cm
+        cm.default_window_candles = 5
+        cm._now_ms_callback = lambda: now
+        seed = [500, 502] if hours == 500 else [990, 991, 994, 995, 996, 997, 998]
+        cm._persist_batch(
+            symbol, np.array([candle(i * hour) for i in seed], dtype=CANDLE_DTYPE), timeframe="1h"
+        )
 
-    assert len(bot.cm.fetch_calls) == 2
+        async def refresh(minute):
+            nonlocal now
+            now = 1000 * hour + minute * ONE_MIN_MS + 5000
+            end = now // ONE_MIN_MS
+            cm._persist_batch(
+                symbol,
+                np.array([candle(i * ONE_MIN_MS) for i in range(end - 5, end)], dtype=CANDLE_DTYPE),
+                timeframe="1m", merge_cache=True, last_refresh_ms=now,
+            )
+            await pb_mod.Passivbot._refresh_forager_candidate_candles(bot)
+            return cm.get_completed_candle_health(symbol, {"1h": hours}, now_ms=now)["timeframes"]["1h"]
+
+        await refresh(0)
+        if hours == 500:
+            # Empty pages must yield to the next unprobed page.
+            await refresh(1)
+            assert (await refresh(2))["last_cached_ts"] == 999 * hour
+            assert calls == [500, 700, 900]
+        else:
+            assert calls == [991, 998]
+            await refresh(1)
+            assert calls == [991, 998]
+            # Older gaps are due before the candidate's latest-hour delay expires.
+            assert (await refresh(6))["coverage_ok"]
+            assert calls == [991, 998, 991, 998]
 
 
 @pytest.mark.asyncio

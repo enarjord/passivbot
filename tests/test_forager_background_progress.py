@@ -836,7 +836,8 @@ async def test_rms_history_repair_fetches_missing_seed_outside_verified_window(t
             forager_max_age_ms=0, allow_remote_fetch=False,
         ) == {"current": {1.0: (_best_effort_rms(prices[2:], 1.0), end)}}
 
-        async def fetch_page(sym, start, end_exclusive, *, timeframe, single_page):
+        async def fetch_page(sym, start, end_exclusive, *, timeframe, single_page, poll):
+            assert (poll.start, poll.end_exclusive) == (start, end_exclusive)
             assert (sym, start, end_exclusive, timeframe, single_page) == (
                 symbol, seed_ts, seed_ts + ONE_MIN_MS, "1m", True,
             )

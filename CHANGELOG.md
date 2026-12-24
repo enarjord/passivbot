@@ -5,7 +5,7 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Reduce duplicate [one-minute candle requests](docs/live.md#candle-request-pacing) when an exchange has no new finalized candle. Ordinary reads can share the same empty poll for two seconds. Missing candles remain unavailable.
+- Reduce duplicate [one-minute candle requests](docs/live.md#candle-request-pacing) when an exchange has no new finalized candle. Ordinary reads can share the same empty poll for two seconds. Forager leaves unchecked pages eligible and spends a refresh token only when a request starts. Its hourly retry delays no longer block a newly held position. Missing candles remain unavailable.
 
 - Automatic polynomial mutation now selects each offspring with probability 0.9 and scales the per-variable probability by the number of parameters that can actually vary. Explicit probabilities keep their meaning. See [optimizer settings](docs/optimizing.md#shared-pymoo-hyperparameters) for the previous rates.
 - Optimizer limit violations now use relative distances so a change of units does not dominate candidate ranking. Feasibility thresholds are unchanged. Earlier violation scores use a different scale. Start a new optimization after upgrading and use previous candidate configs as seeds if needed. Existing optimizer checkpoints are incompatible with the new evaluation contract.
