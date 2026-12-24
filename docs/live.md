@@ -25,6 +25,13 @@ backoff. Increasing `live.startup.warmup_concurrency` can overlap slow responses
 but queued requests still wait for the next permitted start. Queue time counts
 toward the candle acquisition budget.
 
+When an ordinary REST poll finds no new finalized one-minute candle, other
+reads for the same symbol can share that result for two seconds. This applies
+only to minutes the poll checked through the same finalized minute. A new
+minute, urgent reads, strict or forced requests and integrity audits bypass
+this wait. Sharing a poll does not fill a gap, update freshness or spend a
+retry. The usual refresh settings and exchange rate limits still apply.
+
 ## Checking candle gaps on disk
 
 In `candle.coverage_checked` events, `raw_missing_candles` counts absent rows on disk.

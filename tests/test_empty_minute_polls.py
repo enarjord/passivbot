@@ -1,0 +1,242 @@
+"""Offline checks for sharing a completed, empty live minute poll."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pytest
+
+from candlestick_manager import (
+    CANDLE_DTYPE,
+    ONE_MIN_MS as M,
+    CandlestickManager,
+    OhlcvFetchCooldown,
+    OhlcvFetchError,
+    OhlcvTerminalEmptyPage,
+)
+
+
+def row(minute, volume=1):
+    return (minute * M, 10, 12, 9, 11, volume)
+
+
+class Market:
+    id = "bitunix"
+
+    def __init__(self):
+        self.now = 5000 * M + 1_999
+        self.calls = []
+        self.rows = []
+
+    async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+        assert timeframe == "1m"
+        self.calls.append((symbol, since // M))
+        await asyncio.sleep(0)
+        return self.rows
+
+
+@pytest.fixture
+def cm(tmp_path):
+    source = Market()
+    with CandlestickManager(
+        exchange=source, cache_dir=str(tmp_path), archive_enabled=False, overlap_candles=2
+    ) as manager:
+        manager._now_ms_callback = lambda: source.now
+        yield manager
+
+
+def seed(cm, first=4996, stop=4999, omit=()):
+    rows = np.array([row(n) for n in range(first, stop) if n not in omit], dtype=CANDLE_DTYPE)
+    cm._persist_batch("X", rows, timeframe="1m", merge_cache=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [None, 1])
+async def test_concurrent_empty_poll_expires_from_real_attempt(cm, ttl):
+    seed(cm)
+    source = cm.exchange
+
+    async def read():
+        return await cm.get_candles("X", start_ts=4996 * M, max_age_ms=ttl)
+
+    for rows in await asyncio.gather(read(), read(), read()):
+        assert rows["ts"].tolist() == [4996 * M, 4997 * M, 4998 * M]
+    assert len(source.calls) == 1
+    checkpoint = cm.get_last_refresh_ms("X")
+    source.rows = [row(4999, 0)]
+    source.now += 1999
+    assert (await read()).size == 3
+    assert cm.get_last_refresh_ms("X") == checkpoint
+    assert not cm._get_known_gaps_enhanced("X")
+    assert not cm._synthetic_timestamps.get("X")
+    health = cm.get_completed_candle_health("X", {"1m": 4}, now_ms=source.now)
+    assert not health["timeframes"]["1m"]["coverage_ok"]
+    source.now += 1
+    assert (await read())[-1].tolist() == row(4999, 0)
+    assert len(source.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["rollover", "strict", "forced", "gaps", "urgent", "audit", "other"])
+async def test_bypass(cm, mode):
+    source = cm.exchange
+    if mode == "rollover":
+        source.now = 5001 * M - 1
+    seed(cm)
+    await cm.refresh("X")
+    source.now += 1
+    source.rows = [row(n) for n in range(4999, source.now // M)]
+    if mode == "audit":
+        await cm.refresh("X", force_overlap=True)
+    else:
+        if mode == "urgent":
+            cm._urgent_1m_symbols_provider = lambda: ["X"]
+        rows = await cm.get_candles(
+            "Y" if mode == "other" else "X", start_ts=4999 * M,
+            strict=mode == "strict", force_refetch_gaps=mode == "gaps",
+            max_age_ms={"forced": 0, "urgent": M}.get(mode),
+        )
+        assert rows["ts"][-1] == (source.now // M - 1) * M
+    assert len(source.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_page", [None, [row(4999, -1)], [row(5001)]])
+async def test_rejection_cannot_create_empty_checkpoint(cm, bad_page, monkeypatch):
+    seed(cm)
+    source = cm.exchange
+    source.rows = bad_page
+    checkpoint = cm.get_last_refresh_ms("X")
+    if bad_page is None:
+        monkeypatch.setattr(cm, "_sleep_interruptible", AsyncMock())
+        with pytest.raises(OhlcvFetchError):
+            await cm.refresh("X")
+    else:
+        await cm.refresh("X")
+    assert cm.get_last_refresh_ms("X") == checkpoint
+    source.rows = [row(4999)]
+    if bad_page is None:
+        with pytest.raises(OhlcvFetchCooldown):
+            await cm.refresh("X")
+    else:
+        assert (await cm.get_candles("X", start_ts=4999 * M)).size == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_checkpoint_leaves_next_poll_eligible(cm, monkeypatch):
+    seed(cm)
+    staging = asyncio.Event()
+
+    async def checkpoint(*args):
+        staging.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(cm, "_save_empty_refresh_checkpoint", checkpoint)
+    task = asyncio.create_task(cm.refresh("X"))
+    await asyncio.wait_for(staging.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cm.exchange.rows = [row(4999)]
+    await cm.refresh("X")
+    assert len(cm.exchange.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["clean", "mixed", "strict", "forming"])
+async def test_overlap_correction_survives_terminal_page(cm, kind):
+    seed(cm)
+    source = cm.exchange
+    pages = [[row(4998, 8)], [row(5000)] if kind == "forming" else []]
+    if kind == "mixed":
+        pages[0].append(row(4999, -1))
+
+    async def fetch(*args, **kwargs):
+        return pages.pop(0) if pages else [row(4999)]
+
+    source.fetch_ohlcv = fetch
+    if kind == "strict":
+        with pytest.raises(OhlcvTerminalEmptyPage):
+            await cm.refresh("X", raise_on_partial_empty_page=True)
+    else:
+        await cm.refresh("X")
+    assert not pages
+    rows = await cm.get_candles("X", start_ts=4998 * M)
+    assert rows["bv"].tolist() == ([8] if kind in {"clean", "forming"} else [8, 1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [None, 1])
+async def test_long_read_charges_internal_hole_only_once(cm, ttl):
+    seed(cm, first=1000, stop=4998, omit={4996})
+    source = cm.exchange
+
+    async def read():
+        return await cm.get_candles("X", start_ts=1000 * M, max_age_ms=ttl, standardize=False)
+
+    for rows in await asyncio.gather(read(), read(), read()):
+        assert rows["ts"][-1] == 4997 * M
+    assert len(source.calls) == 1
+    gaps = cm._get_known_gaps_enhanced("X")
+    assert [(g["start_ts"], g["end_ts"], g["retry_count"]) for g in gaps] == [
+        (4996 * M, 4996 * M, 1)
+    ]
+    source.now += 2000
+    source.rows = [row(n) for n in range(4996, 5000)]
+    assert (await read()).size == 4000
+    assert not cm._get_known_gaps_enhanced("X")
+
+
+@pytest.mark.asyncio
+async def test_wide_empty_page_does_not_cover_or_charge_unprobed_minutes(cm):
+    seed(cm, first=4499, stop=4500)
+    for n in (4510, 4710, 4910):
+        cm._add_known_gap("X", n * M, n * M)
+    await cm.get_candles("X", start_ts=4499 * M)
+    assert cm.exchange.calls == [("X", 4500), ("X", 4800)]
+    assert [g["retry_count"] for g in cm._get_known_gaps_enhanced("X")] == [2, 1, 2]
+    # The checked suffix cannot suppress a wider poll.
+    await cm.refresh("X")
+    assert cm.exchange.calls[-1] == ("X", 4497)
+
+
+@pytest.mark.asyncio
+async def test_kucoin_between_pages_and_short_overlap_count_once(tmp_path):
+    class Sparse(Market):
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            self.calls.append(since // M)
+            return [[row(4995)], [row(4998)], [row(4998, 7)]][len(self.calls) - 1]
+
+    source = Sparse()
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), overlap_candles=2) as cm:
+        cm._now_ms_callback = lambda: source.now
+        seed(cm, first=4993, stop=4996)
+        cm._add_known_gap("X", 4996 * M, 4997 * M)
+        await cm.refresh("X")
+        await cm.refresh("X")
+        assert source.calls == [4992, 4994, 4997]
+        assert cm._cache["X"]["bv"][-1] == 7
+        gaps = cm._get_known_gaps_enhanced("X")
+        assert [(g["start_ts"], g["end_ts"], g["retry_count"]) for g in gaps] == [
+            (4996 * M, 4997 * M, 2)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_exclusive_cursor_does_not_charge_overlapping_tail_twice(tmp_path):
+    source = Market()
+    source.id = "kucoinfutures"
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: source.now
+        seed(cm, first=4798, stop=4799)
+        cm._add_known_gap("X", 4900 * M, 4999 * M)
+        await cm.get_candles("X", start_ts=4798 * M)
+        # Capacity is 199 finalized rows after allowing for the exclusive
+        # cursor. The second probe checks just the two remaining minutes.
+        assert source.calls == [("X", 4798), ("X", 4997)]
+        gaps = cm._get_known_gaps_enhanced("X")
+        assert [(g["start_ts"], g["end_ts"], g["retry_count"]) for g in gaps] == [
+            (4900 * M, 4999 * M, 2)
+        ]
