@@ -634,7 +634,7 @@ def run_backend(*, config, evaluator_for_pool, recorder, overrides_list,
                 interrupt_check()
                 if state["phase"] == "idle":
                     if max_throughput and algorithm.is_initialized:
-                        target_width = service.cohort_width
+                        target_width = service.next_cohort_width()
                         budget = state["max_search_budget"]
                         # A live trial can use a wider cohort without becoming
                         # the baseline when the process restarts mid-trial.

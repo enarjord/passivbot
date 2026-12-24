@@ -78,6 +78,9 @@ class FakeService(GpuBacktestService):
     cohort_width = None
     accepted_cohort_width = None
 
+    def next_cohort_width(self):
+        return self.cohort_width
+
     def register_dataset(self, dataset_id, dataset):
         assert dataset.candle_coins == ("COIN00", "COIN01", "COIN02")
         def evaluate(candidates):
