@@ -8105,8 +8105,14 @@ class CandlestickManager:
     def _stamp_minute_poll(
         self, symbol: str, poll: _MinutePoll, fetched: np.ndarray, existing: np.ndarray,
         *, repair_start: Optional[int] = None,
+        charged: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         """Charge checked minutes once, excluding holes recorded by pagination."""
+        # A partial tail can become an internal gap during this read. Keep
+        # pagination, overlap refresh and targeted repair on one retry count.
+        if charged is None:
+            charged = []
+        charged.extend(poll.charged)
         end = poll.checked_until if poll.checked_until is not None else poll.end_exclusive
         through = end - ONE_MIN_MS
         if through < poll.start:
@@ -8121,10 +8127,9 @@ class CandlestickManager:
                 hi = min(through, max(int(part[-1]["ts"]) for part in bounds))
                 if lo <= hi:
                     due = self._subtract_minute_spans(due, [(lo, hi)]) + [(lo, hi)]
-        self._stamp_unresolved_gap_attempts(
-            symbol, self._subtract_minute_spans(sorted(due), poll.charged),
-            fetched, query_rows=existing,
-        )
+        pending = self._subtract_minute_spans(sorted(due), sorted(charged))
+        self._stamp_unresolved_gap_attempts(symbol, pending, fetched, query_rows=existing)
+        charged.extend(pending)
 
     async def _fetch_minute_range(
         self, symbol: str, poll: _MinutePoll, on_batch: Callable[[np.ndarray], None],
@@ -10266,6 +10271,7 @@ class CandlestickManager:
         # Optionally refresh if range touches the latest finalized minute
         span_minutes = (end_ts - start_ts) // ONE_MIN_MS
         large_span_threshold = 2 * 24 * 60  # 2 days in minutes
+        charged: list[tuple[int, int]] = []
         ordinary = not (strict or force_refetch_gaps or max_age_ms == 0)
         allow_fetch_present = True
         skip_present_fetch_due_to_ttl = False
@@ -10366,7 +10372,7 @@ class CandlestickManager:
                         )
                 if need_refresh and not boundary_refresh:
                     await self.refresh(
-                        symbol, through_ts=end_ts, coalesce_empty=ordinary,
+                        symbol, through_ts=end_ts, coalesce_empty=ordinary, _charged=charged,
                         repair_start=(
                             start_ts if not skip_historical_gap_fill
                             and span_minutes > large_span_threshold else None
@@ -10819,7 +10825,7 @@ class CandlestickManager:
                     if fetched.size and not persisted_batches:
                         _persist_tail_batch(fetched)
                     if poll.ordinary:
-                        self._stamp_minute_poll(symbol, poll, fetched, sub)
+                        self._stamp_minute_poll(symbol, poll, fetched, sub, charged=charged)
                     self._finish_minute_poll(symbol, poll)
                     arr = load_query_rows()
                     sub = self._slice_ts_range(arr, start_ts, end_ts)
@@ -10843,15 +10849,6 @@ class CandlestickManager:
             inclusive_end = end_ts if historical else min(end_ts, end_current)
             missing = self._missing_spans(sub, start_ts, inclusive_end)
             if missing:
-                def span_has_unverified_gap_present(s: int, e: int) -> bool:
-                    return any(
-                        int(gap["start_ts"]) <= int(e)
-                        and int(gap["end_ts"]) >= int(s)
-                        and str(gap.get("reason", GAP_REASON_AUTO))
-                        in {GAP_REASON_AUTO, GAP_REASON_FETCH_FAILED}
-                        for gap in current_gap_index().overlapping(s, e)
-                    )
-
                 def kucoin_verification_bounds(
                     candles: np.ndarray, s: int, e: int, checked_gaps: _KnownGapIndex
                 ) -> Optional[Tuple[int, int]]:
@@ -10902,7 +10899,6 @@ class CandlestickManager:
                     missing.pop()
                 attempts = 0
                 max_attempts = 10 if self._ccxt_since_exclusive else 3
-                attempted: List[Tuple[int, int]] = []
                 checked_gaps = None
                 for s, e in missing:
                     if attempts >= max_attempts:
@@ -10994,24 +10990,12 @@ class CandlestickManager:
                                     last_refresh_ms=now,
                                 )
 
-                            try:
-                                fetched = await self._fetch_ohlcv_paginated(
-                                    symbol,
-                                    fetch_start,
-                                    end_excl_gap,
-                                    on_batch=_persist_gap_batch,
-                                    raise_on_partial_empty_page=max_age_ms == 0,
-                                )
-                            except TypeError:
-                                fetched = await self._fetch_ohlcv_paginated(
-                                    symbol,
-                                    fetch_start,
-                                    end_excl_gap,
-                                )
+                            poll = _MinutePoll(fetch_start, end_excl_gap, False)
+                            fetched = await self._fetch_minute_range(
+                                symbol, poll, _persist_gap_batch, strict=max_age_ms == 0,
+                            )
                         gap_index = None
                         attempts += 1
-                        if contextual_bounds is None:
-                            attempted.append((int(s), int(e)))
                         fetched = self._slice_ts_range(
                             _ensure_dtype(fetched), start_ts, end_ts
                         )
@@ -11023,7 +11007,9 @@ class CandlestickManager:
                                 merge_cache=True,
                                 last_refresh_ms=now,
                             )
-                        if contextual_bounds is not None:
+                        if contextual_bounds is None:
+                            self._stamp_minute_poll(symbol, poll, fetched, sub, charged=charged)
+                        else:
                             if contextual_verified:
                                 self._record_verified_gap(
                                     symbol, int(s), int(e)
@@ -11042,28 +11028,6 @@ class CandlestickManager:
                                 start_ts,
                                 end_ts,
                                 assume_sorted=True,
-                            )
-                # After attempts, recompute missing and tag remaining as known gaps
-                still_missing = self._missing_spans(sub, start_ts, inclusive_end)
-                # Stamp every attempted remainder, including a partially recovered
-                # gap, so it is deferred and cannot be synthesized or retried on
-                # each caller cycle.
-                for s, e in attempted:
-                    # find overlapping portion with any still missing
-                    for ms, me in still_missing:
-                        unresolved_start = max(s, ms)
-                        unresolved_end = min(e, me)
-                        if (
-                            unresolved_start <= unresolved_end
-                            and span_has_unverified_gap_present(
-                                unresolved_start, unresolved_end
-                            )
-                        ):
-                            self._add_known_gap(
-                                symbol,
-                                unresolved_start,
-                                unresolved_end,
-                                reason=GAP_REASON_FETCH_FAILED,
                             )
 
         if not standardize:
@@ -14266,6 +14230,7 @@ class CandlestickManager:
         skip_if_refreshed_since_ms: Optional[int] = None,
         coalesce_empty: bool = True,
         repair_start: Optional[int] = None,
+        _charged: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         """Fetch new candles and merge into cache.
 
@@ -14370,7 +14335,9 @@ class CandlestickManager:
                 if fetched.size and not persisted_batches:
                     _persist_refresh_batch(fetched)
                 any_rows |= persisted_batches
-                self._stamp_minute_poll(symbol, poll, fetched, existing, repair_start=repair_start)
+                self._stamp_minute_poll(
+                    symbol, poll, fetched, existing, repair_start=repair_start, charged=_charged
+                )
                 if (
                     not any_rows and poll.end_exclusive == end_exclusive
                     and poll.checked_until in (None, end_exclusive)

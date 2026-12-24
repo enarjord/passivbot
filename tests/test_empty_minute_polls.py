@@ -240,3 +240,28 @@ async def test_exclusive_cursor_does_not_charge_overlapping_tail_twice(tmp_path)
         assert [(g["start_ts"], g["end_ts"], g["retry_count"]) for g in gaps] == [
             (4900 * M, 4999 * M, 2)
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [None, 1])
+async def test_partial_tail_and_targeted_repair_share_one_retry(cm, ttl):
+    seed(cm, first=4994, stop=4996)
+    cm._add_known_gap("X", 4996 * M, 4997 * M)
+    source = cm.exchange
+
+    async def bounded(symbol, timeframe, since, limit, params):
+        source.calls.append(since // M)
+        return [r for r in source.rows if since <= r[0] < since + limit * M]
+
+    source.fetch_ohlcv = bounded
+    source.rows = [row(4998)]
+    await cm.get_candles("X", start_ts=4994 * M, max_age_ms=ttl, standardize=False)
+    assert [(g["start_ts"], g["end_ts"], g["retry_count"])
+            for g in cm._get_known_gaps_enhanced("X")] == [(4996 * M, 4997 * M, 2)]
+
+    source.now += 5000
+    source.rows = [row(n) for n in range(4996, 5000)]
+    cm._urgent_1m_symbols_provider = lambda: ["X"]
+    rows = await cm.get_candles("X", start_ts=4994 * M, max_age_ms=ttl, standardize=False)
+    assert rows["ts"].tolist() == [n * M for n in range(4994, 5000)]
+    assert not cm._get_known_gaps_enhanced("X")

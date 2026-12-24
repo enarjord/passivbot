@@ -733,8 +733,10 @@ after persisting corrections. Rejected rows, unprobed suffixes, other stalls,
 failures and cancellation cannot establish reuse. Strict reads, forced refresh
 or gap repair, urgent symbols, boundary polls and overlap audits bypass it.
 A hit neither extends the interval nor advances a checkpoint, retry count or
-coverage. Keep older repair work eligible. Charge gaps already recorded between
-KuCoin pages only once and never infer no-trade proof from an empty poll.
+coverage. Keep older repair work eligible. Within one read, share retry accounting
+across overlap refresh, tail completion and targeted repair. Count an
+unresolved minute once, including gaps already recorded between KuCoin
+pages. Never infer no-trade proof from an empty poll.
 
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index
