@@ -723,6 +723,33 @@ Fetch-lock files persist across release and restart. The OS releases ownership o
 exit. Removing a lock file while another process has it open lets a third process lock a
 different inode for the same symbol. Apply this rule to every writer sharing the directory.
 
+Under the 1m fetch lock, ordinary live refresh, tail completion and the final
+page of a long read may share a successful empty poll for less than 2,000 ms
+on the manager clock. Keep one volatile result per symbol. Require the same
+latest finalized endpoint and a requested range wholly within the checked
+range. Page limits bound the evidence. A valid forming-only response or a
+short intentional overlap repeating the last row can complete an empty tail
+after persisting corrections. Rejected rows, unprobed suffixes, other stalls,
+failures and cancellation cannot establish reuse. Strict reads, forced refresh
+or gap repair, urgent symbols, boundary polls and overlap audits bypass it.
+A hit neither extends the interval nor advances a checkpoint, retry count or
+coverage. Keep older repair work eligible. Within one read, share retry accounting
+across overlap refresh, tail completion and targeted repair. Count an
+unresolved minute once, including gaps already recorded between KuCoin
+pages. A forward cursor jump ends the checked prefix. Count the requested
+pages on both sides without charging the skipped interval. Count the
+attempted part of a bounded hole even when it has only
+partial retry history or the response contains only the preceding candle.
+Short targeted repairs can extend an existing unverified record only within
+the same unresolved gap, including at the window boundary. Check each remainder
+after persistence. A deferred prefix still counts as history, but only requested,
+due minutes can be charged. A wholly unrecorded gap stays eligible for late
+publication without starting a persistent retry clock.
+An invalid, duplicate or stale response still counts as a repair attempt
+within its page bounds. It cannot certify an empty poll, advance an
+empty-refresh checkpoint or defer an unrequested suffix. Never infer
+no-trade proof from an empty poll.
+
 An empty REST refresh stages its final refresh-time checkpoint on a bounded worker.
 The worker writes only a temporary file. The owning task publishes under the index
 lock with tiny bounded async retries on brief lock contention after checking both the disk
