@@ -738,6 +738,9 @@ across overlap refresh, tail completion and targeted repair. Count an
 unresolved minute once, including gaps already recorded between KuCoin
 pages. Count the attempted part of a bounded hole even when it has only
 partial retry history or the response contains only the preceding candle.
+Targeted repair creates new retry records only between real candles. Keep
+existing retries eligible at the edges without marking earlier unknown
+history as a failed fetch. Synthetic rows cannot establish either bound.
 An invalid, duplicate or stale response still counts as a repair attempt
 within its page bounds. It cannot certify an empty poll, advance an
 empty-refresh checkpoint or defer an unrequested suffix. Never infer

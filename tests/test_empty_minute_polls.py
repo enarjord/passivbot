@@ -401,3 +401,41 @@ async def test_partly_recorded_repairs_yield_to_later_gaps(cm, bad):
         cm.exchange.now += 2500
     assert 4830 * M in rows["ts"], cm.exchange.calls
     assert len(cm.exchange.calls) <= 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("venue", ["bybit", "kucoinfutures"])
+async def test_sparse_leading_history_does_not_create_failed_ema_gaps(tmp_path, venue):
+    source = Market()
+    source.id = venue
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: source.now
+        seed(cm, first=4900, stop=5000)
+        for _ in range(8):
+            values = await cm.get_latest_ema_metric_spans(
+                "X", {metric: [150] for metric in ("close", "volume", "log_range")},
+                max_age_ms=M, allow_provisional_internal_gaps=True,
+            )
+            assert all(np.isfinite(values[k][150]) for k in ("close", "volume", "log_range"))
+            assert not cm._get_known_gaps_enhanced("X")
+            source.now += 5000
+        assert source.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("synthetic", [False, True])
+async def test_leading_gap_only_retries_existing_evidence(cm, synthetic):
+    seed(cm, first=4900, stop=5000)
+    if synthetic:
+        # A provisional row exists only in RAM. A persisted row would
+        # replace it with an authoritative candle during the read.
+        cm._cache["X"] = np.concatenate((
+            np.array([row(4890, 0)], dtype=CANDLE_DTYPE), cm._cache["X"]
+        ))
+        cm._track_synthetic_timestamps("X", [4890 * M])
+    cm._add_known_gap("X", 4895 * M, 4895 * M)
+    await cm.get_candles("X", start_ts=4890 * M, standardize=False)
+    assert [
+        (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+        for g in cm._get_known_gaps_enhanced("X")
+    ] == [(4895, 4895, 2)]

@@ -8118,26 +8118,27 @@ class CandlestickManager:
 
     def _stamp_minute_poll(
         self, symbol: str, poll: _MinutePoll, fetched: np.ndarray, existing: np.ndarray,
-        *, repair_start: Optional[int] = None, targeted: bool = False,
+        *, repair_start: Optional[int] = None,
     ) -> None:
         """Charge due gaps within the attempted pages, even on a rejected response."""
         end = poll.attempted_until if poll.attempted_until is not None else poll.end_exclusive
         through = end - ONE_MIN_MS
         if through < poll.start:
             return
-        # A targeted hole can have incomplete retry metadata. Charge its
-        # whole attempted interval, keeping an open live suffix eligible.
-        if targeted and existing.size and int(existing[-1]["ts"]) >= end:
-            due = [(poll.start, through)]
-        else:
-            due = self._due_unverified_gap_ranges(symbol, poll.start, through)
-        if repair_start is not None and poll.empty_at_ms is not None:
-            # The long-read planner may now skip this page. Include bounded
-            # internal holes but leave the unpublished suffix open.
-            bounds = [part for part in (existing, fetched) if part.size]
+        due = self._due_unverified_gap_ranges(symbol, poll.start, through)
+        if repair_start is not None:
+            # Only real candles can bound a new internal gap. Keep retrying
+            # recorded gaps even when the query starts inside one.
+            synthetic = self._synthetic_timestamps.get(symbol, ())
+            bounds = []
+            for part in (existing, fetched):
+                for timestamps in (part["ts"], part["ts"][::-1]):
+                    bound = next((int(t) for t in timestamps if t not in synthetic), None)
+                    if bound is not None:
+                        bounds.append(bound)
             if bounds:
-                lo = max(repair_start, poll.start, min(int(part[0]["ts"]) for part in bounds))
-                hi = min(through, max(int(part[-1]["ts"]) for part in bounds))
+                lo = max(repair_start, poll.start, min(bounds) + ONE_MIN_MS)
+                hi = min(through, max(bounds) - ONE_MIN_MS)
                 if lo <= hi:
                     due = self._subtract_minute_spans(due, [(lo, hi)]) + [(lo, hi)]
         self._stamp_unresolved_gap_attempts(
@@ -11014,7 +11015,7 @@ class CandlestickManager:
                                 last_refresh_ms=now,
                             )
                         if contextual_bounds is None:
-                            self._stamp_minute_poll(symbol, poll, fetched, sub, targeted=True)
+                            self._stamp_minute_poll(symbol, poll, fetched, sub, repair_start=fetch_start)
                         else:
                             if contextual_verified:
                                 self._record_verified_gap(
@@ -14343,7 +14344,8 @@ class CandlestickManager:
                     _persist_refresh_batch(fetched)
                 any_rows |= persisted_batches
                 self._stamp_minute_poll(
-                    symbol, poll, fetched, existing, repair_start=repair_start
+                    symbol, poll, fetched, existing,
+                    repair_start=repair_start if poll.empty_at_ms is not None else None,
                 )
                 if (
                     not any_rows and poll.end_exclusive == end_exclusive
