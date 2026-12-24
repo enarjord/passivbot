@@ -206,15 +206,13 @@ class _MinutePoll:
     start: int
     end_exclusive: int
     ordinary: bool
+    # A short response can cover less than the attempted page. Only the
+    # checked prefix can support reuse or a freshness checkpoint.
     attempted_until: Optional[int] = None
+    checked_until: Optional[int] = None
     rejected: bool = False
     empty_at_ms: Optional[int] = None
     charged: list[tuple[int, int]] = field(default_factory=list)
-
-    @property
-    def checked_until(self) -> Optional[int]:
-        """Only a clean response can establish a checked prefix."""
-        return None if self.rejected else self.attempted_until
 
 
 @dataclass
@@ -8260,6 +8258,8 @@ class CandlestickManager:
                     )
                 page_end = min(end_excl, since + page_limit * period_ms)
                 minute_poll.attempted_until = page_end
+                if not minute_poll.rejected:
+                    minute_poll.checked_until = page_end
                 if not page and page_end == end_excl and minute_poll.ordinary:
                     minute_poll.empty_at_ms = self._now_ms()
             tail_probe = False
@@ -8298,10 +8298,11 @@ class CandlestickManager:
                 ):
                     minute_poll.ordinary = False
                     minute_poll.rejected = True
+                    minute_poll.checked_until = None
                     minute_poll.empty_at_ms = None
-                else:
+                elif not minute_poll.rejected:
                     raw_last = int(arr[-1]["ts"])
-                    minute_poll.attempted_until = min(page_end, raw_last + period_ms)
+                    minute_poll.checked_until = min(page_end, raw_last + period_ms)
                     if raw_last > page_end:
                         minute_poll.ordinary = False
                     if raw_last == end_excl and arr.size == 1 and minute_poll.ordinary:
@@ -8508,7 +8509,7 @@ class CandlestickManager:
             ):
                 # A short, intentional overlap can repeat only the last real
                 # candle. Persist corrections before sharing the empty suffix.
-                minute_poll.attempted_until = end_excl
+                minute_poll.checked_until = end_excl
                 minute_poll.empty_at_ms = self._now_ms()
             if response_stalled:
                 if raise_on_partial_empty_page and not _requested_end_is_covered():

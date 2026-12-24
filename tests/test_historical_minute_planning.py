@@ -596,3 +596,35 @@ async def test_page_boundary_needs_two_real_bounds_in_one_response(tmp_path, inv
         result = await cm.get_candles("X", start_ts=100 * M, end_ts=599 * M)
         np.testing.assert_array_equal(result, rows(100, 600, {298}))
         assert all(g["reason"] != "no_trades" for g in cm._get_known_gaps_enhanced("X"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("exclusive", [True, False])
+async def test_context_only_page_counts_toward_wide_gap_retries(tmp_path, live, exclusive):
+    absent = range(4200, 4650)
+    calls = []
+
+    class Exchange:
+        id = "kucoinfutures"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M + int(exclusive)
+            calls.append(first)
+            return rows(first, min(first + limit, 5000), absent).tolist()
+
+    with CandlestickManager(exchange=Exchange(), cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        now = (5000 if live else 5050) * M
+        cm._now_ms_callback = lambda: now
+        seed = rows(1000, 5000, absent)
+        cm._persist_batch("X", seed, timeframe="1m", merge_cache=True)
+        for _ in range(6):
+            calls.clear()
+            result = await cm.get_candles(
+                "X", start_ts=1000 * M, end_ts=4999 * M, standardize=False,
+            )
+            np.testing.assert_array_equal(result, seed)
+            now += 5000
+        assert not calls
+        gaps = cm._get_known_gaps_enhanced("X")
+        assert gaps and all(g["retry_count"] == 3 and g["reason"] != "no_trades" for g in gaps)

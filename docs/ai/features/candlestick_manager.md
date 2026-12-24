@@ -736,8 +736,10 @@ A hit neither extends the interval nor advances a checkpoint, retry count or
 coverage. Keep older repair work eligible. Within one read, share retry accounting
 across overlap refresh, tail completion and targeted repair. Count an
 unresolved minute once, including gaps already recorded between KuCoin
-pages. An invalid, duplicate or stale response still counts as a repair
-attempt within its page bounds. It cannot certify an empty poll, advance an
+pages. Count the attempted part of a bounded hole even when it has only
+partial retry history or the response contains only the preceding candle.
+An invalid, duplicate or stale response still counts as a repair attempt
+within its page bounds. It cannot certify an empty poll, advance an
 empty-refresh checkpoint or defer an unrequested suffix. Never infer
 no-trade proof from an empty poll.
 
