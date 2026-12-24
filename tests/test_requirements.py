@@ -75,6 +75,21 @@ def test_project_pins_satisfy_ccxt_runtime_dependencies():
         )
 
 
+def test_full_profile_requires_pymoo_with_resumable_random_state():
+    """pymoo 0.6.1.5 keeps no random state in checkpoints, so resumed searches diverge."""
+    declared = [
+        Requirement(row)
+        for row in _requirements("requirements-full.txt")
+        if Requirement(row).name.casefold() == "pymoo"
+    ]
+
+    assert len(declared) == 1 and declared[0].marker is None
+    assert not declared[0].specifier.contains("0.6.1.5")
+    assert not declared[0].specifier.contains("0.6.1.6")
+    assert declared[0].specifier.contains("0.6.2")
+    assert declared[0].specifier.contains(version("pymoo")), "refresh the full install"
+
+
 def test_packaging_is_declared_for_development_tests_only():
     for profile in ("live", "full", "dev"):
         names = {

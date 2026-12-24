@@ -90,7 +90,7 @@ procedure for inline overrides where those values should continue to inherit.
 | HSL `cooldown_minutes_after_red` | `cooldown_after_red_minutes` in the same policy |
 | Strategy and unstuck `ema_span_0`, `ema_span_1` | `ema_span_0_minutes`, `ema_span_1_minutes`; trailing-martingale spans live under `entry` |
 | Pymoo shared `crossover_eta`, `mutation_eta` | `crossover_distribution_index`, `mutation_distribution_index` |
-| Pymoo shared `crossover_prob_var`, `mutation_prob`, `mutation_prob_per_variable` | `crossover_probability_per_variable`, `mutation_probability`, `mutation_probability_per_variable`; same probability gates and auto formulas |
+| Pymoo shared `crossover_prob_var`, `mutation_prob`, `mutation_prob_per_variable` | `crossover_probability_per_variable`, `mutation_probability`, `mutation_probability_per_variable`; same probability gates. [`"auto"`](optimizing.md#shared-pymoo-hyperparameters) now ignores fixed parameters and no longer applies the reduction twice |
 | TM `entry.double_down_factor` | `entry.reentry_qty_multiplier`, scaling the absolute current position quantity for an additional entry |
 | TM `entry.threshold_we_weight`, `entry.retracement_we_weight`, `close.threshold_we_weight` | Same role names ending in `_exposure_ratio_slope`; entry multiplicative weights are scaled by their effective base fraction (`slope = weight * base`), while close threshold stays additive and copies its value |
 | EMA-anchor `entry_double_down_factor`, `offset_psize_weight` | `entry_qty_exposure_coefficient`, `inventory_offset_exposure_coefficient`; same-side sizing and signed inventory shifts retain their original formulas |

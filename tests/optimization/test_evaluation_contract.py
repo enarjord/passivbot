@@ -196,6 +196,21 @@ def test_changed_contract_blocks_checkpoint_fitness_reuse(tmp_path):
         _validate_resume_results(str(tmp_path), config)
 
 
+def test_raw_limit_penalties_cannot_be_resumed_as_relative_distances(tmp_path):
+    """A pre-scaling checkpoint must never supply fitness to a new search."""
+    import msgpack
+    from optimize import _validate_resume_results
+
+    config = _config()
+    old = _record(config)
+    assert old[CONTRACT_KEY].pop("limit_violation") == "relative_to_threshold_v1"
+    old[CONTRACT_KEY]["version"] = 14
+    old["metrics"] = {"objectives": {"w_0": -1.0}, "constraint_violation": 1000.0}
+    (tmp_path / "all_results.bin").write_bytes(msgpack.packb(old, use_bin_type=True))
+    with pytest.raises(ValueError, match="critical parameters have changed"):
+        _validate_resume_results(str(tmp_path), config)
+
+
 def test_previous_hsl_metric_definition_cannot_reuse_saved_or_cached_fitness(tmp_path):
     import msgpack
     from optimize import _resume_config_mismatches, _validate_resume_results
