@@ -206,9 +206,15 @@ class _MinutePoll:
     start: int
     end_exclusive: int
     ordinary: bool
-    checked_until: Optional[int] = None
+    attempted_until: Optional[int] = None
+    rejected: bool = False
     empty_at_ms: Optional[int] = None
     charged: list[tuple[int, int]] = field(default_factory=list)
+
+    @property
+    def checked_until(self) -> Optional[int]:
+        """Only a clean response can establish a checked prefix."""
+        return None if self.rejected else self.attempted_until
 
 
 @dataclass
@@ -8116,8 +8122,8 @@ class CandlestickManager:
         self, symbol: str, poll: _MinutePoll, fetched: np.ndarray, existing: np.ndarray,
         *, repair_start: Optional[int] = None,
     ) -> None:
-        """Stamp checked gaps, leaving the unpublished suffix open."""
-        end = poll.checked_until if poll.checked_until is not None else poll.end_exclusive
+        """Charge due gaps within the attempted pages, even on a rejected response."""
+        end = poll.attempted_until if poll.attempted_until is not None else poll.end_exclusive
         through = end - ONE_MIN_MS
         if through < poll.start:
             return
@@ -8248,10 +8254,9 @@ class CandlestickManager:
                         since_ms=since, end_exclusive_ms=end_excl, timeframe=tf_norm
                     )
                 page_end = min(end_excl, since + page_limit * period_ms)
-                if not page:
-                    minute_poll.checked_until = page_end
-                    if page_end == end_excl and minute_poll.ordinary:
-                        minute_poll.empty_at_ms = self._now_ms()
+                minute_poll.attempted_until = page_end
+                if not page and page_end == end_excl and minute_poll.ordinary:
+                    minute_poll.empty_at_ms = self._now_ms()
             tail_probe = False
             if (
                 not page and seed_cold_okx_hourly_tail and not single_page and pages == 0
@@ -8287,11 +8292,11 @@ class CandlestickManager:
                     or int(arr[-1]["ts"]) > _floor_minute(self._now_ms())
                 ):
                     minute_poll.ordinary = False
-                    minute_poll.checked_until = since_start
-                    minute_poll = None
+                    minute_poll.rejected = True
+                    minute_poll.empty_at_ms = None
                 else:
                     raw_last = int(arr[-1]["ts"])
-                    minute_poll.checked_until = min(page_end, raw_last + period_ms)
+                    minute_poll.attempted_until = min(page_end, raw_last + period_ms)
                     if raw_last > page_end:
                         minute_poll.ordinary = False
                     if raw_last == end_excl and arr.size == 1 and minute_poll.ordinary:
@@ -8498,7 +8503,7 @@ class CandlestickManager:
             ):
                 # A short, intentional overlap can repeat only the last real
                 # candle. Persist corrections before sharing the empty suffix.
-                minute_poll.checked_until = end_excl
+                minute_poll.attempted_until = end_excl
                 minute_poll.empty_at_ms = self._now_ms()
             if response_stalled:
                 if raise_on_partial_empty_page and not _requested_end_is_covered():
@@ -10749,9 +10754,8 @@ class CandlestickManager:
                                         if authoritative_start_ts is not None:
                                             authoritative_start_ts = self._get_authoritative_start_ts(symbol)
                                         retry_end = max(retry_end, int(fetched[-1]["ts"]))
-                                    if not historical and poll.checked_until == poll.start:
-                                        # A rejected payload offers no retry evidence.
-                                        continue
+                                    if poll.attempted_until is not None:
+                                        attempted_end = min(attempted_end, poll.attempted_until - ONE_MIN_MS)
                                     # A later page may bound missing minutes left open
                                     # by a previous one. Only the live suffix waits.
                                     pending_tail.append((s2, attempted_end))
@@ -10820,7 +10824,7 @@ class CandlestickManager:
                     )
                     if fetched.size and not persisted_batches:
                         _persist_tail_batch(fetched)
-                    if poll.ordinary:
+                    if poll.ordinary or poll.rejected:
                         self._stamp_minute_poll(symbol, poll, fetched, sub)
                     self._finish_minute_poll(symbol, poll)
                     arr = load_query_rows()
@@ -14337,7 +14341,7 @@ class CandlestickManager:
                 )
                 if (
                     not any_rows and poll.end_exclusive == end_exclusive
-                    and poll.checked_until in (None, end_exclusive)
+                    and not poll.rejected and poll.checked_until in (None, end_exclusive)
                 ):
                     await self._save_empty_refresh_checkpoint(symbol, now_fetch)
                 self._finish_minute_poll(symbol, poll)

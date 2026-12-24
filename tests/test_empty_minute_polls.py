@@ -329,3 +329,49 @@ async def test_refresh_and_repair_share_retries_even_when_poll_reuse_is_bypassed
     rows = await cm.get_candles("X", start_ts=start * M, max_age_ms=1, standardize=False)
     assert rows.size == 5000 - start
     assert not cm._get_known_gaps_enhanced("X")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["invalid", "stale", "duplicate"])
+@pytest.mark.parametrize("long_read", [False, True])
+async def test_rejected_repairs_yield_to_other_missing_minutes(cm, bad, long_read):
+    source = cm.exchange
+    start = 1000 if long_read else 4700
+    holes = [4800, 4810, 4820, 4830] if not long_read else [1100, 2100, 3100, 4100]
+    seed(cm, first=start, stop=5000, omit=holes)
+    for n in holes:
+        cm._add_known_gap("X", n * M, n * M)
+
+    async def fetch(symbol, timeframe, since, limit, params):
+        n = since // M
+        source.calls.append(n)
+        if n == holes[-1]:
+            return [row(n)]
+        if bad == "duplicate":
+            return [row(n - 1), row(n - 1)]
+        return [row(n, -1) if bad == "invalid" else row(n - 1)]
+
+    source.fetch_ohlcv = fetch
+    for _ in range(4):
+        rows = await cm.get_candles("X", start_ts=start * M, standardize=False)
+        source.now += 5000
+    assert holes[-1] * M in rows["ts"]
+    assert source.calls == (holes if long_read else holes[:-1]) + holes[:-1] + (
+        [] if long_read else [holes[-1]]
+    )
+    assert [g["retry_count"] for g in cm._get_known_gaps_enhanced("X")] == [3, 3, 3]
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_charges_only_the_attempted_page(cm):
+    seed(cm, first=4499, stop=4500)
+    for n in (4510, 4710, 4910):
+        cm._add_known_gap("X", n * M, n * M)
+    cm.exchange.rows = [row(4510, -1)]
+    checkpoint = cm.get_last_refresh_ms("X")
+    await cm.refresh("X")
+    assert len(cm.exchange.calls) == 1
+    assert [g["retry_count"] for g in cm._get_known_gaps_enhanced("X")] == [2, 1, 1]
+    assert cm.get_last_refresh_ms("X") == checkpoint
+    await cm.refresh("X")
+    assert len(cm.exchange.calls) == 2
