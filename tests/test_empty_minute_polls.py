@@ -472,3 +472,30 @@ async def test_forward_jump_charges_both_pages_but_not_the_skipped_minutes(tmp_p
             source.now += 5000
         assert rows.size == 2500
         assert source.calls[-1] == (3500, 1000)
+
+
+@pytest.mark.asyncio
+async def test_forming_row_beyond_page_cap_still_advances_known_retries(tmp_path):
+    class Jump(Market):
+        id = "bybit"
+
+        async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
+            first = since // M
+            if first < 3500:
+                return [row(self.now // M)]
+            return [row(i) for i in range(first, min(first + limit, self.now // M))]
+
+    source = Jump()
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: source.now
+        seed(cm, first=2499, stop=2500)
+        cm._add_known_gap("X", 2500 * M, 3499 * M)
+        for turn in range(3):
+            rows = await cm.get_candles("X", start_ts=2499 * M, max_age_ms=1, standardize=False)
+            if turn == 0:
+                assert [
+                    (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+                    for g in cm._get_known_gaps_enhanced("X")
+                ] == [(2500, 3499, 2)]
+            source.now += 5000
+        assert rows["ts"][-1] == 4999 * M
