@@ -406,8 +406,8 @@ results and cancellation propagate.
    Never infer an attempted range from the number of merged rows. The manager can
    defer checked native holes for five minutes for candidate reads. Apply the
    longer prefix delay above only to the part still preceding the earliest real
-   row. On rejection, pace only the attempted part before the first real row for
-   five minutes. A backfill can shorten that range. Rejection never supports
+   row. On rejection, pace only the attempted pages for five minutes. If a real
+   row exists, limit that wait to the prefix before it. Rejection never supports
    the longer delay. Candidate delays never gate held hourly reads. A stale tail probe that
    makes no progress can wait up to 15 minutes, bounded by the next hourly rollover
    for 1h. A rejected page can pace the candidate without establishing an empty
@@ -416,6 +416,7 @@ results and cancellation propagate.
    single bounded page for contextual proof. Preserve the full proof window when
    only part of a gap is already verified. A due contextual repair uses its
    own clock even during a quiet tail wait or before ordinary retries run out.
+   Offer untried proof pages first, then the least recently attempted page.
    Never infer no trades from a rejected row.
    Dense post-listing history which is shorter than the configured 1h
    warmup remains unavailable until enough real buckets exist; pre-listing hours are never

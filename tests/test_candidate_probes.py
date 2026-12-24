@@ -39,7 +39,8 @@ class Source:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cached_end", [False, True])
-async def test_empty_native_page_leaves_unprobed_history_reachable(tmp_path, cached_end):
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_native_page_leaves_unprobed_history_reachable(tmp_path, cached_end, invalid):
     source = Source()
     source.id = "bitunix"
     now = 600 * H
@@ -54,8 +55,12 @@ async def test_empty_native_page_leaves_unprobed_history_reachable(tmp_path, cac
     def health():
         return cm.get_completed_candle_health(SYMBOL, {"1h": 500}, now_ms=now)["timeframes"]["1h"]
 
+    if invalid:
+        source.rows = [row(100 * H, -1)]
     assert (await read()).size == int(cached_end)
     assert health()["refreshable_missing_spans"] == [(300 * H, (598 if cached_end else 599) * H)]
+    if invalid:
+        source.rows = [row(300 * H, -1)]
     await read()
     source.rows = [row(i * H) for i in range(500, 600)]
     assert (await read()).size == 100
@@ -651,13 +656,15 @@ async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, c
 
 
 @pytest.mark.asyncio
-async def test_rejected_hourly_prefix_has_only_a_short_local_delay(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+async def test_rejected_hourly_prefix_has_only_a_short_local_delay(tmp_path, cached):
     source = Source()
     source.id = "bybit"
     now = 100 * H + 5000
     with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
         cm._now_ms_callback = lambda: now
-        cm._persist_batch(SYMBOL, np.array([row(99 * H)], dtype=CANDLE_DTYPE), timeframe="1h")
+        if cached:
+            cm._persist_batch(SYMBOL, np.array([row(99 * H)], dtype=CANDLE_DTYPE), timeframe="1h")
         source.rows = [row(90 * H, -1)]
 
         async def read():
@@ -709,3 +716,30 @@ async def test_unstarted_turn_keeps_startup_pending(tmp_path, monkeypatch, cance
         assert not source.calls
         assert (SYMBOL, "1m") not in bot._forager_surface_attempt_ms
         assert "long" not in bot._forager_startup_ready_sides
+
+
+@pytest.mark.asyncio
+async def test_due_contextual_retry_yields_to_untried_page(tmp_path):
+    source = Source()
+    source.id = "kucoinfutures"
+    now = 5000 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        rows = [row(n * M) for n in range(4900, 5000) if n not in (4940, 4960)]
+        cm._persist_batch(SYMBOL, np.array(rows, dtype=CANDLE_DTYPE), timeframe="1m", merge_cache=True)
+        for n in (4940, 4960):
+            cm._add_known_gap(SYMBOL, n * M, n * M, retry_count=_GAP_MAX_RETRIES)
+
+        def due():
+            health = cm.get_completed_candle_health(SYMBOL, {"1m": 100}, now_ms=now)
+            return health["timeframes"]["1m"]["contextual_repairs"]
+
+        first, second = due()
+        source.rows = [row(4939 * M), row(4940 * M, -1), row(4941 * M)]
+        await cm.repair_completed_minute_page(SYMBOL, *first)
+        assert due() == [second]
+        now += 5 * M
+        assert due() == [second, first]
+        source.rows = [row(n * M) for n in range(4959, 4962)]
+        await cm.repair_completed_minute_page(SYMBOL, *due()[0])
+        assert due() == [first]

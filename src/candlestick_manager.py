@@ -6516,6 +6516,15 @@ class CandlestickManager:
                     deferred_missing_spans = self._subtract_spans(
                         deferred_missing_spans, contextual_repairs
                     )
+                    # A quiet candidate admits one proof page per turn. When
+                    # the backlog outlasts the cooldown, rotate failed pages
+                    # behind work that has waited longer or has never run.
+                    if len(contextual_repairs) > 1:
+                        contextual_repairs.sort(key=lambda span: max(
+                            int(gap.get("last_contextual_retry_at", 0))
+                            for gap in checked.overlapping(*span)
+                            if gap["reason"] != GAP_REASON_NO_TRADES
+                        ))
                 refreshable_missing_spans = self._subtract_spans(
                     missing, merge_minute_spans([*verified_no_trade_spans, *deferred_missing_spans])
                 )
@@ -10364,7 +10373,7 @@ class CandlestickManager:
                             row_start = (int(batch[0]["ts"]) // period_ms) * period_ms
                             first = min(first, row_start) if first is not None else row_start
                         if poll.rejected:
-                            if first is None or first <= span_start:
+                            if first is not None and first <= span_start:
                                 continue
                         elif poll.checked_until is None or poll.checked_until <= span_start:
                             continue
@@ -10375,11 +10384,13 @@ class CandlestickManager:
                         ]
                         background = self._candidate_probe.get() is not None
                         if poll.rejected:
-                            # Pace only the attempted prefix. A rejected row proves
-                            # nothing and an earlier backfill can end this wait.
-                            for lo, hi in poll.attempted_parts(span_start, first - period_ms):
+                            # With no history, pace the attempted pages like empty
+                            # ones. With a basis, only the leading prefix can wait.
+                            until = now_ms + _NATIVE_GAP_RETRY_MS
+                            end = span_end if first is None else first - period_ms
+                            for lo, hi in poll.attempted_parts(span_start, end):
                                 active.append(_NativeGapRetry(
-                                    lo, hi, now_ms, now_ms + _NATIVE_GAP_RETRY_MS, background,
+                                    lo, hi, until if first is None else now_ms, until, background,
                                 ))
                         else:
                             # Keep a late newest bucket with a prior basis immediately
