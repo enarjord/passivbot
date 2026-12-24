@@ -949,3 +949,28 @@ def test_cuda_deferred_midpoint_releases_guard_when_retry_unavailable(count, rec
         width = warm_width(policy, 100, count=count)
     assert width == 1024
     assert "a" not in policy._slow_growth
+
+
+def test_cuda_noisy_rejection_does_not_pin_successful_midpoints_or_lagging_peer():
+    """A single slow 4096 replay must not cap later populations at 3840."""
+    policy = cuda_growth_policy(2048, ceiling=16384)
+
+    def replay(rate):
+        width = policy.width("a", 16384)
+        policy.observe("a", width, width / rate, backlog=0, closing=False, cold=False)
+        policy.next_cohort_width()
+        return policy.width("a", 16384)
+
+    assert [replay(rate) for rate in (100, 50, 110, 120, 130)] == [
+        4096, 3072, 3584, 3840, 3840,
+    ]
+    policy.constrain("b", 16384)
+    assert policy.width("b", 16384) == 2048
+    policy.observe("b", 2048, 20.48, backlog=0, closing=False, cold=False)
+    assert policy.width("b", 16384) == 4096
+    for _ in range(12):
+        if replay(130 if policy.width("a", 16384) >= 3840 else 60) > 4096:
+            break
+    assert policy.width("a", 16384) > 4096
+    replay(160)
+    assert policy._accepted_width(policy.controllers["a"]) > 4096
