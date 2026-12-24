@@ -20456,12 +20456,6 @@ class Passivbot:
                     )
                     break
 
-                def record_turn():
-                    # Cache-only turns rotate too, without consuming REST budget.
-                    surface_attempts[surface_key] = int(utc_ms())
-                    attempted_surfaces.add(surface_key)
-                    Passivbot._record_forager_startup_refresh(self, required_by_side, attempted_surfaces)
-
                 def charge():
                     nonlocal attempted_tokens
                     if self._forager_refresh_budget(
@@ -20469,8 +20463,8 @@ class Passivbot:
                     ) <= 0:
                         raise CandidateBudgetExhausted()
                     attempted_tokens += 1
-                    record_turn()
 
+                turn_taken = True
                 probe = CandidateProbe(charge)
                 observe = getattr(self.cm, "probe_candidate", None)
                 try:
@@ -20612,8 +20606,6 @@ class Passivbot:
                             surface_failure_retry_after[surface_key] = int(
                                 utc_ms() + _FORAGER_TERMINAL_EMPTY_RETRY_MS
                             )
-                    if observe is not None and not probe.attempted:
-                        record_turn()
                     refreshed_count += 1
                     if fetch_delay_s > 0:
                         sleep_s = fetch_delay_s
@@ -20644,7 +20636,11 @@ class Passivbot:
                         )
                         last_progress_ms = now_ms
                 except CandidateBudgetExhausted:
+                    turn_taken = False
                     break
+                except asyncio.CancelledError:
+                    turn_taken = probe.attempted
+                    raise
                 except TimeoutError as exc:
                     surface_failure_retry_after[surface_key] = int(
                         utc_ms() + _FORAGER_TRANSIENT_FAILURE_RETRY_MS
@@ -20706,6 +20702,15 @@ class Passivbot:
                             "error refreshing forager candles for %s | error_type=%s",
                             Passivbot._log_symbol(sym),
                             error_type,
+                        )
+                finally:
+                    # Cache hits and handled local failures yield the turn even
+                    # when no REST request consumed a token.
+                    if turn_taken:
+                        surface_attempts[surface_key] = int(utc_ms())
+                        attempted_surfaces.add(surface_key)
+                        Passivbot._record_forager_startup_refresh(
+                            self, required_by_side, attempted_surfaces
                         )
             return False
 

@@ -397,14 +397,18 @@ results and cancellation propagate.
    ordinary 1m and required native 1h surfaces refreshed in the background. Historical
    RMS pages share the fetch budget without extending the freshness target. Coverage
    inspections keep long disk windows out of the runtime candle cache. Charge one
-   candidate turn at its first REST request. A cache hit or reused poll costs no
-   token but still yields the next turn to other candidates. The manager reports
+   candidate turn at its first REST request. A cache hit, reused poll or handled
+   failure before REST costs no token but advances the startup sweep and rotation.
+   Cancellation before a request and budget refusal keep the turn pending.
+   No turn grants coverage. The manager reports
    each bounded page separately. A forward jump leaves the skipped range
    eligible and ends the contiguous checked prefix.
    Never infer an attempted range from the number of merged rows. The manager can
    defer checked native holes for five minutes for candidate reads. Apply the
    longer prefix delay above only to the part still preceding the earliest real
-   row. Candidate delays never gate held hourly reads. A stale tail probe that
+   row. On rejection, pace only the attempted part before the first real row for
+   five minutes. A backfill can shorten that range. Rejection never supports
+   the longer delay. Candidate delays never gate held hourly reads. A stale tail probe that
    makes no progress can wait up to 15 minutes, bounded by the next hourly rollover
    for 1h. A rejected page can pace the candidate without establishing an empty
    result, coverage or native gap proof. Keep fresh tails on their staleness target and unprobed ranges eligible.

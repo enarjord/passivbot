@@ -33,7 +33,11 @@ this wait. Sharing a poll does not fill a gap, update freshness or spend a
 retry. The usual refresh settings and exchange rate limits still apply.
 
 Forager spends a refresh token when it starts the first REST request for a
-candidate and timeframe. A cache hit still gives the next candidate its turn.
+candidate and timeframe. Cache hits and local errors before a request still
+give the next candidate its turn. Each candidate needs usable data to rank.
+If a page contains invalid hourly candles, the bot can wait five minutes before
+retrying the requested history preceding its earliest candle. Later pages
+remain eligible.
 If a stale candidate has no new rows, Forager can
 wait up to 15 minutes before checking the same tail again. This also applies
 to rejected responses, which cannot establish candle coverage. A candidate still

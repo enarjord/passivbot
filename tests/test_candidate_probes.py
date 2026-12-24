@@ -479,17 +479,17 @@ async def test_probe_charges_only_the_first_actual_request_and_restores_context(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["rejected", "quiet", "inclusive", "exclusive"])
+@pytest.mark.parametrize("case", ["rejected", "quiet", "inclusive", "exclusive", "bad_prefix"])
 async def test_stale_candidate_attempts_leave_unprobed_hours_eligible(tmp_path, monkeypatch, case):
     import passivbot as pb
 
     now = 1000 * H + 15 * M
-    wide = case in ("inclusive", "exclusive")
+    wide = case in ("inclusive", "exclusive", "bad_prefix")
     hours = 202 if wide else 10 if case == "quiet" else 0
     visits = []
 
     class Market:
-        id = "kucoinfutures" if wide else "bybit"
+        id = "bitunix" if case == "bad_prefix" else "kucoinfutures" if wide else "bybit"
 
         async def fetch_ohlcv(self, symbol, timeframe, since, limit, params):
             if timeframe == "1m":
@@ -499,6 +499,8 @@ async def test_stale_candidate_attempts_leave_unprobed_hours_eligible(tmp_path, 
                 return [row(now // M * M - M, -1)]
             visits.append(now)
             start = since // H + int(case == "exclusive")
+            if case == "bad_prefix" and start == 798:
+                return [row(798 * H, -1)]
             return [row(i * H) for i in (798, 999) if wide and start <= i < start + limit]
 
     bot = candidate_bot(pb)
@@ -510,7 +512,8 @@ async def test_stale_candidate_attempts_leave_unprobed_hours_eligible(tmp_path, 
         cm._now_ms_callback = lambda: now
         bot.cm = cm
         if hours:
-            seed = [row(i * H) for i in (range(798, 799) if wide else range(990, 998))]
+            cached = [998] if case == "bad_prefix" else [798] if wide else range(990, 998)
+            seed = [row(i * H) for i in cached]
             cm._persist_batch(SYMBOL, np.array(seed, dtype=CANDLE_DTYPE), timeframe="1h")
         end = now // M
         seed = [row(i * M) for i in range(end - 120, end if hours else end - 12)]
@@ -572,7 +575,7 @@ async def test_forward_jump_does_not_defer_skipped_native_hours(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case,retries",
-    [("cache_only", 0)]
+    [("cache_only", 0), ("lock_error", 0)]
     + [(kind, n) for kind in ("proof", "mixed_proof") for n in (1, 2, _GAP_MAX_RETRIES)],
 )
 async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, case, retries):
@@ -611,7 +614,18 @@ async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, c
             cm._persist_batch(symbol, np.array([row(n * M) for n in minutes], dtype=CANDLE_DTYPE),
                               timeframe="1m", merge_cache=True, last_refresh_ms=now)
 
-        if case == "cache_only":
+        if case == "lock_error":
+            acquire = cm._acquire_fetch_lock
+
+            def lock(symbol, timeframe):
+                if symbol == SYMBOL:
+                    raise PermissionError()
+                return acquire(symbol, timeframe)
+
+            monkeypatch.setattr(cm, "_acquire_fetch_lock", lock)
+            for sym in (SYMBOL, other):
+                seed(sym, range(4870, 4989))
+        elif case == "cache_only":
             seed(SYMBOL, range(4901, 5000))
             cm._record_verified_gap(SYMBOL, 4880 * M, 4900 * M)
             seed(other, [n for n in range(4880, 5000) if not 4940 <= n < 4950])
@@ -623,14 +637,75 @@ async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, c
             cm._add_known_gap(SYMBOL, start * M, 4944 * M, retry_count=retries)
             seed(other, range(4870, 4990))
 
-        for _ in range(2 if case == "cache_only" else 24):
+        for _ in range(2 if not retries else 24):
             await pb.Passivbot._refresh_forager_candidate_candles(bot)
             now += 15_000
         assert any(sym == other for _, sym, _ in calls)
         assert "long" in bot._forager_startup_ready_sides
-        if case == "cache_only":
+        if not retries:
             assert all(sym == other for _, sym, _ in calls)
         else:
             proofs = [t for t, sym, first in calls if sym == SYMBOL and first == 4939]
             assert len(proofs) == 2 and proofs[1] - proofs[0] == 5 * M
             assert cm._cached_minute(SYMBOL, 4943 * M).size == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_hourly_prefix_has_only_a_short_local_delay(tmp_path):
+    source = Source()
+    source.id = "bybit"
+    now = 100 * H + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(99 * H)], dtype=CANDLE_DTYPE), timeframe="1h")
+        source.rows = [row(90 * H, -1)]
+
+        async def read():
+            return await cm.get_candles(SYMBOL, start_ts=90 * H, timeframe="1h")
+
+        await cm.probe_candidate(CandidateProbe(lambda: None), read())
+        await read()  # A candidate wait must not block a held read.
+        assert len(source.calls) == 2
+        now += 5 * M - 1
+        await read()
+        assert len(source.calls) == 2
+        now += 1
+        source.rows = [row(n * H) for n in range(90, 100)]
+        assert (await read()).size == 10
+        assert len(source.calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_unstarted_turn_keeps_startup_pending(tmp_path, monkeypatch, cancel):
+    import passivbot as pb
+
+    now = 5000 * M + 5000
+    bot = candidate_bot(pb)
+    source = Source()
+    monkeypatch.setattr(pb, "utc_ms", lambda: now)
+    monkeypatch.setattr(pb, "compute_live_warmup_windows", lambda *a, **k: ({SYMBOL: 120}, {}, {}))
+    monkeypatch.setattr(pb.Passivbot, "_urgent_active_candle_symbols", lambda self: [])
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        bot.cm = cm
+        cm._now_ms_callback = lambda: now
+        if cancel:
+            def cancel_lock(symbol, timeframe):
+                raise asyncio.CancelledError()
+
+            monkeypatch.setattr(cm, "_acquire_fetch_lock", cancel_lock)
+            with pytest.raises(asyncio.CancelledError):
+                await pb.Passivbot._refresh_forager_candidate_candles(bot)
+        else:
+            reservations = []
+
+            def budget(*args, consume, **kwargs):
+                reservations.append(consume)
+                return 0 if consume else 1
+
+            monkeypatch.setattr(bot, "_forager_refresh_budget", budget)
+            await pb.Passivbot._refresh_forager_candidate_candles(bot)
+            assert True in reservations
+        assert not source.calls
+        assert (SYMBOL, "1m") not in bot._forager_surface_attempt_ms
+        assert "long" not in bot._forager_startup_ready_sides

@@ -10359,7 +10359,25 @@ class CandlestickManager:
                             fetched_ranges.append(batch)
                             row_start = (int(batch[0]["ts"]) // period_ms) * period_ms
                             first = min(first, row_start) if first is not None else row_start
-                        if poll.checked_until is not None and span_start < poll.checked_until:
+                        if poll.rejected:
+                            if first is None or first <= span_start:
+                                continue
+                        elif poll.checked_until is None or poll.checked_until <= span_start:
+                            continue
+                        now_ms = self._now_ms()
+                        active = [
+                            gap for gap in self._native_gap_retries.get(retry_key, ())
+                            if max(gap.retry_at, gap.prefix_retry_at) > now_ms
+                        ]
+                        background = self._candidate_probe.get() is not None
+                        if poll.rejected:
+                            # Pace only the attempted prefix. A rejected row proves
+                            # nothing and an earlier backfill can end this wait.
+                            for lo, hi in poll.attempted_parts(span_start, first - period_ms):
+                                active.append(_NativeGapRetry(
+                                    lo, hi, now_ms, now_ms + _NATIVE_GAP_RETRY_MS, background,
+                                ))
+                        else:
                             # Keep a late newest bucket with a prior basis immediately
                             # eligible for held reads. Only retry holes on probed pages.
                             rows = self._slice_ts_range(
@@ -10367,11 +10385,6 @@ class CandlestickManager:
                             )
                             if batch.size:
                                 rows = self._merge_overwrite(rows, batch)
-                            now_ms = self._now_ms()
-                            active = [
-                                gap for gap in self._native_gap_retries.get(retry_key, ())
-                                if max(gap.retry_at, gap.prefix_retry_at) > now_ms
-                            ]
                             through = self._native_retry_end(first, finalized_end, period_ms)
                             lo, hi = span_start, poll.checked_until - period_ms
                             # A capped held turn can omit the older neighbour.
@@ -10398,10 +10411,10 @@ class CandlestickManager:
                                 active.append(
                                     _NativeGapRetry(
                                         a, b, now_ms + _NATIVE_GAP_RETRY_MS, prefix_retry_at,
-                                        self._candidate_probe.get() is not None,
+                                        background,
                                     )
                                 )
-                            self._native_gap_retries[retry_key] = active[-_NATIVE_GAP_RETRY_CAP:]
+                        self._native_gap_retries[retry_key] = active[-_NATIVE_GAP_RETRY_CAP:]
                     fetched = (
                         np.concatenate(fetched_ranges)
                         if fetched_ranges
