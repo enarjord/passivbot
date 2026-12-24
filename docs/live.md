@@ -62,8 +62,8 @@ the window. If earlier candles arrive, any part of that gap now between
 observed candles becomes eligible five minutes after the original request.
 The bot retries other internal gaps after five minutes. It also
 uses five minutes if an empty response covers an hour already in the cache.
-Forager can wait up to 15 minutes for a missing latest hour it checked,
-while continuing to request other hours as they become due. The bot can still
+If a check finds no newer hourly candle, Forager can wait up to 15 minutes
+for the latest hour while continuing to request other hours as they become due. The bot can still
 request newer pages and newly closed hours. If earlier hourly history exists,
 the bot can retry the latest closed hour immediately, even when the previous
 request covered only that hour.
@@ -82,10 +82,16 @@ poll counts gaps it checked between observed candles, even if both were
 already cached. The same read skips those gaps during the next repair step.
 Sharing a poll uses no additional retries.
 
-Forager can wait up to 15 minutes before checking a quiet candidate again
-if the first missing minute is still in the range it checked. Earlier missing
-history and recorded gaps due for retry can trigger a check sooner. This wait
-does not apply to held positions. A missing minute supplies no price or volume.
+Forager can wait up to 15 minutes before checking a quiet candidate again.
+The check must cover the missing tail without finding a newer candle. If the
+exchange returns new candles but the latest one is still late, Forager keeps
+its usual refresh schedule. Unchecked gaps and recorded gaps due for retry
+can trigger a check sooner. Held positions skip the wait.
+
+A missing minute supplies no price or volume. On KuCoin, the bot can use
+the candle just before the ranking window to check a gap at the start.
+The exchange must return both surrounding candles together to confirm
+a no-trade interval.
 
 If the newest hourly candle is late, a held symbol can use the full set of 60 observed
 minutes for its hourly log-range EMA during the first two minutes after the hour.

@@ -394,7 +394,10 @@ results and cancellation propagate.
    capacity after required-surface scans and startup readiness complete, so cache-only planning
    reads warmed coarse shards locally without delaying required 1m refreshes. Repair can fetch the missing price seed immediately
    preceding a verified no-trade run that overlaps the start of the window,
-   even when the seed lies outside the window. With the background candidate maintainer enabled,
+   even when the seed lies outside the window. For a KuCoin gap at the start of
+   the window, health, acquisition and RMS repair use the same exact preceding
+   candle from disk or memory. Require both real neighbours in a single proof page.
+   With the background candidate maintainer enabled,
    approved forager candidates read RMS from that store without deep repair
    in the ordinary planning lane. Subsequent scans resume from persisted
    coverage across retries and restart.
@@ -410,12 +413,13 @@ results and cancellation propagate.
    ordinary 1m and required native 1h surfaces refreshed in the background. Historical
    RMS pages share the fetch budget without extending the freshness target. Coverage
    inspections keep long disk windows out of the runtime candle cache. Forager uses the
-   manager's current `candidate_refresh_needed` on every scan. With a cached basis,
-   a quiet 1m candidate can wait 15 minutes across minute boundaries while its first
-   missing minute remains inside the checked tail. Newly observed candles through
-   the checked endpoint, earlier unprobed history and due recorded gaps bypass the
-   wait. A checked 1h tail can wait until the next hour or 15 minutes, whichever
-   comes first.
+   manager's current `candidate_refresh_needed` on every scan. Delay a candidate
+   only if the entire read failed to advance its cached tail. Combine contiguous
+   checked pages from that read, leaving any unprobed interval eligible. A quiet
+   1m candidate can wait 15 minutes across minute boundaries while its first due
+   minute remains in the checked suffix. A checked latest hour can wait until
+   the next hour or 15 minutes, whichever comes first. New observations advancing
+   the tail, earlier unprobed history and independently due gaps bypass the wait.
    Ordinary strategy reads retain their own latest-bucket eligibility. Transport failures
    and completely empty minute series retain a separate bounded scheduler backoff. Dense post-listing history
    shorter than the configured 1h warmup remains unavailable until enough real buckets exist.

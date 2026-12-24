@@ -904,3 +904,101 @@ async def test_history_planner_does_not_repeat_the_refresh_in_the_same_read(tmp_
             assert data.size == (2988 if elapsed < 15 else 3000)
         assert source.calls == [4289, 4320, 4320]
         assert not cm._get_known_gaps_enhanced(SYMBOL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("basis", ["disk", "memory", "missing", "synthetic"])
+async def test_kucoin_rms_proof_uses_real_neighbor_outside_window(tmp_path, basis):
+    source = Source()
+    source.id = "kucoinfutures"
+    now = 4000 * M + 5000
+    left, right = 3878 * M, 3999 * M
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        for _ in range(_GAP_MAX_RETRIES):
+            await cm.repair_completed_minute_page(SYMBOL, left + M, right - M)
+        cm._persist_batch(SYMBOL, np.array([row(right)], dtype=CANDLE_DTYPE), timeframe="1m")
+        predecessor = np.array([row(left)], dtype=CANDLE_DTYPE)
+        if basis == "disk":
+            cm._persist_batch(SYMBOL, predecessor, timeframe="1m")
+        elif basis != "missing":
+            cm._cache[SYMBOL] = predecessor
+            if basis == "synthetic":
+                cm._synthetic_timestamps[SYMBOL] = {left}
+
+        plan = cm.plan_rms_history_repair(SYMBOL, 6, now_ms=now)
+        if basis in {"missing", "synthetic"}:
+            assert plan is None
+            return
+        assert plan == (left + M, right - M)
+        source.rows = [row(left), row(right)]
+        await cm.repair_completed_minute_page(SYMBOL, *plan)
+        assert source.calls[-1] == ("1m", left - M, 123)
+        scores = await cm.get_rms_emas(
+            SYMBOL, {"forager": {6.0}}, end_ts=right, forager_max_age_ms=0,
+            allow_remote_fetch=False,
+        )
+        assert scores["forager"][6.0][1] == right
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [190, 201, 400, 401])
+async def test_quiet_wait_requires_contiguous_checked_tail(tmp_path, width):
+    source = Source()
+    source.id = "bitunix"
+    now = 1000 * M + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        rows = [row(i * M) for i in range(500, 1000 - width)]
+        cm._persist_batch(SYMBOL, np.array(rows, dtype=CANDLE_DTYPE), timeframe="1m", merge_cache=True)
+        await cm.get_candles(SYMBOL, start_ts=500 * M, max_age_ms=1)
+        for minutes in (0, 1, 3, 15):
+            now = (1000 + minutes) * M + 5000
+            report = cm.get_completed_candle_health(SYMBOL, {"1m": 500}, now_ms=now)["timeframes"]["1m"]
+            assert report["candidate_refresh_needed"] == (width > 400 or minutes == 15)
+            assert report["refresh_needed"] and not report["coverage_ok"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tf,step", [("1m", M), ("1h", H)])
+async def test_late_bucket_after_progress_is_not_quiet(tmp_path, tf, step):
+    class Market(Source):
+        id = "bybit"
+
+        async def fetch_ohlcv(self, symbol, *, timeframe, since, limit, params):
+            return [r for r in self.rows if since <= r[0] < since + limit * step]
+
+    source = Market()
+    now = 1000 * step
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(994 * step)], dtype=CANDLE_DTYPE), timeframe=tf)
+        for _ in range(3):
+            end = now // step - 1
+            kwargs = dict(start_ts=(end - 5) * step, timeframe=tf, max_age_ms=1)
+            source.rows = [row(n * step) for n in range(end - 5, end)]
+            await cm.get_candles(SYMBOL, **kwargs)
+            now += 10_000
+            report = cm.get_completed_candle_health(SYMBOL, {tf: 6}, now_ms=now)["timeframes"][tf]
+            assert report["candidate_refresh_needed"]
+            source.rows.append(row(end * step))
+            assert (await cm.get_candles(SYMBOL, **kwargs))["ts"][-1] == end * step
+            now = (end + 6) * step
+
+
+@pytest.mark.asyncio
+async def test_quiet_latest_hour_does_not_extend_older_retry(tmp_path):
+    source = Source()
+    now = 100 * H + 5000
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: now
+        cm._persist_batch(SYMBOL, np.array([row(97 * H)], dtype=CANDLE_DTYPE), timeframe="1h")
+        await cm.get_candles(SYMBOL, start_ts=97 * H, timeframe="1h")
+
+        def needed():
+            report = cm.get_completed_candle_health(SYMBOL, {"1h": 3}, now_ms=now)
+            return report["timeframes"]["1h"]["candidate_refresh_needed"]
+
+        assert not needed()
+        now += 5 * M
+        assert needed()
