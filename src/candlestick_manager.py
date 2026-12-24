@@ -53,6 +53,7 @@ import atexit
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 from typing import (
@@ -10322,6 +10323,11 @@ class CandlestickManager:
                         end_ts=end_ts,
                     )
         if allow_fetch_present and end_ts >= latest_finalized and self.exchange is not None:
+            # Urgency and forced reads bypass reuse, but their overlap and
+            # any subsequent repair still belong to this acquisition.
+            refresh_present = partial(
+                self.refresh, symbol=symbol, through_ts=end_ts, _charged=charged
+            )
             if skip_initial_refresh_due_to_deferred_prefix:
                 pass
             elif max_age_ms == 0:
@@ -10331,11 +10337,7 @@ class CandlestickManager:
                     symbol=symbol,
                     end_ts=end_ts,
                 )
-                await self.refresh(
-                    symbol=symbol,
-                    through_ts=end_ts,
-                    raise_on_partial_empty_page=True,
-                )
+                await refresh_present(raise_on_partial_empty_page=True)
             elif max_age_ms is not None and max_age_ms > 0:
                 idx = self._ensure_symbol_index(symbol)
                 last_ref = self._index_timestamp(idx, "last_refresh_ms")
@@ -10364,12 +10366,10 @@ class CandlestickManager:
                         need_refresh = False
                     elif last_ref < ready_ms:
                         boundary_refresh = True
-                        await self.refresh(
-                            symbol, through_ts=end_ts, skip_if_refreshed_since_ms=ready_ms
-                        )
+                        await refresh_present(skip_if_refreshed_since_ms=ready_ms)
                 if need_refresh and not boundary_refresh:
-                    await self.refresh(
-                        symbol, through_ts=end_ts, coalesce_empty=ordinary, _charged=charged,
+                    await refresh_present(
+                        coalesce_empty=ordinary,
                         repair_start=(
                             start_ts if not skip_historical_gap_fill
                             and span_minutes > large_span_threshold else None
