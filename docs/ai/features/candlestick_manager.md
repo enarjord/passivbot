@@ -757,7 +757,8 @@ pages on both sides without charging the skipped interval. Count the
 attempted part of a bounded hole even when it has only
 partial retry history or the response contains only the preceding candle.
 Short targeted repairs can extend an existing unverified record only within
-the same unresolved gap between real candles. An unrecorded gap stays
+the same unresolved gap between real candles. A deferred prefix still counts
+as history, but only requested, due minutes can be charged. An unrecorded gap stays
 eligible for late publication without starting a persistent retry clock.
 Keep existing retries at the edges. Synthetic rows cannot establish bounds.
 An invalid, duplicate or stale response still counts as a repair attempt
