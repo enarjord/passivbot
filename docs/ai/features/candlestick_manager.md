@@ -748,7 +748,9 @@ A hit neither extends the interval nor advances a checkpoint, retry count or
 coverage. Keep older repair work eligible. Within one read, share retry accounting
 across overlap refresh, tail completion and targeted repair. Count an
 unresolved minute once, including gaps already recorded between KuCoin
-pages. Count the attempted part of a bounded hole even when it has only
+pages. A forward cursor jump ends the checked prefix. Count the requested
+pages on both sides without charging the skipped interval. Count the
+attempted part of a bounded hole even when it has only
 partial retry history or the response contains only the preceding candle.
 Targeted repair creates new retry records only between real candles. Keep
 existing retries eligible at the edges without marking earlier unknown

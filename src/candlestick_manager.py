@@ -225,11 +225,31 @@ class _CandlePoll:
     ordinary: bool
     # A short response can cover less than the attempted page. Only the
     # checked prefix can support reuse or a freshness checkpoint.
-    attempted_until: Optional[int] = None
+    attempted_ranges: list[tuple[int, int]] = field(default_factory=list)
     checked_until: Optional[int] = None
     rejected: bool = False
     empty_at_ms: Optional[int] = None
     charged: list[tuple[int, int]] = field(default_factory=list)
+
+    def record_page(self, since: int, end_exclusive: int, step: int) -> None:
+        """Combine adjacent or overlapping requests, preserving cursor jumps."""
+        lo, hi = max(self.start, since), end_exclusive - step
+        if lo > hi:
+            return
+        if self.attempted_ranges and lo <= self.attempted_ranges[-1][1] + step:
+            start, end = self.attempted_ranges[-1]
+            self.attempted_ranges[-1] = (start, max(end, hi))
+        else:
+            self.attempted_ranges.append((lo, hi))
+
+    def attempted_parts(self, start: int, end: int) -> list[tuple[int, int]]:
+        """Clip retry evidence to requested pages, including single-range readers."""
+        if not self.attempted_ranges:
+            return [(start, end)]
+        return [
+            (max(start, lo), min(end, hi)) for lo, hi in self.attempted_ranges
+            if lo <= end and hi >= start
+        ]
 
 
 @dataclass
@@ -8245,8 +8265,7 @@ class CandlestickManager:
         *, repair_start: Optional[int] = None,
     ) -> None:
         """Charge due gaps within the attempted pages, even on a rejected response."""
-        end = poll.attempted_until if poll.attempted_until is not None else poll.end_exclusive
-        through = end - ONE_MIN_MS
+        through = poll.end_exclusive - ONE_MIN_MS
         if through < poll.start:
             return
         due = self._due_unverified_gap_ranges(symbol, poll.start, through)
@@ -8266,7 +8285,8 @@ class CandlestickManager:
                 if lo <= hi:
                     due = self._subtract_spans(due, [(lo, hi)]) + [(lo, hi)]
         self._stamp_unresolved_gap_attempts(
-            symbol, due, fetched, query_rows=existing, charged=poll.charged,
+            symbol, [part for lo, hi in due for part in poll.attempted_parts(lo, hi)],
+            fetched, query_rows=existing, charged=poll.charged,
         )
 
     async def _fetch_minute_range(
@@ -8322,8 +8342,6 @@ class CandlestickManager:
         if self._ccxt_since_exclusive and self._ccxt_page_overlap_candles > 0 and since > 0:
             overlap_ms = period_ms * int(self._ccxt_page_overlap_candles)
             since = max(0, since - overlap_ms)
-        valid_poll = poll
-        probe = self._candidate_probe.get()
         all_rows = []
         pages = 0
         prev_last_ts: Optional[int] = None
@@ -8359,6 +8377,13 @@ class CandlestickManager:
 
         # Rejected rows invalidate reuse, but they still belong to this read.
         charged = poll.charged if poll is not None else []
+        prefix_poll = poll
+
+        def charge_attempt(start, end, reason):
+            spans = poll.attempted_parts(start, end) if poll else [(start, end)]
+            for lo, hi in spans:
+                self._charge_gap_once(symbol, lo, hi, reason, charged)
+
         while since < end_excl:
             self._raise_if_shutdown_requested("fetch_ohlcv_paginated")
             self._remote_fetch_time_remaining()
@@ -8386,19 +8411,14 @@ class CandlestickManager:
                         since_ms=since, end_exclusive_ms=end_excl, timeframe=tf_norm
                     )
                 page_end = min(end_excl, since + page_limit * period_ms)
-                page_start = max(poll.start, since)
-                if probe is not None and page_start < page_end:
-                    probe.attempted_ranges.append((page_start, page_end - period_ms))
-                # A sparse response can jump beyond the requested page.
-                # Only a contiguous prefix can establish reusable evidence.
-                if poll.attempted_until is not None and since > poll.attempted_until:
-                    valid_poll = None
-            if valid_poll is not None:
-                valid_poll.attempted_until = page_end
-                if not valid_poll.rejected:
-                    valid_poll.checked_until = page_end
-                if not page and page_end == end_excl and valid_poll.ordinary:
-                    valid_poll.empty_at_ms = self._now_ms()
+                poll.record_page(since, page_end, period_ms)
+                if len(poll.attempted_ranges) > 1:
+                    prefix_poll = None
+            if prefix_poll is not None:
+                if not prefix_poll.rejected:
+                    prefix_poll.checked_until = page_end
+                if not page and page_end == end_excl and prefix_poll.ordinary:
+                    prefix_poll.empty_at_ms = self._now_ms()
             tail_probe = False
             if (
                 not page and seed_cold_okx_hourly_tail and not single_page and pages == 0
@@ -8412,13 +8432,13 @@ class CandlestickManager:
                     tail_probe = True
                     # The OKX tail is disjoint from the initial empty page.
                     # Retain only the first page as contiguous retry evidence.
-                    valid_poll = None
+                    prefix_poll = None
                     page = await self._ccxt_fetch_ohlcv_once(
                         symbol, since, tail_limit, end_exclusive_ms=end_excl,
                         tf=tf_norm, retry=False,
                     )
-                    if probe is not None:
-                        probe.attempted_ranges.append((tail_since, end_excl - period_ms))
+                    if poll is not None:
+                        poll.record_page(tail_since, end_excl, period_ms)
             if not page:
                 if (
                     raise_on_partial_empty_page
@@ -8431,24 +8451,24 @@ class CandlestickManager:
                     )
                 break
             arr = self._normalize_ccxt_ohlcv(page, period_ms, symbol=symbol)
-            if valid_poll is not None:
+            if prefix_poll is not None:
                 # Normalization drops rejected rows and duplicates. Neither an
                 # empty normalized array nor a later empty page can clear this.
                 if (
                     arr.size != len(page) or int(arr[-1]["ts"]) < since
                     or int(arr[-1]["ts"]) > _floor_minute(self._now_ms())
                 ):
-                    valid_poll.ordinary = False
-                    valid_poll.rejected = True
-                    valid_poll.checked_until = None
-                    valid_poll.empty_at_ms = None
-                elif not valid_poll.rejected:
+                    prefix_poll.ordinary = False
+                    prefix_poll.rejected = True
+                    prefix_poll.checked_until = None
+                    prefix_poll.empty_at_ms = None
+                elif not prefix_poll.rejected:
                     raw_last = int(arr[-1]["ts"])
-                    valid_poll.checked_until = min(page_end, raw_last + period_ms)
+                    prefix_poll.checked_until = min(page_end, raw_last + period_ms)
                     if raw_last > page_end:
-                        valid_poll.ordinary = False
-                    if raw_last == end_excl and arr.size == 1 and valid_poll.ordinary:
-                        valid_poll.empty_at_ms = self._now_ms()
+                        prefix_poll.ordinary = False
+                    if raw_last == end_excl and arr.size == 1 and prefix_poll.ordinary:
+                        prefix_poll.empty_at_ms = self._now_ms()
             rejected_payload_timestamps = (
                 self._rejected_ccxt_ohlcv_timestamps(page, arr, period_ms)
                 if self._record_payload_gaps_as_known
@@ -8598,15 +8618,12 @@ class CandlestickManager:
                             ):
                                 # An invalid supplied bucket is not an omitted
                                 # no-tick interval, even when valid rows bracket it.
-                                self._charge_gap_once(
-                                    symbol, gap_start, gap_end, GAP_REASON_FETCH_FAILED, charged
-                                )
+                                charge_attempt(gap_start, gap_end, GAP_REASON_FETCH_FAILED)
                             else:
                                 self._record_verified_gap(symbol, gap_start, gap_end)
                     if prev_last_ts is not None and first_ts > prev_last_ts + period_ms:
-                        self._charge_gap_once(
-                            symbol, int(prev_last_ts + period_ms), int(first_ts - period_ms),
-                            GAP_REASON_AUTO, charged,
+                        charge_attempt(
+                            int(prev_last_ts + period_ms), int(first_ts - period_ms), GAP_REASON_AUTO
                         )
                 except Exception:
                     pass
@@ -8645,17 +8662,17 @@ class CandlestickManager:
                     )
                     break
             if (
-                valid_poll is not None and not valid_poll.rejected
-                and (valid_poll.ordinary or tf_norm != "1m")
+                prefix_poll is not None and not prefix_poll.rejected
+                and (prefix_poll.ordinary or tf_norm != "1m")
                 and self._ccxt_page_overlap_candles and response_last_ts == prev_last_ts
                 and first_ts >= since and raw_arr_size < page_limit
                 and (tf_norm != "1m" or page_end == end_excl)
             ):
                 # A short, intentional overlap can repeat only the last real
                 # candle. Persist corrections before sharing the empty suffix.
-                valid_poll.checked_until = page_end
-                if valid_poll.ordinary and page_end == end_excl:
-                    valid_poll.empty_at_ms = self._now_ms()
+                prefix_poll.checked_until = page_end
+                if prefix_poll.ordinary and page_end == end_excl:
+                    prefix_poll.empty_at_ms = self._now_ms()
             if response_stalled:
                 if raise_on_partial_empty_page and not _requested_end_is_covered():
                     _raise_terminal_empty_page(
@@ -8723,8 +8740,9 @@ class CandlestickManager:
             tf=tf_norm,
             rows=sum(a.shape[0] for a in all_rows) if all_rows else 0,
         )
-        if not all_rows:
-            return np.empty((0,), dtype=CANDLE_DTYPE)
+        probe = self._candidate_probe.get()
+        if probe is not None and poll is not None:
+            probe.attempted_ranges.extend(poll.attempted_ranges)
         return _partial_rows()
 
     # ----- Public helpers required by tests -----
@@ -10926,12 +10944,10 @@ class CandlestickManager:
                                         if authoritative_start_ts is not None:
                                             authoritative_start_ts = self._get_authoritative_start_ts(symbol)
                                         retry_end = max(retry_end, int(fetched[-1]["ts"]))
-                                    if poll.attempted_until is not None:
-                                        attempted_end = min(attempted_end, poll.attempted_until - ONE_MIN_MS)
                                     # A later page may bound missing minutes left open
                                     # by a previous one. Only the live suffix waits.
-                                    pending_tail.append((s2, attempted_end))
-                                    if pending_tail[0][0] <= retry_end:
+                                    pending_tail.extend(poll.attempted_parts(s2, attempted_end))
+                                    if pending_tail and pending_tail[0][0] <= retry_end:
                                         self._stamp_unresolved_gap_attempts(
                                             symbol,
                                             [(lo, min(hi, retry_end)) for lo, hi in pending_tail],
