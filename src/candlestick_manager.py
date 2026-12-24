@@ -11012,8 +11012,7 @@ class CandlestickManager:
                     )
                     if fetched.size and not persisted_batches:
                         _persist_tail_batch(fetched)
-                    if poll.ordinary or poll.rejected:
-                        self._stamp_minute_poll(symbol, poll, fetched, sub)
+                    self._stamp_minute_poll(symbol, poll, fetched, sub)
                     self._finish_minute_poll(symbol, poll)
                     arr = load_query_rows()
                     sub = self._slice_ts_range(arr, start_ts, end_ts)
