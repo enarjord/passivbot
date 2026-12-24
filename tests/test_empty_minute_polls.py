@@ -317,9 +317,8 @@ async def test_refresh_and_repair_share_retries_even_when_poll_reuse_is_bypassed
         if gap["start_ts"] <= 4996 * M <= gap["end_ts"]
     ]
     if mode == "repair":
-        # Explicit gap refetch clears prior evidence. Both planners charge
-        # the new attempt once for the bounded hole.
-        assert counts == [1]
+        # Reset clears the record. Only the long-history planner creates one.
+        assert counts == ([1] if start == 1000 else [])
     else:
         assert counts == [2]
 
@@ -461,6 +460,8 @@ async def test_forward_jump_charges_both_pages_but_not_the_skipped_minutes(tmp_p
         cm._now_ms_callback = lambda: source.now
         seed(cm, first=2499, stop=2500)
         seed(cm, first=4999, stop=5000)
+        for minute in (2500, 4998):
+            cm._add_known_gap("X", minute * M, minute * M)
         for turn in range(4):
             rows = await cm.get_candles("X", start_ts=2499 * M, standardize=False)
             if turn == 0:
@@ -468,7 +469,7 @@ async def test_forward_jump_charges_both_pages_but_not_the_skipped_minutes(tmp_p
                 assert [
                     (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
                     for g in cm._get_known_gaps_enhanced("X")
-                ] == [(2500, 3499, 1), (4998, 4998, 1)]
+                ] == [(2500, 2500, 2), (2501, 3499, 1), (4998, 4998, 2)]
             source.now += 5000
         assert rows.size == 2500
         assert source.calls[-1] == (3500, 1000)
@@ -499,3 +500,40 @@ async def test_forming_row_beyond_page_cap_still_advances_known_retries(tmp_path
                 ] == [(2500, 3499, 2)]
             source.now += 5000
         assert rows["ts"][-1] == 4999 * M
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("urgent", [False, True])
+@pytest.mark.parametrize("venue", ["bybit", "okx", "bitget", "hyperliquid"])
+async def test_short_unrecorded_gap_recovers_on_publication(tmp_path, urgent, venue):
+    source = Market()
+    source.id = venue
+    with CandlestickManager(exchange=source, cache_dir=str(tmp_path), archive_enabled=False) as cm:
+        cm._now_ms_callback = lambda: source.now
+        if urgent:
+            cm._urgent_1m_symbols_provider = lambda: ["X"]
+        seed(cm, first=4000, stop=5000, omit=range(4900, 4920))
+        bounded_market(cm)
+        metrics = {name: [150] for name in ("close", "volume", "log_range")}
+        for turn in range(5):
+            if turn == 4:
+                source.rows = [row(i) for i in range(4900, 5001)]
+            values = await cm.get_latest_ema_metric_spans(
+                "X", metrics, max_age_ms=M, allow_provisional_internal_gaps=True,
+            )
+            assert all(np.isfinite(values[name][150]) == (turn == 4) for name in metrics)
+            source.now += 15_000
+        assert not cm._get_known_gaps_enhanced("X")
+
+
+@pytest.mark.asyncio
+async def test_partial_recovery_separates_recorded_and_unrecorded_minutes(cm):
+    seed(cm, first=4900, stop=5000, omit=range(4940, 4950))
+    cm._add_known_gap("X", 4940 * M, 4940 * M)
+    source = bounded_market(cm)
+    source.rows = [row(4945)]
+    await cm.get_candles("X", start_ts=4900 * M, standardize=False)
+    assert [
+        (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
+        for g in cm._get_known_gaps_enhanced("X")
+    ] == [(4940, 4940, 2), (4941, 4944, 1)]

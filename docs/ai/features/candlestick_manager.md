@@ -752,9 +752,10 @@ pages. A forward cursor jump ends the checked prefix. Count the requested
 pages on both sides without charging the skipped interval. Count the
 attempted part of a bounded hole even when it has only
 partial retry history or the response contains only the preceding candle.
-Targeted repair creates new retry records only between real candles. Keep
-existing retries eligible at the edges without marking earlier unknown
-history as a failed fetch. Synthetic rows cannot establish either bound.
+Short targeted repairs can extend an existing unverified record only within
+the same unresolved gap between real candles. An unrecorded gap stays
+eligible for late publication without starting a persistent retry clock.
+Keep existing retries at the edges. Synthetic rows cannot establish bounds.
 An invalid, duplicate or stale response still counts as a repair attempt
 within its page bounds. It cannot certify an empty poll, advance an
 empty-refresh checkpoint or defer an unrequested suffix. Never infer
