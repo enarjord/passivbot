@@ -570,8 +570,12 @@ async def test_forward_jump_does_not_defer_skipped_native_hours(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["cache_only", "proof", "mixed_proof"])
-async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize(
+    "case,retries",
+    [("cache_only", 0)]
+    + [(kind, n) for kind in ("proof", "mixed_proof") for n in (1, 2, _GAP_MAX_RETRIES)],
+)
+async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, case, retries):
     import passivbot as pb
 
     now = 5000 * M + 5000
@@ -616,7 +620,7 @@ async def test_candidate_rotation_and_contextual_repair(tmp_path, monkeypatch, c
             if case == "mixed_proof":
                 cm._record_verified_gap(SYMBOL, 4940 * M, 4941 * M)
             start = 4942 if case == "mixed_proof" else 4940
-            cm._add_known_gap(SYMBOL, start * M, 4944 * M, retry_count=_GAP_MAX_RETRIES)
+            cm._add_known_gap(SYMBOL, start * M, 4944 * M, retry_count=retries)
             seed(other, range(4870, 4990))
 
         for _ in range(2 if case == "cache_only" else 24):

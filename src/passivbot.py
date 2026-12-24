@@ -20324,6 +20324,9 @@ class Passivbot:
                 due = surface_health.get("refreshable_missing_spans", [])
                 if wait.last_cached_ts != surface_health.get("last_cached_ts"):
                     quiet.pop(surface_key)
+                elif surface_health.get("contextual_repairs"):
+                    # The manager's proof clock is independent of ordinary attempts.
+                    surface_health["contextual_page"] = surface_health["contextual_repairs"][0]
                 elif due and surface_health.get("last_due_gap_end", -1) < due[0][0]:
                     step = ONE_MIN_MS if timeframe == "1m" else 60 * ONE_MIN_MS
                     pending = wait.pending(due, step, tail_only or no_basis)
@@ -20332,14 +20335,7 @@ class Passivbot:
                         attempted_surfaces.add(surface_key)
                         continue
                     if pending != due and (timeframe == "1m" or tail_only or no_basis):
-                        # A clipped historical read cannot prove a sparse gap.
-                        # Retain the full omission, including verified fragments.
-                        for lo, hi in surface_health.get("contextual_repairs", ()):
-                            if lo <= pending[0][0] <= hi:
-                                surface_health["contextual_page"] = (lo, hi)
-                                break
-                        else:
-                            surface_health["probe_window"] = pending[0]
+                        surface_health["probe_window"] = pending[0]
             priority = (
                 last_attempt_ms,
                 0 if no_basis else 1,
