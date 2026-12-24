@@ -426,7 +426,7 @@ async def test_sparse_leading_history_does_not_create_failed_ema_gaps(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("synthetic", [False, True])
-async def test_leading_gap_only_retries_existing_evidence(cm, synthetic):
+async def test_leading_gap_extends_existing_history_once_per_minute(cm, synthetic):
     seed(cm, first=4900, stop=5000)
     if synthetic:
         # A provisional row exists only in RAM. A persisted row would
@@ -440,7 +440,7 @@ async def test_leading_gap_only_retries_existing_evidence(cm, synthetic):
     assert [
         (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
         for g in cm._get_known_gaps_enhanced("X")
-    ] == [(4895, 4895, 2)]
+    ] == [(4891 if synthetic else 4890, 4894, 1), (4895, 4895, 2), (4896, 4899, 1)]
 
 
 @pytest.mark.asyncio
@@ -540,3 +540,30 @@ async def test_partial_recovery_separates_recorded_and_unrecorded_minutes(cm):
         (g["start_ts"] // M, g["end_ts"] // M, g["retry_count"])
         for g in cm._get_known_gaps_enhanced("X")
     ] == [(4940, 4940, 2), (4941, 4944, 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("urgent", [False, True])
+@pytest.mark.parametrize("first", [4600, 4700])
+async def test_recorded_gap_on_ema_boundary_yields_to_published_gap(cm, urgent, first):
+    # The span-150 window starts at 4700. A cold reader can lack its predecessor.
+    seed(cm, first=first, stop=5000, omit={*range(4700, 4750), 4760, 4780, *range(4930, 4950)})
+    cm._add_known_gap("X", 4700 * M, 4700 * M, retry_count=3)
+    if urgent:
+        cm._urgent_1m_symbols_provider = lambda: ["X"]
+    source = cm.exchange
+
+    async def fetch(symbol, timeframe, since, limit, params):
+        source.calls.append(since // M)
+        return [row(i) for i in range(4930, 4950)] if since == 4930 * M else []
+
+    source.fetch_ohlcv = fetch
+    metrics = {name: [150] for name in ("close", "volume", "log_range")}
+    for _ in range(4):
+        values = await cm.get_latest_ema_metric_spans(
+            "X", metrics, max_age_ms=1, allow_provisional_internal_gaps=True,
+        )
+        source.now += 5000
+    assert source.calls.count(4701) == 3
+    assert source.calls[-1] == 4930
+    assert all(np.isfinite(values[name][150]) for name in metrics)

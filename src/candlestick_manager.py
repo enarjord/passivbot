@@ -8276,7 +8276,7 @@ class CandlestickManager:
 
     def _stamp_minute_poll(
         self, symbol: str, poll: _CandlePoll, fetched: np.ndarray, existing: np.ndarray,
-        *, repair_start: Optional[int] = None, require_record: bool = False,
+        *, repair_start: Optional[int] = None,
     ) -> None:
         """Charge due gaps within the attempted pages, even on a rejected response."""
         through = poll.end_exclusive - ONE_MIN_MS
@@ -8284,8 +8284,7 @@ class CandlestickManager:
             return
         due = self._due_unverified_gap_ranges(symbol, poll.start, through)
         if repair_start is not None:
-            # Only real candles can bound a new internal gap. Keep retrying
-            # recorded gaps even when the query starts inside one.
+            # Only real candles can bound a new long-window gap on refresh.
             synthetic = self._synthetic_timestamps.get(symbol, ())
             bounds = []
             for part in (existing, fetched):
@@ -8294,15 +8293,12 @@ class CandlestickManager:
                     if bound is not None:
                         bounds.append(bound)
             if bounds:
-                lo = max(repair_start, min(bounds) + ONE_MIN_MS)
-                if not require_record:
-                    lo = max(lo, poll.start)
+                lo = max(repair_start, poll.start, min(bounds) + ONE_MIN_MS)
                 hi = min(through, max(bounds) - ONE_MIN_MS)
                 if lo <= hi:
                     due = self._subtract_spans(due, [(lo, hi)]) + [(lo, hi)]
         self._stamp_unresolved_gap_attempts(
-            symbol, due, fetched, query_rows=existing, charged=poll.charged,
-            poll=poll, require_record=require_record,
+            symbol, due, fetched, query_rows=existing, charged=poll.charged, poll=poll,
         )
 
     async def _fetch_minute_range(
@@ -11188,8 +11184,11 @@ class CandlestickManager:
                                 last_refresh_ms=now,
                             )
                         if contextual_bounds is None:
-                            self._stamp_minute_poll(
-                                symbol, poll, fetched, sub, repair_start=s, require_record=True,
+                            # A window boundary can hide either neighbour. Use
+                            # the original hole for eligibility and the poll for debits.
+                            self._stamp_unresolved_gap_attempts(
+                                symbol, [(s, e)], fetched, query_rows=sub, charged=charged,
+                                poll=poll, require_record=True,
                             )
                         else:
                             if contextual_verified:
