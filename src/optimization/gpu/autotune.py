@@ -405,9 +405,14 @@ class BatchController:
             return True
         self.save(self.width, rate, evidence_seconds)
         if self.cuda_upper is not None:
+            # Give a deferred midpoint one complete baseline window to resume.
+            # Otherwise release peer suppression and try a smaller allocation.
             if self.full_width_evidence:
                 self.refine_cuda((self.width, rate), self.cuda_upper)
-            return True
+                if self.baseline is not None or self.cuda_upper is None:
+                    return True
+            self.cuda_upper = None
+            self.direction = -1
         if self.cooldown:
             self.cooldown -= 1
             return True

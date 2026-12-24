@@ -934,3 +934,18 @@ def test_cuda_shared_ceiling_evicts_suppression_before_peer_replay():
     assert policy.width("c", 8192) == 2048
     policy.observe("c", 2048, 20.48, backlog=0, closing=False, cold=False)
     assert policy.width("c", 8192) == 4096
+
+
+@pytest.mark.parametrize("count, recovered", [(1536, True), (2048, False)])
+def test_cuda_deferred_midpoint_releases_guard_when_retry_unavailable(count, recovered):
+    available = True
+    policy = cuda_growth_policy(2048, headroom=lambda: available)
+    assert warm_width(policy, 100) == 4096
+    available = False
+    assert warm_width(policy, 40) == 2048
+    assert "a" in policy._slow_growth
+    available = recovered
+    for _ in range(3 if count < 2048 else 1):
+        width = warm_width(policy, 100, count=count)
+    assert width == 1024
+    assert "a" not in policy._slow_growth

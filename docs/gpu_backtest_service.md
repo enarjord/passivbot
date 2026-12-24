@@ -528,6 +528,8 @@ failed full growth trial. Each midpoint uses the last accepted rate for comparis
 A smaller retry after rollback fits the previously admitted growth step. A new
 baseline must pass the host preparation limit again. If headroom returns, either
 a long full replay or a repeatable full-width window can restart refinement.
+If the next complete window lacks full-width evidence or admission is still
+blocked, the tuner releases peer suppression and resumes ordinary shrink tuning.
 At a gap of 256 candidates or less, or when the producer cannot support growth,
 the controller clears the bound and its peer suppression. After three evidence
 windows it resumes normal tuning with a smaller trial.
