@@ -161,6 +161,7 @@ from backtest_universe import (
     effective_backtest_approved_coins_by_side,
     effective_backtest_data_coins,
     normalize_backtest_coin,
+    prepared_override_aliases,
     backtest_side_enabled,
     reconcile_backtest_coin_identifiers,
 )
@@ -3048,6 +3049,12 @@ def _get_backtest_coin_override(config, mss, exchange, coin):
     if venue == "combined":
         return {}
     target_symbol = market_settings.get("symbol")
+    aliases = {
+        key: symbol for _, key, route_venue, symbol in prepared_override_aliases(config, target=coin)
+        if route_venue == to_standard_exchange_name(venue) and key not in mss
+    }
+    if not target_symbol and aliases:
+        target_symbol = next(iter(aliases.values()))
     if not target_symbol:
         try:
             target_symbol = coin_to_symbol(coin, venue, verbose=False)
@@ -3056,6 +3063,10 @@ def _get_backtest_coin_override(config, mss, exchange, coin):
     matches = [(coin, direct_override)] if direct_override is not None else []
     for identifier, override in overrides.items():
         if identifier == coin:
+            continue
+        if identifier in aliases:
+            if aliases[identifier] == target_symbol:
+                matches.append((identifier, override))
             continue
         if not (
             looks_like_exact_market_identifier(identifier)

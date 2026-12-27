@@ -143,6 +143,16 @@ class PreparedMarketAliases:
             result.extend(qualified or [column])
         return tuple(dict.fromkeys(result))
 
+    def alias_route_evidence(self, identifier, column):
+        """A missing or ambiguous label cannot confirm a venue's column binding."""
+        for venue, aliases, _native in self._lookups:
+            symbols = aliases.get(identifier, ())
+            if column not in aliases and not symbols:
+                continue
+            unique = (venue not in self.unavailable_venues and len(symbols) == 1
+                      and symbols == aliases.get(column))
+            yield venue, symbols[0] if unique else None
+
     def permits(self, members, coin, exchange, market_symbol):
         from utils import to_standard_exchange_name
 
