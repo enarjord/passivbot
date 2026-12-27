@@ -936,6 +936,46 @@ inline EmaQuoteOffset ea_coin_quote_offset(
     return EmaQuoteOffset{distance, deferred};
 }
 
+// Round one EMA band to a passive tick. Multiplying at price magnitude first
+// would round near-boundary quotes onto the integer, and floor/ceil would then
+// choose the adverse neighbor. Keep the integer count apart from its remainder
+// so the EMA residual and quote offset are added at tick magnitude instead.
+#pragma STDC FP_CONTRACT OFF
+inline int ema_anchor_quote_tick(
+    thread const EmaMulticoinSideState& side, int c, bool upper, float shift,
+    float close, int touch_down, int touch_up, float price_step
+) {
+    float ema = side.ema0[c];
+    float residual = side.ema_residual[0][c];
+    for (int band = 1; band < 3; ++band) {
+        const float value = band == 1 ? side.ema1[c] : side.ema2[c];
+        const float error = side.ema_residual[band][c];
+        const bool outer = value == ema ? (upper ? error > residual : error < residual)
+                                        : (upper ? value > ema : value < ema);
+        if (outer) { ema = value; residual = error; }
+    }
+    // Decimal steps such as 0.01 are inexact in f32 but usually have an integer
+    // reciprocal. Accepting only one that encodes to this same step adds no more
+    // than the step's own rounding. Other steps keep their packed value.
+    const float per_unit = rint(1.0f / price_step);
+    const bool reciprocal = per_unit < 0x1p24f
+        && fabs(fma(per_unit, price_step, -1.0f)) <= 0x1p-24f;
+    float count = rint(reciprocal ? ema * per_unit : ema / price_step);
+    float remainder = reciprocal ? fma(ema, per_unit, -count)
+                                 : fma(-count, price_step, ema) / price_step;
+    if (ema == close && touch_down == touch_up) {
+        // A flat on-tick price is off-grid only through its f32 encoding.
+        count = float(touch_down);
+        remainder = 0.0f;
+    }
+    const float offset = fma(ema, shift, residual);
+    const float offset_ticks = reciprocal ? offset * per_unit : offset / price_step;
+    remainder += offset_ticks;
+    const float tolerance = fmax(1.0e-6f, 0x1p-22f * fabs(offset_ticks));
+    return int(count + (upper ? ceil(remainder - tolerance) : floor(remainder + tolerance)));
+}
+#pragma STDC FP_CONTRACT ON
+
 inline bool update_ema_multicoin_side_selection(
     thread EmaMulticoinSideState& side,
     thread const EmaMulticoinSideConfig& config,
@@ -1241,9 +1281,6 @@ inline void generate_ema_multicoin_side_orders(
     const float unstuck_exposure_trigger_ratio = config.unstuck_exposure_trigger_ratio;
     const bool coin_hsl_mode = PASSIVBOT_HSL_COIN_SCOPES && config.coin_hsl_mode;
     thread HslState* coin_hsl = side.coin_hsl;
-    thread float* ema0 = side.ema0;
-    thread float* ema1 = side.ema1;
-    thread float* ema2 = side.ema2;
     thread float* volatility_1m = side.volatility_1m;
     thread float* volatility_1h = side.volatility_1h;
     thread float* psize = side.psize;
@@ -1527,8 +1564,6 @@ inline void generate_ema_multicoin_side_orders(
         float min_qty = coin_settings[coin_offset + 2];
         float min_cost = coin_settings[coin_offset + 3];
         float c_mult = coin_settings[coin_offset + 4];
-        float lower = fmin(ema0[c], fmin(ema1[c], ema2[c]));
-        float upper = fmax(ema0[c], fmax(ema1[c], ema2[c]));
         float wallet_ratio = psize[c] > 0.0f && balance > 0.0f
             ? (psize[c] * price_now * c_mult / balance)
                 / fmax(coin_wel, 1.0e-12f) : 0.0f;
@@ -1538,20 +1573,14 @@ inline void generate_ema_multicoin_side_orders(
         );
         EmaQuoteOffset offset = ea_coin_quote_offset(side, config, coin_overrides, c);
         float inventory_shift = signed_wallet_ratio * coin_psize_weight;
-        int bid_tick = min(
-            int(floor(
-                lower * (1.0f - offset.distance - inventory_shift)
-                    / price_step + 1.0e-6f
-            )),
-            touch_ticks[tick_offset + 0]
-        );
-        int ask_tick = max(
-            int(ceil(
-                upper * (1.0f + offset.distance - inventory_shift)
-                    / price_step - 1.0e-6f
-            )),
-            touch_ticks[tick_offset + 1]
-        );
+        const int touch_down = touch_ticks[tick_offset + 0];
+        const int touch_up = touch_ticks[tick_offset + 1];
+        int bid_tick = min(ema_anchor_quote_tick(
+            side, c, false, -offset.distance - inventory_shift,
+            price_now, touch_down, touch_up, price_step), touch_down);
+        int ask_tick = max(ema_anchor_quote_tick(
+            side, c, true, offset.distance - inventory_shift,
+            price_now, touch_down, touch_up, price_step), touch_up);
         float bid_price = float(bid_tick) * price_step;
         float ask_price = float(ask_tick) * price_step;
         int candidate_entry_tick = short_side ? ask_tick : bid_tick;

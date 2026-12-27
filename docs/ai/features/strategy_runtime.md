@@ -567,8 +567,18 @@ carry the price residual into the scalar recurrence. Constant prices must remain
 
 EMA Anchor keeps a residual for each of the three band prices on each side,
 including across dispatch boundaries. Volatility, volume and unstuck EMA
-inputs retain their own update rules. EMA Anchor GPU fitness and service
-checkpoints identify this price arithmetic as `compensated_f32_v1`.
+inputs retain their own update rules.
+
+EMA Anchor keeps a quote's integer tick count apart from its remainder. The band
+residual and the offset and inventory shift are added in tick units before
+directional rounding. Multiplying at price magnitude first can round a nearby quote
+onto the integer, after which floor or ceil selects the adverse neighbor. Price steps
+with an integer reciprocal, such as `0.01`, use that integer. A band equal to an
+on-tick close uses the prepared exact tick. Float32 candles, offsets and other steps
+still limit resolution, so quotes extremely close to a tick can differ from Rust.
+
+EMA Anchor GPU fitness and service checkpoints identify this price arithmetic as
+`compensated_f32_v2`.
 
 ## GPU Trailing Martingale Entry Precision
 

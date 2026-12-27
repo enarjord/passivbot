@@ -10,7 +10,8 @@ its own version heading. See [release status](docs/releases.md).
 - Preserve distinct prepared coin overrides through optimizer suites, coupled unstuck spans and
   checkpoints. This prevents false alias collisions and rejects resumes that move a patch to another coin.
 
-- Keep small GPU price EMA updates from disappearing in EMA Anchor. Rebuild the extension and start a fresh GPU search after updating.
+- Keep small GPU price EMA updates from disappearing in EMA Anchor, and stop its GPU quotes from
+  rounding onto a nearby tick before the directional floor or ceil. Rebuild the extension and start a fresh GPU search after updating.
 
 - Measure GPU cohort completion times before result validation and count training samples
   accepted by the batch tuner, including a full CUDA Max window consumed in one batch.
