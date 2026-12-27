@@ -966,23 +966,22 @@ inline int ema_anchor_quote_tick(
     float count = rint(reciprocal ? ema * per_unit : ema / price_step);
     float remainder = reciprocal ? fma(ema, per_unit, -count)
                                  : fma(-count, price_step, ema) / price_step;
-    float offset_ticks;
     if (ema == close && touch_down == touch_up && residual == 0.0f) {
-        // Use the prepared tick for both the flat band and its offset.
         count = float(touch_down);
         remainder = 0.0f;
-        offset_ticks = count * shift;
     } else {
-        const float offset = fma(ema, shift, residual);
-        offset_ticks = reciprocal ? offset * per_unit : offset / price_step;
+        remainder += reciprocal ? residual * per_unit : residual / price_step;
     }
-    remainder += offset_ticks;
-    // Snap only to an unambiguous nearby integer. Adding an error bound
-    // unconditionally would shift large, already aligned quotes by whole ticks.
+    // A large inventory shift can itself lose a fractional tick. Recover
+    // the product residual before combining either integer with the fraction.
+    const float whole_shift = rint(count * shift);
+    const float fraction = fma(count, shift, -whole_shift);
+    remainder = fma(remainder, shift, remainder) + fraction;
+    // Allow for packed decimal offsets without snapping material fractions.
     const float nearest = rint(remainder);
-    const float tolerance = fmax(1.0e-6f, 0x1p-22f * fabs(offset_ticks));
-    if (tolerance < 0.5f && fabs(remainder - nearest) <= tolerance) remainder = nearest;
-    return int(count) + int(upper ? ceil(remainder) : floor(remainder));
+    const float tolerance = clamp(0x1p-22f * fabs(whole_shift), 1.0e-6f, 1.0e-4f);
+    if (fabs(remainder - nearest) <= tolerance) remainder = nearest;
+    return int(count) + int(whole_shift) + int(upper ? ceil(remainder) : floor(remainder));
 }
 #pragma STDC FP_CONTRACT ON
 

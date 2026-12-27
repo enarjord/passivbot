@@ -220,7 +220,10 @@ def test_ema_anchor_quote_ticks_match_rust_near_boundaries(tmp_path, run, price_
         # With weight two the bid is exactly zero, even when packing loses cents.
         closes[:6] = [90000, 90000, 50000, 50000, 131073.07, 131073.07]
         weights[:6] = [1, 1, 2, 1, 2, 1]
-        offsets[:6] = 0
+        # A quarter or eighth tick must survive a seven-digit shift.
+        closes[6:10] = [90000.03, 90000.03, 90000.01, 90000.01]
+        weights[6:10] = [1.5, 1.5, 0.25, 0.25]
+        offsets[:10] = 0
     touch = np.stack(_directional_touch_ticks(closes, price_step)[:2], axis=1).astype(np.int32)
     bars = np.ones((lanes, 4), dtype=np.float32)
     bars[:, :3] = closes[:, None]

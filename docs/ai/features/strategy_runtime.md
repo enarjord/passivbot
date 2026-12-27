@@ -575,8 +575,8 @@ directional rounding. Multiplying at price magnitude first can round a nearby qu
 onto the integer, after which floor or ceil selects the adverse neighbor. Price steps
 with an integer reciprocal, such as `0.01`, use that integer. A flat band with zero residual equal to an
 on-tick close uses the prepared tick for both band and shift. Nonpositive bid
-targets cannot become positive through rounding. Only snap to a nearby integer
-when the error bound is less than half a tick. Float32 candles, offsets and other steps
+targets cannot become positive through rounding. The shift also keeps its fractional
+ticks separate, with rounding tolerance capped at 0.0001 tick. Float32 candles, offsets and other steps
 still limit resolution, so quotes extremely close to a tick can differ from Rust.
 
 EMA Anchor GPU fitness and service checkpoints identify this price arithmetic as
