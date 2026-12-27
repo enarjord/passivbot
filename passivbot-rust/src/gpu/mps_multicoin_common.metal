@@ -63,6 +63,34 @@ inline float bootstrap_bias_corrected_ema(
     return observed ? out_num / out_den : 0.0f;
 }
 
+// Retain the discarded part of each FP32 update. Its influence decays at the
+// same rate as the scalar EMA, including when an update is below one price ULP.
+inline void advance_price_ema(
+    thread float& ema, thread float& residual, float close, float alpha
+) {
+    const float increment = fma(alpha, close - ema, (1.0f - alpha) * residual);
+    const float next = ema + increment;
+    residual = increment - (next - ema);
+    ema = next;
+}
+
+// The normalized mean gains (sample - mean) / mass at each warmup
+// observation, where mass = (1 - alpha) * mass + 1. Updating the mean
+// directly keeps constant prices constant even for very long spans.
+inline float bootstrap_price_ema(
+    constant float* bars, int k, int first_valid, int coin, int coin_count,
+    float alpha, int requested_count, thread float& residual
+) {
+    float ema = 0.0f;
+    float mass = 0.0f;
+    residual = 0.0f;
+    for (int j = max(first_valid, k + 1 - requested_count); j <= k; ++j) {
+        mass += fma(-alpha, mass, 1.0f);
+        advance_price_ema(ema, residual, bars[(j * coin_count + coin) * 4 + 2], 1.0f / mass);
+    }
+    return ema;
+}
+
 inline float bootstrap_market_ema(
     constant float* bars, constant float* hour_log_ranges,
     int k, int first_valid, int coin, int coin_count, float span, int requested_count, int source_kind,

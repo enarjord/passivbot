@@ -176,6 +176,17 @@ def test_native_observation_binds_each_completion_and_keeps_batch_evidence(monke
     import optimization.gpu.native as native
     from optimization.gpu.executor import BacktestResult, ReplayResult
 
+    # Each submission costs one second. Expensive validation must not delay
+    # observing the other ready futures or inflate the cohort duration.
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(benchmark, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    decode = benchmark._decoded_metrics
+
+    def slow_decode(*args):
+        clock.now += 100
+        return decode(*args)
+
+    monkeypatch.setattr(benchmark, "_decoded_metrics", slow_decode)
     closed = []
     class Service:
         def __init__(self, **kwargs):
@@ -187,6 +198,7 @@ def test_native_observation_binds_each_completion_and_keeps_batch_evidence(monke
         def register_dataset(self, *args):
             pass
         def submit(self, request):
+            clock.now += 1
             self._batch_policy.observe(request.dataset_id, 1, 0.001, backlog=0, closing=False)
             result = BacktestResult(request.request_id, "wrong" if fault == "identity" else request.dataset_id,
                                     {"metric": (math.nextafter(request.parameters["metric"], math.inf) if fault == "rounding" else
@@ -219,6 +231,10 @@ def test_native_observation_binds_each_completion_and_keeps_batch_evidence(monke
         assert sum(row["count"] for row in report["successful_batches"]) == 6
         assert report["tuning"] is None
         assert len(report["runs"]) == 2
+        for run in report["runs"]:
+            assert run["seconds"] == run["first_completion_seconds"] == 3
+            assert run["caller_observed_latency_p50_seconds"] == 2
+            assert run["caller_observed_latency_p95_seconds"] == pytest.approx(2.9)
         assert report["torch_memory_bytes"]["peak_allocated"] == 6
     assert closed == [True]
 
@@ -311,6 +327,42 @@ def test_tuning_report_counts_warm_partial_shapes_and_their_consumed_window():
         comparison_count=63, comparison_samples=WINDOW, comparison_frequency=WINDOW,
         resulting_width=32)]
     assert len(batches) == WINDOW + 1
+
+
+def test_tuning_report_uses_compilation_and_split_evidence_over_count_history():
+    from optimization.gpu.execution_tuning import ExecutionBatchTuner
+
+    policy = ExecutionBatchTuner(initial=4)
+    policy.constrain("cohort", 4)
+    policy.width("cohort", 4)
+    batches = []
+    evidence = benchmark._observe_batches(policy, batches)
+    policy.observe("cohort", 2, 1, backlog=0, closing=False, cold=False)
+    policy.observe("cohort", 2, 20, backlog=0, closing=False, cold=True)
+    policy.constrain("cohort", 4, split=True)
+    policy.observe("cohort", 2, 30, backlog=0, closing=False, cold=False)
+    assert [batch["seconds"] for batch in batches] == [1, 20, 30]
+    assert evidence == dict(samples=1, seconds=1, completed_windows=[])
+    assert policy.controllers["cohort"].seconds == 1
+
+
+def test_tuning_report_keeps_cuda_max_single_full_window_after_immediate_reset():
+    from optimization.gpu.execution_tuning import EVIDENCE_SECONDS, ExecutionBatchTuner
+
+    policy = ExecutionBatchTuner(initial=4, expandable_producer=True)
+    policy.cuda_max_growth = True
+    policy.constrain("cohort", 8)
+    policy.width("cohort", 8)
+    evidence = benchmark._observe_batches(policy, [])
+    policy.observe("cohort", 4, EVIDENCE_SECONDS, backlog=4, closing=False, cold=False)
+    controller = policy.controllers["cohort"]
+    assert controller.single_full_window and controller.seconds == 0
+    assert evidence["samples"] == 1
+    assert evidence["seconds"] == EVIDENCE_SECONDS
+    window, = evidence["completed_windows"]
+    assert window["width"] == 4 and window["resulting_width"] == controller.width == 8
+    assert window["samples"] == 1 and window["seconds"] == EVIDENCE_SECONDS
+    assert window["median_candidates_per_second"] == 4 / EVIDENCE_SECONDS
 
 
 def test_tuning_report_excludes_invalid_partial_observations():

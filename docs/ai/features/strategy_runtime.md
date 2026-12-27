@@ -187,6 +187,10 @@ Seed evaluation contract:
   Python owns normalized policy violations and ordinary evolutionary F/G transport.
 - Partial scenario-screening observations may select later offspring for full-suite evaluation;
   they must never supply complete fitness, result records or Pareto membership.
+- CPU and GPU fitness snapshots retain prepared coin override keys verbatim. Authored alias
+  resolution belongs to preparation. A scenario that replaces the coin map supplies new
+  authored keys. Inherited maps and dotted edits retain their keys through coupled unstuck
+  span materialization, replay and checkpoint comparison.
 - Incomplete GPU checkpoints own normalized CPU search/cohort state and anchors, without
   device handles or borrowed-memory names. Resume does not require original seed files.
 
@@ -554,11 +558,19 @@ If effective `close` retracement `<= 0.0` and `close.threshold_exposure_ratio_sl
 have the same price. Rust intentionally emits one full-position close in that case; `close.qty_fraction`
 is effectively moot because multiple same-price slices would be redundant.
 
-## GPU Trailing Martingale Entry Precision
+## GPU Price EMA Precision
 
+EMA Anchor and Trailing Martingale share the price update and bootstrap.
 Bootstrap each entry price EMA from its Rust-supplied sample count with normalized
 weight mass and a compensated running mean. Discard the mass after bootstrap and
 carry the price residual into the scalar recurrence. Constant prices must remain constant.
+
+EMA Anchor keeps a residual for each of the three band prices on each side,
+including across dispatch boundaries. Volatility, volume and unstuck EMA
+inputs retain their own update rules. EMA Anchor GPU fitness and service
+checkpoints identify this price arithmetic as `compensated_f32_v1`.
+
+## GPU Trailing Martingale Entry Precision
 
 Directional NVIDIA CUDA replay with ordinary market orders disabled carries passive
 position costs and joint cash in f64. The non-recursive entry gate compares whole

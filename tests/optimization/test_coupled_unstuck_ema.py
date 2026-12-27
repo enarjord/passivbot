@@ -651,3 +651,52 @@ def test_authored_shared_aliases_remain_rejected_before_optimizer_finalization(t
     assert config == before
     if origin == "external":
         assert path.read_bytes() == source_bytes
+
+
+def test_coupled_contract_resolves_relative_file_without_renaming_prepared_coin(
+    tmp_path, monkeypatch
+):
+    import json
+    import utils
+    from optimization.evaluation_contract import build_evaluation_contract
+
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {})
+    config = config_for()
+    config["live"]["base_config_path"] = str(tmp_path / "base.json")
+    patch = {"bot": {"long": {"entry_cooldown": {"base_duration_minutes": 37.0}}}}
+    (tmp_path / "coin.json").write_text(json.dumps(patch))
+    config["coin_overrides"] = {"kPEPE": {"override_config_path": "coin.json"}}
+    resolved = build_evaluation_contract(config)["coin_overrides"]
+    assert list(resolved) == ["kPEPE"]
+    config["coin_overrides"] = {"kPEPE": patch}
+    assert build_evaluation_contract(config)["coin_overrides"] == resolved
+
+
+@pytest.mark.parametrize("coin", ["kPEPE", "1000PEPE"])
+def test_coupled_suite_keeps_prepared_coin_during_replay_and_resume(monkeypatch, coin):
+    import utils
+    from optimize import SuiteEvaluator, _resume_config_mismatches
+    from optimization.evaluation_contract import CONTRACT_KEY, build_evaluation_contract
+
+    config = config_for()
+    config["backtest"].update(suite_enabled=True, scenarios=[{"label": "base"}])
+    config["coin_overrides"] = {
+        coin: {"bot": {"long": {"entry_cooldown": {"base_duration_minutes": 37.0}}}}
+    }
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {coin: coin})
+    prepared = parse_overrides(config, verbose=False)
+    entry = clean_config(_finalize_optimizer_vector_config(deepcopy(prepared)))
+    entry["suite_metrics"] = {"scenario_labels": ["base"]}
+    entry[CONTRACT_KEY] = build_evaluation_contract(prepared)
+
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {})
+    assert _resume_config_mismatches(entry, prepared) == []
+    ctx = SimpleNamespace(config=deepcopy(prepared), overrides={}, msss={})
+    ctx.config["backtest"].update(coins={"bybit": [coin]}, cache_dir={})
+    evaluator = SuiteEvaluator.__new__(SuiteEvaluator)
+    evaluator.base = SimpleNamespace(scoring_specs=[], limit_checks=[])
+    evaluator.objective_bases = []
+    actual = evaluator.build_scenario_candidate_config(prepared, ctx)
+    saved = entry["backtest"]["scenarios"][0]["overrides"]["coin_overrides"]
+    assert actual["coin_overrides"] == saved
+    assert saved[coin]["bot"]["long"]["entry_cooldown"]["base_duration_minutes"] == 37.0

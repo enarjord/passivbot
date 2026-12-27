@@ -5,7 +5,7 @@ import platform
 import sys
 
 from config.ew import EW_DEFINITION_VERSION, median_window_days, validate_ew_half_life_days
-from config.overrides import parse_overrides
+from config.overrides import revalidate_prepared_overrides
 from config.policy import effective_minimum_cost_filters
 from config.param_paths import resolve_optimizer_key_path
 from config_utils import clean_config
@@ -66,14 +66,15 @@ def build_evaluation_contract(config: dict) -> dict:
     _apply_config_overrides(
         effective, effective.get("optimize", {}).get("fixed_runtime_overrides", {})
     )
+    # Coupling can load a relative coin file before the final validation.
+    base_config_path = config.get("live", {}).get("base_config_path")
+    if base_config_path is not None:
+        effective["live"]["base_config_path"] = base_config_path
     overrides = effective.get("optimize", {}).get("enable_overrides", [])
     effective = optimizer_overrides(overrides, effective, None)
     for side in ("long", "short"):
         effective = optimizer_overrides(overrides, effective, side)
-    base_config_path = config.get("live", {}).get("base_config_path")
-    if base_config_path is not None:
-        effective["live"]["base_config_path"] = base_config_path
-    effective = parse_overrides(effective, verbose=False)
+    effective = revalidate_prepared_overrides(effective)
 
     filters = effective_minimum_cost_filters(effective)
     from config.forager_hysteresis import forager_score_hysteresis
@@ -180,6 +181,9 @@ def build_evaluation_contract(config: dict) -> dict:
             "precision": ("f32_replay_integer_tick_boundaries_f32_ew_f64_compact_host"
                           if metal else "f32_replay_integer_tick_boundaries_f64_host"),
         }
+        if effective["bot"]["portfolio"]["strategy_kind"] == "ema_anchor":
+            from optimization.gpu.model import EMA_ANCHOR_PRICE_EMA
+            contract["execution"]["price_ema"] = EMA_ANCHOR_PRICE_EMA
         if engine == "cuda_native":
             contract["execution"]["tm_passive_accounting"] = "directional_f64_costs_v1"
     return contract

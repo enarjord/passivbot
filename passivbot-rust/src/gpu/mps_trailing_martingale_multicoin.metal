@@ -3318,34 +3318,6 @@ inline float accumulate_tm_multicoin_side_unrealized_pnl(
     return accumulator;
 }
 
-// Retain the discarded part of each FP32 update. Its influence decays at the
-// same rate as the scalar EMA, including when an update is below one price ULP.
-inline void advance_tm_entry_ema(
-    thread float& ema, thread float& residual, float close, float alpha
-) {
-    const float increment = fma(alpha, close - ema, (1.0f - alpha) * residual);
-    const float next = ema + increment;
-    residual = increment - (next - ema);
-    ema = next;
-}
-
-// The normalized mean gains (sample - mean) / mass at each warmup
-// observation, where mass = (1 - alpha) * mass + 1. Updating the mean
-// directly keeps constant prices constant even for very long spans.
-inline float bootstrap_tm_entry_ema(
-    constant float* bars, int k, int first_valid, int coin, int coin_count,
-    float alpha, int requested_count, thread float& residual
-) {
-    float ema = 0.0f;
-    float mass = 0.0f;
-    residual = 0.0f;
-    for (int j = max(first_valid, k + 1 - requested_count); j <= k; ++j) {
-        mass += fma(-alpha, mass, 1.0f);
-        advance_tm_entry_ema(ema, residual, bars[(j * coin_count + coin) * 4 + 2], 1.0f / mass);
-    }
-    return ema;
-}
-
 inline void update_tm_multicoin_side_indicators(
     thread TrailingMartingaleMulticoinSideState& side,
     thread const TrailingMartingaleMulticoinSideConfig& config,
@@ -3382,13 +3354,13 @@ inline void update_tm_multicoin_side_indicators(
 #if PASSIVBOT_UNSTUCK_EMA_ENABLED
         update_unstuck_ema_band(side.unstuck_ema[c], close);
 #endif
-        advance_tm_entry_ema(
+        advance_price_ema(
             side.ema0[c], side.ema_residual[0][c], close, side.alpha0_coin[c]
         );
-        advance_tm_entry_ema(
+        advance_price_ema(
             side.ema1[c], side.ema_residual[1][c], close, side.alpha1_coin[c]
         );
-        advance_tm_entry_ema(
+        advance_price_ema(
             side.ema2[c], side.ema_residual[2][c], close, side.alpha2_coin[c]
         );
         if (side.alpha_1m_coin[c] > 0.0f && high >= low) {
@@ -3423,13 +3395,13 @@ inline void update_tm_multicoin_side_indicators(
         }
         if (can_bootstrap && !side.market_ema_bootstrapped[c]) {
             bool observed;
-            side.ema0[c] = bootstrap_tm_entry_ema(
+            side.ema0[c] = bootstrap_price_ema(
                 bars, k, first_valid, c, coin_count, side.alpha0_coin[c],
                 bootstrap_counts[c * 10 + 0], side.ema_residual[0][c]);
-            side.ema1[c] = bootstrap_tm_entry_ema(
+            side.ema1[c] = bootstrap_price_ema(
                 bars, k, first_valid, c, coin_count, side.alpha1_coin[c],
                 bootstrap_counts[c * 10 + 1], side.ema_residual[1][c]);
-            side.ema2[c] = bootstrap_tm_entry_ema(
+            side.ema2[c] = bootstrap_price_ema(
                 bars, k, first_valid, c, coin_count, side.alpha2_coin[c],
                 bootstrap_counts[c * 10 + 2], side.ema_residual[2][c]);
             if (side.alpha_1m_coin[c] > 0.0f)
