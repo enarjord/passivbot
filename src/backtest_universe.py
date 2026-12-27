@@ -5,7 +5,7 @@ from typing import Any, Sequence
 
 from config.access import require_config_value, require_live_value
 from config.shared_bot import require_grouped_bot_value
-from utils import heuristic_symbol_to_coin, looks_like_exact_market_identifier
+from utils import heuristic_symbol_to_coin, looks_like_exact_market_identifier, to_standard_exchange_name
 
 
 POSITION_SIDES = ("long", "short")
@@ -42,6 +42,38 @@ def normalize_backtest_coin(coin: Any) -> str:
     # lossless.  Other unqualified inputs retain the established canonical
     # coin keys used by datasets, overrides, and Rust payloads.
     return raw if looks_like_exact_market_identifier(raw) else heuristic_symbol_to_coin(raw)
+
+
+def prepared_override_aliases(config, *, target=None):
+    """Match normalized dataset columns to pins using only frozen venue facts.
+
+    The legacy normalization identifies candidate pairs. It cannot prove they
+    name the same instrument, or displace a separately prepared column.
+    """
+    from config.universe import ResolvedCoinList, get_side_universe_sources
+
+    approvals = None
+    datasets = config.get("backtest", {}).get("coins") or {}
+    for key in config.get("coin_overrides", {}):
+        column = normalize_backtest_coin(key)
+        if key == column or (target is not None and column != target):
+            continue
+        if approvals is None:
+            approvals = get_side_universe_sources(config, "approved_coins", {})
+        routes = {}
+        for side in approvals.values():
+            if type(side) is ResolvedCoinList and side.market_aliases is not None:
+                for venue, symbol in side.market_aliases.alias_route_evidence(key, column):
+                    routes.setdefault(venue, set()).add(symbol)
+        for venue, symbols in routes.items():
+            if len(symbols) != 1 or None in symbols:
+                continue
+            if isinstance(datasets, dict) and any(
+                to_standard_exchange_name(name) in (venue, "combined") and key in (columns or ())
+                for name, columns in datasets.items()
+            ):
+                continue
+            yield column, key, venue, next(iter(symbols))
 
 
 def _normalize_coin_list(coins: Any) -> list[str]:

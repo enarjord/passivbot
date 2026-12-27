@@ -41,6 +41,7 @@ from suite_runner import (
     _determine_needed_individual_exchanges,
     _coalesce_master_coins,
     _prepare_scenario_universes,
+    _preload_config,
     _compute_dataset_available_exchanges,
     _scenario_uses_combined_dataset,
 )
@@ -173,14 +174,7 @@ async def prepare_suite_contexts(
         available_exchanges=exchanges_list, base_coin_sources=suite_coin_sources,
         base_coins=base_coins_list, base_ignored=base_ignored_list, require_runnable=True,
     )
-    master_config = deepcopy(base_config)
-    from config.universe import materialize_side_universe_sources
-    materialize_side_universe_sources(
-        master_config, "approved_coins", {side: list(master_coins_list) for side in ("long", "short")}
-    )
-    materialize_side_universe_sources(
-        master_config, "ignored_coins", {side: list(master_ignored_list) for side in ("long", "short")}
-    )
+    master_config = _preload_config(base_config, master_coins_list, master_ignored_list)
     refresh_optimizer_source_bindings(master_config)
 
     candle_interval = int(base_config.get("backtest", {}).get("candle_interval_minutes", 1) or 1)

@@ -186,3 +186,37 @@ def test_missing_prepared_dataset_is_not_a_neutral_identity(prepared):
     prepared.kwargs["hlcvs_specs"] = {}
     with pytest.raises(ValueError, match="Missing prepared optimizer datasets"):
         build_prepared_dataset_identity(**prepared.kwargs)
+
+
+def test_resume_rejects_changed_prepared_override_alias_route(prepared):
+    from backtest import _get_backtest_coin_override
+    from config.universe import PreparedMarketAliases
+    from optimization.warmup import refresh_optimizer_source_bindings
+    from optimize import _resume_config_mismatches
+
+    kwargs = prepared.kwargs
+    config = kwargs["config"]
+    markets = kwargs["msss"]["combined"]
+    symbol = markets["A"]["symbol"]
+    patch = {"bot": {"long": {"entry_cooldown": {"base_duration_minutes": 37.0}}}}
+    config["coin_overrides"] = {"1000A": patch}
+
+    def prepare_route(candidates):
+        aliases = PreparedMarketAliases(((
+            "binance", (("A", (symbol,)), ("1000A", candidates)), ((symbol, "AUSDT"),),
+        ),))
+        materialize_side_universe_sources(
+            config, "approved_coins", {"long": ["A"], "short": []},
+            market_aliases={"long": aliases, "short": aliases},
+        )
+        refresh_optimizer_source_bindings(config)
+        config[PREPARED_DATASET_KEY] = build_prepared_dataset_identity(**kwargs)
+        return _get_backtest_coin_override(config, markets, "combined", "A")
+
+    assert prepare_route((symbol,)) == patch
+    old = {**deepcopy(config), CONTRACT_KEY: build_evaluation_contract(config)}
+    assert _resume_config_mismatches(old, config) == []
+    other = "1000A/USDT:USDT"
+    for candidates in ((), (other,), (other, symbol)):
+        assert prepare_route(candidates) == {}
+        assert any("prepared_data" in item for item in _resume_config_mismatches(old, config))

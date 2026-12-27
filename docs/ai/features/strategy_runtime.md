@@ -190,7 +190,14 @@ Seed evaluation contract:
 - CPU and GPU fitness snapshots retain prepared coin override keys verbatim. Authored alias
   resolution belongs to preparation. A scenario that replaces the coin map supplies new
   authored keys. Inherited maps and dotted edits retain their keys through coupled unstuck
-  span materialization, replay and checkpoint comparison.
+  span materialization, replay and checkpoint comparison. A prepared override may follow
+  a shortened dataset label only when the frozen venue map points both names uniquely to
+  the same symbol, the dataset symbol agrees and the original key has no separate column.
+  Suite preloads retain this evidence for history sizing before venue selection. Replacement
+  approvals retain confirmed routes for selected markets. Unrelated missing symbols cannot
+  invalidate a unique pair. Newly introduced columns still require their own approval.
+  Fixed GPU worker configs materialize the resolved column pin before dropping routing metadata.
+  This projection leaves the source configuration and checkpoint identity unchanged.
 - Incomplete GPU checkpoints own normalized CPU search/cohort state and anchors, without
   device handles or borrowed-memory names. Resume does not require original seed files.
 
