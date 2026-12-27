@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Preserve distinct prepared coin overrides through optimizer suites, coupled unstuck spans and
+  checkpoints. This prevents false alias collisions and rejects resumes that move a patch to another coin.
+
 - Keep small GPU price EMA updates from disappearing in EMA Anchor. Rebuild the extension and start a fresh GPU search after updating.
 
 - Measure GPU cohort completion times before result validation and count training samples

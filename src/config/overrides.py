@@ -973,6 +973,11 @@ def parse_overrides(
     return result
 
 
+def revalidate_prepared_overrides(config):
+    """Validate patches and load files without resolving prepared coin aliases again."""
+    return parse_overrides(config, verbose=False, symbol_normalizer=str.strip)
+
+
 def expand_PB_mode(mode: str) -> str:
     from .control_sentinels import MODE_ALIASES
 
