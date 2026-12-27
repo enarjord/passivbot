@@ -961,3 +961,59 @@ async def test_scenario_file_override_is_frozen_in_candidates_and_resume_contrac
     )
     assert payload.bot_params_list[0]["long"]["risk_entry_cooldown_minutes"] == 37.0
     execute_backtest(payload, candidate)
+
+
+@pytest.mark.asyncio
+async def test_suite_only_normalizes_new_scenario_coin_maps(monkeypatch):
+    import utils
+    from config.load import prepare_config
+    from config.overrides import parse_overrides
+
+    _stub_market_identity_validation(monkeypatch)
+    raw = get_template_config()
+    raw["bot"]["long"]["enabled"] = True
+    raw["bot"]["global"]["universe"].update(approved_coins=["HYPE"], ignored_coins=[])
+    patch = {"bot": {"long": {"entry_cooldown": {"base_duration_minutes": 37.0}}}}
+    raw["coin_overrides"] = {"kPEPE": patch}
+    raw["backtest"].update(
+        start_date="2024-01-01", end_date="2024-01-02", exchanges=["binance"],
+        suite_enabled=True, scenarios=[
+            {"label": "inherited"},
+            {"label": "dotted", "overrides": {
+                "coin_overrides.kPEPE.bot.long.entry_cooldown.base_duration_minutes": 41.0,
+            }},
+            {"label": "replacement", "overrides": {"coin_overrides": {"1000PEPE": patch}}},
+        ],
+    )
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {"kPEPE": "kPEPE"})
+    config = parse_overrides(prepare_config(raw, verbose=False), verbose=False)
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {})
+
+    async def noop(*args, **kwargs):
+        return None
+
+    async def datasets(*args, **kwargs):
+        return {"combined": _make_lazy_dataset(
+            coin_exchange={"HYPE": "binance"}, available_exchanges=["binance"],
+        )}
+
+    monkeypatch.setattr(optimize_suite, "load_markets", noop)
+    monkeypatch.setattr(optimize_suite, "format_approved_ignored_coins", noop)
+    monkeypatch.setattr(optimize_suite, "prepare_master_datasets", datasets)
+    suite = optimize_suite.extract_suite_config(config, suite_override=None)
+    contexts, _ = await optimize_suite.prepare_suite_contexts(
+        config, suite, shared_array_manager=_NoSharedArrayManager(),
+    )
+    assert [list(ctx.config["coin_overrides"]) for ctx in contexts] == [
+        ["kPEPE"], ["kPEPE"], ["PEPE"],
+    ]
+    assert contexts[1].overrides["coin_overrides"]["kPEPE"]["bot"]["long"][
+        "entry_cooldown"
+    ]["base_duration_minutes"] == 41.0
+    assert contexts[2].overrides["coin_overrides"] == {"PEPE": patch}
+
+    suite["scenarios"][2]["overrides"]["coin_overrides"]["PEPE"] = patch
+    with pytest.raises(ValueError, match="both normalize to"):
+        await optimize_suite.prepare_suite_contexts(
+            config, suite, shared_array_manager=_NoSharedArrayManager(),
+        )

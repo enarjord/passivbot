@@ -14,7 +14,7 @@ import numpy as np
 
 from config.load import load_input_config, prepare_config
 from config.access import require_config_value, require_live_value
-from config.overrides import parse_overrides
+from config.overrides import parse_overrides, revalidate_prepared_overrides
 from config_utils import format_config
 from optimization.warmup import (
     compute_optimizer_backtest_warmup_minutes,
@@ -310,7 +310,12 @@ async def prepare_suite_contexts(
         scenario_config = format_config(
             fixed_runtime_universe_view(scenario_config_raw, snapshot=membership), verbose=False
         )
-        scenario_config = parse_overrides(scenario_config, verbose=False)
+        # Only a whole-map replacement introduces authored coin keys. Dotted
+        # selectors edit existing keys, which were resolved before loading markets.
+        if "coin_overrides" in (scenario.overrides or {}):
+            scenario_config = parse_overrides(scenario_config, verbose=False)
+        else:
+            scenario_config = revalidate_prepared_overrides(scenario_config)
         if bot_policy is not None:
             install_bot_policy(scenario_config, with_normalized_bot_values(bot_policy, scenario_config["bot"]))
         else:

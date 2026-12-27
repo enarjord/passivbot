@@ -146,11 +146,9 @@ def couple_unstuck_ema_spans(config, pside, *, trace=None):
         patch.get("override_config_path")
         for patch in (config.get("coin_overrides") or {}).values()
     ):
-        from config.overrides import parse_overrides
+        from config.overrides import revalidate_prepared_overrides
 
-        config["coin_overrides"] = parse_overrides(config, verbose=False)[
-            "coin_overrides"
-        ]
+        config["coin_overrides"] = revalidate_prepared_overrides(config)["coin_overrides"]
     base = config["bot"][pside]
     strategy = base["strategy"][kind]
     if kind == DEFAULT_STRATEGY_KIND:
@@ -191,11 +189,9 @@ def couple_unstuck_ema_spans(config, pside, *, trace=None):
 def apply_coupled_unstuck_ema_spans(config, *, trace=None):
     """Apply coupling after scenario overrides without replaying other overrides."""
     if unstuck_ema_spans_coupled(config):
-        from config.overrides import parse_overrides
+        from config.overrides import revalidate_prepared_overrides
 
-        config["coin_overrides"] = parse_overrides(config, verbose=False)[
-            "coin_overrides"
-        ]
+        config["coin_overrides"] = revalidate_prepared_overrides(config)["coin_overrides"]
         for side in ("long", "short"):
             couple_unstuck_ema_spans(config, side, trace=trace)
     return config
