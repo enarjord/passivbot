@@ -219,14 +219,41 @@ def _rms_warmup_minutes(params, pside, *, bounds=None, for_trade_activation=Fals
     return n_returns if for_trade_activation else n_returns + 1
 
 
-def _rms_policy_keys(config, eligible, overrides):
+def _warmup_venues(config, coin):
+    """Select by literal prepared column, falling back to possible data sources."""
+    from utils import to_standard_exchange_name
+
+    backtest = config.get("backtest", {})
+    datasets = backtest.get("coins") or {}
+    selected = {
+        ex for ex, columns in datasets.items()
+        if isinstance(columns, (list, tuple, set)) and coin in columns
+    } if isinstance(datasets, dict) else set()
+    return {to_standard_exchange_name(ex) for ex in (selected or backtest.get("exchanges", ()))}
+
+
+def _prepared_warmup_aliases(config):
+    """Cover every possible source until a combined dataset has chosen its venue."""
+    from backtest_universe import prepared_override_aliases
+
+    aliases = {}
+    for coin, key, venue, _symbol in prepared_override_aliases(config):
+        venues = _warmup_venues(config, coin)
+        if venue in venues or "combined" in venues or not venues:
+            keys = aliases.setdefault(coin, set())
+            keys.add(key)
+            if venues != {venue}:
+                keys.add("__default__")
+    return aliases
+
+
+def _rms_policy_keys(config, eligible, overrides, aliases):
     """Resolve selected markets to override keys without fetching market metadata.
 
     Like the payload resolver, alias matching uses the venue's coin-to-symbol map,
     never a lossy ticker comparison. Before metadata/venue selection is available,
     retain all possible policies plus the default rather than underfetch history.
     """
-    from backtest_universe import normalize_backtest_coin
     from utils import (
         coin_to_symbol, looks_like_exact_market_identifier,
         MarketIdentifierExchangeMismatch, UnknownMarketIdentifier,
@@ -234,8 +261,6 @@ def _rms_policy_keys(config, eligible, overrides):
 
     if eligible is None:
         return {"__default__", *overrides}
-    coins = config.get("backtest", {}).get("coins", {})
-    exchanges = config.get("backtest", {}).get("exchanges", [])
     policies = set()
     for coin in eligible:
         candidates = {
@@ -243,21 +268,17 @@ def _rms_policy_keys(config, eligible, overrides):
                 looks_like_exact_market_identifier(key) or looks_like_exact_market_identifier(coin)
             )
         }
+        direct = {coin} if coin in overrides else set()
+        direct.update(aliases.get(coin, ()))
         if not candidates:
-            policies.add(coin if coin in overrides else "__default__")
+            policies.update(direct or {"__default__"})
             continue
-        venues = {
-            venue for venue, selected in coins.items()
-            if isinstance(selected, (list, tuple, set))
-            and coin in {normalize_backtest_coin(c) for c in selected}
-        } if isinstance(coins, dict) else set()
-        if not venues:
-            venues = set(exchanges)
+        venues = _warmup_venues(config, coin)
         if not venues or "combined" in venues:
             policies.update({"__default__", *overrides})
             continue
         for venue in venues:
-            matches = {coin} if coin in overrides else set()
+            matches = direct.copy()
             try:
                 target = coin_to_symbol(coin, venue, verbose=False)
             except MarketIdentifierExchangeMismatch:
@@ -289,8 +310,9 @@ def _rms_param_sets(config, bounds, *, param_sets=None, for_trade_activation=Fal
 
     coins = config.get("backtest", {}).get("coins", {})
     groups = list(coins.values()) if isinstance(coins, dict) else [coins]
+    # Prepared columns can be distinct even when their fallback labels coincide.
     selected = {
-        normalize_backtest_coin(coin) for group in groups
+        str(coin).strip() for group in groups
         if isinstance(group, (list, tuple, set)) for coin in group
     }
     approved = get_side_universe_sources(config, 'approved_coins', {})
@@ -310,7 +332,11 @@ def _rms_param_sets(config, bounds, *, param_sets=None, for_trade_activation=Fal
         else:
             by_side[side] = selected or None
     overrides = config.get("coin_overrides", {})
-    policies_by_side = {side: _rms_policy_keys(config, eligible, overrides) for side, eligible in by_side.items()}
+    prepared_aliases = _prepared_warmup_aliases(config)
+    policies_by_side = {
+        side: _rms_policy_keys(config, eligible, overrides, prepared_aliases)
+        for side, eligible in by_side.items()
+    }
     # Count selected side-specific markets, not override-policy rows. Unresolved
     # market aliases retain the upper bound; exclude only proven zero-WEL pins.
     eligible_counts = {}
@@ -318,7 +344,7 @@ def _rms_param_sets(config, bounds, *, param_sets=None, for_trade_activation=Fal
         eligible_counts[side] = None if eligible is None else sum(
             any(
                 overrides.get(key, {}).get("bot", {}).get(side, {}).get("wallet_exposure_limit_ratio") != 0.0
-                for key in _rms_policy_keys(config, {coin}, overrides)
+                for key in _rms_policy_keys(config, {coin}, overrides, prepared_aliases)
             )
             for coin in eligible
         )
@@ -579,6 +605,8 @@ def compute_per_coin_warmup_minutes(
                     ),
                 )
         per_coin[coin] = ceil_warmup_minutes(warmup_minutes) if warmup_minutes > 0.0 else 0
+    for column, keys in _prepared_warmup_aliases(config).items():
+        per_coin[column] = max(per_coin.get(column, 0), *(per_coin[key] for key in keys))
     return per_coin
 
 

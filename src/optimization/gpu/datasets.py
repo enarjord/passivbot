@@ -150,15 +150,27 @@ class PreparedGpuDataset:
 
     def execution_config(self):
         """Ordinary JSON-native, fixed execution membership for the native worker."""
+        from backtest_universe import prepared_override_aliases
         from config.universe import approval_allows_coin, require_side_universe_sources
 
         policy = self.policy_config()
         result = fixed_runtime_universe_view(policy, snapshot=self.universe_snapshot)
         markets = json.loads(self.markets_json)
+        # Fixed lists no longer carry venue facts. Resolve the same column pins
+        # as the CPU before handing plain JSON to the worker.
+        coins = policy["backtest"]["coins"][self.exchange]
+        aliases = {column for column, *_ in prepared_override_aliases(policy)}
+        if aliases:
+            from backtest import _get_backtest_coin_override
+
+            for coin in sorted(aliases.intersection(coins)):
+                patch = _get_backtest_coin_override(policy, markets, self.exchange, coin)
+                if patch:
+                    result["coin_overrides"][coin] = patch
         approved = require_side_universe_sources(policy, "approved_coins")
         for side, values in approved.items():
             result["bot"][side]["universe"]["approved_coins"] = [
-                coin for coin in policy["backtest"]["coins"][self.exchange]
+                coin for coin in coins
                 if approval_allows_coin(values, coin,
                     exchange=markets[coin].get("exchange") or self.exchange,
                     market_symbol=markets[coin].get("symbol"))]
