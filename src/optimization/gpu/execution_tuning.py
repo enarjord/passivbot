@@ -209,7 +209,8 @@ class ExecutionBatchTuner:
             self.controllers[dataset_id] = controller
         return self._held_widths.get(dataset_id, controller.width)
 
-    def observe(self, dataset_id, count, seconds, *, backlog, closing, cold=None):
+    def observe(self, dataset_id, count, seconds, *, backlog, closing, cold=None) -> bool | None:
+        """Forward the controller's window result, with None for untrained observations."""
         if not self.enabled:
             return
         if cold is None:
@@ -244,6 +245,7 @@ class ExecutionBatchTuner:
         if diagnostic is not None:
             self._record_diagnostics(dataset_id, count, seconds, controller, before,
                                      bool(completed_window), diagnostic, peak_demand, backlog, closing, cold)
+        return completed_window
 
     def _record_diagnostics(self, *args):
         # Keep optional presentation failures outside policy/future delivery.

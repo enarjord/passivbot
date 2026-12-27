@@ -6,7 +6,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = ROOT / "passivbot-rust/src/gpu/mps_multicoin_common.metal"
-TM = COMMON.parent / "mps_trailing_martingale_multicoin.metal"
 
 
 def test_both_shared_account_strategies_bootstrap_once_at_the_usable_boundary():
@@ -20,10 +19,8 @@ def test_both_shared_account_strategies_bootstrap_once_at_the_usable_boundary():
         assert "side.market_ema_bootstrapped[c] = true" in source
         assert source.count("k > max(global_warmup, 1) && k >= requested_start_k") >= 3
         # The existing forward suffix and independent RMS update remain explicit.
-        if prefix == "tm":
-            assert "side.ema0[c], side.ema_residual[0][c], close" in source
-        else:
-            assert "close - side.ema0[c]" in source
+        assert "side.ema0[c], side.ema_residual[0][c], close" in source
+        assert source.count("= bootstrap_price_ema(") == 3
         assert "update_adaptive_rms(side.adaptive[c]" in source
         assert f"update_{prefix}_multicoin_side_indicators" in source
 
@@ -83,23 +80,23 @@ kernel void market_bootstrap_probe(constant float* bars, constant float* hours,
 
 
 @pytest.mark.parametrize("direction", [-1, 1])
-def test_tm_entry_ema_accumulates_updates_below_one_price_ulp(direction):
+def test_shared_price_ema_accumulates_updates_below_one_price_ulp(direction):
     torch = pytest.importorskip("torch")
     if not (torch.backends.mps.is_available() or torch.cuda.is_available()):
         pytest.skip("GPU unavailable")
     from optimization.gpu.runtime import compile_shader, gpu_device, synchronize
 
-    source = TM.read_text()
-    start = source.index("inline void advance_tm_entry_ema(")
-    end = source.index("inline void update_tm_multicoin_side_indicators(", start)
+    source = COMMON.read_text()
+    start = source.index("inline void advance_price_ema(")
+    end = source.index("inline float bootstrap_market_ema(", start)
     probe = "#include <metal_stdlib>\nusing namespace metal;\n" + source[start:end] + r'''
-kernel void tm_entry_ema_probe(constant float* inputs, device float* output,
+kernel void price_ema_probe(constant float* inputs, device float* output,
     uint b [[thread_position_in_grid]]) {
     if (b > 0) return;
     float ema = inputs[0];
     float residual = 0.0f;
     for (int step = 0; step < 512; ++step)
-        advance_tm_entry_ema(ema, residual, inputs[1], inputs[2]);
+        advance_price_ema(ema, residual, inputs[1], inputs[2]);
     output[0] = ema;
 }
 '''
@@ -110,7 +107,7 @@ kernel void tm_entry_ema_probe(constant float* inputs, device float* output,
     device = gpu_device()
     inputs = torch.tensor([initial, close, alpha], dtype=torch.float32, device=device)
     output = torch.empty(1, dtype=torch.float32, device=device)
-    compile_shader(probe).tm_entry_ema_probe(inputs, output, threads=1)
+    compile_shader(probe).price_ema_probe(inputs, output, threads=1)
     synchronize()
     assert output.item() == pytest.approx(expected, abs=float(np.spacing(np.float32(initial))))
 

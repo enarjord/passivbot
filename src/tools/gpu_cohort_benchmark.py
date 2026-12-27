@@ -227,20 +227,20 @@ def _observe_batches(policy, batches):
     def observe(dataset_id, count, seconds, **kwargs):
         batches.append(dict(count=count, seconds=seconds))
         controller = policy.controllers.get(dataset_id)
-        eligible = (controller is not None and 1 <= count <= controller.width
-                    and (controller.allow_partial_batches or count == controller.width)
-                    and count in controller.seen
-                    and math.isfinite(seconds) and seconds > 0)
-        if eligible:
-            evidence["samples"] += 1
-            evidence["seconds"] += seconds
-            width = controller.width
-            rates = [*controller.samples, count / seconds][-controller.samples.maxlen:]
-            window_seconds = controller.seconds + seconds
-        original_observe(dataset_id, count, seconds, **kwargs)
-        if eligible and not controller.samples:
+        if controller is None:
+            return original_observe(dataset_id, count, seconds, **kwargs)
+        # Even one full batch can complete and clear the window.
+        width, elapsed = controller.width, controller.seconds
+        previous = list(controller.samples)
+        completed = original_observe(dataset_id, count, seconds, **kwargs)
+        if completed is None:
+            return
+        evidence["samples"] += 1
+        evidence["seconds"] += seconds
+        if completed:
+            rates = [*previous, count / seconds][-controller.samples.maxlen:]
             evidence["completed_windows"].append(dict(
-                width=width, samples=len(rates), seconds=window_seconds,
+                width=width, samples=len(rates), seconds=elapsed + seconds,
                 median_candidates_per_second=statistics.median(rates),
                 candidates_per_second=getattr(controller, "last_window_rate", None) or statistics.median(rates),
                 rate_aggregation=getattr(controller, "rate_aggregation", "median"),
@@ -249,6 +249,7 @@ def _observe_batches(policy, batches):
                 comparison_samples=getattr(controller, "last_comparison_samples", None),
                 comparison_frequency=getattr(controller, "last_comparison_frequency", None),
                 resulting_width=controller.width))
+        return completed
 
     policy.observe = observe
     return evidence
@@ -312,11 +313,13 @@ def _native_runs(torch, dataset, parameters, reference, width, warm_runs):
                 request_id = f"{iteration}:{index}"
                 future = service.submit(BacktestRequest(request_id, "cohort", values))
                 pending[future] = index, submitted, request_id
-            elapsed, latencies = [], []
-            for future in as_completed(pending):
+            # Collect the whole cohort before validating any result. Otherwise
+            # metric decoding delays our observation of subsequent completions.
+            completed = [(future, future.result(), time.perf_counter())
+                         for future in as_completed(pending)]
+            latencies = []
+            for future, row, observed in completed:
                 index, submitted, request_id = pending[future]
-                row = future.result()
-                observed = time.perf_counter()
                 if row.request_id != request_id or row.dataset_id != "cohort":
                     raise RuntimeError("native result identity differs from submitted request")
                 expected = reference[index]
@@ -327,7 +330,6 @@ def _native_runs(torch, dataset, parameters, reference, width, warm_runs):
                                   == (row.metadata or {}).get("metric_status", {}))
                 if (differences_allowed is None or not statuses_match
                         or row.liquidated != expected.liquidated):
-                    expected = reference[index]
                     names = sorted(set(expected.metrics) | set(row.metrics))
                     differences = [(name, expected.metrics.get(name), row.metrics.get(name))
                                    for name in names if name not in expected.metrics or name not in row.metrics
@@ -341,9 +343,9 @@ def _native_runs(torch, dataset, parameters, reference, width, warm_runs):
                     metric_evidence["count"] += 1
                     metric_evidence["max_absolute_error"] = max(metric_evidence["max_absolute_error"], difference["absolute_error"])
                     metric_evidence["max_float64_ulps"] = max(metric_evidence["max_float64_ulps"], difference["float64_ulps"])
-                elapsed.append(observed - started)
                 latencies.append(observed - submitted)
-            samples.append(dict(seconds=elapsed[-1], first_completion_seconds=elapsed[0],
+            samples.append(dict(seconds=completed[-1][2] - started,
+                                first_completion_seconds=completed[0][2] - started,
                                 caller_observed_latency_p50_seconds=float(np.percentile(latencies, 50)),
                                 caller_observed_latency_p95_seconds=float(np.percentile(latencies, 95))))
         controller = service._batch_policy.controllers.get("cohort")
