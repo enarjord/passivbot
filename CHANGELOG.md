@@ -5,13 +5,15 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- EMA Anchor GPU searches now retain small price EMA updates and preserve fractional ticks
+  when rounding bids down and asks up. This reduces one-tick differences from CPU backtests.
+  Rebuild the Rust extension and start a fresh EMA Anchor GPU search after updating.
+
 - Preserve prepared coin overrides through backtest warmup, optimizer suites, coupled unstuck
   spans and checkpoints. A shortened dataset label now receives its override when the venue
   confirms a unique match. Separate columns retain distinct patches, and resumes reject moved pins.
 
 - Resolve coin age offline for Bybit DYDXUSDT, SHIB1000USDT and VETUSDT so a positive minimum age no longer blocks initial entries indefinitely on these contracts.
-
-- Keep small GPU price EMA updates from disappearing in EMA Anchor. Rebuild the extension and start a fresh GPU search after updating.
 
 - Measure GPU cohort completion times before result validation and count training samples
   accepted by the batch tuner, including a full CUDA Max window consumed in one batch.
