@@ -68,6 +68,11 @@ using std::fmax;
 using std::floor;
 using std::ceil;
 using std::round;
+using std::rint;
+using std::sqrt;
+using std::log;
+using std::exp;
+using std::pow;
 using std::fabs;
 // Avoid collision with the system ulong typedef on Linux.
 #define ulong ShaderULong

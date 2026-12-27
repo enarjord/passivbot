@@ -563,8 +563,8 @@ carry the price residual into the scalar recurrence. Constant prices must remain
 
 EMA Anchor keeps a residual for each of the three band prices on each side,
 including across dispatch boundaries. Volatility, volume and unstuck EMA
-inputs retain their own update rules. GPU fitness and service checkpoints
-identify this price arithmetic as `compensated_f32_v1`.
+inputs retain their own update rules. EMA Anchor GPU fitness and service
+checkpoints identify this price arithmetic as `compensated_f32_v1`.
 
 ## GPU Trailing Martingale Entry Precision
 
