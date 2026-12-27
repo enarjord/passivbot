@@ -80,6 +80,8 @@ Coin keys that normalize to the same ticker are also rejected instead of overwri
 Backtests and optimizations can apply a prepared `1000PEPE` override to a `PEPE` column when
 the selected venue identifies both names uniquely with the same instrument. Separate columns
 keep separate overrides. Conflicting patches for the same market stop preparation.
+When a suite replaces its coin list, retained override mappings do not change which
+coins the scenario approves or ignores.
 When the venue lists distinct prefixed and plain bases or lacks alias metadata, use the same
 exact CCXT symbol or exchange-qualified market ID in both approved coins and overrides.
 This avoids relying on the ticker cache when loading the config.

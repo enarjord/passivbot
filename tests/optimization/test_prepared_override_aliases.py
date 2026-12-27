@@ -213,3 +213,30 @@ async def test_mixed_scenario_keeps_known_alias_and_admits_new_market(monkeypatc
         members = require_side_universe_sources(cfg, "approved_coins")["long"]
         assert approval_allows_coin(members, "BTC", exchange="binance", market_symbol="BTC/USDT:USDT")
         assert not approval_allows_coin(members, "OTHER", exchange="binance", market_symbol="OTHER/USDT:USDT")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_override", [False, True])
+@pytest.mark.parametrize("ignored", [[], ["DOGE/USDT:USDT"]])
+async def test_replacement_routes_do_not_control_scenario_permissions(monkeypatch, with_override, ignored):
+    from suite_runner import SuiteScenario, apply_scenario, _prepare_scenario_universes
+
+    run, candles, markets, btc, timestamps, _, patch = await prepared_market(
+        monkeypatch, "1000PEPE", "binance", "USDT", suite=True,
+    )
+    if not with_override:
+        run["coin_overrides"] = {}
+    coins = ["PEPE", "BTC"]
+    scenario = SuiteScenario("mixed", None, None, coins, ignored, coin_sources={"BTC": "bybit"})
+    kwargs = dict(master_coins=coins, master_ignored=[], available_exchanges=["binance", "bybit"])
+    contexts = _prepare_scenario_universes(run, [scenario], **kwargs)
+    for context in (None, contexts["mixed"]):
+        cfg, columns = apply_scenario(
+            run, scenario, **kwargs, available_coins=set(coins), prepared_universe=context,
+        )
+        assert set(columns) == set(coins)
+        assert _get_backtest_coin_override(cfg, markets, "binance", "PEPE") == (patch if with_override else {})
+        cfg["backtest"]["coins"] = {"combined": ["BTC"]}
+        rows = {"BTC": dict(markets["PEPE"], exchange="bybit", symbol="BTC/USDT:USDT")}
+        payload = build_backtest_payload(candles, rows, cfg, "combined", btc, timestamps)
+        assert payload.bot_params_list[0]["long"]["wallet_exposure_limit_ratio"] == -1.0

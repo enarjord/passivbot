@@ -100,7 +100,7 @@ _SCENARIO_KEYS = frozenset(
 
 from config.universe import require_side_universe_sources
 from config.universe import set_side_universe_sources
-from config.universe import PreparedUniverseSnapshot, ResolvedCoinList
+from config.universe import PreparedUniverseSnapshot, ResolvedCoinList, membership_aliases
 
 @dataclass(frozen=True)
 class SuiteScenario:
@@ -229,6 +229,7 @@ def _install_prepared_scenario_universe(config, prepared, *, available_coins, co
                 continue
             routing = entry.market_aliases or next((item.market_aliases for item in prepared.membership
                 if item.field == "approved_coins" and item.side == entry.side), None)
+            routing = membership_aliases(routing)
             members = ((list(entry.members) if field == "ignored_coins" else
                         routing.within_columns(entry.members, available_coins)) if routing is not None else
                        _reconcile_suite_identifiers_to_available(entry.members, available_coins, exchanges))
@@ -463,9 +464,7 @@ def _normalized_coin_set(value: Any, exchanges: Sequence[str] = (), *, prepared_
         resolved_symbols = set()
         for exchange in exchanges:
             try:
-                # Side comparison uses literal labels for unresolved markets.
-                symbol = (prepared_aliases.resolve_identifier(coin, exchange, require_complete=False)
-                          if prepared_aliases is not None
+                symbol = (prepared_aliases.resolve_identifier(coin, exchange) if prepared_aliases is not None
                           else coin_to_symbol(coin, exchange, verbose=False))
                 resolved_symbols.add(
                     f"{qualified_exchange}::{symbol}"
@@ -561,7 +560,7 @@ def validate_suite_side_coin_lists(
         value = require_side_universe_sources(config, field)
         resolved = {}
         for side in ("long", "short"):
-            routing = approvals[side].market_aliases if type(approvals[side]) is ResolvedCoinList else None
+            routing = membership_aliases(approvals[side].market_aliases) if type(approvals[side]) is ResolvedCoinList else None
             resolved[side] = _normalized_coin_set(value[side], exchanges, prepared_aliases=routing)
         long_coins, short_coins = resolved["long"], resolved["short"]
         if long_coins == short_coins:
@@ -762,16 +761,24 @@ def _config_for_dataset_window(
     return cfg
 
 
+def _replacement_routes(previous, members):
+    """Reuse market evidence for overrides while the replacement owns membership."""
+    if type(previous) is ResolvedCoinList and previous.market_aliases is not None:
+        facts = previous.market_aliases.for_bound_inputs(members, override_only=True)
+        if any(labels for _, labels, _ in facts.venues):
+            return facts
+    return None
+
+
 def _preload_config(base_config, coins, ignored=None):
     """Select preload membership without dropping frozen market routes for warmup."""
-    from config.universe import ResolvedCoinList, materialize_side_universe_sources
+    from config.universe import materialize_side_universe_sources
 
     cfg = deepcopy(base_config)
     approvals = require_side_universe_sources(cfg, "approved_coins")
     materialize_side_universe_sources(
         cfg, "approved_coins", {side: list(coins) for side in approvals},
-        market_aliases={side: value.market_aliases if type(value) is ResolvedCoinList else None
-                        for side, value in approvals.items()},
+        market_aliases={side: _replacement_routes(value, coins) for side, value in approvals.items()},
     )
     if ignored is not None:
         materialize_side_universe_sources(
@@ -1487,22 +1494,16 @@ def _materialize_scenario_universe(
         for side, members in values.items():
             if field == "approved_coins" and members == ["all"]:
                 members = sorted(available_coins)
-            routing = aliases.get(side)
+            routing = membership_aliases(aliases.get(side))
             if field == "ignored_coins":
                 approval = require_side_universe_sources(prepared_base, "approved_coins")[side]
-                routing = approval.market_aliases if type(approval) is ResolvedCoinList else None
+                routing = membership_aliases(approval.market_aliases) if type(approval) is ResolvedCoinList else None
             members = (list(members) if field == "ignored_coins" and routing is not None else
                        _reconcile_suite_identifiers_to_available(members, available_coins, exchanges,
                        prepared_aliases=routing) if routing is not None else
                        _reconcile_suite_identifiers_to_available(members, available_coins, exchanges))
             if field == "approved_coins" and side in unresolved:
-                # A replacement list owns membership. Keep proven routes for
-                # its markets, leaving new columns on literal admission.
-                previous = base_values.get(side)
-                if type(previous) is ResolvedCoinList and previous.market_aliases is not None:
-                    facts = previous.market_aliases.for_bound_inputs(members)
-                    if any(labels for _, labels, _ in facts.venues):
-                        aliases[side] = facts
+                aliases[side] = _replacement_routes(base_values.get(side), members)
             acquired.setdefault(side, tuple(members))
             if field == "approved_coins" and columns is not None:
                 members = [coin for coin in members if coin in columns]
@@ -1576,7 +1577,7 @@ def apply_scenario(
         list(scenario.exchanges) if scenario.exchanges else available_exchange_list
     )
     approvals = require_side_universe_sources(prepared_base, "approved_coins")
-    routing = approvals["long"].market_aliases if type(approvals["long"]) is ResolvedCoinList else None
+    routing = membership_aliases(approvals["long"].market_aliases) if type(approvals["long"]) is ResolvedCoinList else None
     scenario_coins = _reconcile_suite_identifiers_to_available(
         scenario_coins, available_coins, scenario_exchanges, prepared_aliases=routing)
 
