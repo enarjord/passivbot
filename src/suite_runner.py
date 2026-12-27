@@ -100,7 +100,7 @@ _SCENARIO_KEYS = frozenset(
 
 from config.universe import require_side_universe_sources
 from config.universe import set_side_universe_sources
-from config.universe import PreparedUniverseSnapshot, ResolvedCoinList
+from config.universe import PreparedUniverseSnapshot, ResolvedCoinList, membership_aliases
 
 @dataclass(frozen=True)
 class SuiteScenario:
@@ -229,6 +229,7 @@ def _install_prepared_scenario_universe(config, prepared, *, available_coins, co
                 continue
             routing = entry.market_aliases or next((item.market_aliases for item in prepared.membership
                 if item.field == "approved_coins" and item.side == entry.side), None)
+            routing = membership_aliases(routing)
             members = ((list(entry.members) if field == "ignored_coins" else
                         routing.within_columns(entry.members, available_coins)) if routing is not None else
                        _reconcile_suite_identifiers_to_available(entry.members, available_coins, exchanges))
@@ -559,7 +560,7 @@ def validate_suite_side_coin_lists(
         value = require_side_universe_sources(config, field)
         resolved = {}
         for side in ("long", "short"):
-            routing = approvals[side].market_aliases if type(approvals[side]) is ResolvedCoinList else None
+            routing = membership_aliases(approvals[side].market_aliases) if type(approvals[side]) is ResolvedCoinList else None
             resolved[side] = _normalized_coin_set(value[side], exchanges, prepared_aliases=routing)
         long_coins, short_coins = resolved["long"], resolved["short"]
         if long_coins == short_coins:
@@ -760,6 +761,32 @@ def _config_for_dataset_window(
     return cfg
 
 
+def _replacement_routes(previous, members):
+    """Reuse market evidence for overrides while the replacement owns membership."""
+    if type(previous) is ResolvedCoinList and previous.market_aliases is not None:
+        facts = previous.market_aliases.for_bound_inputs(members, override_only=True)
+        if any(labels for _, labels, _ in facts.venues):
+            return facts
+    return None
+
+
+def _preload_config(base_config, coins, ignored=None):
+    """Select preload membership without dropping frozen market routes for warmup."""
+    from config.universe import materialize_side_universe_sources
+
+    cfg = deepcopy(base_config)
+    approvals = require_side_universe_sources(cfg, "approved_coins")
+    materialize_side_universe_sources(
+        cfg, "approved_coins", {side: list(coins) for side in approvals},
+        market_aliases={side: _replacement_routes(value, coins) for side, value in approvals.items()},
+    )
+    if ignored is not None:
+        materialize_side_universe_sources(
+            cfg, "ignored_coins", {side: list(ignored) for side in approvals},
+        )
+    return cfg
+
+
 def _config_for_dataset_coins(
     base_config: Dict[str, Any],
     scenarios: Sequence[SuiteScenario],
@@ -773,9 +800,7 @@ def _config_for_dataset_coins(
     )
     if not required_coins:
         return base_config
-    cfg = deepcopy(base_config)
-    set_side_universe_sources(cfg, 'approved_coins', list(required_coins))
-    return cfg
+    return _preload_config(base_config, required_coins)
 
 
 def _log_dataset_window(dataset_label: str, window: DatasetWindow) -> None:
@@ -1469,14 +1494,16 @@ def _materialize_scenario_universe(
         for side, members in values.items():
             if field == "approved_coins" and members == ["all"]:
                 members = sorted(available_coins)
-            routing = aliases.get(side)
+            routing = membership_aliases(aliases.get(side))
             if field == "ignored_coins":
                 approval = require_side_universe_sources(prepared_base, "approved_coins")[side]
-                routing = approval.market_aliases if type(approval) is ResolvedCoinList else None
+                routing = membership_aliases(approval.market_aliases) if type(approval) is ResolvedCoinList else None
             members = (list(members) if field == "ignored_coins" and routing is not None else
                        _reconcile_suite_identifiers_to_available(members, available_coins, exchanges,
                        prepared_aliases=routing) if routing is not None else
                        _reconcile_suite_identifiers_to_available(members, available_coins, exchanges))
+            if field == "approved_coins" and side in unresolved:
+                aliases[side] = _replacement_routes(base_values.get(side), members)
             acquired.setdefault(side, tuple(members))
             if field == "approved_coins" and columns is not None:
                 members = [coin for coin in members if coin in columns]
@@ -1550,7 +1577,7 @@ def apply_scenario(
         list(scenario.exchanges) if scenario.exchanges else available_exchange_list
     )
     approvals = require_side_universe_sources(prepared_base, "approved_coins")
-    routing = approvals["long"].market_aliases if type(approvals["long"]) is ResolvedCoinList else None
+    routing = membership_aliases(approvals["long"].market_aliases) if type(approvals["long"]) is ResolvedCoinList else None
     scenario_coins = _reconcile_suite_identifiers_to_available(
         scenario_coins, available_coins, scenario_exchanges, prepared_aliases=routing)
 
@@ -2476,16 +2503,7 @@ async def run_backtest_suite_async(
         available_exchanges=exchanges_list, base_coin_sources=suite_coin_sources,
         base_coins=base_coins, base_ignored=base_ignored, require_runnable=True,
     )
-    master_config = deepcopy(base_config)
-    if isinstance(require_side_universe_sources(master_config, 'approved_coins'), dict):
-        from config.universe import materialize_side_universe_sources
-        materialize_side_universe_sources(master_config, "approved_coins", {side: list(master_coins) for side in ("long", "short")})
-    else:
-        set_side_universe_sources(master_config, 'approved_coins', list(master_coins))
-    if isinstance(require_side_universe_sources(master_config, 'ignored_coins'), dict):
-        materialize_side_universe_sources(master_config, "ignored_coins", {side: list(master_ignored) for side in ("long", "short")})
-    else:
-        set_side_universe_sources(master_config, 'ignored_coins', list(master_ignored))
+    master_config = _preload_config(base_config, master_coins, master_ignored)
 
     candle_interval = int(
         base_config.get("backtest", {}).get("candle_interval_minutes", 1) or 1

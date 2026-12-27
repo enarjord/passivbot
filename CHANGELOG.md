@@ -5,10 +5,11 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Resolve coin age offline for Bybit DYDXUSDT, SHIB1000USDT and VETUSDT so a positive minimum age no longer blocks initial entries indefinitely on these contracts.
+- Preserve prepared coin overrides through backtest warmup, optimizer suites, coupled unstuck
+  spans and checkpoints. A shortened dataset label now receives its override when the venue
+  confirms a unique match. Separate columns retain distinct patches, and resumes reject moved pins.
 
-- Preserve distinct prepared coin overrides through optimizer suites, coupled unstuck spans and
-  checkpoints. This prevents false alias collisions and rejects resumes that move a patch to another coin.
+- Resolve coin age offline for Bybit DYDXUSDT, SHIB1000USDT and VETUSDT so a positive minimum age no longer blocks initial entries indefinitely on these contracts.
 
 - Keep small GPU price EMA updates from disappearing in EMA Anchor, and stop its GPU quotes from
   rounding onto a nearby tick before the directional floor or ceil. Rebuild the extension and start a fresh GPU search after updating.

@@ -18,11 +18,12 @@ class PreparedMarketAliases:
     """Immutable market routing facts acquired with the approval membership."""
     venues: tuple
     unavailable_venues: tuple[str, ...] = ()
+    override_only: bool = False
     fingerprint: str = field(init=False)
     _lookups: tuple = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if (type(self.venues) is not tuple or type(self.unavailable_venues) is not tuple
+        if (type(self.override_only) is not bool or type(self.venues) is not tuple or type(self.unavailable_venues) is not tuple
                 or any(type(exchange) is not str for exchange in self.unavailable_venues)):
             raise TypeError("prepared market aliases must be immutable")
         lookups = []
@@ -38,14 +39,17 @@ class PreparedMarketAliases:
                 raise TypeError("prepared market aliases must contain immutable string facts")
             lookups.append((exchange, MappingProxyType(dict(aliases)), MappingProxyType(dict(native_ids))))
         object.__setattr__(self, "_lookups", tuple(lookups))
-        encoded = json.dumps((self.venues, self.unavailable_venues), separators=(",", ":"), ensure_ascii=True).encode()
+        identity = (self.venues, self.unavailable_venues)
+        if self.override_only:
+            identity += ("override_only",)
+        encoded = json.dumps(identity, separators=(",", ":"), ensure_ascii=True).encode()
         object.__setattr__(self, "fingerprint", hashlib.sha256(encoded).hexdigest())
 
     def __deepcopy__(self, memo):
         return self  # All authoritative contents are immutable.
 
     def __reduce__(self):
-        return (type(self), (self.venues, self.unavailable_venues))
+        return (type(self), (self.venues, self.unavailable_venues, self.override_only))
 
     @staticmethod
     def _resolve(identifier, exchange, aliases):
@@ -60,7 +64,7 @@ class PreparedMarketAliases:
                 return symbol
         return None
 
-    def for_bound_inputs(self, members, ignored=(), *, complete_venues=()):
+    def for_bound_inputs(self, members, ignored=(), *, complete_venues=(), override_only=False):
         """Keep permission and declared-ignore lookup facts, without granting membership."""
         from utils import split_exchange_qualified_market_identifier
 
@@ -82,7 +86,7 @@ class PreparedMarketAliases:
                             break
             selected = tuple((alias, symbols) for alias, symbols in aliases.items() if targets.intersection(symbols))
             venues.append((exchange, selected, tuple((symbol, native[symbol]) for symbol in sorted(targets))))
-        return type(self)(tuple(venues), tuple(sorted(unavailable)))
+        return type(self)(tuple(venues), tuple(sorted(unavailable)), self.override_only or override_only)
 
     def subtract(self, approved, ignored):
         """Apply the existing per-venue alias and partial-survivor rules, without I/O."""
@@ -142,6 +146,17 @@ class PreparedMarketAliases:
                          if exchange in exchanges and (symbol := self._resolve(column, exchange, aliases)) in native]
             result.extend(qualified or [column])
         return tuple(dict.fromkeys(result))
+
+    def alias_route_evidence(self, identifier, column):
+        """A missing or ambiguous label cannot confirm a venue's column binding."""
+        # A partial map may be missing an unrelated market. Require positive
+        # evidence for this pair and reject an explicitly unavailable route.
+        for venue, aliases, _native in self._lookups:
+            symbols = aliases.get(identifier, ())
+            if column not in aliases and not symbols and venue not in self.unavailable_venues:
+                continue
+            unique = len(symbols) == 1 and symbols == aliases.get(column)
+            yield venue, symbols[0] if unique else None
 
     def permits(self, members, coin, exchange, market_symbol):
         from utils import to_standard_exchange_name
@@ -431,6 +446,11 @@ def materialize_side_universe_sources(config, field, values, *, sources=None, ac
         install_bot_policy(config, captured)
 
 
+def membership_aliases(aliases):
+    """Routes retained for override lookup never authorize or restrict replacement lists."""
+    return None if aliases is None or aliases.override_only else aliases
+
+
 def filter_prepared_approvals(config):
     """Derive eligibility from acquired approvals, without reopening their sources."""
     approved = require_side_universe_sources(config, "approved_coins")
@@ -440,20 +460,24 @@ def filter_prepared_approvals(config):
         members = value.acquired_members if type(value) is ResolvedCoinList else tuple(value)
         acquired[side] = members
         aliases[side] = value.market_aliases if type(value) is ResolvedCoinList else None
-        values[side] = (aliases[side].subtract(members, ignored[side]) if aliases[side] is not None
+        routing = membership_aliases(aliases[side])
+        values[side] = (routing.subtract(members, ignored[side]) if routing is not None
                         else [coin for coin in members if coin not in ignored[side]])
         available[side] = value.available_members if type(value) is ResolvedCoinList else None
         if available[side] is not None:
-            values[side] = (aliases[side].within_columns(values[side], available[side]) if aliases[side] is not None
+            values[side] = (routing.within_columns(values[side], available[side]) if routing is not None
                             else [coin for coin in values[side] if coin in available[side]])
     materialize_side_universe_sources(config, "approved_coins", values, acquired_members=acquired,
                                     market_aliases=aliases, available_members=available)
 
 
-def restrict_prepared_columns(previous, columns, aliases):
+def restrict_prepared_columns(previous, columns, aliases, *, available_exchanges=None):
     """A narrower execution context may restrict, but cannot expand, its ceiling."""
     if columns is None:
         return previous
+    aliases = membership_aliases(aliases)
+    if aliases is not None and available_exchanges is not None:
+        columns = aliases.venue_columns(columns, available_exchanges)
     if previous is None:
         return tuple(columns)
     return tuple(aliases.within_columns(previous, columns) if aliases is not None
@@ -466,8 +490,9 @@ def approval_allows_coin(value, coin, *, exchange, market_symbol=None, members=N
     from utils import heuristic_symbol_to_coin, looks_like_exact_market_identifier
 
     members = value if members is None else members
-    if type(value) is ResolvedCoinList and value.market_aliases is not None:
-        matched = value.market_aliases.permits(members, coin, exchange, market_symbol)
+    aliases = membership_aliases(value.market_aliases) if type(value) is ResolvedCoinList else None
+    if aliases is not None:
+        matched = aliases.permits(members, coin, exchange, market_symbol)
         if matched is not None:
             return matched
     coin = normalize_backtest_coin(coin)
@@ -772,9 +797,9 @@ def runtime_universe_snapshot(config, *, available_coins=None, available_exchang
             aliases = value.market_aliases if type(value) is ResolvedCoinList else None
             columns = value.available_members if type(value) is ResolvedCoinList else None
             if field == "approved_coins" and available_coins is not None:
-                selected = (aliases.venue_columns(available_coins, available_exchanges)
-                            if aliases is not None and available_exchanges is not None else available_coins)
-                columns = restrict_prepared_columns(columns, selected, aliases)
+                columns = restrict_prepared_columns(
+                    columns, available_coins, aliases, available_exchanges=available_exchanges,
+                )
             snapshot.append(PreparedUniverseMembership(field, side, tuple(value), acquired, aliases, columns))
     return tuple(snapshot)
 
