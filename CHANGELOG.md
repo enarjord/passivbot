@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Reject optimizer resumes that move an override between distinct prepared coins whose names can otherwise normalize to the same alias.
+
 - Keep small GPU price EMA updates from disappearing in EMA Anchor. Rebuild the extension and start a fresh GPU search after updating.
 
 - Measure GPU cohort completion times before result validation and count training samples

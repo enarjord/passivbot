@@ -187,6 +187,8 @@ Seed evaluation contract:
   Python owns normalized policy violations and ordinary evolutionary F/G transport.
 - Partial scenario-screening observations may select later offspring for full-suite evaluation;
   they must never supply complete fitness, result records or Pareto membership.
+- CPU and GPU fitness snapshots retain prepared coin override keys verbatim. Authored alias
+  resolution belongs to preparation. Building a checkpoint must not resolve those keys again.
 - Incomplete GPU checkpoints own normalized CPU search/cohort state and anchors, without
   device handles or borrowed-memory names. Resume does not require original seed files.
 

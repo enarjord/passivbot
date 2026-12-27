@@ -104,6 +104,78 @@ def test_resume_compares_resolved_coin_override_values_not_file_paths(tmp_path):
     )
 
 
+@pytest.mark.parametrize("coin", ["kPEPE", "1000PEPE"])
+def test_resume_preserves_prepared_override_target_when_alias_map_changes(monkeypatch, coin):
+    import utils
+    from backtest import build_backtest_payload
+    from config.overrides import parse_overrides
+    from optimization.gpu.coin_parameters import build_coin_override_parameters
+    from optimization.native_checkpoint import (
+        CHECKPOINT_VERSION, checkpoint_config, validate_checkpoint,
+    )
+    from optimization.resume_compat import _resume_config_mismatches
+    from tools.gpu_parity import build_parser, fixture_inputs
+
+    config, candles, markets, btc, timestamps = fixture_inputs(
+        build_parser().parse_args(["--fixture", "ema_anchor", "--coins", "1", "--bars", "128"])
+    )
+    config["backtest"]["coins"] = {"binance": [coin]}
+    set_side_universe_sources(config, "approved_coins", {"long": [coin], "short": []})
+    markets[coin] = markets.pop("COIN00")
+    markets[coin]["symbol"] = f"{coin}/USDT:USDT"
+    patch = {"bot": {"long": {"entry_cooldown": {"base_duration_minutes": 37.0}}}}
+    config["coin_overrides"] = {coin: patch}
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {coin: coin})
+    prepared = parse_overrides(config, verbose=False)
+
+    # Re-running the fallback heuristic now would strip the prepared column's prefix.
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {})
+    moved = deepcopy(prepared)
+    moved["coin_overrides"] = {"PEPE": patch}
+    for run, cooldown, expected_patch in ((prepared, 37.0, patch), (moved, 0.0, {})):
+        payload = build_backtest_payload(candles, markets, run, "binance", btc, timestamps)
+        assert payload.bot_params_list[0]["long"]["risk_entry_cooldown_minutes"] == cooldown
+        _, encoded = build_coin_override_parameters(
+            config=run, mss=markets, exchange="binance", coins=[coin], payload=payload,
+            side="long", strategy_kind="ema_anchor",
+        )
+        assert encoded["exact_overrides"] == [expected_patch]
+
+    contract = build_evaluation_contract(prepared)
+    saved = checkpoint_config(prepared, contract)
+    assert _resume_config_mismatches(saved, prepared) == []
+    assert any("evaluation.coin_overrides" in diff for diff in _resume_config_mismatches(saved, moved))
+    assert contract["coin_overrides"] == {coin: patch}
+
+    prepared["optimize"]["backend"] = moved["optimize"]["backend"] = "gpu"
+    gpu_contract = build_evaluation_contract(prepared)
+    state = {
+        "backend": "gpu", "version": CHECKPOINT_VERSION, CONTRACT_KEY: gpu_contract,
+        "resume_config": checkpoint_config(prepared, gpu_contract),
+        "phase": "idle", "algorithm": object(), "sequence": 0, "completed": 0, "screened": 0,
+    }
+    assert validate_checkpoint(state, prepared) is state
+    with pytest.raises(ValueError, match="evaluation contract changed"):
+        validate_checkpoint(state, moved)
+
+
+def test_resume_retains_authored_alias_resolution_and_qualified_overrides(monkeypatch):
+    import utils
+    from config.overrides import parse_overrides
+
+    monkeypatch.setattr(utils, "_load_symbol_to_coin_map", lambda: {})
+    config = _config()
+    patch = {"bot": {"long": {"entry_cooldown": {"base_duration_minutes": 37.0}}}}
+    config["coin_overrides"] = {"1000PEPE": patch, "binance::1000PEPEUSDT": patch}
+    prepared = parse_overrides(config, verbose=False)
+    assert build_evaluation_contract(prepared)["coin_overrides"] == {
+        "PEPE": patch, "binance::1000PEPEUSDT": patch,
+    }
+    config["coin_overrides"]["PEPE"] = patch
+    with pytest.raises(ValueError, match="both normalize to"):
+        parse_overrides(config, verbose=False)
+
+
 def test_resume_ignores_machine_settings_and_overridden_source_values():
     from optimize import _resume_config_mismatches
 

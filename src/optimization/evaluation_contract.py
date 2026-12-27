@@ -73,7 +73,9 @@ def build_evaluation_contract(config: dict) -> dict:
     base_config_path = config.get("live", {}).get("base_config_path")
     if base_config_path is not None:
         effective["live"]["base_config_path"] = base_config_path
-    effective = parse_overrides(effective, verbose=False)
+    # Preparation already resolved authored aliases. Revalidate the patches without
+    # letting a later symbol-map lookup rename the keys used by CPU and GPU replay.
+    effective = parse_overrides(effective, verbose=False, symbol_normalizer=lambda coin: coin)
 
     filters = effective_minimum_cost_filters(effective)
     from config.forager_hysteresis import forager_score_hysteresis
