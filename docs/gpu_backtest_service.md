@@ -618,6 +618,11 @@ Full weighted histories never transfer to the CPU. Saved fitness and checkpoints
 distinguish NVIDIA CUDA, AMD ROCm and Apple Metal. Changes to that contract require fresh
 evaluation; the existing strict config resume checks also remain in force.
 
+EMA Anchor and Trailing Martingale share [compensated price EMAs](ai/features/strategy_runtime.md#gpu-price-ema-precision).
+The residual preserves small changes that can accumulate into a different entry quote.
+Rebuild the extension and start a new EMA Anchor GPU search after this change.
+Float32 prices and tick rounding can still differ from the CPU near a boundary.
+
 [Trailing Martingale entry precision](ai/features/strategy_runtime.md#gpu-trailing-martingale-entry-precision)
 includes a compensated price EMA bootstrap and a directional CUDA specialization for
 passive fills. That specialization appends the original limit and threshold to each

@@ -11,6 +11,8 @@ For repeated cohort throughput, caller-observed completion latency and Pareto
 effects, use the standalone [GPU cohort benchmark](gpu_cohort_benchmark.md).
 
 Native GPU replay primarily uses F32 arithmetic and the declared metric approximations.
+EMA Anchor and Trailing Martingale accumulate small price EMA changes using a
+[compensated update](ai/features/strategy_runtime.md#gpu-price-ema-precision).
 Directional NVIDIA CUDA Trailing Martingale with ordinary market orders disabled uses
 [additional precision for passive fills and the portfolio entry cap](ai/features/strategy_runtime.md#gpu-trailing-martingale-entry-precision).
 Other decision boundaries can still produce different fills and recovery durations. A

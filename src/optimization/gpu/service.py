@@ -35,6 +35,7 @@ from optimization.gpu.core_metrics import metric_mask, finalize_observations
 
 from optimization.gpu.model import (
     MARKET_EXECUTION_TICKS_ABI,
+    EMA_ANCHOR_PRICE_EMA,
     FORAGER_HYSTERESIS_ABI,
     validate_market_order_slippage_fraction,
     adaptive_params,
@@ -573,6 +574,8 @@ def _gpu_proxy_execution_checkpoint_contract(
     }
     from config.entry_cooldown import ADVERSE_RMS_WARMUP_FLOOR_KEY
 
+    if strategy_kind == "ema_anchor":
+        contract["price_ema"] = EMA_ANCHOR_PRICE_EMA
     contract["backtest"][ADVERSE_RMS_WARMUP_FLOOR_KEY] = _adverse_rms_floor_active(
         backtest_params
     )
