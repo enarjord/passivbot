@@ -87,3 +87,30 @@ async def test_trx_perpetual_resolves_reviewed_age_offline(exchange, tmp_path):
     assert facts["TRX"].asset_id == "coinmarketcap:1958"
     assert facts["TRX"].timestamp_ms == 1509422520000
     assert not facts["TRX"].is_provisional
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "native_id", "cmc_id", "timestamp_ms"),
+    [
+        ("DYDX", "DYDXUSDT", 28324, 1631152859999),
+        ("SHIB1000", "SHIB1000USDT", 5994, 1620644459999),
+        ("VET", "VETUSDT", 3077, 1532491259999),
+    ],
+)
+async def test_bybit_reviewed_spot_history_offline(base, native_id, cmc_id, timestamp_ms, tmp_path):
+    """Use the verified spot candle close only for the exact Bybit perpetual."""
+    facts = await resolve_asset_inception(
+        {
+            "matched": [("bybit", market(base, native_id))],
+            "premarket": [("bybit", market(base, native_id, {"isPreListing": True}))],
+            "wrong_base": [("bybit", market("SHIB", native_id))],
+            "wrong_id": [("bybit", market(base, "SHIBUSDT"))],
+        },
+        allow_remote=False,
+        cache_dir=tmp_path,
+    )
+    assert set(facts) == {"matched"}
+    assert facts["matched"].asset_id == f"coinmarketcap:{cmc_id}"
+    assert facts["matched"].timestamp_ms == timestamp_ms
+    assert not facts["matched"].is_provisional

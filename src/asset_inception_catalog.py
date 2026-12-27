@@ -19,6 +19,7 @@ General instrument and price sources:
 - https://coinmarketcap.com/api/documentation/pro-api-reference/cryptocurrency
 
 Only verified replacement assets inherit a predecessor's price observations:
+- ethDYDX to native DYDX: https://www.dydx.foundation/blog/dydx-v3-sunset-governance-token-faqs
 - TON to GRAM: https://ton.org/media/
 - MATIC to POL: https://forum.polygon.technology/t/pip-46-matic-to-pol-migration/19672
 - RNDR to RENDER: https://know.rendernetwork.com/basics/migrating-tokens
@@ -68,6 +69,9 @@ _KRAKEN_BCH_TRADES = "https://api.kraken.com/0/public/Trades?pair=BCHUSD&count=5
 _KRAKEN_CC_TRADES = "https://api.kraken.com/0/public/Trades?pair=CCUSD&count=5&since=1762732800000000000"
 _KRAKEN_DOT_TRADES = "https://api.kraken.com/0/public/Trades?pair=DOTUSD&count=5&since=1597708800000000000"
 _BINANCE_AVAX_PRICES = "https://data.binance.vision/data/spot/monthly/klines/AVAXUSDT/1m/AVAXUSDT-1m-2020-09.zip"
+_BINANCE_DYDX_PRICES = "https://data.binance.vision/data/spot/monthly/klines/DYDXUSDT/1m/DYDXUSDT-1m-2021-09.zip"
+_BINANCE_SHIB_PRICES = "https://data.binance.vision/data/spot/monthly/klines/SHIBUSDT/1m/SHIBUSDT-1m-2021-05.zip"
+_BINANCE_VET_PRICES = "https://data.binance.vision/data/spot/monthly/klines/VETUSDT/1m/VETUSDT-1m-2018-07.zip"
 _BINANCE_FIL_PRICES = "https://data.binance.vision/data/spot/monthly/klines/FILUSDT/1m/FILUSDT-1m-2020-10.zip"
 _BINANCE_MATIC_PRICES = "https://data.binance.vision/data/spot/monthly/klines/MATICBTC/1m/MATICBTC-1m-2019-04.zip"
 _BINANCE_TRX_PRICES = "https://data.binance.vision/data/spot/monthly/klines/TRXBTC/1m/TRXBTC-1m-2017-10.zip"
@@ -127,6 +131,7 @@ _ASSETS = {
         _KRAKEN_DOT_TRADES,
         earliest="2020-08-18T16:39:00Z",
     ),
+    "DYDX": _asset("DYDX", "dYdX (ethDYDX/DYDX)", 28324, "2021-09-09T02:00:59.999Z", _BINANCE_DYDX_PRICES),
     "ENA": _asset("ENA", "Ethena", 30171, "2024-04-02T07:25:00Z"),
     "ETC": _asset("ETC", "Ethereum Classic", 1321, "2016-07-24T13:40:00Z"),
     "ETH": _asset("ETH", "Ethereum", 1027, "2015-08-07T14:45:00Z"),
@@ -153,12 +158,14 @@ _ASSETS = {
     "POL": _asset("POL", "Polygon (MATIC/POL)", 28321, "2019-04-26T15:00:59.999Z", _BINANCE_MATIC_PRICES),
     "QNT": _asset("QNT", "Quant", 3155, "2018-08-10T20:25:00Z"),
     "RENDER": _asset("RENDER", "Render (RNDR/RENDER)", 5690, "2020-06-11T10:10:00Z"),
+    "SHIB": _asset("SHIB", "Shiba Inu", 5994, "2021-05-10T11:00:59.999Z", _BINANCE_SHIB_PRICES),
     "SOL": _asset("SOL", "Solana", 5426, "2020-04-10T04:55:00Z"),
     "SUI": _asset("SUI", "Sui", 20947, "2023-05-03T12:05:00Z"),
     "TAO": _asset("TAO", "Bittensor", 22974, "2023-03-05T23:55:00Z"),
     "TRB": _asset("TRB", "Tellor", 4944, "2019-11-19T01:45:00Z"),
     "TRX": _asset("TRX", "TRON", 1958, "2017-10-31T04:02:00Z", _BINANCE_TRX_PRICES),
     "UNI": _asset("UNI", "Uniswap", 7083, "2020-09-17T01:10:00Z"),
+    "VET": _asset("VET", "VeChain", 3077, "2018-07-25T04:00:59.999Z", _BINANCE_VET_PRICES),
     "WLD": _asset("WLD", "Worldcoin", 13502, "2023-07-24T07:25:00Z"),
     "XLM": _asset("XLM", "Stellar", 512, "2014-08-05T05:40:00Z"),
     "XMR": _asset("XMR", "Monero", 328, "2014-05-21T01:40:00Z"),
@@ -351,6 +358,7 @@ _MARKET_IDS = {
         "okx": "DOT-USDT-SWAP",
         "weex": "DOTUSDT",
     },
+    "DYDX": {"bybit": "DYDXUSDT"},
     "ENA": {
         "binance": "ENAUSDT",
         "bitget": "ENAUSDT",
@@ -615,6 +623,7 @@ _MARKET_IDS = {
         "okx": "UNI-USDT-SWAP",
         "weex": "UNIUSDT",
     },
+    "VET": {"bybit": "VETUSDT"},
     "WLD": {
         "binance": "WLDUSDT",
         "bitget": "WLDUSDT",
@@ -682,6 +691,7 @@ _MARKET_ASSETS = {
 }
 _MARKET_ASSETS.update(
     {
+        ("bybit", "SHIB1000USDT"): ("SHIB", "SHIB1000"),
         ("binance", "TONUSDT"): ("GRAM", "TON"),
         ("okx", "MATIC-USDT-SWAP"): ("POL", "MATIC"),
         ("okx", "RNDR-USDT-SWAP"): ("RENDER", "RNDR"),
