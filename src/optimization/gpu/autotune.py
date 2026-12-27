@@ -273,8 +273,8 @@ class BatchController:
         elif self.can_trial() and self.can_grow():
             self._start_trial(trial, rate)
 
-    def observe(self, count, seconds, *, evidence_seconds=None, cold=None):
-        """Return true when a complete evidence window has been consumed."""
+    def observe(self, count, seconds, *, evidence_seconds=None, cold=None) -> bool | None:
+        """Return None for ignored work, False for pending evidence, True for a consumed window."""
         # Callers can require full batches. The async service learns actual
         # dispatch shapes, including warm partial request cohorts.
         if (not 1 <= count <= self.width
@@ -311,7 +311,7 @@ class BatchController:
                        and len(self.samples) == 1 and self.seconds >= self.min_seconds)
         self.single_full_window = single_full
         if not (single_full or complete or long_complete):
-            return
+            return False
         if self.rate_aggregation in {"per_count", "largest_count"}:
             candidates = sum(count * frequency for count, frequency in self._count_frequencies.items())
             duration = math.fsum(statistics.median(self._durations_by_count[count]) * frequency

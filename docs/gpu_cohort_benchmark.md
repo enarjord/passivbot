@@ -132,7 +132,11 @@ Interpret timings by their scope:
   Compiler and packing caches are retained and may be reused; these samples are
   not cold machine/compiler times. Both paths use the same dispatch work budget.
 - Latency is observed by the caller after submission and includes queueing and
-  caller collection overhead. Internal microbatch completions may share a timestamp.
+  caller collection overhead. The benchmark timestamps all results before validating
+  the cohort. Internal microbatch completions may share a timestamp.
+- The tuner reports which successful batches supplied evidence. A cold or split batch
+  can appear in the batch list without training the tuner. A single warm full-width
+  CUDA Max batch can complete a window even when pending samples return to zero.
 - Memory fields measure Torch allocated/reserved bytes during each service run,
   including its starting allocator cache. They omit allocations outside Torch and
   do not establish total device VRAM or process-memory peaks.
