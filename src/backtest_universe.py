@@ -5,7 +5,7 @@ from typing import Any, Sequence
 
 from config.access import require_config_value, require_live_value
 from config.shared_bot import require_grouped_bot_value
-from utils import heuristic_symbol_to_coin, looks_like_exact_market_identifier
+from utils import heuristic_symbol_to_coin, looks_like_exact_market_identifier, to_standard_exchange_name
 
 
 POSITION_SIDES = ("long", "short")
@@ -68,8 +68,9 @@ def prepared_override_aliases(config, *, target=None):
         for venue, symbols in routes.items():
             if len(symbols) != 1 or None in symbols:
                 continue
-            if isinstance(datasets, dict) and (
-                key in (datasets.get(venue) or ()) or key in (datasets.get("combined") or ())
+            if isinstance(datasets, dict) and any(
+                to_standard_exchange_name(name) in (venue, "combined") and key in (columns or ())
+                for name, columns in datasets.items()
             ):
                 continue
             yield column, key, venue, next(iter(symbols))

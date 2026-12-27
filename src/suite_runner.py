@@ -463,7 +463,9 @@ def _normalized_coin_set(value: Any, exchanges: Sequence[str] = (), *, prepared_
         resolved_symbols = set()
         for exchange in exchanges:
             try:
-                symbol = (prepared_aliases.resolve_identifier(coin, exchange) if prepared_aliases is not None
+                # Side comparison uses literal labels for unresolved markets.
+                symbol = (prepared_aliases.resolve_identifier(coin, exchange, require_complete=False)
+                          if prepared_aliases is not None
                           else coin_to_symbol(coin, exchange, verbose=False))
                 resolved_symbols.add(
                     f"{qualified_exchange}::{symbol}"
@@ -760,6 +762,24 @@ def _config_for_dataset_window(
     return cfg
 
 
+def _preload_config(base_config, coins, ignored=None):
+    """Select preload membership without dropping frozen market routes for warmup."""
+    from config.universe import ResolvedCoinList, materialize_side_universe_sources
+
+    cfg = deepcopy(base_config)
+    approvals = require_side_universe_sources(cfg, "approved_coins")
+    materialize_side_universe_sources(
+        cfg, "approved_coins", {side: list(coins) for side in approvals},
+        market_aliases={side: value.market_aliases if type(value) is ResolvedCoinList else None
+                        for side, value in approvals.items()},
+    )
+    if ignored is not None:
+        materialize_side_universe_sources(
+            cfg, "ignored_coins", {side: list(ignored) for side in approvals},
+        )
+    return cfg
+
+
 def _config_for_dataset_coins(
     base_config: Dict[str, Any],
     scenarios: Sequence[SuiteScenario],
@@ -773,9 +793,7 @@ def _config_for_dataset_coins(
     )
     if not required_coins:
         return base_config
-    cfg = deepcopy(base_config)
-    set_side_universe_sources(cfg, 'approved_coins', list(required_coins))
-    return cfg
+    return _preload_config(base_config, required_coins)
 
 
 def _log_dataset_window(dataset_label: str, window: DatasetWindow) -> None:
@@ -1477,6 +1495,14 @@ def _materialize_scenario_universe(
                        _reconcile_suite_identifiers_to_available(members, available_coins, exchanges,
                        prepared_aliases=routing) if routing is not None else
                        _reconcile_suite_identifiers_to_available(members, available_coins, exchanges))
+            if field == "approved_coins" and side in unresolved:
+                # A replacement list owns membership. Keep proven routes for
+                # its markets, leaving new columns on literal admission.
+                previous = base_values.get(side)
+                if type(previous) is ResolvedCoinList and previous.market_aliases is not None:
+                    facts = previous.market_aliases.for_bound_inputs(members)
+                    if any(labels for _, labels, _ in facts.venues):
+                        aliases[side] = facts
             acquired.setdefault(side, tuple(members))
             if field == "approved_coins" and columns is not None:
                 members = [coin for coin in members if coin in columns]
@@ -2476,16 +2502,7 @@ async def run_backtest_suite_async(
         available_exchanges=exchanges_list, base_coin_sources=suite_coin_sources,
         base_coins=base_coins, base_ignored=base_ignored, require_runnable=True,
     )
-    master_config = deepcopy(base_config)
-    if isinstance(require_side_universe_sources(master_config, 'approved_coins'), dict):
-        from config.universe import materialize_side_universe_sources
-        materialize_side_universe_sources(master_config, "approved_coins", {side: list(master_coins) for side in ("long", "short")})
-    else:
-        set_side_universe_sources(master_config, 'approved_coins', list(master_coins))
-    if isinstance(require_side_universe_sources(master_config, 'ignored_coins'), dict):
-        materialize_side_universe_sources(master_config, "ignored_coins", {side: list(master_ignored) for side in ("long", "short")})
-    else:
-        set_side_universe_sources(master_config, 'ignored_coins', list(master_ignored))
+    master_config = _preload_config(base_config, master_coins, master_ignored)
 
     candle_interval = int(
         base_config.get("backtest", {}).get("candle_interval_minutes", 1) or 1

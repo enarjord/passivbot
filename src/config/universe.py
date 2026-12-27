@@ -145,12 +145,13 @@ class PreparedMarketAliases:
 
     def alias_route_evidence(self, identifier, column):
         """A missing or ambiguous label cannot confirm a venue's column binding."""
+        # A partial map may be missing an unrelated market. Require positive
+        # evidence for this pair and reject an explicitly unavailable route.
         for venue, aliases, _native in self._lookups:
             symbols = aliases.get(identifier, ())
-            if column not in aliases and not symbols:
+            if column not in aliases and not symbols and venue not in self.unavailable_venues:
                 continue
-            unique = (venue not in self.unavailable_venues and len(symbols) == 1
-                      and symbols == aliases.get(column))
+            unique = len(symbols) == 1 and symbols == aliases.get(column)
             yield venue, symbols[0] if unique else None
 
     def permits(self, members, coin, exchange, market_symbol):
@@ -165,11 +166,11 @@ class PreparedMarketAliases:
                 return target is not None and any(self._resolve(value, exchange, aliases) == target for value in members)
         return False
 
-    def resolve_identifier(self, identifier, exchange):
+    def resolve_identifier(self, identifier, exchange, *, require_complete=True):
         from utils import UnknownMarketIdentifier, to_standard_exchange_name
 
         exchange = to_standard_exchange_name(exchange)
-        if exchange in self.unavailable_venues:
+        if require_complete and exchange in self.unavailable_venues:
             raise ValueError(f"prepared market alias facts unavailable on {exchange}; prepare universe membership")
         for venue, aliases, _native in self._lookups:
             if venue == exchange:
