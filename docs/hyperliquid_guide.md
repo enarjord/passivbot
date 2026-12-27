@@ -3,10 +3,7 @@
 ### Hyperliquid account creation
 
 1. Go to https://app.hyperliquid.xyz/ and create an account by connecting a third party wallet (more secure) or using email (less secure).
-2. Click the "Deposit" button to transfer USDC (not USDT, USDC.E or any other stablecoin) via the Arbitrum network to your account's address.
-   - If the connected wallet already holds native USDC on Arbitrum One, skip bridging.
-   - Otherwise, receive native USDC (chain ID 42161, contract `0xaf88d065e77c8cC2239327C5EDb3A432268e5831`) in the user-controlled wallet connected to Hyperliquid, and keep ETH for gas.
-   - Check the settled balance, then use Hyperliquid's own Deposit flow. Never send bridge output to an API wallet or deposit contract. Passivbot credentials stay local.
+2. Open Deposit in [Hyperliquid](https://app.hyperliquid.xyz/). If you connected a wallet, follow the prompts to deposit from that wallet. If you signed in with email, use the deposit address, asset and network shown in the Deposit window. Never send funds to the API wallet created in step 3. See Hyperliquid's [onboarding guide](https://hyperliquid.gitbook.io/hyperliquid-docs/onboarding/how-to-start-trading) for network and funding details.
 3. Navigate to "More" -> "API" and follow instructions to create an API wallet (agent wallet).
 
 ### Passivbot setup
