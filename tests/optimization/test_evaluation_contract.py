@@ -176,6 +176,13 @@ def test_resume_retains_authored_alias_resolution_and_qualified_overrides(monkey
         parse_overrides(config, verbose=False)
 
 
+def test_contract_rejects_blank_prepared_coin():
+    config = _config()
+    config["coin_overrides"] = {"   ": {}}
+    with pytest.raises(ValueError, match="not a valid coin or symbol"):
+        build_evaluation_contract(config)
+
+
 def test_resume_ignores_machine_settings_and_overridden_source_values():
     from optimize import _resume_config_mismatches
 

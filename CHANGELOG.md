@@ -5,7 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
-- Reject optimizer resumes that move an override between distinct prepared coins whose names can otherwise normalize to the same alias.
+- Preserve distinct prepared coin overrides through optimizer suites, coupled unstuck spans and
+  checkpoints. This prevents false alias collisions and rejects resumes that move a patch to another coin.
 
 - Keep small GPU price EMA updates from disappearing in EMA Anchor. Rebuild the extension and start a fresh GPU search after updating.
 

@@ -33,6 +33,8 @@ reusing native GPU metrics. Importing starting candidate configs for fresh evalu
 Moving an override file without changing its resolved values does not change this contract.
 Resume compares the resolved coin keys as well as their patches. Moving an override to a
 different prepared coin requires fresh evaluation, even if the patch is unchanged.
+Scenarios that inherit coin patches or edit their fields retain the prepared keys through
+unstuck span coupling. A replacement `coin_overrides` map resolves aliases during suite preparation.
 Override files are resolved before CPU candidate evaluation and snapshotting. Every backend records
 the effective external suite and scenario filter, with prepared concrete scenario dates and resolved
 per-scenario coin patches. Prepared candidates use those same frozen patches, so later file edits
