@@ -967,8 +967,11 @@ inline int ema_anchor_quote_tick(
     float remainder = reciprocal ? fma(ema, per_unit, -count)
                                  : fma(-count, price_step, ema) / price_step;
     if (ema == close && touch_down == touch_up && residual == 0.0f) {
-        count = float(touch_down);
-        remainder = 0.0f;
+        // A positive int32 tick can have seven more significant bits than
+        // f32. Split those bits before converting the prepared count.
+        const int low = touch_down > (1 << 24) ? (touch_down & 127) : 0;
+        count = float(touch_down - low);
+        remainder = float(low);
     } else {
         remainder += reciprocal ? residual * per_unit : residual / price_step;
     }

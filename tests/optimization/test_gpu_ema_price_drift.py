@@ -224,6 +224,11 @@ def test_ema_anchor_quote_ticks_match_rust_near_boundaries(tmp_path, run, price_
         closes[6:10] = [90000.03, 90000.03, 90000.01, 90000.01]
         weights[6:10] = [1.5, 1.5, 0.25, 0.25]
         offsets[:10] = 0
+    if on_tick and price_step == 0.0001:
+        # Flat prepared counts retain odd ticks beyond the precision of f32.
+        closes[:6] = np.repeat([1677.7217, 3355.4435, 13421.7735], 2)
+        weights[:6] = 0.25
+        offsets[:6] = 0
     touch = np.stack(_directional_touch_ticks(closes, price_step)[:2], axis=1).astype(np.int32)
     bars = np.ones((lanes, 4), dtype=np.float32)
     bars[:, :3] = closes[:, None]
