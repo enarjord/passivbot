@@ -92,6 +92,7 @@ struct EmaMulticoinSideState {
     float ema0[MAX_COINS];
     float ema1[MAX_COINS];
     float ema2[MAX_COINS];
+    float ema_residual[3][MAX_COINS];
     float volatility_1m[MAX_COINS];
     float volatility_1m_num[MAX_COINS];
     float volatility_1m_den[MAX_COINS];
@@ -436,6 +437,9 @@ inline void init_ema_multicoin_side_state(
         side.ema0[c] = seed_close;
         side.ema1[c] = seed_close;
         side.ema2[c] = seed_close;
+        side.ema_residual[0][c] = 0.0f;
+        side.ema_residual[1][c] = 0.0f;
+        side.ema_residual[2][c] = 0.0f;
         side.volatility_1m[c] = 0.0f;
         side.volatility_1m_num[c] = 0.0f;
         side.volatility_1m_den[c] = 0.0f;
@@ -606,14 +610,14 @@ inline void update_ema_multicoin_side_indicators(
 #if PASSIVBOT_UNSTUCK_EMA_ENABLED
         update_unstuck_ema_band(side.unstuck_ema[c], close);
 #endif
-        side.ema0[c] = fma(
-            side.alpha0_coin[c], close - side.ema0[c], side.ema0[c]
+        advance_price_ema(
+            side.ema0[c], side.ema_residual[0][c], close, side.alpha0_coin[c]
         );
-        side.ema1[c] = fma(
-            side.alpha1_coin[c], close - side.ema1[c], side.ema1[c]
+        advance_price_ema(
+            side.ema1[c], side.ema_residual[1][c], close, side.alpha1_coin[c]
         );
-        side.ema2[c] = fma(
-            side.alpha2_coin[c], close - side.ema2[c], side.ema2[c]
+        advance_price_ema(
+            side.ema2[c], side.ema_residual[2][c], close, side.alpha2_coin[c]
         );
         if (side.alpha_1m_coin[c] > 0.0f && high >= low) {
             side.volatility_1m[c] = update_bias_corrected_ema(
@@ -646,15 +650,15 @@ inline void update_ema_multicoin_side_indicators(
         }
         if (can_bootstrap && !side.market_ema_bootstrapped[c]) {
             bool observed;
-            const float a = coin_override_or(coin_overrides, c, 1, config.ema_span_0_candles);
-            const float b = coin_override_or(coin_overrides, c, 2, config.ema_span_1_candles);
-            const float derived = sqrt(fmax(a * b, 1.0f));
-            const float lo = fmin(a, fmin(b, derived));
-            const float hi = fmax(a, fmax(b, derived));
-            const float mid = a + b + derived - lo - hi;
-            side.ema0[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, lo, bootstrap_counts[c * 10 + 0], 0, observed);
-            side.ema1[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, mid, bootstrap_counts[c * 10 + 1], 0, observed);
-            side.ema2[c] = bootstrap_market_ema(bars, hour_log_ranges, k, first_valid, c, coin_count, hi, bootstrap_counts[c * 10 + 2], 0, observed);
+            side.ema0[c] = bootstrap_price_ema(
+                bars, k, first_valid, c, coin_count, side.alpha0_coin[c],
+                bootstrap_counts[c * 10 + 0], side.ema_residual[0][c]);
+            side.ema1[c] = bootstrap_price_ema(
+                bars, k, first_valid, c, coin_count, side.alpha1_coin[c],
+                bootstrap_counts[c * 10 + 1], side.ema_residual[1][c]);
+            side.ema2[c] = bootstrap_price_ema(
+                bars, k, first_valid, c, coin_count, side.alpha2_coin[c],
+                bootstrap_counts[c * 10 + 2], side.ema_residual[2][c]);
             if (side.alpha_1m_coin[c] > 0.0f)
                 side.volatility_1m[c] = bootstrap_bias_corrected_ema(bars, hour_log_ranges, k, first_valid, c, coin_count,
                     coin_override_or(coin_overrides, c, 9, config.offset_log_range_ema_span_candles), bootstrap_counts[c * 10 + 6], 1,

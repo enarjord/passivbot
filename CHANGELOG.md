@@ -5,6 +5,8 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Keep small GPU price EMA updates from disappearing in EMA Anchor. Rebuild the extension and start a fresh GPU search after updating.
+
 - Measure GPU cohort completion times before result validation and count training samples
   accepted by the batch tuner, including a full CUDA Max window consumed in one batch.
 

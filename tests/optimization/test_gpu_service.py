@@ -262,6 +262,7 @@ def test_gpu_proxy_execution_checkpoint_contract_tracks_effective_inputs():
         btc_prices=btc_prices + np.array([0.0, 1.0, 0.0]),
     )
 
+    assert original["price_ema"] == "compensated_f32_v1"
     assert changed != original
     assert changed_timestamps != original
     assert changed_hlcvs != original
