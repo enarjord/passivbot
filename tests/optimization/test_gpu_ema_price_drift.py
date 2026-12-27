@@ -44,7 +44,7 @@ kernel void drift_probe(
 _QUOTE_PROBE = r"""
 kernel void quote_probe(
     constant float* bars, constant int* touch, constant float* settings,
-    constant float* overrides, constant float* offsets, device int* result,
+    constant float* overrides, constant float* offsets, constant float* weights, device int* result,
     uint b [[thread_position_in_grid]]
 ) {
     bars += b * 4;
@@ -55,12 +55,15 @@ kernel void quote_probe(
     config.twel = 1;
     config.n_positions = 1;
     config.offset_base = offsets[b];
+    config.inventory_offset_exposure_coefficient = weights[b];
     EmaMulticoinSideState side;
     init_ema_multicoin_side_state(side, config, settings, overrides, 1);
     side.ema0[0] = side.ema1[0] = side.ema2[0] = bars[2];
     side.ema_residual[0][0] = side.ema_residual[1][0] = side.ema_residual[2][0] = 0;
     side.selected[0] = true;
-    JointPortfolioAccount account = init_joint_portfolio_account(1e9f);
+    side.psize[0] = weights[b] > 0 ? 1.0f : 0.0f;
+    side.pprice[0] = bars[2];
+    JointPortfolioAccount account = init_joint_portfolio_account(weights[b] > 0 ? 2 * bars[2] : 1e9f);
     generate_ema_multicoin_side_orders(
         side, config, account, bars, touch, touch, settings, overrides,
         0, 1, (b & 1u) != 0, true, 1, 1, 0, false, 0, 0ul
@@ -211,24 +214,34 @@ def test_ema_anchor_quote_ticks_match_rust_near_boundaries(tmp_path, run, price_
         assert near.sum() > 256
         # Move the remaining lanes to unambiguous mid-tick controls.
         closes[~near] = ((base + 0.5) * price_step / (1.0 + sign * offsets)).astype(np.float32)[~near]
+    weights = np.zeros(lanes, dtype=np.float32)
+    if on_tick and price_step == 0.01:
+        # A half-wallet position shifts a 90,000 quote by 4,500,000 ticks.
+        # With weight two the bid is exactly zero, even when packing loses cents.
+        closes[:6] = [90000, 90000, 50000, 50000, 131073.07, 131073.07]
+        weights[:6] = [1, 1, 2, 1, 2, 1]
+        offsets[:6] = 0
     touch = np.stack(_directional_touch_ticks(closes, price_step)[:2], axis=1).astype(np.int32)
     bars = np.ones((lanes, 4), dtype=np.float32)
     bars[:, :3] = closes[:, None]
     settings = np.tile(np.array(
         [.001, price_step, .001, 1, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0], dtype=np.float32), (lanes, 1))
-    arrays = [bars, touch, settings, np.full(34, np.nan, dtype=np.float32), offsets.astype(np.float32)]
+    arrays = [bars, touch, settings, np.full(34, np.nan, dtype=np.float32), offsets.astype(np.float32), weights]
     shader = "#define PASSIVBOT_HSL_LOOKBACK 0\n" + rust.mps_ema_anchor_multicoin_source_py()
 
     expected = []
     for lane in range(lanes):
         flat = np.full(3, closes[lane])
+        weight = float(weights[lane])
+        balances = 2 * flat if weight else np.ones(3)
+        sizes = np.full(3, (-1.0 if lane % 2 else 1.0) if weight else 0.0)
         bids, asks = rust.calc_ema_anchor_quote_series_py(
             "short" if lane % 2 else "long", np.arange(3, dtype=np.int64) * 60000,
-            flat, flat, flat, np.ones(3), np.zeros(3), price_step=price_step,
+            flat, flat, flat, balances, sizes, price_step=price_step,
             ema_span_0_minutes=1, ema_span_1_minutes=1, offset_base=float(offsets[lane]),
             offset_log_range_ema_span_minutes=0, offset_log_range_1m_slope=0,
             offset_log_range_ema_span_1h_candles=0, offset_log_range_1h_slope=0,
-            inventory_offset_exposure_coefficient=0,
+            inventory_offset_exposure_coefficient=weight,
         )
         expected.append(round((asks if lane % 2 else bids)[-1] / price_step))
     assert run(shader, _QUOTE_PROBE, "quote_probe", lanes, arrays, tmp_path) == expected

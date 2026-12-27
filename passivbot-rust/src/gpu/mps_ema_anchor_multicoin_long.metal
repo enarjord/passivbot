@@ -945,6 +945,9 @@ inline int ema_anchor_quote_tick(
     thread const EmaMulticoinSideState& side, int c, bool upper, float shift,
     float close, int touch_down, int touch_up, float price_step
 ) {
+    // A nonpositive target cannot open a long. Avoid subtracting two
+    // nearly equal packed prices to decide whether there is an order.
+    if (shift <= -1.0f) return 0;
     float ema = side.ema0[c];
     float residual = side.ema_residual[0][c];
     for (int band = 1; band < 3; ++band) {
@@ -963,16 +966,23 @@ inline int ema_anchor_quote_tick(
     float count = rint(reciprocal ? ema * per_unit : ema / price_step);
     float remainder = reciprocal ? fma(ema, per_unit, -count)
                                  : fma(-count, price_step, ema) / price_step;
-    if (ema == close && touch_down == touch_up) {
-        // A flat on-tick price is off-grid only through its f32 encoding.
+    float offset_ticks;
+    if (ema == close && touch_down == touch_up && residual == 0.0f) {
+        // Use the prepared tick for both the flat band and its offset.
         count = float(touch_down);
         remainder = 0.0f;
+        offset_ticks = count * shift;
+    } else {
+        const float offset = fma(ema, shift, residual);
+        offset_ticks = reciprocal ? offset * per_unit : offset / price_step;
     }
-    const float offset = fma(ema, shift, residual);
-    const float offset_ticks = reciprocal ? offset * per_unit : offset / price_step;
     remainder += offset_ticks;
+    // Snap only to an unambiguous nearby integer. Adding an error bound
+    // unconditionally would shift large, already aligned quotes by whole ticks.
+    const float nearest = rint(remainder);
     const float tolerance = fmax(1.0e-6f, 0x1p-22f * fabs(offset_ticks));
-    return int(count + (upper ? ceil(remainder - tolerance) : floor(remainder + tolerance)));
+    if (tolerance < 0.5f && fabs(remainder - nearest) <= tolerance) remainder = nearest;
+    return int(count) + int(upper ? ceil(remainder) : floor(remainder));
 }
 #pragma STDC FP_CONTRACT ON
 
