@@ -196,7 +196,10 @@ async def test_unrelated_missing_market_cannot_invalidate_confirmed_pair(monkeyp
 
 @pytest.mark.asyncio
 async def test_mixed_scenario_keeps_known_alias_and_admits_new_market(monkeypatch):
-    from config.universe import approval_allows_coin, require_side_universe_sources
+    from config.universe import (
+        approval_allows_coin, filter_prepared_approvals, materialize_universe_snapshot,
+        require_side_universe_sources, runtime_universe_snapshot,
+    )
     from suite_runner import SuiteScenario, apply_scenario, _prepare_scenario_universes
 
     run, _, markets, _, _, _, patch = await prepared_market(
@@ -213,6 +216,14 @@ async def test_mixed_scenario_keeps_known_alias_and_admits_new_market(monkeypatc
         members = require_side_universe_sources(cfg, "approved_coins")["long"]
         assert approval_allows_coin(members, "BTC", exchange="binance", market_symbol="BTC/USDT:USDT")
         assert not approval_allows_coin(members, "OTHER", exchange="binance", market_symbol="OTHER/USDT:USDT")
+
+        # Dataset registration narrows the approval ceiling to the exchange columns.
+        snapshot = runtime_universe_snapshot(cfg, available_coins=coins, available_exchanges=("binance",))
+        restored = materialize_universe_snapshot(cfg, snapshot)
+        filter_prepared_approvals(restored)
+        for side in require_side_universe_sources(restored, "approved_coins").values():
+            assert set(side.available_members) == set(side) == set(coins)
+        assert _get_backtest_coin_override(restored, markets, "binance", "PEPE") == patch
 
 
 @pytest.mark.asyncio

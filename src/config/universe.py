@@ -471,13 +471,15 @@ def filter_prepared_approvals(config):
                                     market_aliases=aliases, available_members=available)
 
 
-def restrict_prepared_columns(previous, columns, aliases):
+def restrict_prepared_columns(previous, columns, aliases, *, available_exchanges=None):
     """A narrower execution context may restrict, but cannot expand, its ceiling."""
     if columns is None:
         return previous
+    aliases = membership_aliases(aliases)
+    if aliases is not None and available_exchanges is not None:
+        columns = aliases.venue_columns(columns, available_exchanges)
     if previous is None:
         return tuple(columns)
-    aliases = membership_aliases(aliases)
     return tuple(aliases.within_columns(previous, columns) if aliases is not None
                  else [coin for coin in previous if coin in columns])
 
@@ -795,9 +797,9 @@ def runtime_universe_snapshot(config, *, available_coins=None, available_exchang
             aliases = value.market_aliases if type(value) is ResolvedCoinList else None
             columns = value.available_members if type(value) is ResolvedCoinList else None
             if field == "approved_coins" and available_coins is not None:
-                selected = (aliases.venue_columns(available_coins, available_exchanges)
-                            if aliases is not None and available_exchanges is not None else available_coins)
-                columns = restrict_prepared_columns(columns, selected, aliases)
+                columns = restrict_prepared_columns(
+                    columns, available_coins, aliases, available_exchanges=available_exchanges,
+                )
             snapshot.append(PreparedUniverseMembership(field, side, tuple(value), acquired, aliases, columns))
     return tuple(snapshot)
 
