@@ -60,6 +60,7 @@ The relay is intended to be a single long-running process per repo checkout:
   - With `exchange` and `user`, streams one selected bot.
   - Without filters, sends startup snapshots for all visible bots, replays recent messages across all visible bots, then streams live updates from all visible bots on one websocket.
   - All snapshot, event, and history messages carry `exchange` and `user` so consumers can differentiate bots.
+  - The relay waits for a newline before delivering each event or history row. If the newline arrives after the relay checks the file size, the row waits for the next poll.
   - A replaced current stream can send `resync_required` before continuing with the new segment. Consult rotated files for missed history.
 
 ## Notes

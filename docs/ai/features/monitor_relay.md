@@ -46,10 +46,12 @@ Replay counts include repeated reads and cannot establish subscriber delivery.
 Log relay poll failures and continue because the monitor root on
 disk remains authoritative.
 
-An unterminated final row in a current stream is an unfinished append. Retain its live byte offset
-and retry after more bytes arrive. Startup priming and replay also defer that row until its newline
-arrives, even if the buffered bytes parse as JSON. Split UTF-8 characters do not prevent delivery
-of preceding complete rows.
+Frame rows on LF within the size observed on the opened file at the start of each read.
+An unterminated final row is an unfinished append, even if its bytes parse as JSON. Retain
+its live byte offset and retry on the next poll after the file grows. Startup priming and
+replay use the same boundary. Scan backwards in bounded blocks so a large unfinished append
+does not need to be buffered. Split UTF-8 characters do not prevent delivery of preceding
+complete rows.
 
 Poll batches yield between groups of live messages to let subscriber writers drain during
 event and history bursts. A subscriber that still overflows receives the resync-required signal.

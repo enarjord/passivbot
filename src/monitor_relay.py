@@ -15,7 +15,7 @@ from aiohttp import web
 
 MonitorKey = tuple[str, str]
 DASHBOARD_STATIC_DIR = Path(__file__).resolve().parent / "monitor_dashboard_static"
-_PRIME_SCAN_BYTES = 64 * 1024
+_ROW_SCAN_BYTES = 64 * 1024
 _ANCHOR_HEAD_BYTES = 256
 _ANCHOR_TAIL_BYTES = 64
 _POLL_YIELD_MESSAGES = 32
@@ -496,25 +496,28 @@ class MonitorRelay:
         self._poll_task = None
 
     @staticmethod
-    def _prime_offset(file: BinaryIO, size: int) -> int:
-        if size == 0:
-            return 0
-        file.seek(size - 1)
-        if file.read(1) == b"\n":
-            return size
+    def _complete_end(file: BinaryIO, size: int, *, start: int = 0, skip: int = 0) -> int:
+        """Find the byte after the last LF, optionally skipping complete rows for replay."""
+        if start >= size:
+            return start
+        if not skip:
+            file.seek(size - 1)
+            if file.read(1) == b"\n":
+                return size
 
-        # Find the start of the last row without reading the previous rows.
-        scan_start = size
-        while scan_start > 0:
-            scan_end = scan_start
-            scan_start = max(0, scan_end - _PRIME_SCAN_BYTES)
-            file.seek(scan_start)
-            newline = file.read(scan_end - scan_start).rfind(b"\n")
-            if newline >= 0:
-                scan_start += newline + 1
-                break
-
-        return scan_start
+        # Scan backwards without buffering a potentially large unfinished append.
+        while size > start:
+            block_start = max(start, size - _ROW_SCAN_BYTES)
+            file.seek(block_start)
+            block = file.read(size - block_start)
+            newline = block.rfind(b"\n")
+            while newline >= 0:
+                if not skip:
+                    return block_start + newline + 1
+                skip -= 1
+                newline = block.rfind(b"\n", 0, newline)
+            size = block_start
+        return start
 
     def _prime_offsets(self) -> None:
         for key in self.discover_keys():
@@ -522,7 +525,7 @@ class MonitorRelay:
                 try:
                     with open(path, "rb") as file:
                         stat = os.fstat(file.fileno())
-                        offset = self._prime_offset(file, stat.st_size)
+                        offset = self._complete_end(file, stat.st_size)
                         self._path_states[path] = _PathState.capture(file, stat, offset)
                 except FileNotFoundError:
                     continue
@@ -588,7 +591,7 @@ class MonitorRelay:
                 # identity of the opened file for both the seek and the cursor.
                 stat = os.fstat(file.fileno())
                 if state is None and not self._initial_prime_completed:
-                    offset = self._prime_offset(file, stat.st_size)
+                    offset = self._complete_end(file, stat.st_size)
                     self._path_states[path] = _PathState.capture(file, stat, offset)
                     return []
                 read_from = 0
@@ -603,31 +606,34 @@ class MonitorRelay:
                         # The predecessor may have unread rows, including when
                         # retention or compression has already removed its inode.
                         messages.append({"type": "resync_required", "reason": "current_segment_changed"})
-                file.seek(read_from)
-                lines = file.readlines()
-                new_offset = file.tell()
-                if lines and not lines[-1].endswith(b"\n"):
-                    new_offset -= len(lines.pop())
-                self._path_states[path] = _PathState.capture(file, stat, new_offset)
+                end = self._complete_end(file, stat.st_size, start=read_from)
+                build = (
+                    self._build_event_message
+                    if path.parent.name == "events"
+                    else self._build_history_message
+                )
+                for entry in self._decode_rows(path, file, stat, "poll", read_from, end):
+                    messages.append(build(entry))
+                self._path_states[path] = _PathState.capture(file, stat, file.tell())
         except FileNotFoundError:
             return []
-        for entry in self._decode_rows(path, stat, "poll", read_from, lines):
-            if path.parent.name == "events":
-                messages.append(self._build_event_message(entry))
-            else:
-                messages.append(self._build_history_message(entry))
         return messages
 
     def _decode_rows(
-        self, path: Path, stat: os.stat_result, mode: str, offset: int, lines: list[bytes]
+        self, path: Path, file: BinaryIO, stat: os.stat_result, mode: str, offset: int, end: int
     ) -> Iterator[dict]:
-        """Account for complete rows in this read, independent of subscriber delivery."""
+        """Account for LF-terminated rows within the opened file's original bounds."""
         stats = self._stream_reads[mode]
         last_seq = None
-        for raw_line in lines:
+        file.seek(offset)
+        while offset < end:
+            raw_line = file.readline(end - offset)
+            if not raw_line.endswith(b"\n"):
+                # The file shrank during this read. Never consume a fragment.
+                file.seek(offset)
+                break
             row_offset = offset
-            # Binary polling retains LF, replay splits on it.
-            offset += len(raw_line) + (mode == "replay")
+            offset += len(raw_line)
             line = raw_line.strip()
             if not line:
                 continue
@@ -694,25 +700,13 @@ class MonitorRelay:
         if limit <= 0:
             return []
         try:
-            with open(path, "rb") as f:
-                stat = os.fstat(f.fileno())
-                position = stat.st_size
-                blocks = []
-                newline_count = 0
-                while position and newline_count <= limit:
-                    size = min(position, 64 * 1024)
-                    position -= size
-                    f.seek(position)
-                    block = f.read(size)
-                    blocks.append(block)
-                    newline_count += block.count(b"\n")
-                # Exclude an unfinished append, even if it already parses.
-                parts = b"".join(reversed(blocks)).split(b"\n")
-                lines = parts[-limit - 1:-1]
-                start = stat.st_size - len(parts[-1]) - sum(map(len, lines)) - len(lines)
+            with open(path, "rb") as file:
+                stat = os.fstat(file.fileno())
+                end = self._complete_end(file, stat.st_size)
+                start = self._complete_end(file, end, skip=limit)
+                return list(self._decode_rows(path, file, stat, "replay", start, end))
         except FileNotFoundError:
             return []
-        return list(self._decode_rows(path, stat, "replay", start, lines))
 
     def _message_ts_ms(self, message: dict) -> int:
         value = message.get("ts")

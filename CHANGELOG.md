@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix the monitor relay occasionally skipping an event or history row and reporting invalid
+  JSON when the writer finishes the row during a poll.
+
 - Blocked unstuck events and monitor details now show the quantity and projected net PnL
   that fit the unstuck sizing rules before the portfolio loss gate. Order sizing is unchanged.
 
