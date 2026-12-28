@@ -167,3 +167,42 @@ def test_failed_reconstruction_does_not_replace_retained_initializer_or_boundary
         evaluate(replay, malformed)
     assert replay.cache_info() == counts
     assert evaluate(replay, current) == before
+
+
+@pytest.mark.parametrize("portfolio", [False, True])
+def test_moving_grids_match_full_replay_across_corrections_and_checkpoints(portfolio):
+    replay, reference = pbr.HslV9Replay(), pbr.HslV9Replay()
+    for minute in range(1, 25):
+        for offset in (500, 1500, 2500):
+            now = minute * MINUTE + offset
+            start = max(0, now - HORIZON)
+            value = facts(minute, start=start, mark=90.0 + offset / 100)
+            snapshot = value["snapshot"]
+            snapshot.update(now=now, balance_at=now - 100, config_at=now)
+            if portfolio:
+                snapshot.update(mode="portfolio", pside=None, symbol=None)
+                if minute >= 3 and minute != 10:
+                    second = facts(minute)["snapshot"]["pairs"][0]
+                    second["symbol"] = "B"
+                    snapshot["pairs"].append(second)
+            grids = []
+            for index, pair in enumerate(snapshot["pairs"]):
+                pair.update(prices={}, position_at=now - 200, mark_at=now - 10, prices_at=now)
+                rows = [
+                    (t, 1, 100.0, 120.0, 70.0, 90.0 + index + (t // MINUTE) % 4, now)
+                    for t in range(max(0, minute - 4) * MINUTE, minute * MINUTE, MINUTE)
+                ]
+                if minute % 5 == 0 and offset == 1500:
+                    rows[-2] = (
+                        (minute - 2) * MINUTE, 1, 100.0, 120.0, 70.0, 75.0, now
+                    )
+                if minute == 13 and offset == 2500:
+                    value["invalidated_price_symbols"] = ["A"]
+                    rows = []
+                grids.append(pbr.HslCandleSource(rows).project(start, now, 0)[0])
+            metadata = json.dumps(value, allow_nan=False)
+            reference.clear_derived_cache()
+            assert replay.evaluate_grids(metadata, grids) == reference.evaluate_grids(metadata, grids)
+            for key, count in replay.cache_info().items():
+                if key not in {"advanced_events", "rebuilds"}:
+                    assert count == reference.cache_info()[key]

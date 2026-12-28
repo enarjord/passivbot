@@ -284,6 +284,14 @@ steps, initializer duplicates and diagnostic event vectors. Routine pruning neve
 remembered drawdown or renews/cancels a known cooldown. A time horizon bounds age, not bytes
 under arbitrary event rates.
 
+A disposable live replay cursor can resume after the last capture when the
+admitted prefix is unchanged. Check overlapping prices and raw fill revisions,
+including identity conflicts, before resuming. Apply later cohorts through the
+same forward replay as a full rebuild. Retain every actual source read needed for
+later corrections. Refresh admission diagnostics, current budget and quote preview
+on every capture. Publish appended prices and steps only after validation succeeds.
+Uncertain ordering, changed support and cache loss use full factual replay.
+
 Live account reads share size and basis in source-ordered blocks. Keep the actual
 position and mark clocks, with capture order breaking source ties. Unchanged
 inventory can still reconcile a late or corrected execution at the first qualifying
