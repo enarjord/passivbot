@@ -3821,6 +3821,57 @@ def test_exhausted_gate_diagnostics_require_a_valid_unstuck_lot(minimum, reason)
     ) == (reason == "loss_gate_blocked")
 
 
+@pytest.mark.parametrize("minimum", [0.1, 2.0])
+def test_blocked_unstuck_event_respects_allowance_and_venue_minimum(minimum):
+    from types import SimpleNamespace
+
+    import passivbot_rust as pbr
+    from live import loss_gate_diagnostics, unstuck_diagnostics
+    from live.event_bus import EventTypes, ListEventSink, LiveEventPipeline
+
+    params = {
+        "n_positions": 1,
+        "total_wallet_exposure_limit_ratio": 1.0,
+        "unstuck_enabled": True,
+        "unstuck_ema_gating_enabled": False,
+        "unstuck_loss_allowance_fraction": 0.01,
+        "unstuck_exposure_trigger_ratio": 0.5,
+    }
+    symbol = make_symbol(
+        0, bid=110.0, ask=110.0, short_pos_size=-10.0, short_pos_price=100.0, short_bp=params
+    )
+    symbol["exchange"].update(qty_step=0.1, min_qty=minimum, taker_fee_fraction=0.0)
+    inp = make_input(
+        balance=1000.0, symbols=[symbol], global_bp=bot_params_pair(short_overrides=params)
+    )
+    inp["global"].update(loss_gate_enabled=True, loss_gate_max_drawdown_fraction=0.0)
+    out = compute(pbr, inp)
+    symbols = {0: "BTC/USDT:USDT"}
+    reconciler.validate_rust_orchestrator_output(out, symbols, inp)
+    diagnostics = out["diagnostics"]
+    stream = ListEventSink()
+    pipeline = LiveEventPipeline(structured_sinks=[stream])
+    bot = SimpleNamespace(_live_event_pipeline=pipeline)
+    try:
+        loss_gate_diagnostics.observe(bot, diagnostics, symbols, inp, 0.0, {"drawdown": 0.0})
+        assert pipeline.flush(timeout=2)
+    finally:
+        assert pipeline.close(timeout=2)
+
+    # At 10 quote per unit, the allowance covers one unit unless the venue minimum binds.
+    qty = max(1.0, minimum)
+    (block,) = [
+        e.data for e in stream.events if e.event_type == EventTypes.REALIZED_LOSS_GATE_BLOCKED
+    ]
+    assert block["qty"] == qty
+    assert block["projected_pnl"] == -10.0 * qty
+    assert block["projected_balance_after"] == 1000.0 - 10.0 * qty
+    unstuck_diagnostics.observe(bot, diagnostics, symbols)
+    lines = unstuck_diagnostics.format_sides(bot._unstuck_native_observation["sides"])
+    expected = f"loss_gate_blocked qty={qty:g} price=110 est_pnl={-10 * qty:g}"
+    assert any(expected in line for line in lines)
+
+
 def test_unstuck_uses_shared_drawdown_with_the_gate_disabled():
     import passivbot_rust as pbr
 

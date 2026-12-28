@@ -209,7 +209,14 @@ normalization within allowance and unchanged quantities that overshoot.
 
 Each native gate block also emits `risk.realized_loss_gate_blocked` to structured and
 monitor sinks with order identity, projected PnL and native balance before, after, peak
-and floor. During degradation the native peak uses the zero drawdown input and cannot
+and floor. For an unstuck block, `qty`, `projected_pnl` and `projected_balance_after`
+use the quantity sized without the portfolio gate, retaining the unstuck allowance,
+exposure floor, venue rounding and minimum. The `loss_gate_blocked` unstuck sample
+reports that signed quantity and net PnL with `selected=false`. The close allocation
+retains the original `proposed_qty` and `proposed_loss` before loss sizing, with zero
+`final_qty` and `estimated_loss` for the block.
+
+During degradation the native peak uses the zero drawdown input and cannot
 measure historical usage. Only the summary reaches console and text. First affected
 plan, changes in affected scope, order type, outcome, count, reason or caps, and clearing
 are immediate. Unchanged summaries repeat after 30 minutes. Memory transitions without

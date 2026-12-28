@@ -2041,16 +2041,21 @@ mod core {
                 _ => None,
             };
             let before = binding.map(|(_, remaining)| remaining);
-            let loss = if selected { self.projection.loss(qty) } else { 0.0 };
+            // The blocked lot still respects the unstuck allowance and venue minimum.
+            // Keep it separate from both the raw proposal and the zero allocation.
+            let blocked_unstuck = self.unstuck.is_some() && reason == "loss_gate_exhausted";
+            let reported_qty = if selected || blocked_unstuck { qty.copysign(order.qty) } else { order.qty };
+            let projected_pnl = self.projection.pnl(reported_qty);
+            let final_qty = if selected { qty } else { 0.0 };
+            let loss = if selected { (-projected_pnl).max(0.0) } else { 0.0 };
             let outcome = if !selected { "blocked" } else if qty < order.qty.abs() { "trimmed" } else { "admitted" };
-            let projected_pnl = self.projection.pnl(order.qty);
             if let Some(state) = gate.filter(|_| reason == "loss_gate_exhausted") {
                 let balance_before = state.balance_floor + state.remaining;
                 diagnostics.loss_gate_blocks.push(LossGateBlock {
                     symbol_idx: order.symbol_idx,
                     pside: order.pside,
                     order_type: order.order_type,
-                    qty: order.qty,
+                    qty: reported_qty,
                     price: order.price,
                     projected_pnl,
                     balance_before,
@@ -2071,11 +2076,11 @@ mod core {
                 } else { reason }.to_string();
                 row.proposed = true;
                 row.selected = selected;
-                row.qty = Some(qty.copysign(order.qty));
+                row.qty = Some(if blocked_unstuck { reported_qty } else { final_qty.copysign(order.qty) });
                 row.price = Some(order.price);
-                row.estimated_pnl = Some(if selected { self.projection.pnl(qty) } else { projected_pnl });
+                row.estimated_pnl = Some(projected_pnl);
                 row.projected_exposure_ratio = self.unstuck.and_then(|unstuck| {
-                    selected.then(|| unstuck.exposure.ratio(qty, self.projection.pnl(qty))).flatten()
+                    selected.then(|| unstuck.exposure.ratio(qty, projected_pnl)).flatten()
                 });
             }
             if input.global.sort_global || !diagnostics.unstuck.is_empty()
@@ -2095,10 +2100,10 @@ mod core {
                     execution_type: self.execution_type,
                     execution_price: self.projection.execution_price,
                     proposed_qty: order.qty,
-                    final_qty: qty.copysign(order.qty),
+                    final_qty: final_qty.copysign(order.qty),
                     price: order.price,
                     estimated_loss: loss,
-                    proposed_loss: (-projected_pnl).max(0.0),
+                    proposed_loss: self.projection.loss(order.qty),
                     headroom_before: before,
                     headroom_after: before.map(|remaining| (remaining - loss).max(0.0)),
                     overshoot: before.map_or(0.0, |remaining| (loss - remaining).max(0.0)),
@@ -2111,20 +2116,13 @@ mod core {
             }
         }
 
-        fn blocked_reason(
+        fn gate_blocked_qty(
             &self,
             input: &OrchestratorInput,
             gate: Option<&RealizedLossGateState>,
-        ) -> &'static str {
-            // A gate block describes a close that would be executable without
-            // the portfolio gate, including venue minimums and the unstuck floor.
-            if gate.is_some_and(|state| state.remaining <= 0.0)
-                && self.size(input, None).is_some()
-            {
-                "loss_gate_exhausted"
-            } else {
-                "no_valid_lot"
-            }
+        ) -> Option<f64> {
+            gate.filter(|state| state.remaining <= 0.0)?;
+            self.size(input, None)
         }
     }
 
@@ -2132,7 +2130,7 @@ mod core {
         pside: PositionSide,
         slot: usize,
         reducers: Vec<CloseCandidate>,
-        blocked_by_loss_gate: Vec<CloseCandidate>,
+        blocked_by_loss_gate: Vec<(CloseCandidate, f64)>,
     }
 
     fn collect_close_positions(
@@ -2236,14 +2234,13 @@ mod core {
                             diagnostics,
                         );
                     } else if candidate.size(input, gate.as_ref()).is_none() {
-                        let reason = candidate.blocked_reason(input, gate.as_ref());
-                        if reason == "loss_gate_exhausted" {
+                        if let Some(qty) = candidate.gate_blocked_qty(input, gate.as_ref()) {
                             // Defer observing loss-gate-blocked reducers until this
                             // position resolves so at most one preferred reducer is
                             // marked loss_gate_exhausted when no reducer fits.
-                            position.blocked_by_loss_gate.push(candidate);
+                            position.blocked_by_loss_gate.push((candidate, qty));
                         } else {
-                            candidate.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                            candidate.observe(input, gate.as_ref(), 0.0, "no_valid_lot", false, diagnostics);
                         }
                     } else {
                         remaining.push(candidate);
@@ -2296,13 +2293,13 @@ mod core {
                         symbol_idx: Some(s.symbol_idx),
                     });
                 }
-                for blocked in &position.blocked_by_loss_gate {
+                for (blocked, qty) in &position.blocked_by_loss_gate {
                     let reason = if picked_unstuck && blocked.unstuck.is_some() {
                         "unstuck_already_selected"
                     } else {
                         "loss_gate_exhausted"
                     };
-                    blocked.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                    blocked.observe(input, gate.as_ref(), *qty, reason, false, diagnostics);
                 }
                 let candidate = &position.reducers[j];
                 for other in position.reducers.iter().skip(1) {
@@ -2317,20 +2314,12 @@ mod core {
                     .blocked_by_loss_gate
                     .iter()
                     .enumerate()
-                    .filter_map(|(k, candidate)| {
-                        if picked_unstuck && candidate.unstuck.is_some() {
-                            return None;
-                        }
-                        candidate.size(input, None).map(|qty| (k, qty))
-                    })
-                    .min_by(|&(a, a_qty), &(b, b_qty)| {
-                        b_qty.total_cmp(&a_qty).then_with(|| {
-                            position.blocked_by_loss_gate[a]
-                                .cmp_priority(&position.blocked_by_loss_gate[b], input)
-                        })
+                    .filter(|(_, (candidate, _))| !(picked_unstuck && candidate.unstuck.is_some()))
+                    .min_by(|(_, (a, a_qty)), (_, (b, b_qty))| {
+                        b_qty.total_cmp(a_qty).then_with(|| a.cmp_priority(b, input))
                     })
                     .map(|(k, _)| k);
-                for (k, blocked) in position.blocked_by_loss_gate.iter().enumerate() {
+                for (k, (blocked, qty)) in position.blocked_by_loss_gate.iter().enumerate() {
                     let reason = if picked_unstuck && blocked.unstuck.is_some() {
                         "unstuck_already_selected"
                     } else if preferred == Some(k) {
@@ -2338,7 +2327,7 @@ mod core {
                     } else {
                         "superseded"
                     };
-                    blocked.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                    blocked.observe(input, gate.as_ref(), *qty, reason, false, diagnostics);
                 }
             }
             s.closes = finalized;
@@ -2369,9 +2358,10 @@ mod core {
                 let order = candidate.commit(input, &mut gate, qty, diagnostics);
                 let per_side = if order.pside == PositionSide::Long { &mut *per_long } else { &mut *per_short };
                 per_side[slot].as_mut().expect("close position remains allocated").closes.push(order);
+            } else if let Some(qty) = candidate.gate_blocked_qty(input, gate.as_ref()) {
+                candidate.observe(input, gate.as_ref(), qty, "loss_gate_exhausted", false, diagnostics);
             } else {
-                let reason = candidate.blocked_reason(input, gate.as_ref());
-                candidate.observe(input, gate.as_ref(), 0.0, reason, false, diagnostics);
+                candidate.observe(input, gate.as_ref(), 0.0, "no_valid_lot", false, diagnostics);
             }
         }
         Ok(())
@@ -6358,6 +6348,38 @@ mod core {
                     assert_eq!(output.diagnostics.unstuck[0].allowance, Some(100.0));
                 }
             }
+        }
+
+        #[test]
+        fn blocked_unstuck_reports_the_quantity_allowed_without_the_gate() {
+            let mut input = unstuck_diagnostic_test_input();
+            input.symbols[0].long.bot_params.unstuck_loss_allowance_fraction = 0.012;
+            input.symbols[0].exchange.taker_fee_fraction = 0.001;
+            let ungated = compute_ideal_orders_for_test(&input).unwrap();
+            let selected = &ungated.diagnostics.unstuck[0];
+            assert!(selected.selected);
+
+            input.global.loss_gate_enabled = true;
+            input.global.loss_gate_max_drawdown_fraction = Some(0.0);
+            let gated = compute_ideal_orders_for_test(&input).unwrap();
+            let diagnostics = &gated.diagnostics;
+            let unstuck = &diagnostics.unstuck[0];
+            let block = diagnostics.loss_gate_blocks.iter()
+                .find(|b| b.order_type == OrderType::CloseUnstuckLong).unwrap();
+            let allocation = diagnostics.close_allocations.iter()
+                .find(|a| a.order_type == block.order_type).unwrap();
+
+            assert!(allocation.proposed_qty.abs() > selected.qty.unwrap().abs());
+            assert_eq!(Some(block.qty), selected.qty);
+            assert_eq!(Some(block.projected_pnl), selected.estimated_pnl);
+            assert_eq!(block.projected_balance_after, block.balance_before + block.projected_pnl);
+            assert_eq!(unstuck.reason, "loss_gate_blocked");
+            assert_eq!(unstuck.qty, selected.qty);
+            assert_eq!(unstuck.estimated_pnl, selected.estimated_pnl);
+            assert!(allocation.proposed_loss > -block.projected_pnl);
+            assert_eq!(allocation.final_qty, 0.0);
+            assert_eq!(allocation.estimated_loss, 0.0);
+            assert!(!gated.orders.iter().any(|o| o.order_type == block.order_type));
         }
 
         #[test]
