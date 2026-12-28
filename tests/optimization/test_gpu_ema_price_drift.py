@@ -1,4 +1,4 @@
-"""Check actual EMA Anchor quote ticks against Rust at float32 resolution limits."""
+"""Check EMA Anchor quote ticks and passive fills against Rust at float32 resolution limits."""
 
 import ctypes
 import shutil
@@ -11,13 +11,16 @@ import pytest
 _PROBE = r"""
 kernel void drift_probe(
     constant float* bars, constant float* hours, constant int* counts, constant int* touch,
-    constant float* settings, constant float* overrides, device int* result,
+    constant int* boundaries, constant float* settings, constant float* overrides, device int* result,
     uint b [[thread_position_in_grid]]
 ) {
-    const int last = 514;
+    settings += b * COIN_COLS;
+    const int n = int(settings[7]) + 1;
+    const int first = n - 4;  // Two decisions, one fill bar each, then the reserved tail.
     const bool short_side = b != 0;
-    bars += b * (last + 1) * 4;
-    touch += b * (last + 1) * 2;
+    bars += b * n * 4;
+    touch += b * n * 2;
+    boundaries += b * n * 2;
     EmaMulticoinSideConfig config = {};
     config.ema_span_0_candles = config.ema_span_1_candles = 2047;
     config.base_qty_fraction = 0.1f;
@@ -25,17 +28,30 @@ kernel void drift_probe(
     config.n_positions = 1;
     EmaMulticoinSideState side;
     init_ema_multicoin_side_state(side, config, settings, overrides, 1);
-    for (int k = 1; k <= last; ++k)
-        update_ema_multicoin_side_indicators(
-            side, config, bars, hours, settings, k, 1, overrides, counts, k >= 2
-        );
-    side.selected[0] = true;
     JointPortfolioAccount account = init_joint_portfolio_account(10000);
-    generate_ema_multicoin_side_orders(
-        side, config, account, bars, touch, touch, settings, overrides,
-        last, 1, short_side, true, 1, 1, 0, false, 0, 0ul
-    );
-    result[b] = side.entry_qty[0] > 0 ? side.entry_tick[0] : 0;
+    EmaMulticoinFillState fills = init_ema_multicoin_fill_state();
+    for (int k = 1; k <= first + 1; ++k) {
+        update_ema_multicoin_side_indicators(
+            side, config, bars, hours, settings, k, 1, overrides, counts, k >= int(settings[8])
+        );
+        if (k < first) continue;
+        side.selected[0] = true;
+        generate_ema_multicoin_side_orders(
+            side, config, account, bars, touch, touch, settings, overrides,
+            k, 1, short_side, true, 1, 1, 0, false, 0, 0ul
+        );
+        // Equal spans, zero offset and flat inventory: the band plus its
+        // residual is the pre-rounding quote. Preserve both float bit patterns.
+        const int row = (int(b) * 2 + k - first) * 4;
+        result[row] = as_type<int>(side.ema0[0]);
+        result[row + 1] = as_type<int>(side.ema_residual[0][0]);
+        result[row + 2] = side.entry_qty[0] > 0 && !side.entry_market[0] ? side.entry_tick[0] : 0;
+        process_ema_multicoin_side_fills(
+            touch, side, account, fills, bars, boundaries, settings, overrides,
+            nullptr, int(b), k + 1, 1, short_side, true, false, 0, false
+        );
+        result[row + 3] = int(side.position_last_fill_k[0]);
+    }
 }
 """
 
@@ -73,15 +89,15 @@ kernel void quote_probe(
 """
 
 
-def _host_ticks(shader, probe_source, name, lanes, arrays, tmp_path):
+def _host_ticks(shader, probe_source, name, lanes, arrays, tmp_path, *, width=1):
     from optimization.gpu.cuda_kernel import cuda_source
 
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler required for scalar CUDA arithmetic")
 
-    # Run the CUDA-lowered indicator and order generators without a device.
-    body = shader[:shader.index("struct EmaMulticoinReducerCandidate")]
+    # Run the CUDA-lowered indicator, order and fill functions without a device.
+    body = shader[:shader.index("inline void clear_ema_multicoin_coin_orders")]
     code = cuda_source(body + probe_source, coin_capacity=1)
     code = code[code.index("using uint ="):]
     source = tmp_path / "quote.cpp"
@@ -119,7 +135,7 @@ using std::fabs;
     )
     library = ctypes.CDLL(str(binary))
     probe = getattr(library, name)
-    result = np.zeros(lanes, dtype=np.int32)
+    result = np.zeros(lanes * width, dtype=np.int32)
     args = [*arrays, result]
     probe.argtypes = [np.ctypeslib.ndpointer(a.dtype, flags="C_CONTIGUOUS") for a in args] + [ctypes.c_uint]
     probe.restype = None
@@ -129,7 +145,7 @@ using std::fabs;
     return result.tolist()
 
 
-def _device_ticks(shader, probe_source, name, lanes, arrays, tmp_path):
+def _device_ticks(shader, probe_source, name, lanes, arrays, tmp_path, *, width=1):
     torch = pytest.importorskip("torch")
     if not (torch.cuda.is_available() or torch.backends.mps.is_available()):
         pytest.skip("GPU unavailable")
@@ -137,7 +153,7 @@ def _device_ticks(shader, probe_source, name, lanes, arrays, tmp_path):
 
     device = gpu_device()
     args = [torch.tensor(a, device=device) for a in arrays]
-    result = torch.zeros(lanes, dtype=torch.int32, device=device)
+    result = torch.zeros(lanes * width, dtype=torch.int32, device=device)
     library = compile_shader(shader + probe_source, cuda_coin_capacity=1, mps_coin_capacity=1)
     getattr(library, name)(*args, result, threads=lanes)
     synchronize()
@@ -145,40 +161,100 @@ def _device_ticks(shader, probe_source, name, lanes, arrays, tmp_path):
 
 
 @pytest.mark.parametrize("run", [_host_ticks, _device_ticks])
-def test_ema_anchor_quote_ticks_after_sub_ulp_updates(tmp_path, run):
+@pytest.mark.parametrize("buffer", [0.0, 0.0005])
+def test_ema_anchor_quote_ticks_and_passive_fills_after_sub_ulp_updates(tmp_path, run, buffer):
     import passivbot_rust as rust
+    from backtest import run_backtest
+    from optimization.gpu.model import _directional_touch_ticks, _strict_fill_tick_boundaries
     from rust_utils import verify_loaded_runtime_extension
+    from test_gpu_fill_buffer import _fixture
 
     verify_loaded_runtime_extension()
     shader = "#define PASSIVBOT_HSL_LOOKBACK 0\n" + rust.mps_ema_anchor_multicoin_source_py()
-    touch = np.full((2, 515, 2), 1_000_000, dtype=np.int32)
-    touch[0, 3:] += 16
-    touch[1, 3:] -= 16
-    bars = np.ones((2, 515, 4), dtype=np.float32)
-    bars[:, :, :3] = touch[:, :, :1] / 100
-    arrays = [
-        bars, np.full(515, -1, dtype=np.float32), np.array([3, 3, 3] + [0] * 7, dtype=np.int32),
-        touch, np.array([.001, .01, .001, 1, 1, 0, 0, 514, 2, 10000] + [0] * 5, dtype=np.float32),
-        np.full(34, np.nan, dtype=np.float32),
-    ]
-    observed = run(shader, _PROBE, "drift_probe", 2, arrays, tmp_path)
-
-    # Constant bootstrap means both paths start at 10,000. Each following
-    # increment is < half a float32 ULP, but their sum moves the quote six ticks.
-    expected = []
-    for side, ticks in zip(("long", "short"), touch):
-        closes = ticks[:, 0] / 100
+    # Both bootstrap at bar 2 with three identical closes. The next 512
+    # sub-ULP updates move the quote six ticks. Rust reserves the last bar.
+    first, step = 514, 0.01
+    n = first + 4
+    bars = np.empty((2, n, 4))
+    decisions = []
+    settings = []
+    expected_ticks = {"long": 1_000_006, "short": 999_994}
+    for lane, side in enumerate(expected_ticks):
+        cfg, candles, mss, btc, ts = _fixture(side, "ema_anchor", buffer, n=n)
+        cfg["backtest"]["starting_balance"] = 10000.0
+        cfg["bot"][side]["strategy"]["ema_anchor"].update(
+            ema_span_0_minutes=2047.0, ema_span_1_minutes=2047.0,
+        )
+        mss["__meta__"]["requested_start_ts"] = int(ts[2])
+        direction = -1 if side == "long" else 1
+        candles[:, 0, :3] = 10000.0
+        candles[3:, 0, :3] -= direction * 0.16
+        # Touch the strict threshold, then cross by one price step.
+        extreme = 1 if side == "long" else 0
+        threshold = (expected_ticks[side] / 100) * (1 + direction * buffer)
+        candles[first + 1, 0, extreme] = threshold
+        candles[first + 2, 0, extreme] = threshold + direction * step
+        bars[lane] = candles[:, 0]
+        highs, lows, closes = candles[:, 0, :3].T.copy()
         bids, asks = rust.calc_ema_anchor_quote_series_py(
-            side, np.arange(len(closes), dtype=np.int64) * 60000,
-            closes, closes, closes, np.full_like(closes, 10000), np.zeros_like(closes),
-            price_step=0.01, ema_span_0_minutes=2047, ema_span_1_minutes=2047,
+            side, ts, highs, lows, closes, np.full(n, 10000.0), np.zeros(n),
+            price_step=step, ema_span_0_minutes=2047, ema_span_1_minutes=2047,
             offset_base=0, offset_log_range_ema_span_minutes=0, offset_log_range_1m_slope=0,
             offset_log_range_ema_span_1h_candles=0, offset_log_range_1h_slope=0,
             inventory_offset_exposure_coefficient=0,
         )
-        expected.append(round((bids if side == "long" else asks)[-1] * 100))
-    assert expected == [1000006, 999994]
-    assert observed == expected
+        quotes = (bids if side == "long" else asks)[first:first + 2]
+        fills, equity, _, payload = run_backtest(
+            candles, mss, cfg, "bybit", btc, ts, return_payload=True
+        )
+        assert payload.backtest_params["global_warmup_bars"] == 1
+        assert payload.backtest_params["trade_start_indices"] == [2]
+        assert payload.backtest_params["limit_order_fill_buffer_fraction"] == buffer
+        np.testing.assert_array_equal(equity[:, 0], ts[2:])
+        decisions.append((side, quotes, fills, ts))
+        market = payload.exchange_params[0]
+        assert market["price_step"] == step
+        settings.append([
+            market["qty_step"], step, market["min_qty"], market["min_cost"], market["c_mult"],
+            market["maker_fee_fraction"], 0, n - 1, 2, 10000, 0, market["taker_fee_fraction"], 0, 0, 0,
+        ])
+
+    touch = np.stack(_directional_touch_ticks(bars[:, :, 2], step)[:2], axis=-1).astype(np.int32)
+    boundaries = np.stack(
+        _strict_fill_tick_boundaries(bars[:, :, 0], bars[:, :, 1], step, buffer), axis=-1
+    ).astype(np.int32)
+    arrays = [
+        bars.astype(np.float32), np.full(n, -1, dtype=np.float32),
+        np.array([3, 3, 3] + [0] * 7, dtype=np.int32), touch, boundaries,
+        np.array(settings, dtype=np.float32),
+        np.full(34, np.nan, dtype=np.float32),
+    ]
+    result = run(shader, _PROBE, "drift_probe", 2, arrays, tmp_path, width=8)
+    rows = np.asarray(result, dtype=np.int32).reshape(2, 2, 4)
+    for i, k in enumerate((first, first + 1)):
+        for lane, (side, quotes, fills, ts) in enumerate(decisions):
+            row = rows[lane, i]
+            ema, residual = row[:2].view(np.float32)
+            tick, fill_bar = row[2:]
+            cpu_tick = round(quotes[i] / step)
+            cpu_fill = any(f[0] == k + 1 for f in fills)
+            context = (
+                f"{side} decision={k} next={k + 1} span=2047 offset=0 close={bars[lane, k, 2]} "
+                f"high/low={bars[lane, k + 1, :2]} step={step} buffer={buffer} "
+                f"Rust quote={quotes[i]} tick={cpu_tick} filled={cpu_fill} "
+                f"shader ema={ema} residual={residual} tick={tick} filled={fill_bar == k + 1} "
+                f"fill_bar={fill_bar} "
+                f"boundaries={boundaries[lane, k + 1]}"
+            )
+            assert tick == cpu_tick == expected_ticks[side], context
+            assert cpu_fill == (i == 1), context
+            assert fill_bar == (k + 1 if cpu_fill else -1), context
+            if cpu_fill:
+                assert len(fills) == 1, context
+                fill = fills[0]
+                assert (fill[1], fill[10], fill[13], fill[14]) == (
+                    ts[k + 1], quotes[i], f"entry_ema_anchor_{side}", "maker"
+                ), context
 
 
 @pytest.mark.parametrize("run", [_host_ticks, _device_ticks])
