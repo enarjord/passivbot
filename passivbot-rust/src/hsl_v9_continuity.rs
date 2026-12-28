@@ -1078,12 +1078,11 @@ fn event_tape_to(
         });
         // Even a conflicting revision excluded from canonical replay can
         // supply crossing evidence. Query again after each receipt/correction.
-        let mut executions: Vec<_> = facts
+        let executions = facts
             .fills
             .iter()
             .filter(|f| f.delta.is_some_and(|delta| delta != 0.0))
-            .map(|f| f.timestamp)
-            .collect();
+            .map(|f| f.timestamp);
         let mut observations = vec![];
         for (source, inventory) in facts.positions.reconciliations(
             Inventory {
@@ -1092,7 +1091,7 @@ fn event_tape_to(
             },
             previous.2,
             ledger.boundary.as_ref().map(|_| ledger.anchor_now),
-            &mut executions,
+            executions,
         ) {
             let at = source.max(ledger.anchor_now);
             let phase = if source == at
@@ -2379,6 +2378,7 @@ mod tests {
             for name in [
                 "retained_prices",
                 "retained_positions",
+                "retained_position_clocks",
                 "committed_events",
                 "retained_budgets",
             ] {
@@ -2399,6 +2399,7 @@ mod tests {
         assert!(bounded.ledger.as_ref().unwrap().boundary.is_some());
         assert!(maxima["retained_prices"] <= 8, "{maxima:?}");
         assert!(maxima["retained_positions"] <= 8, "{maxima:?}");
+        assert!(maxima["retained_position_clocks"] <= 8, "{maxima:?}");
         assert!(maxima["committed_events"] <= 20, "{maxima:?}");
         assert!(maxima["retained_budgets"] <= 1, "{maxima:?}");
         let ledger = bounded.ledger.as_ref().unwrap();

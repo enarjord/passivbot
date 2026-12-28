@@ -201,10 +201,14 @@ impl PositionHistory {
         mut previous: Inventory,
         start: i64,
         boundary: Option<i64>,
-        executions: &mut [i64],
+        executions: impl IntoIterator<Item = i64>,
     ) -> Vec<(i64, Inventory)> {
-        executions.sort_unstable();
-        let mut fills = executions.iter().copied().filter(|&t| t > start).peekable();
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut fills: Vec<_> = executions.into_iter().filter(|&t| t > start).collect();
+        fills.sort_unstable();
+        let mut fills = fills.into_iter().peekable();
         let mut result = Vec::new();
         for block in &self.blocks {
             let mut i =
@@ -295,7 +299,7 @@ mod tests {
                 }
             }
             endpoints.sort_by_key(|r| r.0);
-            let mut fills = [now - 8, now - 7, now - 43, now - 8, at, 99];
+            let fills = [now - 8, now - 7, now - 43, now - 8, at, 99];
             let start = boundary.unwrap_or(95);
             let mut previous = (start, held);
             let mut expected = vec![];
@@ -309,7 +313,7 @@ mod tests {
                 previous = (previous.0.max(source), inventory);
             }
             assert_eq!(
-                history.reconciliations(held, start, boundary, &mut fills),
+                history.reconciliations(held, start, boundary, fills),
                 expected,
                 "receipt {i}"
             );
@@ -341,6 +345,7 @@ mod tests {
             &next.blocks[0].clocks
         ));
         next.prune(700);
+        assert_eq!(next.clock_count(), 324);
         assert_eq!(history.clock_count(), 1024);
         // Original (source, mark) repeats are ignored even at a new capture.
         history.observe(1025, held, 515, 515);
@@ -348,7 +353,7 @@ mod tests {
         history.observe(1025, held, 515, 1025);
         assert_eq!(history.clock_count(), 1025);
         assert_eq!(
-            history.reconciliations(held, 1, None, &mut [514, 516]),
+            history.reconciliations(held, 1, None, [514, 516]),
             vec![(514, held), (516, held)]
         );
     }

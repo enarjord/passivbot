@@ -327,6 +327,7 @@ Live trials and merges need separate authorization.
 - `passivbot-rust/src/hsl_decay.rs`: shared forward arithmetic and lifecycle.
 - `passivbot-rust/src/hsl_v9_live.rs`: factual reconstruction and live native API.
 - `passivbot-rust/src/hsl_v9_continuity.rs`: retained facts, forward fold and correction rebuild.
+- `passivbot-rust/src/hsl_position_history.rs`: source-ordered inventory observations and fill crossings.
 - `passivbot-rust/src/hsl_{history,snapshot,prices,support,intent}.rs`: factual support and envelopes.
 - `passivbot-rust/src/backtest_hsl_runtime.rs`: forward CPU integration.
 - `passivbot-rust/src/backtest_hsl_report.rs`: detailed observational reporting and core episode facts.

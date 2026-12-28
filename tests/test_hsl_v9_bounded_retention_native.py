@@ -85,6 +85,7 @@ def test_long_active_episode_matches_independent_f32_decay_and_bounded_counts():
         counts = replay.cache_info()
         assert counts["retained_prices"] <= 8
         assert counts["retained_positions"] <= 8
+        assert counts["retained_position_clocks"] <= 8
         assert counts["committed_events"] <= 20
         assert counts["retained_events"] <= 4
         assert counts["retained_budgets"] <= 1
