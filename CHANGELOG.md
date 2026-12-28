@@ -11,6 +11,8 @@ its own version heading. See [release status](docs/releases.md).
 - Blocked unstuck events and monitor details now show the quantity and projected net PnL
   that fit the unstuck sizing rules before the portfolio loss gate. Order sizing is unchanged.
 
+- Reduce memory and replay work for repeated live HSL position reads while preserving the timing of reconciliations after late or corrected fills.
+
 - EMA Anchor GPU searches now retain small price EMA updates and preserve fractional ticks
   when rounding bids down and asks up. This reduces one-tick differences from CPU backtests.
   Rebuild the Rust extension and start a fresh EMA Anchor GPU search after updating.
