@@ -189,11 +189,12 @@ def test_ema_anchor_quote_ticks_and_passive_fills_after_sub_ulp_updates(tmp_path
         direction = -1 if side == "long" else 1
         candles[:, 0, :3] = 10000.0
         candles[3:, 0, :3] -= direction * 0.16
-        # Touch the strict threshold, then cross by one price step.
+        # Buffer adjacent order ticks. A full price step after buffering
+        # can cross two buy thresholds because their spacing shrinks.
         extreme = 1 if side == "long" else 0
-        threshold = (expected_ticks[side] / 100) * (1 + direction * buffer)
-        candles[first + 1, 0, extreme] = threshold
-        candles[first + 2, 0, extreme] = threshold + direction * step
+        for i in (0, 1):
+            price = (expected_ticks[side] + i * direction) / 100
+            candles[first + 1 + i, 0, extreme] = price * (1 + direction * buffer)
         bars[lane] = candles[:, 0]
         highs, lows, closes = candles[:, 0, :3].T.copy()
         bids, asks = rust.calc_ema_anchor_quote_series_py(
@@ -247,6 +248,10 @@ def test_ema_anchor_quote_ticks_and_passive_fills_after_sub_ulp_updates(tmp_path
                 f"boundaries={boundaries[lane, k + 1]}"
             )
             assert tick == cpu_tick == expected_ticks[side], context
+            if side == "long":
+                assert boundaries[lane, k + 1, 1] == cpu_tick - i, context
+            else:
+                assert boundaries[lane, k + 1, 0] == cpu_tick - 1 + i, context
             assert cpu_fill == (i == 1), context
             assert fill_bar == (k + 1 if cpu_fill else -1), context
             if cpu_fill:
