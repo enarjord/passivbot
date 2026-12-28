@@ -119,8 +119,10 @@ and unavailable close inputs keep their blocking reasons. Otherwise the alarm us
 
 An execution-loop or startup failure publishes a bounded `error.bot` record and an equivalent
 operator signature. The stable diagnostic fields are incident id, operation/source, exception
-type, optional bounded status/code and endpoint, stage, innermost origin, action, and cycle. A
-companion private `error.bot.detail` record uses the same incident id and retains the bounded full
+type, optional bounded status/code and endpoint, stage, innermost origin, action, and cycle.
+For CCXT exchange errors, missing numeric status and code can come from the bounded structured
+exchange response. These diagnostic fields do not select a retry or restart policy.
+A companion private `error.bot.detail` record uses the same incident id and retains the bounded full
 exception-chain frame sequence at normal logging levels so a rare failure remains diagnosable
 without a DEBUG restart. The detail contains normalized file/function/line values but no exception
 text, locals, source lines, request URLs, or response payloads. Startup records use the exact

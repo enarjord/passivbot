@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Startup and execution failure reports now include bounded numeric status and error codes
+  from structured CCXT exchange errors when those fields are missing from the exception attributes.
+
 - Blocked unstuck events and monitor details now show the quantity and projected net PnL
   that fit the unstuck sizing rules before the portfolio loss gate. Order sizing is unchanged.
 
