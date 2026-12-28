@@ -1,5 +1,7 @@
 //! Exact ordered facts. A run starts at every discontinuity, including
 //! off-grid observations. A gap costs one index entry, never padding.
+use super::{reserve_history, trim_history};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct RetainedPrices {
     values: Vec<f64>,
@@ -19,12 +21,9 @@ impl RetainedPrices {
     }
 
     pub(super) fn append_suffix(&mut self, suffix: &Self) {
-        // Leave room for chronological growth without doubling a long
-        // retained window for a single new minute.
-        if suffix.len() > self.values.capacity() - self.len() {
-            self.values
-                .reserve_exact(suffix.len().max(4).max(self.len() / 8));
-        }
+        reserve_history(&mut self.values, suffix.len());
+        // The first run may join the existing tail.
+        reserve_history(&mut self.runs, suffix.runs.len());
         self.append(suffix.range(i64::MIN, i64::MAX));
     }
 
@@ -109,7 +108,13 @@ impl RetainedPrices {
             (_, Some(_)) => incoming.next(),
             _ => old.next(),
         }));
+        result.trim();
         result
+    }
+
+    pub(super) fn trim(&mut self) {
+        trim_history(&mut self.values);
+        trim_history(&mut self.runs);
     }
 }
 
@@ -182,6 +187,29 @@ mod tests {
             assert!(prices
                 .range(i64::MIN, i64::MAX)
                 .eq(reference.iter().map(|(&t, &p)| (t, p))));
+        }
+    }
+
+    #[test]
+    fn merge_and_append_limit_spare_capacity_for_prices_and_discontinuous_runs() {
+        let n = 131_073;
+        let mut prices =
+            RetainedPrices::default().merged((0..n).map(|i| (i * 2 * MINUTE, 100.)), None);
+        assert_eq!(prices.len(), n as usize);
+        assert_eq!(prices.runs.len(), prices.len());
+        let limit = prices.len() + prices.len() / 8;
+        assert!(prices.values.capacity() <= limit);
+        assert!(prices.runs.capacity() <= limit);
+
+        prices.values.shrink_to_fit();
+        prices.runs.shrink_to_fit();
+        let mut suffix = RetainedPrices::default();
+        suffix.append(std::iter::once((n * 2 * MINUTE, 101.)));
+        prices.append_suffix(&suffix);
+        assert_eq!(prices.len(), n as usize + 1);
+        assert_eq!(prices.runs.len(), prices.len());
+        for capacity in [prices.values.capacity(), prices.runs.capacity()] {
+            assert!(capacity > prices.len() && capacity <= limit);
         }
     }
 
