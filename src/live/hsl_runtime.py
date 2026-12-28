@@ -672,7 +672,7 @@ def capture(
             if (
                 size == 0
                 and quote is None
-                and (source is None or not any(t.candles for t in source.tapes))
+                and (source is None or not any(source.tapes))
                 and (history is None or not history.fills)
             ):
                 # A fresh complete position snapshot proves flatness. With no
@@ -712,9 +712,9 @@ def capture(
                     # Prices/source periods remain exact; only availability is
                     # projected, while the original UTC tapes remain unchanged.
                     native_source = pbr.HslCandleSource([
-                        (c.start, c.minutes, c.open, c.high, c.low, c.close,
-                         fact_time("candle", tape, c.available_at))
-                        for tape in source.tapes for c in tape.candles
+                        row
+                        for tape in source.tapes if tape
+                        for row in tape.native_rows(fact_time("candle", tape, tape.available_at))
                     ])
                     projected[symbol] = native_source.project(start, now_ms, 0)
                 else:
