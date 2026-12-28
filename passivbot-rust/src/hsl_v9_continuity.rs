@@ -2607,8 +2607,12 @@ mod tests {
         assert_eq!(fast.rebuilds, 1);
 
         compare_full(&mut fast, &mut full, capture(2 * window + 1));
-        assert!(fast.ledger.as_ref().unwrap().boundary.is_some());
+        let ledger = fast.ledger.as_ref().unwrap();
+        assert!(ledger.boundary.is_some());
         assert!(fast.steps.capacity() <= fast.steps.len() + fast.steps.len() / 8);
+        let prices = &ledger.pairs[&key("A", PositionSide::Long)].prices;
+        assert!(prices.len() > 1024);
+        prices.assert_bounded_capacity();
     }
 
     #[test]

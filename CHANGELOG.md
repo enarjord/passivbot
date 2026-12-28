@@ -7,7 +7,7 @@ its own version heading. See [release status](docs/releases.md).
 
 - Speed up repeated live HSL evaluations and chronological updates by reusing
   verified history. Each run of consecutive minute prices stores one start
-  timestamp to reduce memory. Long replay histories now grow in smaller
+  timestamp to reduce memory. Replay step and price buffers grow in smaller
   increments and release excess capacity after rebuilds and pruning.
   Each evaluation still checks current facts and recalculates permission.
   Corrections can trigger a full replay.

@@ -116,6 +116,19 @@ impl RetainedPrices {
         trim_history(&mut self.values);
         trim_history(&mut self.runs);
     }
+
+    #[cfg(test)]
+    pub(super) fn assert_bounded_capacity(&self) {
+        for (len, capacity) in [
+            (self.values.len(), self.values.capacity()),
+            (self.runs.len(), self.runs.capacity()),
+        ] {
+            assert!(
+                capacity <= len + (len / 8).max(4),
+                "{len} rows, {capacity} slots"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -197,9 +210,7 @@ mod tests {
             RetainedPrices::default().merged((0..n).map(|i| (i * 2 * MINUTE, 100.)), None);
         assert_eq!(prices.len(), n as usize);
         assert_eq!(prices.runs.len(), prices.len());
-        let limit = prices.len() + prices.len() / 8;
-        assert!(prices.values.capacity() <= limit);
-        assert!(prices.runs.capacity() <= limit);
+        prices.assert_bounded_capacity();
 
         prices.values.shrink_to_fit();
         prices.runs.shrink_to_fit();
@@ -208,9 +219,9 @@ mod tests {
         prices.append_suffix(&suffix);
         assert_eq!(prices.len(), n as usize + 1);
         assert_eq!(prices.runs.len(), prices.len());
-        for capacity in [prices.values.capacity(), prices.runs.capacity()] {
-            assert!(capacity > prices.len() && capacity <= limit);
-        }
+        prices.assert_bounded_capacity();
+        assert!(prices.values.capacity() > prices.len());
+        assert!(prices.runs.capacity() > prices.runs.len());
     }
 
     #[test]
