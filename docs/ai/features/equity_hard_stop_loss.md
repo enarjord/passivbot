@@ -284,6 +284,14 @@ steps, initializer duplicates and diagnostic event vectors. Routine pruning neve
 remembered drawdown or renews/cancels a known cooldown. A time horizon bounds age, not bytes
 under arbitrary event rates.
 
+Live account reads share size and basis in source-ordered blocks. Keep the actual
+position and mark clocks, with capture order breaking source ties. Unchanged
+inventory can still reconcile a late or corrected execution at the first qualifying
+read. Never interpolate a read between endpoints or commit a preview quote.
+Native cache counts distinguish inventory blocks (`retained_positions`) from
+source endpoints (`retained_position_clocks`). Exact clock storage still scales
+with distinct reads inside the retention horizon.
+
 Live capture can reuse strict JSON encodings of retained budget rows within a bounded in-memory
 memo. Replacement and pruning release the corresponding encodings. Captures beyond the memo's
 limits still encode the complete budget facts with the same wire format.

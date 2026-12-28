@@ -133,14 +133,10 @@ fn push_cashflow(
     push(steps, timestamp, budget, pairs, net, false)
 }
 
-#[derive(Clone)]
-struct PositionFact {
-    position: Position,
-    position_at: Option<i64>,
-    /// Latest actual same-value read, not evidence between the endpoints.
-    position_latest_at: Option<i64>,
-    mark_at: Option<i64>,
-}
+#[path = "hsl_position_history.rs"]
+mod history;
+use history::{Inventory, PositionHistory};
+
 #[derive(Clone)]
 struct PairFacts {
     metadata: Position,
@@ -148,7 +144,7 @@ struct PairFacts {
     prices: BTreeMap<i64, f64>,
     fills: Vec<Fill>,
     /// Complete position observations, not replay-derived after-states.
-    positions: BTreeMap<i64, PositionFact>,
+    positions: PositionHistory,
 }
 #[derive(Clone)]
 struct Ledger {
@@ -303,7 +299,7 @@ impl Ledger {
                 initial_mark_at: pair.mark_at,
                 prices: BTreeMap::new(),
                 fills: vec![],
-                positions: BTreeMap::new(),
+                positions: PositionHistory::default(),
             });
             if facts.metadata.multiplier != pair.position.multiplier
                 || facts.metadata.inverse != pair.position.inverse
@@ -328,48 +324,15 @@ impl Ledger {
                     .filter(|(t, _)| **t >= retained_from)
                     .map(|(&t, &p)| (t, p)),
             );
-            // Retain the account source clock separately from quote/capture
-            // clocks. The event tape values inventory using only marks which
-            // were supported at its causal source event.
-            let observed = input.snapshot.now;
-            if facts.positions.values().any(|previous| {
-                previous.position_at == Some(pair.position_at)
-                    && previous.position_latest_at == Some(pair.position_at)
-                    && previous.position.size == pair.position.size
-                    && previous.position.basis == pair.position.basis
-                    && previous.mark_at == Some(pair.mark_at)
-            }) {
-                continue;
-            }
-            match facts.positions.get(&observed) {
-                Some(previous)
-                    if previous.position.size == pair.position.size
-                        && previous.position.basis == pair.position.basis =>
-                {
-                    let previous = facts.positions.get_mut(&observed).unwrap();
-                    previous.position_latest_at = Some(
-                        previous
-                            .position_latest_at
-                            .map_or(pair.position_at, |at| at.max(pair.position_at)),
-                    );
-                    previous.position_at = Some(
-                        previous
-                            .position_at
-                            .map_or(pair.position_at, |at| at.min(pair.position_at)),
-                    );
-                }
-                _ => {
-                    facts.positions.insert(
-                        observed,
-                        PositionFact {
-                            position: pair.position.clone(),
-                            position_at: Some(pair.position_at),
-                            position_latest_at: Some(pair.position_at),
-                            mark_at: Some(pair.mark_at),
-                        },
-                    );
-                }
-            }
+            facts.positions.observe(
+                input.snapshot.now,
+                Inventory {
+                    size: pair.position.size,
+                    basis: pair.position.basis,
+                },
+                pair.position_at,
+                pair.mark_at,
+            );
         }
         for fact in &input.budget_observations {
             self.budgets
@@ -445,18 +408,17 @@ impl Ledger {
                 - raw["snapshot"]["max_current_age_ms"]
                     .as_i64()
                     .ok_or("invalid anchor freshness")?;
+            // Multiplier and inverse are invariant within a pair (checked in merge).
             if let Some(at) = facts
                 .positions
-                .values()
-                .filter(|f| {
-                    f.position.size == source.size
-                        && f.position.basis == source.basis
-                        && f.position.multiplier == source.multiplier
-                        && f.position.inverse == source.inverse
-                })
-                .filter_map(|f| f.position_at)
-                .filter(|at| oldest <= *at && *at <= self.anchor_now)
-                .min()
+                .earliest(
+                    Inventory {
+                        size: source.size,
+                        basis: source.basis,
+                    },
+                    oldest,
+                )
+                .filter(|&at| at <= self.anchor_now)
             {
                 let initial = pair["position_at"]
                     .as_i64()
@@ -1040,7 +1002,7 @@ fn event_tape_to(
             (steps, positions, marks, false)
         };
     let mut fills = BTreeMap::<PairKey, Vec<Fill>>::new();
-    let mut account = BTreeMap::<PairKey, Vec<&PositionFact>>::new();
+    let mut account = BTreeMap::<PairKey, Vec<Inventory>>::new();
     // mark, pre-fill account, execution, ambiguous/post-fill account, budget,
     // first supported unknown-episode quote. Source clocks own economic time.
     let mut timeline = Vec::<(i64, u8, i64, &PairKey, usize)>::new();
@@ -1107,77 +1069,47 @@ fn event_tape_to(
                 p["symbol"].as_str() == Some(k.0.as_str())
                     && u8::from(p["position"]["pside"] == "short") == k.1
             });
-        let mut previous = initial.map_or((0.0, 0.0, ledger.anchor_now), |p| {
+        let previous = initial.map_or((0.0, 0.0, ledger.anchor_now), |p| {
             (
                 p["position"]["size"].as_f64().unwrap(),
                 p["position"]["basis"].as_f64().unwrap(),
                 p["position_at"].as_i64().unwrap(),
             )
         });
-        let mut endpoints = vec![];
-        for (&captured, fact) in facts.positions.range((
-            std::ops::Bound::Included(ledger.anchor_now),
-            std::ops::Bound::Included(ledger.last_now),
-        )) {
-            let first = fact.position_at.unwrap_or(captured);
-            let latest = fact.position_latest_at.unwrap_or(captured);
-            let sources = std::iter::once(first.min(latest))
-                .chain((first != latest).then_some(first.max(latest)));
-            for source in sources {
-                if ledger.boundary.is_some() && source <= ledger.anchor_now {
-                    continue;
-                }
-                endpoints.push((source, captured, fact));
-            }
-        }
-        // Corrected source facts can arrive in another capture order. Compare
-        // inventory and fill crossings in causal source order, retaining the
-        // original capture clock only as same-source receipt provenance.
-        endpoints.sort_by_key(|(source, captured, _)| (*source, *captured));
-        // Crossing evidence comes from the raw retained tape, even when an
-        // execution was excluded from canonical replay by a conflicting revision.
-        let mut raw_execution_times = Vec::new();
-        if !endpoints.is_empty() {
-            raw_execution_times.extend(facts.fills.iter().filter_map(|fill| {
-                (fill.timestamp > previous.2 && fill.delta.is_some_and(|delta| delta != 0.0))
-                    .then_some(fill.timestamp)
-            }));
-            raw_execution_times.sort_unstable();
-        }
-        let mut raw_execution_times = raw_execution_times.into_iter().peekable();
+        // Even a conflicting revision excluded from canonical replay can
+        // supply crossing evidence. Query again after each receipt/correction.
+        let mut executions: Vec<_> = facts
+            .fills
+            .iter()
+            .filter(|f| f.delta.is_some_and(|delta| delta != 0.0))
+            .map(|f| f.timestamp)
+            .collect();
         let mut observations = vec![];
-        for (source, _captured, fact) in endpoints {
-            let changed = fact.position.size != previous.0 || fact.position.basis != previous.1;
-            while raw_execution_times
-                .peek()
-                .is_some_and(|&at| at <= previous.2)
+        for (source, inventory) in facts.positions.reconciliations(
+            Inventory {
+                size: previous.0,
+                basis: previous.1,
+            },
+            previous.2,
+            ledger.boundary.as_ref().map(|_| ledger.anchor_now),
+            &mut executions,
+        ) {
+            let at = source.max(ledger.anchor_now);
+            let phase = if source == at
+                && canonical
+                    .binary_search_by_key(&at, |fill| fill.timestamp)
+                    .is_ok()
             {
-                raw_execution_times.next();
-            }
-            let after_execution = raw_execution_times.peek().is_some_and(|&at| at <= source);
-            if changed || after_execution {
-                let at = source.max(ledger.anchor_now);
-                let phase = if source == at
-                    && canonical
-                        .binary_search_by_key(&at, |fill| fill.timestamp)
-                        .is_ok()
-                {
-                    reasons.insert("ambiguous_position_fill_phase".into());
-                    3
-                } else {
-                    1
-                };
-                // Keep source ordering even where several older source clocks
-                // are clamped onto the immutable initializer boundary. Indices
-                // retain capture order for actual equal-source observations.
-                timeline.push((at, phase, source, k, observations.len()));
-                observations.push(fact);
-            }
-            previous = (
-                fact.position.size,
-                fact.position.basis,
-                previous.2.max(source),
-            );
+                reasons.insert("ambiguous_position_fill_phase".into());
+                3
+            } else {
+                1
+            };
+            // Keep source ordering even where several older source clocks
+            // are clamped onto the immutable initializer boundary. Indices
+            // retain capture order for actual equal-source observations.
+            timeline.push((at, phase, source, k, observations.len()));
+            observations.push(inventory);
         }
         account.insert(k.clone(), observations);
         fills.insert(k.clone(), canonical);
@@ -1281,7 +1213,7 @@ fn event_tape_to(
                         .rev()
                         .find(|(_, _, _, key, _)| *key == pair)
                         .map_or(position.size == 0.0, |(_, _, _, _, index)| {
-                            account[pair][*index].position.size == 0.0
+                            account[pair][*index].size == 0.0
                         })
                 });
             if account_flattens {
@@ -1320,7 +1252,7 @@ fn event_tape_to(
                         changed = true;
                     }
                 } else {
-                    let actual = &account[pair][index].position;
+                    let actual = account[pair][index];
                     if (p.size == 0.0) != (actual.size == 0.0) {
                         exposure_fills.remove(pair);
                     }
@@ -1414,11 +1346,7 @@ impl HslV9Replay {
         for facts in ledger.pairs.values_mut() {
             facts.prices.retain(|t, _| *t > cutoff);
             facts.fills.retain(|f| f.timestamp > cutoff);
-            facts.positions.retain(|_, fact| {
-                fact.position_latest_at
-                    .or(fact.position_at)
-                    .is_some_and(|at| at > cutoff)
-            });
+            facts.positions.prune(cutoff);
         }
         ledger.pairs.retain(|k, facts| {
             selected.contains(k)
@@ -1885,6 +1813,12 @@ impl HslV9Replay {
                 self.ledger
                     .as_ref()
                     .map_or(0, |l| l.pairs.values().map(|p| p.positions.len()).sum()),
+            ),
+            (
+                "retained_position_clocks",
+                self.ledger.as_ref().map_or(0, |l| {
+                    l.pairs.values().map(|p| p.positions.clock_count()).sum()
+                }),
             ),
             (
                 "retained_budgets",
@@ -2681,6 +2615,49 @@ mod tests {
     }
 
     #[test]
+    fn late_and_corrected_fills_reconcile_at_the_first_real_read_inside_a_block() {
+        for size in [0.0, 1.0] {
+            let capture = |now| {
+                let mut value = facts(now, 0, 90.0);
+                let pair = &mut value["snapshot"]["pairs"][0];
+                pair["position"]["size"] = json!(size);
+                pair["position"]["basis"] = json!(100.0 * size);
+                pair["position_at"] = json!(now - 3);
+                pair["mark_at"] = json!(now - 1);
+                value
+            };
+            let mut dense = HslV9Replay::default();
+            for now in (10..=6000).step_by(10) {
+                run(&mut dense, capture(now));
+            }
+            assert_eq!(dense.cache_info()["retained_position_clocks"], 600);
+            assert_eq!(dense.cache_info()["retained_positions"], 2);
+
+            // Replay only the initializer and the exact first read following
+            // this revision. The other previews have no economic effect.
+            for (revision, at, first_read) in [(0, 3011, 3017), (1, 5127, 5127), (2, 99, 107)] {
+                let mut correction = capture(6100 + revision);
+                let mut fill = execution("late", at, Some(0.5), -1.0, 0);
+                fill["revision"] = json!(revision);
+                correction["snapshot"]["pairs"][0]["fills"] = json!([fill]);
+                let output = run(&mut dense, correction.clone());
+                let mut sparse = HslV9Replay::default();
+                run(&mut sparse, capture(10));
+                run(&mut sparse, capture(first_read + 3));
+                let expected = run(&mut sparse, correction.clone());
+                assert_eq!(dense.steps, sparse.steps);
+                assert!(dense.steps.iter().any(|s| s.timestamp == first_read));
+                assert_eq!(
+                    serde_json::to_value(&output).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+                dense.clear_derived_cache();
+                assert_eq!(risk(&run(&mut dense, correction)), risk(&output));
+            }
+        }
+    }
+
+    #[test]
     fn forward_fills_preserve_individual_clipping_and_proven_sequence() {
         let mut first = facts(1, 0, 100.0);
         first["drawdown_fraction_ema_span_minutes"] = json!(1.0);
@@ -3123,9 +3100,13 @@ mod tests {
         // only and cannot change the seed or the prior minute's sample.
         assert_eq!(seed.upnl, 0.0);
         assert!(replay.steps.iter().all(|s| s.upnl == 0.0));
-        let fact = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)].positions[&120001];
-        assert_eq!(fact.position_at, Some(119999));
-        assert_eq!(fact.mark_at, Some(120001));
+        let fact = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)]
+            .positions
+            .last
+            .unwrap();
+        assert_eq!(fact.now, 120001);
+        assert_eq!(fact.first, 119999);
+        assert_eq!(fact.mark_at, 120001);
     }
 
     #[test]
@@ -3271,10 +3252,8 @@ mod tests {
         );
         assert!(output.risk.is_none());
         let facts = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)];
-        assert!(facts
-            .positions
-            .values()
-            .all(|fact| fact.position.size == 1.0));
+        assert_eq!(facts.positions.clock_count(), 1);
+        assert_eq!(facts.positions.last.unwrap().inventory.size, 1.0);
         assert!(replay.recorder.state.current(60002).exposed);
     }
 
@@ -3545,9 +3524,13 @@ mod tests {
             }
             let reconciliation = replay.steps.iter().find(|s| s.timestamp == 60001).unwrap();
             assert_eq!(reconciliation.upnl, -10.0);
-            let fact = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)].positions[&60001];
-            assert_eq!(fact.position_at, Some(59999));
-            assert_eq!(fact.position_latest_at, Some(60001));
+            let fact = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)]
+                .positions
+                .last
+                .unwrap();
+            assert_eq!(fact.now, 60001);
+            assert_eq!(fact.first, 59999);
+            assert_eq!(fact.latest, 60001);
             let committed = replay.steps.clone();
             let advances = replay.advances;
             run(&mut replay, account.clone());
