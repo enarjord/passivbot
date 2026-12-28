@@ -237,6 +237,10 @@ loss above that room after executable sizing. These are projections before submi
 The event stream retains each blocked order and reports memory recovery even when
 the restored budget is already exhausted.
 
+For a blocked unstuck close, the event and unstuck monitor show how much the bot
+could close under the unstuck allowance alone, including venue rounding and minimums.
+The projected PnL includes estimated fees. The blocked close spends no allowance.
+
 The shared decay span lives at
 `bot.portfolio.risk.loss_realization.memory_ema_span_minutes`. The
 [v8 migration guide](v8_to_v9_migration.md) explains conversion of the released
