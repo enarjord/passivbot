@@ -227,8 +227,10 @@ comparison. NaN prevents proof reuse.
 A strictly later append can extend an existing digest proof. Revalidate the old rows and
 replay positions over the entire history. Reuse the normalized prefix only if its ordered
 replay payloads remain byte-identical, including nested evidence. New rows must omit both
-position annotations and retain every other field in order. Extend the proof with the
-actual annotated rows, including both size and price. Pending PnL, PnL observations,
+position annotations and retain every other field in replay order. Within a new
+millisecond, compare the original rows in the same native position-chain order as
+replay, retaining arrival order for ambiguous chains. Extend the proof with the actual
+annotated rows, including both size and price. Pending PnL, PnL observations,
 corrections, source replacements, ignored overlaps and additions to an existing timestamp
 cohort take the ordinary path. The append itself always runs reconstruction and the usual
 day and checkpoint writes. Only a subsequent fresh fetch can report replay reuse.
