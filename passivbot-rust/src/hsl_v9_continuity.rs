@@ -2632,6 +2632,64 @@ mod tests {
         compare_full(&mut fast, &mut full, bounded_facts(3, 0));
     }
 
+    fn compare_resumed_captures(second: Value, third: Value) {
+        let (mut fast, mut full) = (HslV9Replay::default(), HslV9Replay::default());
+        for capture in [facts(1, 0, 100.0), second, third] {
+            compare_full(&mut fast, &mut full, capture);
+        }
+    }
+
+    #[test]
+    fn resume_uses_last_position_instead_of_bootstrap() {
+        let mut flat = facts(100, 0, 100.0);
+        flat["snapshot"]["pairs"][0]["position"]["size"] = json!(0.0);
+        flat["snapshot"]["pairs"][0]["position"]["basis"] = json!(0.0);
+        compare_resumed_captures(flat, facts(200, 0, 100.0));
+    }
+
+    #[test]
+    fn resume_rechecks_a_revision_of_a_fill_before_the_new_window() {
+        let mut first = facts(100, 0, 100.0);
+        first["snapshot"]["pairs"][0]["fills"] = json!([execution("fee", 50, Some(0.0), -10.0, 0)]);
+        // The original fill survives window replacement but loses revision arbitration.
+        let mut later = facts(200, 60, 100.0);
+        let mut revised = execution("fee", 150, Some(0.0), -20.0, 0);
+        revised["revision"] = json!(1);
+        later["snapshot"]["pairs"][0]["fills"] = json!([revised]);
+        compare_resumed_captures(first, later);
+    }
+
+    #[test]
+    fn resume_rejects_late_budget_in_the_committed_prefix() {
+        let mut later = facts(200, 0, 100.0);
+        let mut budget = later["budget_observations"][0].clone();
+        budget["timestamp"] = json!(50);
+        budget["balance"] = json!(500.0);
+        budget["estimated"] = json!(false);
+        later["budget_observations"]
+            .as_array_mut()
+            .unwrap()
+            .push(budget);
+        compare_resumed_captures(facts(100, 0, 100.0), later);
+    }
+
+    #[test]
+    fn resume_keeps_exit_evidence_for_an_older_duplicate_read() {
+        let mut flat = facts(100, 0, 100.0);
+        let exit = execution("exit", 50, Some(-1.0), -10.0, 0);
+        let pair = &mut flat["snapshot"]["pairs"][0];
+        pair["position"]["size"] = json!(0.0);
+        pair["position"]["basis"] = json!(0.0);
+        pair["fills"] = json!([exit]);
+        // Repeat the initializer read after the exit. It must still be classified as stale.
+        let mut stale = facts(200, 0, 100.0);
+        let p = &mut stale["snapshot"]["pairs"][0];
+        p["position_at"] = json!(1);
+        p["mark_at"] = json!(1);
+        p["fills"] = json!([exit]);
+        compare_resumed_captures(flat, stale);
+    }
+
     #[test]
     fn multi_horizon_pruning_keeps_forward_risk_exact_and_storage_bounded() {
         let mut bounded = HslV9Replay::default();
