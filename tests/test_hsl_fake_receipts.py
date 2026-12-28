@@ -176,7 +176,7 @@ def test_capture_projection_keeps_old_facts_fixed_and_quote_ttl_in_actual_utc():
     pair = json.loads(first.metadata)["snapshot"]["pairs"][0]
     assert pair["mark_at"] == pair["fills_at"] == NOW-60_000
     assert first.mark_observed_ms == second.mark_observed_ms == (NOW-1000,)
-    assert tape.candles[0].available_at == NOW-1000
+    assert tape.available_at == NOW-1000
     requests, missing = capture(
         value, {SYMBOL: quote}, {SYMBOL: source},
         symbols={"long": [SYMBOL], "short": []}, now_ms=NOW,
@@ -279,7 +279,7 @@ async def test_reader_records_each_actual_immutable_tape_after_a_delayed_read(de
 
     def observe(tape):
         receipts.append(tape)
-        clocks.record("candle", tape, (c.available_at for c in tape.candles), NOW)
+        clocks.record("candle", tape, (tape.available_at,), NOW)
 
     manager = SimpleNamespace(exchange=SimpleNamespace(timeframes={"1m": "1m"}),
                               get_candles=get_candles)
@@ -289,9 +289,9 @@ async def test_reader_records_each_actual_immutable_tape_after_a_delayed_read(de
                                   timeout_seconds=.25, allow_remote_fetch=False)
     assert len(receipts) == len(result.tapes) == 1
     assert receipts[0] is result.tapes[0]
-    assert all(c.available_at == NOW-2 for c in result.tapes[0].candles)
+    assert result.tapes[0].available_at == NOW-2
     assert clocks.project("candle", result.tapes[0], NOW-2) == NOW
-    assert [c.close for c in result.tapes[0].candles] == [100., 101.]
+    assert [c["close"] for c in result.payload()] == [100., 101.]
 
 
 def test_inflight_input_refuses_market_advance_and_retains_explicit_partial_report(tmp_path):
@@ -822,6 +822,36 @@ async def test_cache_failure_is_owned_while_remote_refresh_is_blocked():
         owner.cancel_inputs()
         await asyncio.gather(*tasks, return_exceptions=True)
     assert not owner.pending_tasks()
+
+
+@pytest.mark.asyncio
+async def test_partial_busy_refresh_keeps_only_the_busy_tape_and_its_original_clock():
+    from test_hsl_candles import rows
+
+    value = bot()
+    value.get_exchange_time = lambda: NOW
+    owner = Owner(value)
+    old = capture_candles(rows(4), minutes=1, observed_at=300_000)
+    stale = capture_candles(rows(0), minutes=5, observed_at=300_000)
+    previous = Sources((old, stale), (), 0)
+    owner.sources[SYMBOL] = previous
+    previous_native = previous.native_source
+    fresh = capture_candles(rows(0), minutes=5, observed_at=300_001)
+
+    async def acquire(symbol, **kwargs):
+        return Sources((fresh,), (), 1, cache_busy_minutes=(1,))
+
+    owner._reader = SimpleNamespace(acquire=acquire)
+    await owner._read_sources([SYMBOL], remote=True)
+    updated = owner.sources[SYMBOL]
+    assert updated.tapes == (fresh, old)
+    assert updated.tapes[1] is old
+    assert updated.native_source is not previous_native
+    grid, _, reasons = updated.native_source.project(0, 300_000)
+    assert set(grid.values().values()) == {104.0}
+    assert "coarse_candle" not in reasons
+    assert "coarse_candle" in updated.native_source.project(0, 300_001)[2]
+    assert "coarse_candle" in previous_native.project(0, 300_000)[2]
 
 
 @pytest.mark.asyncio
