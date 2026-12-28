@@ -138,11 +138,15 @@ fn push_cashflow(
 mod history;
 use history::{Inventory, PositionHistory};
 
+#[path = "hsl_retained_prices.rs"]
+mod retained_prices;
+use retained_prices::RetainedPrices;
+
 #[derive(Clone)]
 struct PairFacts {
     metadata: Position,
     initial_mark_at: i64,
-    prices: Arc<BTreeMap<i64, f64>>,
+    prices: Arc<RetainedPrices>,
     fills: Vec<Fill>,
     /// Complete position observations, not replay-derived after-states.
     positions: PositionHistory,
@@ -190,7 +194,7 @@ struct Cursor {
 /// these suffixes only after the last fallible check, including preview.
 #[derive(Default)]
 struct Append {
-    prices: BTreeMap<PairKey, BTreeMap<i64, f64>>,
+    prices: BTreeMap<PairKey, RetainedPrices>,
     steps: Vec<Step>,
 }
 
@@ -329,14 +333,6 @@ impl Ledger {
                         || f.timestamp < input.snapshot.start
                         || f.timestamp > fill_end)
             });
-            if input.invalidated_price_symbols.contains(&k.0) {
-                let price_end = current
-                    .get(k)
-                    .map_or(input.snapshot.now, |pair| pair.prices_at)
-                    .min(input.snapshot.now);
-                Arc::make_mut(&mut facts.prices)
-                    .retain(|t, _| *t < input.snapshot.start || *t > price_end);
-            }
         }
         for (k, pair) in &current {
             let facts = self.pairs.entry(k.clone()).or_insert_with(|| PairFacts {
@@ -404,29 +400,34 @@ impl Ledger {
                 let Some(&(&start, _)) = incoming.peek() else {
                     return true;
                 };
-                let mut retained = self.pairs[k].prices.range(start..=end);
-                incoming.all(|row| retained.next() == Some(row))
+                let mut retained = self.pairs[k].prices.range(start, end);
+                incoming.all(|(&t, &price)| retained.next() == Some((t, price)))
             });
         }
         let mut delta = append.then(Append::default);
         for (k, pair) in current {
             let end = input.snapshot.now.min(pair.prices_at);
             if let Some(delta) = &mut delta {
-                let suffix = pair
-                    .prices
-                    .range(..=end)
-                    .rev()
-                    .take_while(|(t, _)| **t > self.last_now)
-                    .map(|(&t, &p)| (t, p))
-                    .collect();
+                let mut suffix = RetainedPrices::default();
+                if self.last_now < end {
+                    suffix.append(
+                        pair.prices
+                            .range(self.last_now + 1..=end)
+                            .map(|(&t, &p)| (t, p)),
+                    );
+                }
                 delta.prices.insert(k, suffix);
             } else if retained_from <= end {
                 let prices = &mut self.pairs.get_mut(&k).unwrap().prices;
-                Arc::make_mut(prices).extend(
-                    pair.prices
-                        .range(retained_from..=end)
-                        .map(|(&t, &p)| (t, p)),
-                );
+                let invalidate = input
+                    .invalidated_price_symbols
+                    .contains(&k.0)
+                    .then_some((input.snapshot.start, end));
+                let incoming = pair
+                    .prices
+                    .range(retained_from..=end)
+                    .map(|(&t, &p)| (t, p));
+                *prices = Arc::new(prices.merged(incoming, invalidate));
             }
         }
         self.last_now = input.snapshot.now;
@@ -532,8 +533,7 @@ impl Ledger {
         for (pair, (key, facts)) in input.snapshot.pairs.iter_mut().zip(retained_pairs) {
             pair.prices = facts
                 .prices
-                .range(self.origin..=self.anchor_now)
-                .map(|(&timestamp, &price)| (timestamp, price))
+                .range(self.origin, self.anchor_now)
                 .collect::<BTreeMap<_, _>>()
                 .into();
             pair.fills = facts
@@ -750,7 +750,7 @@ fn bootstrap_steps(
                 if !has_source_tail
                     || ledger.pairs[&keys[i]]
                         .prices
-                        .range(..=t)
+                        .range(i64::MIN, t)
                         .next_back()
                         .is_some()
                 {
@@ -1122,9 +1122,9 @@ fn event_tape_to(
             // Its later current quote is never used for this lookup.
             let supported = facts
                 .prices
-                .range(..=ledger.anchor_now)
+                .range(i64::MIN, ledger.anchor_now)
                 .next_back()
-                .map(|(_, price)| *price)
+                .map(|(_, price)| price)
                 .or_else(|| {
                     positions
                         .iter()
@@ -1165,12 +1165,9 @@ fn event_tape_to(
             }
             cohorts.entry(f.timestamp).or_default().push((k, i));
         }
-        for (&t, _) in prices(k).range((
-            std::ops::Bound::Excluded(after),
-            std::ops::Bound::Included(ledger.last_now),
-        )) {
-            if t.rem_euclid(60_000) == 0 {
-                timeline.push((t, 0, 0, k, 0));
+        for (t, index) in prices(k).indices(after, ledger.last_now) {
+            if t > after && t.rem_euclid(60_000) == 0 {
+                timeline.push((t, 0, 0, k, index));
             }
         }
         if !marks.contains(k) {
@@ -1364,7 +1361,7 @@ fn event_tape_to(
                 }
                 let p = positions.get_mut(pair).unwrap();
                 if phase == 0 {
-                    p.mark = prices(pair)[&t];
+                    p.mark = prices(pair).price(index);
                     if !marks.contains(pair) {
                         marks.insert(pair.clone());
                     }
@@ -1470,7 +1467,9 @@ impl HslV9Replay {
         boundary.baseline.seed = false;
         let ledger = self.ledger.as_mut().unwrap();
         for facts in ledger.pairs.values_mut() {
-            Arc::make_mut(&mut facts.prices).retain(|t, _| *t > cutoff);
+            let mut suffix = RetainedPrices::default();
+            suffix.append(facts.prices.range(cutoff + 1, i64::MAX));
+            facts.prices = Arc::new(suffix);
             facts.fills.retain(|f| f.timestamp > cutoff);
             facts.positions.prune(cutoff);
         }
@@ -1920,7 +1919,8 @@ impl HslV9Replay {
             let ledger = self.ledger.as_mut().unwrap();
             for (k, prices) in delta.prices {
                 if !prices.is_empty() {
-                    Arc::make_mut(&mut ledger.pairs.get_mut(&k).unwrap().prices).extend(prices);
+                    Arc::make_mut(&mut ledger.pairs.get_mut(&k).unwrap().prices)
+                        .append_suffix(&prices);
                 }
             }
             if delta.steps.len() > 1 {
@@ -2614,6 +2614,37 @@ mod tests {
         p["fills"][1]["revision"] = json!(1);
         compare_full(&mut fast, &mut full, input);
         assert_ne!(steps, Arc::as_ptr(&fast.steps));
+    }
+
+    #[test]
+    fn sparse_price_overlap_repair_and_partial_invalidation_match_full_replay() {
+        let mut fast = HslV9Replay::default();
+        let mut full = HslV9Replay::default();
+        let mut input = facts(180_001, 0, 100.0);
+        input["snapshot"]["pairs"][0]["prices"] =
+            json!({"60000":91.0, "60001":92.0, "180000":93.0});
+        compare_full(&mut fast, &mut full, input);
+
+        let mut next = facts(240_001, 0, 100.0);
+        next["snapshot"]["pairs"][0]["prices"] = json!({"180000":93.0, "240000":94.0});
+        compare_full(&mut fast, &mut full, next.clone());
+        assert_eq!(fast.cache_info()["retained_prices"], 4);
+
+        next["snapshot"]["pairs"][0]["prices"] =
+            json!({"60000":91.0, "120000":95.0, "180000":96.0});
+        compare_full(&mut fast, &mut full, next.clone());
+        assert_eq!(fast.cache_info()["retained_prices"], 5);
+
+        next["invalidated_price_symbols"] = json!(["A"]);
+        next["snapshot"]["start"] = json!(60_001);
+        next["snapshot"]["pairs"][0]["prices_at"] = json!(180_000);
+        next["snapshot"]["pairs"][0]["prices"] = json!({"120000":97.0, "240000":98.0});
+        compare_full(&mut fast, &mut full, next);
+        let retained = &fast.ledger.as_ref().unwrap().pairs[&key("A", PositionSide::Long)].prices;
+        assert_eq!(
+            retained.range(0, i64::MAX).collect::<Vec<_>>(),
+            [(60_000, 91.0), (120_000, 97.0), (240_000, 94.0)]
+        );
     }
 
     #[test]
