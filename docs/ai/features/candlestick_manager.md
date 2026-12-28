@@ -678,8 +678,10 @@ written into factual caches. The caller owns
 background scheduling and coherent current-state capture; this staged reader alone
 does not activate hsl trading.
 
-HSL source batches may retain a native copy of their immutable scalar candle
-rows for repeated evaluations. Replacing a source batch replaces that native copy.
+HSL owns an immutable packed copy of each resolution's timestamps and OHLC
+components, with one observation clock per nonempty tape. A busy cache read
+can retain that tape with its original clock. Source batches may retain a native
+copy for repeated evaluations. Replacing a source batch replaces that native copy.
 The copy contains no projected window or trading permission: every projection
 reapplies its exact lookback bounds and current exchange/UTC observation offset,
 and every risk evaluation still consumes current account and mark facts.
