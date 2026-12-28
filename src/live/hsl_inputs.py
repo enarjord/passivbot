@@ -5,10 +5,14 @@ Rust owns clipping, ordering, reconstruction and estimation. These copies never
 use the manager's derived psize/pprice or infer execution sequence from trade IDs.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import math
+import struct
 from typing import Iterable, Mapping
 
+import numpy as np
+
+from candlestick_manager import CANDLE_DTYPE
 from fill_events_manager import (
     FillEvent,
     FEE_QUALITY_EXACT,
@@ -173,43 +177,87 @@ def capture_fills(
     )
 
 
-@dataclass(frozen=True)
-class Candle:
-    start: int
-    minutes: int
-    open: float | None
-    high: float | None
-    low: float | None
-    close: float | None
-    available_at: int
+# Packed native-endian int64 timestamp and four binary64 components. Bytes
+# detach even a strided manager view and cannot be made writable by a consumer.
+_CANDLE_DTYPE = np.dtype([("ts", "=i8"), ("ohlc", "=f8", 4)])
+_OHLC = ("o", "h", "l", "c")
 
 
 @dataclass(frozen=True)
 class CandleTape:
-    candles: tuple[Candle, ...]
+    _rows: bytes = field(repr=False, hash=False)
+    minutes: int | None
+    available_at: int | None
     reasons: tuple[str, ...]
 
+    def __len__(self):
+        return len(self._rows) // _CANDLE_DTYPE.itemsize
+
+    def __eq__(self, other):
+        if not isinstance(other, CandleTape):
+            return NotImplemented
+        if (self.minutes, self.available_at, self.reasons) != (
+            other.minutes, other.available_at, other.reasons
+        ):
+            return False
+        if self._rows == other._rows:
+            return True
+        # Preserve the sign in transport, but compare -0.0 and 0.0 as numbers.
+        left = np.frombuffer(self._rows, dtype=_CANDLE_DTYPE)
+        right = np.frombuffer(other._rows, dtype=_CANDLE_DTYPE)
+        return np.array_equal(left["ts"], right["ts"]) and np.array_equal(
+            left["ohlc"], right["ohlc"], equal_nan=True
+        )
+
+    def native_rows(self, available_at):
+        # Only the transport needs Python scalars. Never retain the expanded
+        # tuples or pass the packed missing-value marker to Rust or JSON.
+        missing = "missing_candle_component" in self.reasons
+        for start, o, h, l, c in struct.iter_unpack("=q4d", self._rows):
+            if missing:
+                o, h, l, c = (None if math.isnan(v) else v for v in (o, h, l, c))
+            yield start, self.minutes, o, h, l, c, available_at
+
     def payload(self):
-        # These frozen records contain only scalar values. Recursive dataclass
-        # deepcopy dominates a multi-week live capture without adding isolation.
         return [
-            dict(
-                start=c.start,
-                minutes=c.minutes,
-                open=c.open,
-                high=c.high,
-                low=c.low,
-                close=c.close,
-                available_at=c.available_at,
-            )
-            for c in self.candles
+            dict(start=t, minutes=m, open=o, high=h, low=l, close=c, available_at=at)
+            for t, m, o, h, l, c, at in self.native_rows(self.available_at)
         ]
+
+
+def _candle_rows(rows, reasons):
+    if type(rows) is np.ndarray and rows.ndim == 1 and rows.dtype == CANDLE_DTYPE:
+        # Only the manager schema guarantees int64 dates and float32 prices.
+        # Exclude undated rows before diagnosing components, as for mappings.
+        dated = rows["ts"] >= 0
+        if not dated.all():
+            reasons.add("undated_candle")
+            rows = rows[dated]
+        packed = np.empty(len(rows), dtype=_CANDLE_DTYPE)
+        packed["ts"] = rows["ts"]
+        # Widening a signaling NaN can raise before the shared nonfinite
+        # check below. It must still be reported as a missing component.
+        with np.errstate(invalid="ignore"):
+            for i, name in enumerate(_OHLC):
+                packed["ohlc"][:, i] = rows[name]
+        return packed
+
+    def checked():
+        for row in rows:
+            timestamp = _timestamp(row["ts"])
+            if timestamp is None:
+                reasons.add("undated_candle")
+                continue
+            yield timestamp, tuple(_number(row[name]) for name in _OHLC)
+
+    return np.fromiter(checked(), dtype=_CANDLE_DTYPE)
 
 
 def capture_candles(rows, *, minutes: int, observed_at: int) -> CandleTape:
     """Copy one factual manager resolution before any resampling or gap filling.
 
-    ``rows`` has the manager's structured-array fields (ts/o/h/l/c), or equivalent mappings. ``observed_at`` is capture time, not exchange
+    ``rows`` has the manager's structured-array fields (ts/o/h/l/c), or
+    equivalent mappings. ``observed_at`` is capture time, not exchange
     candle time. The Rust price primitive handles completeness, source conflicts,
     window clipping and the approved ephemeral projections.
     """
@@ -218,14 +266,14 @@ def capture_candles(rows, *, minutes: int, observed_at: int) -> CandleTape:
     observed_at = _timestamp(observed_at)
     if observed_at is None:
         raise ValueError("invalid HSL candle capture time")
-    candles, reasons = [], set()
-    for row in rows:
-        timestamp = _timestamp(row["ts"])
-        if timestamp is None:
-            reasons.add("undated_candle")
-            continue
-        values = tuple(_number(row[field]) for field in ("o", "h", "l", "c"))
-        if any(value is None for value in values):
-            reasons.add("missing_candle_component")
-        candles.append(Candle(timestamp, minutes, *values, observed_at))
-    return CandleTape(tuple(candles), tuple(sorted(reasons)))
+    reasons = set()
+    packed = _candle_rows(rows, reasons)
+    if not len(packed):
+        # No surviving row carries a resolution or an observation clock.
+        return CandleTape(b"", None, None, tuple(sorted(reasons)))
+    prices = packed["ohlc"]
+    missing = ~np.isfinite(prices)
+    if missing.any():
+        reasons.add("missing_candle_component")
+        prices[missing] = np.nan
+    return CandleTape(packed.tobytes(), minutes, observed_at, tuple(sorted(reasons)))

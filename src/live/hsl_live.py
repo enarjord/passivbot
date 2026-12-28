@@ -2460,7 +2460,7 @@ class Owner:
                     # the fallback could not start. Keep its original clock.
                     retained = tuple(
                         tape for tape in self.sources[symbol].tapes
-                        if tape.candles and tape.candles[0].minutes in source.cache_busy_minutes
+                        if tape and tape.minutes in source.cache_busy_minutes
                     )
                     source = replace(source, tapes=source.tapes + retained)
             self.sources[symbol] = source
