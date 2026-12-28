@@ -369,8 +369,14 @@ ordinary plan. Portfolio HSL still requires current quotes for its scope. Protec
 Exchange backpressure, explicit request-local retry delays and nonce/time-sync errors retain their
 owner-level recovery policies.
 
-A missing, invalid or stale pre-create quote defers creations for its symbol. Account
-preconditions still apply across the batch. Candles and EMAs are required only for
+A missing, invalid or stale pre-create quote defers creations for its symbol.
+Recheck the current quote for a standalone ordinary create at guarded transport after
+queueing, even when HSL needs no mark. A valid pre-create refresh can supply this
+quote without changing the captured planning snapshot. On expiry, leave the order
+for normal replanning. This check does not apply to cancels, panic or risk-critical
+orders.
+
+Account preconditions still apply across the batch. Candles and EMAs are required only for
 order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
 block protective management of held symbols.
 

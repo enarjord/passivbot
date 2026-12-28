@@ -6,13 +6,14 @@ import pytest
 
 from exchanges.ccxt_bot import CCXTBot
 from exchanges.gateio import GateIOBot
-from live import executor, hsl_live, hsl_runtime, realized_close_admission
+from live import executor, hsl_live, hsl_runtime, market_data, realized_close_admission
 from live.create_failure_guard import CreateFailureGuard
 from live.event_bus import EventTypes
 from live.market_snapshot import MarketSnapshot
+from live.planning_snapshot import PlanningSnapshot
 from passivbot import Passivbot
 from test_hsl_runtime import NOW, bot as make_account
-from test_order_churn_cancel_first import _order, _PlanBot, execution_shell
+from test_order_churn_cancel_first import _limit_close, _order, _PlanBot, execution_shell
 
 
 SYMBOL = "AAA/USDT:USDT"
@@ -32,6 +33,9 @@ class ScopeWaveBot(_PlanBot):
     _create_order_is_post_only = Passivbot._create_order_is_post_only
     _limit_orders_are_post_only = Passivbot._limit_orders_are_post_only
     _staged_planner_required_surfaces = Passivbot._staged_planner_required_surfaces
+    _market_snapshot_signature = Passivbot._market_snapshot_signature
+    _market_snapshot_signature_invalid = Passivbot._market_snapshot_signature_invalid
+    _record_market_snapshot_surface = Passivbot._record_market_snapshot_surface
     _current_planning_snapshot_invalid_for_creations = lambda *_, **__: []
 
     def _build_order_params(self, order):
@@ -87,6 +91,99 @@ def scope_bot(monkeypatch, execution_shell):
         for symbol in (SYMBOL, OTHER)
     }
     return bot, owner, execution_shell[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role, scenario, expected_ages",
+    [
+        ("entry", "at_limit", [10_000]),
+        ("entry", "expired", []),
+        ("entry", "renewed", [2]),
+        ("entry", "missing", []),
+        ("entry", "invalid", []),
+        ("entry", "unrelated", [9_999]),
+        ("dca", "expired", []),
+        ("dca", "renewed", [2]),
+        ("close", "expired", []),
+        ("close", "renewed", [2]),
+        ("close", "at_limit", [10_000]),
+        ("risk", "expired", [10_001]),
+    ],
+)
+async def test_single_create_rechecks_current_quote_after_queue(
+    scope_bot, monkeypatch, role, scenario, expected_ages
+):
+    bot, owner, _ = scope_bot
+    bot.positions = {}
+    if role != "entry":
+        bot.positions[SYMBOL] = {
+            "long": {"size": 2.0, "price": 98.0}, "short": {"size": 0.0, "price": 0.0},
+        }
+    bot.approved_coins_minus_ignored_coins = {"long": {SYMBOL}, "short": set()}
+    guard = bot._create_failure_guard = CreateFailureGuard()
+    now = NOW
+    monkeypatch.setattr("utils.utc_ms", lambda: now)
+    monkeypatch.setattr("passivbot.utc_ms", lambda: now)
+    monkeypatch.setattr(
+        Passivbot, "_filter_fresh_market_snapshot_creations",
+        market_data.filter_fresh_market_snapshot_creations,
+    )
+    initial = replace(owner.quotes[SYMBOL], fetched_ms=NOW - 9_999)
+    wave = owner.capture({SYMBOL: initial})
+    make_order = _limit_close if role in {"close", "risk"} else _order
+    order = dict(make_order(role), symbol=SYMBOL, id=role, custom_id=role)
+    if role == "entry":
+        order["pb_order_type"] = "entry_initial_normal_long"
+    elif role == "risk":
+        order.update(execution_priority="risk_critical", pb_order_type="close_auto_reduce_wel_long")
+    owner.bind(wave, [], [order], ordinary=True)
+    bot._record_market_snapshot_surface([SYMBOL], owner.quotes)
+    ledger = bot._ensure_freshness_ledger()
+    surfaces = ("balance", "positions", "open_orders", "market_snapshot")
+    snapshot = PlanningSnapshot.capture(
+        ts_ms=NOW, exchange=bot.exchange, user="fixture", ledger=ledger,
+        symbols=[SYMBOL], market_snapshots={SYMBOL: initial},
+        market_snapshot_max_age_ms=bot._live_market_snapshot_max_age_ms(),
+        required_surfaces=surfaces, min_epochs={k: ledger.surface_epoch(k) for k in surfaces},
+    )
+    assert not snapshot.invalid_details(now_ms=NOW)
+    assert snapshot.invalid_details(now_ms=NOW + 2)[0]["reason"] == "snapshot_too_old"
+    queued, sent = [], []
+
+    async def read(symbols, **kwargs):
+        assert symbols == [SYMBOL]
+        return {SYMBOL: replace(initial, fetched_ms=NOW) if scenario == "renewed" else initial}
+
+    async def create_order(*, symbol, **kwargs):
+        nonlocal now
+        assert hsl_live.active_ordinary_scope_wave(bot) is None
+        queued.append(symbol)
+        if scenario == "missing":
+            del owner.quotes[symbol]
+        elif scenario == "invalid":
+            owner.quotes[symbol] = replace(initial, bid=initial.ask + 1)
+        elif scenario == "unrelated":
+            del owner.quotes[OTHER]
+        else:
+            now += 1 if scenario == "at_limit" else 2
+        return await bot.cca.fetch(role, method="POST")
+
+    async def fetch(url, method):
+        quote = owner.quotes.get(SYMBOL)
+        sent.append(now - quote.fetched_ms if quote else None)
+        return {"id": role, "symbol": SYMBOL, "status": "open", "filled": 0}
+
+    bot._get_live_market_snapshots = read
+    bot.cca = SimpleNamespace(create_order=create_order, fetch=fetch)
+    assert await owner._service_ordinary(
+        ([], [order], snapshot, wave), {"ordinary_execute": 0}, now=NOW
+    ) is None
+    assert queued == [SYMBOL]
+    assert sent == expected_ages
+    assert bool(bot.confirmations) == bool(sent)
+    assert not guard.failures and not guard.in_flight
+    assert bool(guard.entry_confirmations) == (bool(sent) and not order["reduce_only"])
 
 
 @pytest.mark.asyncio
@@ -908,8 +1005,6 @@ async def test_close_dependency_across_confirmed_plans(scope_bot, execution_shel
 
 @pytest.mark.asyncio
 async def test_gtc_close_still_requires_fill_confirmation_at_submission(scope_bot):
-    from test_order_churn_cancel_first import _limit_close
-
     bot, owner, events = scope_bot
     bot.tif = "good_till_cancelled"
     bot._loss_gate_enabled = lambda: True

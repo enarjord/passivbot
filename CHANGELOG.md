@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Recheck the current quote before sending a standalone live entry, DCA order or ordinary
+  close. If the quote expires in the connector queue, leave the order for the next plan.
+
 - Blocked unstuck events and monitor details now show the quantity and projected net PnL
   that fit the unstuck sizing rules before the portfolio loss gate. Order sizing is unchanged.
 
