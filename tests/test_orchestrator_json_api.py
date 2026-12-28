@@ -3872,6 +3872,39 @@ def test_blocked_unstuck_event_respects_allowance_and_venue_minimum(minimum):
     assert any(expected in line for line in lines)
 
 
+def test_blocked_unstuck_requires_a_loss_after_allowance_sizing():
+    import passivbot_rust as pbr
+
+    # At fee break-even the exposure cap loses one ULP, but the sized lot loses zero.
+    params = {
+        "unstuck_enabled": True,
+        "unstuck_ema_gating_enabled": False,
+        "unstuck_loss_allowance_fraction": 1e-22,
+        "unstuck_exposure_trigger_ratio": 0.5,
+    }
+    symbol = make_symbol(
+        0, bid=100.1, ask=100.1, long_pos_size=10.0, long_pos_price=100.0, long_bp=params
+    )
+    symbol["exchange"].update(qty_step=0.1, min_qty=0.1, taker_fee_fraction=0.0009990009990009424)
+    inp = make_input(
+        balance=1000.0, symbols=[symbol], global_bp=bot_params_pair(long_overrides=params)
+    )
+    selected = compute(pbr, inp)["diagnostics"]["unstuck"][0]
+    assert selected["selected"] and selected["estimated_pnl"] == 0.0
+
+    inp["global"].update(loss_gate_enabled=True, loss_gate_max_drawdown_fraction=0.0)
+    out = compute(pbr, inp)
+    reconciler.validate_rust_orchestrator_output(out, {0: "BTC/USDT:USDT"}, inp)
+    diagnostics = out["diagnostics"]
+    assert diagnostics["unstuck"][0]["reason"] == "no_valid_lot"
+    assert not diagnostics["loss_gate_blocks"]
+    allocation = next(
+        a for a in diagnostics["close_allocations"] if a["order_type"] == "close_unstuck_long"
+    )
+    assert allocation["proposed_loss"] > 0.0
+    assert allocation["final_qty"] == 0.0
+
+
 def test_unstuck_uses_shared_drawdown_with_the_gate_disabled():
     import passivbot_rust as pbr
 

@@ -2043,13 +2043,13 @@ mod core {
             let before = binding.map(|(_, remaining)| remaining);
             // The blocked lot still respects the unstuck allowance and venue minimum.
             // Keep it separate from both the raw proposal and the zero allocation.
-            let blocked_unstuck = self.unstuck.is_some() && reason == "loss_gate_exhausted";
-            let reported_qty = if selected || blocked_unstuck { qty.copysign(order.qty) } else { order.qty };
+            let gate_blocked = reason == "loss_gate_exhausted";
+            let reported_qty = if selected || gate_blocked { qty.copysign(order.qty) } else { order.qty };
             let projected_pnl = self.projection.pnl(reported_qty);
             let final_qty = if selected { qty } else { 0.0 };
             let loss = if selected { (-projected_pnl).max(0.0) } else { 0.0 };
             let outcome = if !selected { "blocked" } else if qty < order.qty.abs() { "trimmed" } else { "admitted" };
-            if let Some(state) = gate.filter(|_| reason == "loss_gate_exhausted") {
+            if let Some(state) = gate.filter(|_| gate_blocked) {
                 let balance_before = state.balance_floor + state.remaining;
                 diagnostics.loss_gate_blocks.push(LossGateBlock {
                     symbol_idx: order.symbol_idx,
@@ -2071,12 +2071,12 @@ mod core {
                     PositionSide::Long => "long", PositionSide::Short => "short",
                 }
             })) {
-                row.reason = if selected { "selected" } else if reason == "loss_gate_exhausted" {
+                row.reason = if selected { "selected" } else if gate_blocked {
                     "loss_gate_blocked"
                 } else { reason }.to_string();
                 row.proposed = true;
                 row.selected = selected;
-                row.qty = Some(if blocked_unstuck { reported_qty } else { final_qty.copysign(order.qty) });
+                row.qty = Some(if gate_blocked { reported_qty } else { final_qty.copysign(order.qty) });
                 row.price = Some(order.price);
                 row.estimated_pnl = Some(projected_pnl);
                 row.projected_exposure_ratio = self.unstuck.and_then(|unstuck| {
@@ -2122,7 +2122,9 @@ mod core {
             gate: Option<&RealizedLossGateState>,
         ) -> Option<f64> {
             gate.filter(|state| state.remaining <= 0.0)?;
-            self.size(input, None)
+            // Near break-even, fee rounding can erase the loss on a smaller lot.
+            // Only a lot with a projected loss can be reported as a gate block.
+            self.size(input, None).filter(|&qty| self.projection.loss(qty) > 0.0)
         }
     }
 
