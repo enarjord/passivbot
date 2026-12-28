@@ -25,8 +25,30 @@ class FetchSkipped(Exception):
 class WriteDeferred(Exception):
     """Observation changed while a connector request was queued."""
 
+    def __init__(self, *, predicate=None):
+        super().__init__()
+        self.predicate = predicate
+
 
 _write_context = ContextVar("position_fill_write", default=None)
+_denial = ContextVar("write_denial", default=None)
+
+
+def deny_write(predicate: str) -> bool:
+    """Return False and label the first failure inside an observed check."""
+    if _denial.get() == "":
+        _denial.set(predicate)
+    return False
+
+
+def observe_admission(check, *args):
+    """Keep the original boolean and capture detail for this synchronous call only."""
+    token = _denial.set("")
+    try:
+        allowed = check(*args)
+        return allowed, _denial.get() or None
+    finally:
+        _denial.reset(token)
 
 
 @dataclass
@@ -138,9 +160,10 @@ def check_transport_admission(*, is_write=True, prepare_write=None, request_summ
             prepare_write(None)
         return
     settling = not permits(context.bot, context.order, context.action)
-    if settling or (
-        is_write and context.recheck is not None and not context.recheck(context.order)
-    ):
+    allowed, predicate = True, None
+    if not settling and is_write and context.recheck is not None:
+        allowed, predicate = observe_admission(context.recheck, context.order)
+    if settling or not allowed:
         if context.submitted:
             # A prior attempt may already exist at the exchange. Preserve its
             # ambiguous submission provenance instead of reporting "never sent".
@@ -170,7 +193,9 @@ def check_transport_admission(*, is_write=True, prepare_write=None, request_summ
                 fallback_args=(reason, context.action, symbol, pside, summary),
             )
             raise NetworkError(f"{reason} deferred a submitted request retry")
-        raise WriteDeferred()
+        raise WriteDeferred(
+            predicate="position_fill_settling" if settling else predicate
+        )
     if is_write and context.submitted and prepare_write is not None:
         from ccxt.base.errors import NetworkError
 
@@ -179,13 +204,11 @@ def check_transport_admission(*, is_write=True, prepare_write=None, request_summ
         if prepare_write is not None:
             undo = prepare_write(context)
             # A durable write can spend time on disk after the initial check.
-            if (
-                undo is not None
-                and context.recheck is not None
-                and not context.recheck(context.order)
-            ):
-                undo()
-                raise WriteDeferred()
+            if undo is not None and context.recheck is not None:
+                allowed, predicate = observe_admission(context.recheck, context.order)
+                if not allowed:
+                    undo()
+                    raise WriteDeferred(predicate=predicate)
         context.submitted = True
         callbacks, context.callbacks = context.callbacks, []
         for callback in callbacks:

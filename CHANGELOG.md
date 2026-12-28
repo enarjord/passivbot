@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Live create-skip events now list only outstanding account confirmations and identify
+  checks such as quote freshness or fill confirmation that blocked submission.
+
 - Blocked unstuck events and monitor details now show the quantity and projected net PnL
   that fit the unstuck sizing rules before the portfolio loss gate. Order sizing is unchanged.
 

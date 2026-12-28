@@ -3,10 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from live.event_bus import EventTypes, LiveEvent
+from live import executor
+from live.event_bus import EventTypes, LiveEvent, ReasonCodes
 from live.event_emitters import emit_live_cycle_completed
 from live.freshness import FreshnessLedger
 from live.ordinary_diagnostics import describe_ordinary_admission
+from passivbot import Passivbot
 from test_hsl_plan_receipts import planning_bot
 from test_hsl_runtime import NOW
 
@@ -143,3 +145,39 @@ async def test_completed_cycle_records_rejected_ready_orders(
         owner.cancel_inputs()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("scenario", ["mixed", "satisfied", "missing", "malformed"])
+def test_create_skip_reports_only_proven_unmet_account_surfaces(scenario):
+    events = []
+    pending = {"positions": 2, "fills": 2, "balance": 1, "open_orders": 2, "private": 999}
+    bot = SimpleNamespace(
+        _authoritative_pending_confirmations=pending.copy(),
+        _ensure_freshness_ledger=lambda: pytest.fail("diagnostics must not initialize a ledger"),
+        _current_live_event_cycle_id=lambda: "cy_1",
+        _emit_live_event=lambda kind, **kwargs: events.append(LiveEvent(kind, **kwargs)),
+    )
+    if scenario != "missing":
+        ledger = bot.freshness_ledger = FreshnessLedger()
+        for surface in ("positions", "fills", "balance", "open_orders"):
+            epoch = 1 if scenario == "mixed" and surface in ("positions", "fills") else 2
+            ledger.stamp(surface, "private", now_ms=NOW, epoch=epoch)
+        if scenario == "malformed":
+            ledger.surfaces["fills"].epoch = "private"
+    wave = {}
+    deferred = executor.DeferredOrderCreation(
+        denial_stage="pre_transport", denial_predicate="close_quote_not_fresh"
+    )
+    executor._record_create_submission_skip(bot, Passivbot, {"symbol": "TEST"}, deferred, wave)
+    [event] = events
+    assert event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED
+    assert event.reason_code == ReasonCodes.STATE_CHANGE_DETECTED
+    assert event.data["denial_predicate"] == "close_quote_not_fresh"
+    if scenario in ("missing", "malformed"):
+        assert "pending_confirmations" not in event.data
+    else:
+        expected = ["fills", "positions"] if scenario == "mixed" else []
+        assert event.data["pending_confirmations"] == expected
+    assert "private" not in event.to_json()
+    assert bot._authoritative_pending_confirmations == pending
+    assert wave["skipped_create"] == 1

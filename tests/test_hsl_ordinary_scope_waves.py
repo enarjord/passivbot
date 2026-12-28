@@ -8,7 +8,7 @@ from exchanges.ccxt_bot import CCXTBot
 from exchanges.gateio import GateIOBot
 from live import executor, hsl_live, hsl_runtime, realized_close_admission
 from live.create_failure_guard import CreateFailureGuard
-from live.event_bus import EventTypes
+from live.event_bus import EventTypes, ReasonCodes
 from live.market_snapshot import MarketSnapshot
 from passivbot import Passivbot
 from test_hsl_runtime import NOW, bot as make_account
@@ -57,6 +57,7 @@ def scope_bot(monkeypatch, execution_shell):
     bot.config["bot"]["long"]["risk"]["hsl"]["enabled"] = False
     bot.tif = "post_only"
     ledger = bot._ensure_freshness_ledger()
+    bot.freshness_ledger = ledger
     ledger.stamp("open_orders", now_ms=NOW)
     bot._live_market_snapshot_max_age_ms = lambda: 10_000
     bot._health_orders_placed = bot._health_orders_cancelled = 0
@@ -257,6 +258,8 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
             if scenario == "invalidated":
                 bot._account_invalidation_generation = 1
             elif scenario == "expired_quote":
+                # Unrelated pending fills must not be presented as the cause.
+                bot._authoritative_pending_confirmations = {"fills": 1}
                 owner.quotes[symbol] = replace(owner.quotes[symbol], fetched_ms=NOW - 10_001)
             elif scenario == "expired_account":
                 bot._ensure_freshness_ledger().stamp("balance", now_ms=NOW - 10_001)
@@ -313,6 +316,21 @@ async def test_scope_wave_wire_admission(scope_bot, monkeypatch, action, scenari
     if (action, scenario) in {("create", "risk"), ("cancel", "loss")}:
         expected = ["other-symbol"]
     assert sent == expected
+    if action == "create" and scenario in {"expired_quote", "expired_account", "invalidated", "deadline"}:
+        skipped = [event for event in events if event["event_type"] == EventTypes.EXECUTION_CREATE_SKIPPED]
+        assert [event["reason_code"] for event in skipped] == [
+            ReasonCodes.STATE_CHANGE_DETECTED, ReasonCodes.ORDINARY_CREATE_WAVE_STOPPED,
+        ]
+        assert skipped[0]["data"]["denial_stage"] == "pre_transport"
+        assert skipped[0]["data"]["denial_predicate"] == {
+            "expired_quote": "close_quote_not_fresh",
+            "expired_account": "current_account_inputs_unavailable",
+            "invalidated": "account_facts_changed",
+            "deadline": "wave_deadline",
+        }[scenario]
+        if scenario == "expired_quote":
+            assert skipped[0]["data"]["pending_confirmations"] == ["fills"]
+        assert "denial_predicate" not in (skipped[1]["data"] or {})
     if scenario in standalone:
         assert bot.confirmations
         if expected == ["other-symbol"]:
@@ -907,7 +925,8 @@ async def test_close_dependency_across_confirmed_plans(scope_bot, execution_shel
 
 
 @pytest.mark.asyncio
-async def test_gtc_close_still_requires_fill_confirmation_at_submission(scope_bot):
+@pytest.mark.parametrize("stage", ["admission", "pre_transport"])
+async def test_gtc_close_still_requires_fill_confirmation_at_submission(scope_bot, stage, monkeypatch):
     from test_order_churn_cancel_first import _limit_close
 
     bot, owner, events = scope_bot
@@ -918,7 +937,6 @@ async def test_gtc_close_still_requires_fill_confirmation_at_submission(scope_bo
     }
     bot.open_orders = {}
     close = dict(_limit_close("close"), symbol=SYMBOL, id="close", price=110.0)
-    bot.cca = SimpleNamespace(create_order=lambda **_: pytest.fail("GTC reached transport"))
     ledger = bot._ensure_freshness_ledger()
     ledger.begin_epoch()
     ledger.stamp("fills", now_ms=NOW)
@@ -930,9 +948,57 @@ async def test_gtc_close_still_requires_fill_confirmation_at_submission(scope_bo
     owner.capture = lambda **_: observation
     owner.bind(observation, [], [close], ordinary=True)
     assert owner.admit(close, "create")
-    bot._authoritative_pending_confirmations = {"fills": ledger.epoch + 1}
-    assert not owner.admit(close, "create")
+    ledger.stamp("open_orders", now_ms=NOW)
+    requests = {"fills": ledger.epoch + 1, "open_orders": ledger.epoch, "unknown": 999}
+
+    async def queued(**_):
+        assert stage == "pre_transport"
+        bot._authoritative_pending_confirmations = requests
+        return await bot.cca.fetch("fixture", method="POST")
+
+    bot.cca = SimpleNamespace(
+        create_order=queued, fetch=lambda *_args, **_kwargs: pytest.fail("GTC reached transport")
+    )
+    if stage == "admission":
+        bot._authoritative_pending_confirmations = requests
+        assert not owner.admit(close, "create")
+    else:
+        # Isolate the transport recheck from the independent realized-close reservation.
+        monkeypatch.setattr(realized_close_admission, "permits", lambda *_: True)
     assert await bot.execute_orders_parent([close]) == []
     assert events[-1]["event_type"] == EventTypes.EXECUTION_CREATE_SKIPPED
+    assert events[-1]["reason_code"] == ReasonCodes.STATE_CHANGE_DETECTED
     assert events[-1]["data"]["pending_confirmations"] == ["fills"]
+    assert events[-1]["data"]["denial_stage"] == stage
+    assert events[-1]["data"]["denial_predicate"] == "fill_write_unconfirmed"
+    assert bot.created == []
+
+
+@pytest.mark.asyncio
+async def test_create_denial_is_local_to_one_check_and_attempt(scope_bot):
+    bot, owner, events = scope_bot
+    order = dict(_order("entry"), symbol=SYMBOL, id="entry", position_side="long")
+    observation = hsl_live.Wave(
+        NOW, NOW, (), (), (SimpleNamespace(scope=hsl_runtime.Scope("coin", "long", SYMBOL)),),
+        hsl_runtime.observe_positions(bot).payload, hsl_runtime.observe_open_orders(bot),
+        bot.get_raw_balance(), 0,
+    )
+    captures = []
+
+    def capture(**kwargs):
+        captures.append(kwargs)
+        return observation
+
+    owner.capture = capture
+    owner.bind(observation, [], [order], ordinary=True)
+    owner.quotes[SYMBOL] = replace(owner.quotes[SYMBOL], fetched_ms=NOW - 10_001)
+    bot.cca = SimpleNamespace(create_order=lambda **_: pytest.fail("unexpected submission"))
+    assert await bot.execute_orders_parent([order]) == []
+    assert events[-1]["data"]["denial_stage"] == "admission"
+    assert events[-1]["data"]["denial_predicate"] == "close_quote_not_fresh"
+    # With both failures present, account invalidation short-circuits capture.
+    bot._account_invalidation_generation = 1
+    assert await bot.execute_orders_parent([order]) == []
+    assert events[-1]["data"]["denial_predicate"] == "account_facts_changed"
+    assert len(captures) == 1
     assert bot.created == []

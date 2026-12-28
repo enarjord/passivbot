@@ -194,9 +194,20 @@ requests (`cancel_selected`), orders admitted to transport (`cancel_sent`) and
 acknowledged results (`cancel_posted`). `cancel_deferrals` counts selected requests
 withheld at admission (`cancel_admission_denied`) and unsent siblings of a stopped
 wave (`ordinary_cancel_wave_stopped`). A connector call alone does not establish
-submission. For pre-submission state changes, `execution.create_skipped` includes
-available `pending_confirmations` at reporting time. This is context and does not
-identify which check denied the write.
+submission.
+
+For connector skips with `reason_code=state_change_detected`, `execution.create_skipped`
+separates the decision from its reporting-time context.
+
+- When captured, `denial_stage` (`admission` or `pre_transport`) and `denial_predicate`
+  describe the failing check from that attempt. For example, `close_quote_not_fresh`
+  covers a missing, invalid, future or expired quote, while `fill_write_unconfirmed`
+  means the required fill receipt has not reached its minimum epoch. A composite
+  check can report its group. An uninstrumented denial omits these fields.
+- `pending_confirmations` lists only account surfaces whose ledger epoch is below
+  the requested epoch at reporting time. An empty list means no outstanding requests.
+  Missing or unreadable evidence can omit the field. A listed surface may be unrelated
+  to the denial.
 
 These events are diagnostic projections only. The causal history, rolling counter, and
 cancel-first state are updated directly in the planner and executor, and sink failure cannot alter
