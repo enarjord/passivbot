@@ -60,6 +60,7 @@ The relay is intended to be a single long-running process per repo checkout:
   - With `exchange` and `user`, streams one selected bot.
   - Without filters, sends startup snapshots for all visible bots, replays recent messages across all visible bots, then streams live updates from all visible bots on one websocket.
   - All snapshot, event, and history messages carry `exchange` and `user` so consumers can differentiate bots.
+  - The relay waits for a newline before delivering each event or history row. If the newline arrives after the relay checks the file size, the row waits for the next poll.
   - A replaced current stream can send `resync_required` before continuing with the new segment. Consult rotated files for missed history.
 
 ## Notes
@@ -118,6 +119,9 @@ When a bot appears to wait, compare the observations for the same bot and symbol
    from a different capture than the ordinary plan. An unavailable reading and a current GREEN
    assessment represent different states.
 3. Check `ordinary.pending_confirmations` for the account surfaces still awaiting a refresh.
+   For a connector skip with `state_change_detected`, check the `execution.create_skipped`
+   event's `denial_stage` and `denial_predicate` when available. A quote can expire while
+   an unrelated fill confirmation is pending.
    Order submission, authoritative order acknowledgement, and a fill are distinct events.
    Use the account and fill observations to confirm what actually happened.
 

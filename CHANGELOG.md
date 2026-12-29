@@ -5,6 +5,15 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Startup and execution failure reports now include bounded numeric status and error codes
+  from structured CCXT exchange errors when those fields are missing from the exception attributes.
+
+- Fix the monitor relay occasionally skipping an event or history row and reporting invalid
+  JSON when the writer finishes the row during a poll.
+
+- Live create-skip events now list only outstanding account confirmations and identify
+  checks such as quote freshness or fill confirmation that blocked submission.
+
 - Speed up repeated live HSL evaluations and chronological updates by reusing
   verified history. Each run of consecutive minute prices stores one start
   timestamp to reduce memory. Replay step and price buffers grow in smaller

@@ -42,9 +42,10 @@ from live import entry_confirmation, position_fill_sync, realized_close_admissio
 from live.console_health import observe_ordinary_acceptance, observe_ordinary_outer_cycle
 from live.diagnostic_safety import log_process_recovery
 from live.events import run_diagnostic_step
-from live.freshness import ACCOUNT_SURFACES
+from live.freshness import ACCOUNT_SURFACES, unmet_confirmations
 from live.market_snapshot import MarketSnapshotUnavailable
 from live.ordinary_diagnostics import describe_ordinary_admission
+from live.position_fill_sync import deny_write, observe_admission
 
 if TYPE_CHECKING:
     from live.bitunix_create_wave import OrdinaryCloseWaveMember
@@ -239,7 +240,7 @@ async def _submit_before_wave_deadline(operation, bot, order, transport, deadlin
             return await operation(bot, order)
     except TimeoutError:
         if timeout.expired() and not transport.submitted:
-            raise position_fill_sync.WriteDeferred() from None
+            raise position_fill_sync.WriteDeferred(predicate="wave_deadline") from None
         raise
 
 
@@ -276,8 +277,14 @@ def connector_write(action):
                 if action == "create"
                 else executor.DeferredOrderCancellation
             )
+
+            def denied(predicate):
+                if action != "create":
+                    return deferred()
+                return deferred(denial_stage="admission", denial_predicate=predicate)
+
             if not position_fill_sync.permits(bot, order, action):
-                return deferred()
+                return denied("position_fill_settling")
             instance = owner(bot)
             try:
                 async with instance._write_lock:
@@ -294,21 +301,22 @@ def connector_write(action):
                     create_wave = active_ordinary_create_wave(bot)
                     scope_wave = active_ordinary_scope_wave(bot)
                     ordinary_wave = cancel_wave or create_wave or scope_wave
-                    if ordinary_wave is not None and not ordinary_wave.permits(
-                        bot, order, action
-                    ):
-                        return deferred()
+                    if ordinary_wave is not None:
+                        allowed, failure = observe_admission(ordinary_wave.permits, bot, order, action)
+                        if not allowed:
+                            return denied(failure or "ordinary_wave")
                     if batch is not None and (
                         batch.needs_refresh or not batch.contains(order, action)
                     ):
-                        return deferred()
-                    if not instance.admit(order, action):
+                        return denied("protective_batch")
+                    allowed, failure = observe_admission(instance.admit, order, action)
+                    if not allowed:
                         if (
                             action == "create" and order.get("_hsl_wave")
                             and instance.waiting_for_local_write(order)
                         ):
                             return deferred(executor.ReasonCodes.WRITE_CONFIRMATION_PENDING)
-                        return deferred()
+                        return denied(failure or "write_admission")
                     if action == "create" and not realized_close_admission.permits(bot, order):
                         from live.event_bus import ReasonCodes
 
@@ -474,9 +482,11 @@ def connector_write(action):
                                     if transport.submitted:
                                         instance._last_write_wave = order.get("_hsl_wave")
                                     bot._request_authoritative_confirmation(surfaces)
-            except position_fill_sync.WriteDeferred:
-                if action == "create" and entry_confirmation.blocked(bot, order):
-                    return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
+            except position_fill_sync.WriteDeferred as exc:
+                if action == "create":
+                    if entry_confirmation.blocked(bot, order):
+                        return deferred(executor.ReasonCodes.ENTRY_ORDER_MISSING)
+                    return deferred(denial_stage="pre_transport", denial_predicate=exc.predicate)
                 return deferred()
 
         return submit
@@ -674,7 +684,10 @@ class OrdinaryScopeWave:
                 require_exact_raw_balance=require_exact_raw_balance,
             )
             and not bot.state_change_detected_by_symbol
-            and instance._fresh_quote(order["symbol"], int(utc_ms()))
+            and (
+                instance._fresh_quote(order["symbol"], int(utc_ms()))
+                or deny_write("quote_not_fresh")
+            )
             and not write_fill_may_spend_loss_headroom(bot, order, resting=action == "cancel")
             and asyncio.get_running_loop().time() < self.deadline
         )
@@ -1727,11 +1740,11 @@ class Owner:
         from utils import utc_ms
 
         if not position_fill_sync.permits(self.bot, order):
-            return False
+            return deny_write("position_fill_settling")
         wave = self._waves.get(order.get("_hsl_wave"))
         now = int(utc_ms())
         if not isinstance(wave, Wave):
-            return False
+            return deny_write("wave_unavailable")
         scoped = wave.close_only
         if not scoped:
             # Reevaluate only the target's applicable HSL scope below. The
@@ -1745,7 +1758,7 @@ class Owner:
                     "required_fill_facts_changed",
                 }
                 if not scoped:
-                    return False
+                    return deny_write(reason)
         if scoped:
             receipt = (
                 wave.ordinary_receipt_ref()
@@ -1758,24 +1771,26 @@ class Owner:
                 or receipt in self._retired_ordinary_receipts
                 or not self._scoped_closes(wave, (order,), now)
             ):
-                return False
+                return deny_write("scoped_close")
         if wave.ordinary and action == "create":
             if self._needs_fill_write_facts(order):
                 facts = self._fill_write_facts()
-                if not facts[1] or facts != wave.fill_write_facts:
-                    return False
+                if not facts[1]:
+                    return deny_write("fill_write_unconfirmed")
+                if facts != wave.fill_write_facts:
+                    return deny_write("fill_write_facts_changed")
             if (
                 order.get("reduce_only")
                 and not self._exact_raw_balance_matches(wave)
                 and realized_close_admission.requires_exact_raw_balance(self.bot, order)
             ):
-                return False
+                return deny_write("raw_balance_changed")
         # Capture is side-effect free with respect to diagnostic sinks. Reporting
         # happens after the protective wave, outside the write freshness budget.
         if order.get("_hsl_retired_panic") and self.bot.get_forced_PB_mode(
             order["position_side"], order["symbol"]
         ) in {"panic", "manual"}:
-            return False
+            return deny_write("retired_panic_mode")
         scope_wave = active_ordinary_scope_wave(self.bot)
         current = self.capture(
             target=None if scope_wave is not None and runtime.enabled(self.bot)
@@ -1790,18 +1805,17 @@ class Owner:
                 (decision.scope, decision.action, decision.execution_type) not in before_protection
                 for decision in current.decisions if decision.action in {"panic", "halted"}
             ):
-                return False
+                return deny_write("new_protection")
         now = int(utc_ms())
         # A long synchronous reconstruction can consume the remaining freshness
         # budget even without an await. Recheck at the actual write boundary.
         if scoped:
             if not self._scoped_closes(wave, (order,), now):
-                return False
-        elif (
-            self._account_mismatch_reason(wave, now, check_plan_decisions=False)
-            is not None
-        ):
-            return False
+                return deny_write("scoped_close")
+        else:
+            reason = self._account_mismatch_reason(wave, now, check_plan_decisions=False)
+            if reason is not None:
+                return deny_write(reason)
         if (
             wave.ordinary
             and action == "create"
@@ -1809,7 +1823,7 @@ class Owner:
             and not self._exact_raw_balance_matches(wave)
             and realized_close_admission.requires_exact_raw_balance(self.bot, order)
         ):
-            return False
+            return deny_write("raw_balance_changed")
         scopes = [
             d.scope
             for d in current.decisions
@@ -1821,15 +1835,18 @@ class Owner:
                 for side, p in sides.items()
             ):
                 if not self._fresh_quote(symbol, now):
-                    return False
+                    return deny_write("quote_not_fresh")
         before = wave.permission(order["symbol"], order["position_side"])
         after = current.permission(order["symbol"], order["position_side"])
         if before != after:
-            return False
+            return deny_write("permission_changed")
         if after[0] == "unavailable":
             return (
                 wave.ordinary
-                and self._fresh_quote(order["symbol"], now)
+                and (
+                    self._fresh_quote(order["symbol"], now)
+                    or deny_write("quote_not_fresh")
+                )
                 and self.bot.get_forced_PB_mode(order["position_side"], order["symbol"])
                 != "manual"
                 and (
@@ -1854,7 +1871,9 @@ class Owner:
             and not executor._order_is_risk_critical(order)
             and not executor._order_is_panic(order)
         ):
-            return self._fresh_quote(order["symbol"], int(utc_ms()))
+            return self._fresh_quote(order["symbol"], int(utc_ms())) or deny_write(
+                "quote_not_fresh"
+            )
         return True
 
     def _shutdown_requested(self):
@@ -3882,11 +3901,7 @@ class Owner:
         pending = getattr(bot, "_authoritative_pending_confirmations", {}) or {}
         if not pending:
             return ()
-        ledger = bot._ensure_freshness_ledger()
-        return tuple(sorted(
-            surface for surface, epoch in pending.items()
-            if ledger.surface_epoch(surface) < int(epoch or 0)
-        ))
+        return unmet_confirmations(bot._ensure_freshness_ledger(), pending)
 
     def _awaiting_account_confirmation(self):
         return any(surface != "fills" for surface in self._unmet_confirmations())

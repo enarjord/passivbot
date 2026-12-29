@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import subprocess
@@ -449,6 +450,82 @@ def test_monitor_relay_retries_unfinished_current_rows(tmp_path, stream, split_a
     assert relay._path_states[path].offset == path.stat().st_size
     replay = relay._read_recent_entries(path, 2)
     assert [entry["payload"]["number"] for entry in replay] == [2, 3]
+
+
+def test_monitor_relay_defers_append_at_transient_eof(tmp_path, monkeypatch, caplog):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    relay._initial_prime_completed = True
+    path = root / "bybit" / "user01" / "events" / "current.ndjson"
+    first = b'{"seq":1}\r\n'
+    second = '{"seq":2,"payload":{"label":"€"}}\n'.encode()
+    split = second.index("€".encode()) + 1
+    initial = first + second[:split]
+    path.write_bytes(initial)
+
+    class AppendingReader(io.BufferedReader):
+        def append_at_eof(self, data):
+            # The reader saw the original EOF. Finish the row before its next read.
+            if self.tell() == len(initial) and path.stat().st_size == len(initial):
+                with path.open("ab") as writer:
+                    writer.write(second[split:] + b'{"seq":3}\n')
+            return data
+
+        def readline(self, size=-1):
+            return self.append_at_eof(super().readline(size))
+
+        def read(self, size=-1):
+            return self.append_at_eof(super().read(size))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            monitor_relay, "open", lambda p, mode: AppendingReader(io.FileIO(p, mode)), raising=False
+        )
+        messages = relay._read_updates(path)
+
+    assert path.stat().st_size > len(initial)
+    assert [row["seq"] for row in messages] == [1]
+    assert relay._path_states[path].offset == len(first)
+    resumed = relay._read_updates(path)
+    assert [row["seq"] for row in resumed] == [2, 3]
+    assert resumed[0]["payload"]["label"] == "€"
+    assert relay._read_updates(path) == []
+    assert relay._path_states[path].offset == path.stat().st_size
+    assert relay.build_health_payload()["stream_reads"]["poll"]["invalid_json"] == 0
+    assert not caplog.records
+
+
+def test_monitor_relay_bounds_reads_around_large_unfinished_tail(tmp_path, monkeypatch):
+    root = _make_monitor_root(tmp_path)
+    relay = create_monitor_relay_app(monitor_root=str(root))[RELAY_APP_KEY]
+    path = root / "bybit" / "user01" / "events" / "current.ndjson"
+    block = monitor_relay._ROW_SCAN_BYTES
+    prefix = b"x" * (3 * block) + b"\n"
+    path.write_bytes(prefix)
+    relay._prime_offsets()
+    complete = b'{"seq":1}\n{"seq":2}\n'
+    with path.open("ab") as writer:
+        writer.write(complete + b"y" * (2 * block + 1))
+
+    class BoundedReader(io.BufferedReader):
+        def read(self, size=-1):
+            assert 0 <= size <= block
+            # Only the cursor's small identity sample may touch the file head.
+            if self.tell() == 0:
+                assert size <= monitor_relay._ANCHOR_HEAD_BYTES
+            return super().read(size)
+
+        def readline(self, size=-1):
+            assert len(prefix) <= self.tell() < len(prefix) + len(complete)
+            assert 0 < size <= len(complete)
+            return super().readline(size)
+
+    monkeypatch.setattr(
+        monitor_relay, "open", lambda p, mode: BoundedReader(io.FileIO(p, mode)), raising=False
+    )
+    assert [row["seq"] for row in relay._read_updates(path)] == [1, 2]
+    assert relay._path_states[path].offset == len(prefix) + len(complete)
+    assert relay._read_recent_entries(path, 1) == [{"seq": 2}]
 
 
 def test_monitor_relay_skips_malformed_terminated_rows(tmp_path, caplog):

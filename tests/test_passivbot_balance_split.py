@@ -10757,8 +10757,9 @@ def test_exchange_time_sync_warning_stays_within_full_console_line_budget():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exchange_failure", [False, True])
 async def test_execution_loop_error_normal_info_persists_bounded_traceback_detail(
-    caplog, monkeypatch
+    caplog, monkeypatch, exchange_failure
 ):
     bot = _unit_bot()
     bot.stop_signal_received = False
@@ -10777,9 +10778,15 @@ async def test_execution_loop_error_normal_info_persists_bounded_traceback_detai
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     raw_error = "raw-message https://example.invalid/private?api_key=SECRET"
 
+    if exchange_failure:
+        from ccxt.base.errors import ExchangeError
+
+        error = ExchangeError('exchange {"code":"40017","msg":"' + raw_error + '"}')
+    else:
+        error = RuntimeError(raw_error)
     try:
-        raise RuntimeError(raw_error)
-    except RuntimeError as exc:
+        raise error
+    except Exception as exc:
         with caplog.at_level(logging.INFO):
             assert (
                 await bot._handle_execution_loop_failure(
@@ -10798,6 +10805,8 @@ async def test_execution_loop_error_normal_info_persists_bounded_traceback_detai
     summary = monitor_events[0][0][2]
     detail = monitor_events[1][0][2]
     assert summary["incident_id"] == detail["incident_id"]
+    assert summary["code"] == detail["code"] == ("40017" if exchange_failure else "-")
+    assert "SECRET" not in str(summary)
     assert detail["traceback"]["frame_count"] >= 1
     assert detail["traceback"]["includes_exception_text"] is False
     assert detail["traceback"]["includes_locals"] is False
@@ -10886,6 +10895,56 @@ async def test_hostile_traceback_projection_does_not_replace_execution_failure(
     assert detail["unavailable_reason"] == "projection_failed"
     assert detail["truncated"] is True
     assert "SECRET" not in str(monitor_events)
+
+
+def test_incident_fields_preserve_only_numeric_ccxt_error_metadata(caplog):
+    from ccxt.base.errors import ExchangeError
+
+    bot = _unit_bot()
+    state = {}
+    for code in ("40017", "40018"):
+        error = ExchangeError(
+            'exchange {"status":422,"code":"' + code + '","msg":"private-detail"}'
+        )
+        fields = bot._execution_loop_error_fields(error)
+        assert (fields["status"], fields["code"]) == ("422", code)
+        assert "private-detail" not in str(fields)
+        passivbot_module._log_process_failure("failure", error, failure_state=state)
+        assert f"status=422 code={code}" in caplog.text
+    assert "private-detail" not in caplog.text
+
+    error.status = 503
+    error.code = -123
+    fields = bot._execution_loop_error_fields(error)
+    assert (fields["status"], fields["code"]) == ("503", "-123")
+
+
+def test_incident_fields_ignore_untrusted_or_invalid_payloads():
+    from ccxt.base.errors import ExchangeError
+
+    bot = _unit_bot()
+    for error in (
+        RuntimeError('exchange {"code":"40017"}'),
+        ExchangeError('exchange {"code":"40017?secret","status":"1234"}'),
+        ExchangeError('exchange {"code":"40017","message":"' + "x" * 8192 + '"}'),
+        ExchangeError('exchange {"code":'),
+    ):
+        fields = bot._execution_loop_error_fields(error)
+        assert (fields["status"], fields["code"]) == ("-", "-")
+
+
+def test_incident_payload_failure_preserves_direct_fields(monkeypatch):
+    from ccxt.base.errors import ExchangeError
+
+    def fail_projection(exc):
+        raise RecursionError("private-detail")
+
+    monkeypatch.setattr(passivbot_module, "bounded_exchange_error_context", fail_projection)
+    error = ExchangeError()
+    error.status = 503
+    fields = _unit_bot()._execution_loop_error_fields(error)
+    assert (fields["status"], fields["code"]) == ("503", "-")
+    assert "private-detail" not in str(fields)
 
 
 def test_execution_loop_error_fields_are_bounded_and_classify_unknown_endpoint():

@@ -815,6 +815,18 @@ def _process_failure_key_context(exc: BaseException, current_bot: Any) -> str:
     return ""
 
 
+def _incident_status_code(exc: BaseException) -> tuple[str, str]:
+    """Project numeric fields only. Never use payload diagnostics to decide recovery."""
+    if issubclass(type(exc), ccxt_errors.ExchangeError):
+        try:
+            context = bounded_exchange_error_context(exc)
+            return context.get("error_status", "-"), context.get("error_code", "-")
+        except BaseException:
+            # Hostile payloads must not mask the original failure.
+            pass
+    return bounded_exception_status(exc) or "-", bounded_exception_code(exc) or "-"
+
+
 def _log_process_failure(
     label: str,
     exc: BaseException,
@@ -834,14 +846,15 @@ def _log_process_failure(
     incident_id = context.get("incident_id", "process")
     detail = _bounded_traceback_detail(exc)
     key_context = _process_failure_key_context(exc, current_bot)
+    status, code = _incident_status_code(exc)
     signature = (
         label,
         action,
         stage,
         detail,
         key_context,
-        bounded_exception_status(exc),
-        bounded_exception_code(exc),
+        status,
+        code,
     )
     now = time.monotonic()
     if isinstance(exc, RestartBotException):
@@ -869,8 +882,8 @@ def _log_process_failure(
         "%s | error_type=%s status=%s code=%s stage=%s origin=%s action=%s incident_id=%s %s",
         label,
         bounded_exception_type(exc),
-        bounded_exception_status(exc) or "-",
-        bounded_exception_code(exc) or "-",
+        status,
+        code,
         stage,
         _bounded_traceback_origin(exc),
         action,
@@ -3527,8 +3540,7 @@ class Passivbot:
         except Exception as exc:
             error_ts = utc_ms()
             error_type = bounded_exception_type(exc)
-            error_status = bounded_exception_status(exc) or "-"
-            error_code = bounded_exception_code(exc) or "-"
+            error_status, error_code = _incident_status_code(exc)
             incident_sequence = (
                 int(getattr(self, "_startup_incident_sequence", 0) or 0) + 1
             )
@@ -6322,10 +6334,11 @@ class Passivbot:
 
     def _execution_loop_error_fields(self, exc: BaseException) -> dict[str, str]:
         """Return bounded classifications for execution-loop incident projections."""
+        status, code = _incident_status_code(exc)
         return {
             "error_type": bounded_exception_type(exc),
-            "status": bounded_exception_status(exc) or "-",
-            "code": bounded_exception_code(exc) or "-",
+            "status": status,
+            "code": code,
             "endpoint": self._execution_loop_error_endpoint(exc),
             "stage": _bounded_runtime_stage(self),
             "origin": _bounded_traceback_origin(exc),
