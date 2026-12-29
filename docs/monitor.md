@@ -118,6 +118,9 @@ When a bot appears to wait, compare the observations for the same bot and symbol
    from a different capture than the ordinary plan. An unavailable reading and a current GREEN
    assessment represent different states.
 3. Check `ordinary.pending_confirmations` for the account surfaces still awaiting a refresh.
+   For a connector skip with `state_change_detected`, check the `execution.create_skipped`
+   event's `denial_stage` and `denial_predicate` when available. A quote can expire while
+   an unrelated fill confirmation is pending.
    Order submission, authoritative order acknowledgement, and a fill are distinct events.
    Use the account and fill observations to confirm what actually happened.
 

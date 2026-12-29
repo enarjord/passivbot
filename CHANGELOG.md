@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Live create-skip events now list only outstanding account confirmations and identify
+  checks such as quote freshness or fill confirmation that blocked submission.
+
 - Speed up repeated live HSL evaluations and chronological updates by reusing
   verified history. Each run of consecutive minute prices stores one start
   timestamp to reduce memory. Each evaluation still checks current facts and

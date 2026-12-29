@@ -15,7 +15,7 @@ from live import close_replacement_diagnostics, entry_confirmation, hsl_live, po
 from live.diagnostic_safety import bounded_exception_type
 from live.event_bus import EventTypes, ReasonCodes
 from live.events import run_diagnostic_step
-from live.freshness import ACCOUNT_SURFACES
+from live.freshness import ACCOUNT_SURFACES, unmet_confirmations
 from live.fresh_entry_eligibility import FreshEntryEligibilityTrace
 from live.order_churn_gate import connector_supports_order_churn_gate
 from live.order_quantities import FILL_FIELDS
@@ -32,6 +32,8 @@ class DeferredOrderCreation:
 
     reason_code: str = ReasonCodes.STATE_CHANGE_DETECTED
     retry_remaining_seconds: float | None = None
+    denial_stage: str | None = None
+    denial_predicate: str | None = None
 
 
 @dataclass(frozen=True)
@@ -390,6 +392,18 @@ def _orders_removed_by_identity(before: list[dict], after: list[dict]) -> list[d
     return removed
 
 
+def _pending_create_confirmations(bot):
+    pending = getattr(bot, "_authoritative_pending_confirmations", None)
+    if not isinstance(pending, dict):
+        return None
+    requested = {key: pending[key] for key in ACCOUNT_SURFACES if key in pending}
+    if not requested:
+        return []
+    # Reading diagnostics must not initialize a missing ledger.
+    ledger = getattr(bot, "freshness_ledger", None)
+    return list(unmet_confirmations(ledger, requested)) if ledger is not None else None
+
+
 def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) -> None:
     reason_code = deferred.reason_code
     _observe_close_create_defer(bot, [order], reason_code)
@@ -414,10 +428,15 @@ def _record_create_submission_skip(bot, passivbot_cls, order, deferred, wave) ->
             "retry_remaining_seconds": deferred.retry_remaining_seconds,
         }
     else:
-        message = "create order skipped because account state changed before exchange submission"
-        pending = getattr(bot, "_authoritative_pending_confirmations", None)
-        if isinstance(pending, dict):
-            data = {"pending_confirmations": sorted(ACCOUNT_SURFACES.intersection(pending))}
+        message = "create order skipped before exchange submission"
+        data = {}
+        if deferred.denial_predicate is not None:
+            data.update(denial_stage=deferred.denial_stage, denial_predicate=deferred.denial_predicate)
+        pending = run_diagnostic_step(
+            "describe pending create confirmations", lambda: _pending_create_confirmations(bot)
+        )
+        if pending is not None:
+            data["pending_confirmations"] = pending
     passivbot_cls._emit_execution_create_filter_event(
         bot,
         event_type=EventTypes.EXECUTION_CREATE_SKIPPED,

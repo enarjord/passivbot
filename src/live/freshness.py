@@ -8,6 +8,14 @@ ACCOUNT_SURFACES = frozenset({"balance", "positions", "open_orders", "fills"})
 LIVE_STATE_SURFACES = ACCOUNT_SURFACES | frozenset({"completed_candles", "market_snapshot"})
 
 
+def unmet_confirmations(ledger, pending) -> tuple[str, ...]:
+    """Compare each requested epoch with the receipt for that same surface."""
+    return tuple(sorted(
+        surface for surface, epoch in pending.items()
+        if ledger.surface_epoch(surface) < int(epoch or 0)
+    ))
+
+
 @dataclass
 class SurfaceState:
     name: str
