@@ -685,9 +685,12 @@ def test_same_receipt_actual_source_endpoints_preserve_reconciliation_and_pre_re
             assert current["risk"]["drawdown_memory_usd"] == 15.0
     committed = replay.cache_info()["committed_events"]
     advanced = replay.cache_info()["advanced_events"]
+    # Split source clocks force a refold. The work counter includes the
+    # rebuilt rows, while committed history and economic output stay fixed.
     stable = evaluate(replay, account)
+    assert stable == current
     assert replay.cache_info()["committed_events"] == committed
-    assert replay.cache_info()["advanced_events"] == advanced
+    assert replay.cache_info()["advanced_events"] == advanced + committed
     replay.clear_derived_cache()
     assert evaluate(replay, account) == stable
     flat = facts(60_002, size=0.0, mark=90.0)

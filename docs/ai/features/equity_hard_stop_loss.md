@@ -292,12 +292,12 @@ later corrections. Refresh admission diagnostics, current budget and quote previ
 on every capture. Publish appended prices and event counts only after validation
 succeeds. Uncertain ordering, changed support and cache loss use full factual replay.
 
-Discard the economic tape after evaluation. If the cursor cannot resume, reuse a
-valid fold only after an exact ordered comparison against the tape rebuilt from
-the previous immutable ledger. A UPNL mismatch can rule out reuse early. Matching
-summaries alone never prove equality. Count committed events using timestamp
-runs so an unavailable capture can prune the previous count without committing
-its new events.
+Discard the economic tape after evaluation. Only the verified cursor can
+extend the existing fold. On a miss, including the first capture after pruning,
+refold the current tape once from the boundary or initializer. Work counters
+include refolded events but exclude the already applied boundary baseline.
+Count committed events using timestamp runs so an unavailable capture can
+prune the previous count without committing its new events.
 
 Retained prices store one exact close per observation and a start timestamp per
 run of consecutive minutes. Gaps and off-grid timestamps remain distinct.

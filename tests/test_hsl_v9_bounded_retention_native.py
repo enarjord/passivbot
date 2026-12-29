@@ -69,6 +69,7 @@ def test_long_active_episode_matches_independent_f32_decay_and_bounded_counts():
     # marks before a first account observation do not prove earlier exposure.
     initial = evaluate(replay, facts(0))
     assert initial["risk"]["drawdown_memory_usd"] == expected
+    boundary = None
     for minute in range(1, 81):
         value = facts(minute)
         expected = f32(expected * f32(0.75))
@@ -76,9 +77,18 @@ def test_long_active_episode_matches_independent_f32_decay_and_bounded_counts():
         assert output["risk"]["drawdown_memory_usd"] == expected
         assert output["continuity"]["bootstrap_origin_ms"] == 0
         assert output["continuity"]["reconstruction"] == "bounded_bootstrap"
-        before = replay.cache_info()["advanced_events"]
+        before = replay.cache_info()
+        # Only a new checkpoint invalidates this sequence's cursor. The
+        # baseline at the cutoff is already part of the boundary state.
+        pruned = output["continuity"]["boundary_at_ms"] != boundary
+        boundary = output["continuity"]["boundary_at_ms"]
         assert evaluate(replay, value) == output
-        assert replay.cache_info()["advanced_events"] == before
+        work = before["committed_events"] - 1 if pruned else 0
+        after = replay.cache_info()
+        assert after["advanced_events"] == before["advanced_events"] + work
+        assert after["rebuilds"] == before["rebuilds"] + int(pruned)
+        assert evaluate(replay, value) == output
+        assert replay.cache_info() == after
         if minute % 7 == 0:
             replay.clear_derived_cache()
             assert evaluate(replay, value) == output
@@ -125,6 +135,9 @@ def test_compacted_fill_below_request_start_is_clipped_but_requested_correction_
         output = evaluate(replay, value)
     assert output["continuity"]["boundary_at_ms"] == fill_at
     assert value["snapshot"]["start"] > fill_at
+    # Re-establish the cursor after pruning, then verify the clipped
+    # transport row cannot invalidate it or affect risk.
+    assert evaluate(replay, value) == output
     before = replay.cache_info()["advanced_events"]
 
     # The native API clips transport rows outside the requested cohort. An

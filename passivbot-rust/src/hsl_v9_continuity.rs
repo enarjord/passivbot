@@ -74,15 +74,6 @@ struct Step {
     seed: bool,
 }
 
-// A price revision often changes just one historical UPNL. Reject that
-// mismatch without building a second full tape. Match Step equality at ±0.
-fn upnl_xor(steps: &[Step]) -> u64 {
-    steps
-        .iter()
-        .filter(|s| s.upnl != 0.0)
-        .fold(0, |bits, s| bits ^ s.upnl.to_bits())
-}
-
 impl Step {
     fn apply(&self, policy: &Policy, recorder: &mut Recorder) -> Result<(), String> {
         if self.seed {
@@ -214,8 +205,6 @@ struct BoundaryFacts {
 /// reads that produced no Step. It never contains a preview.
 #[derive(Clone)]
 struct Cursor {
-    // Negative filter only. Equal values never authorize reuse.
-    upnl_xor: u64,
     through: i64,
     terminal: BoundaryFacts,
     exposure_fills: BTreeMap<PairKey, i64>,
@@ -618,34 +607,6 @@ impl Committed {
         }
     }
 
-    // A valid recorder describes the previous immutable ledger. On a cursor
-    // miss, recover its exact rows only if the new prefix could still match.
-    fn matches(
-        &self,
-        prior: &Ledger,
-        cursor: Option<&Cursor>,
-        steps: &[Step],
-    ) -> Result<bool, String> {
-        let Some(prefix) = steps.get(..self.count) else {
-            return Ok(false);
-        };
-        if cursor.is_some_and(|c| c.upnl_xor != upnl_xor(prefix)) {
-            return Ok(false);
-        }
-        match event_tape_to(
-            prior,
-            &mut BTreeSet::new(),
-            None,
-            &mut BTreeMap::new(),
-            None,
-        ) {
-            Ok((old, _)) => Ok(prefix == old),
-            Err(TapeError::Invalid(error)) => Err(error),
-            // No proof of reuse. The validated current tape must be refolded.
-            Err(TapeError::Unavailable(_)) => Ok(false),
-        }
-    }
-
     fn after_checkpoint(&self, cutoff: i64) -> Self {
         let mut kept = Self::default();
         kept.push(cutoff); // boundary baseline
@@ -670,7 +631,6 @@ pub struct HslV9Replay {
     committed: Arc<Committed>,
     cursor: Option<Cursor>,
     recorder: Recorder,
-    cache_valid: bool,
     rebuilds: usize,
     advances: usize,
     boundary_recorder: Option<Recorder>,
@@ -1767,7 +1727,7 @@ impl HslV9Replay {
             self.ledger = None;
             self.boundary_recorder = None;
             self.committed = Default::default();
-            self.cache_valid = false;
+            self.cursor = None;
             self.reconstruction = Some(reason);
         }
         let initialized = self.ledger.is_none();
@@ -1780,8 +1740,7 @@ impl HslV9Replay {
         // An unmarked pair may still need the birth-quote phase. Checkpointing
         // also requires the entire ledger, including the candidate suffix.
         let cursor = self.cursor.take().filter(|c| {
-            self.cache_valid
-                && !policy_changed
+            !policy_changed
                 && c.terminal.marks.len() == ledger.pairs.len()
                 && input.snapshot.now - ledger.origin <= self.retention_horizon.saturating_mul(2)
         });
@@ -1820,11 +1779,9 @@ impl HslV9Replay {
                     self.ledger = None;
                     self.boundary_recorder = None;
                     self.committed = Default::default();
-                    self.cache_valid = false;
                     self.reconstruction = Some("unavailable_prefix_reconstruction");
                     return self.evaluate_inner(raw, input, None, delta);
                 }
-                self.cache_valid = false;
                 return Ok(Output {
                     continuity: None,
                     unavailable_reason: Some(reason.into()),
@@ -1848,7 +1805,6 @@ impl HslV9Replay {
             .any(|(k, p)| p.size != 0.0 && !current.contains_key(k))
         {
             self.checkpoint(&policy, &current.keys().cloned().collect())?;
-            self.cache_valid = false;
             return Ok(Output {
                 continuity: None,
                 unavailable_reason: Some("causal_scope_inventory_unavailable".into()),
@@ -1889,20 +1845,10 @@ impl HslV9Replay {
                 })
             })
         };
-        let append = resume.is_some()
-            || (self.cache_valid
-                && !policy_changed
-                && match prior {
-                    Some(old) => self.committed.matches(old, cursor.as_ref(), &steps)?,
-                    None => false,
-                });
-        let first = if resume.is_some() {
-            1 // The cursor baseline supplies prior exposure, already folded.
-        } else if append {
-            self.committed.count
-        } else {
-            usize::from(ledger.boundary.is_some())
-        };
+        // Only the cursor proves prefix reuse. A miss has already produced
+        // the full current tape, so refold it once from the factual boundary.
+        let append = resume.is_some();
+        let first = usize::from(append || ledger.boundary.is_some());
         let preview_event = || -> Result<Event, String> {
             Ok(Event {
                 timestamp_ms: input.snapshot.now,
@@ -1938,7 +1884,6 @@ impl HslV9Replay {
                 }
             }
             self.checkpoint(&policy, &current.keys().cloned().collect())?;
-            self.cache_valid = false;
             return Ok(Output {
                 continuity: None,
                 unavailable_reason: Some("causal_position_snapshot_precedes_fill".into()),
@@ -1959,10 +1904,6 @@ impl HslV9Replay {
             self.advances += 1;
         }
         self.cursor = Some(Cursor {
-            upnl_xor: match resume {
-                Some(r) => r.cursor.upnl_xor ^ upnl_xor(&steps[1..]),
-                None => upnl_xor(&steps),
-            },
             through: ledger.last_now,
             terminal: terminal_facts,
             exposure_fills,
@@ -1975,7 +1916,6 @@ impl HslV9Replay {
             self.committed = Arc::new(committed);
             drop(steps); // A checkpoint may need its own temporary tape.
         }
-        self.cache_valid = true;
         let selected_keys = current.keys().cloned().collect();
         self.checkpoint(&policy, &selected_keys)?;
         let preview = self.recorder.state.preview(&policy, preview_event()?)?;
@@ -2080,7 +2020,6 @@ impl HslV9Replay {
     }
     fn clear_derived_cache(&mut self) {
         self.cursor = None;
-        self.cache_valid = false;
     }
 
     fn cache_info(&self) -> BTreeMap<String, usize> {
@@ -2677,15 +2616,21 @@ mod tests {
         value
     }
 
-    /// Force full tape construction and exact prefix comparison without
-    /// resetting the recorder, so the work counters must agree as well.
+    /// A forced refold must agree with the cursor on outputs and retained
+    /// data. Only the amount of work performed can differ.
     fn compare_full(fast: &mut HslV9Replay, full: &mut HslV9Replay, input: Value) {
-        full.cursor = None;
+        full.clear_derived_cache();
         let actual = run(fast, input.clone());
         let reference = run(full, input);
         assert_eq!(json!(actual), json!(reference));
         assert_eq!(fast.committed, full.committed);
-        assert_eq!(fast.cache_info(), full.cache_info());
+        let retained = |owner: &HslV9Replay| {
+            let mut info = owner.cache_info();
+            info.remove("rebuilds");
+            info.remove("advanced_events");
+            info
+        };
+        assert_eq!(retained(fast), retained(full));
         for (k, pair) in &fast.ledger.as_ref().unwrap().pairs {
             let other = &full.ledger.as_ref().unwrap().pairs[k];
             assert_eq!(pair.prices, other.prices);
@@ -2694,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_upnl_xor_still_requires_exact_prefix_equality() {
+    fn repeated_dispute_resumes_but_permuted_prices_require_a_refold() {
         let mut replay = HslV9Replay::default();
         run(&mut replay, facts(1, 0, 100.0));
         let mut input = facts(240_001, 0, 100.0);
@@ -2703,23 +2648,18 @@ mod tests {
         run(&mut replay, input.clone());
         let old = replay.rebuilt_steps();
         let before = replay.advances;
-        // An identical replacement can resume. A forced cold comparison
-        // must reach the same conclusion about the committed prefix.
         let allocation = Arc::as_ptr(&replay.committed);
         input["invalidated_price_symbols"] = json!(["A"]);
         run(&mut replay, input.clone());
         assert_eq!(allocation, Arc::as_ptr(&replay.committed));
-        replay.cursor = None;
-        run(&mut replay, input.clone());
         assert_eq!(replay.advances, before);
         assert_eq!(replay.rebuilds, 1);
-        // Permuting two prices keeps the filter identical but changes the fold.
+        // Permuting two prices preserves the clocks and final price.
         input["snapshot"]["pairs"][0]["prices"] =
             json!({"60000":95.0,"120000":91.0,"180000":93.0,"240000":94.0});
         let output = run(&mut replay, input.clone());
         let new = replay.rebuilt_steps();
         assert_ne!(old, new);
-        assert_eq!(upnl_xor(&old), upnl_xor(&new));
         assert_eq!(replay.rebuilds, 2);
         replay.clear_derived_cache();
         assert_eq!(json!(output), json!(run(&mut replay, input)));
@@ -2795,7 +2735,7 @@ mod tests {
             replay.committed.count,
             1 + old.iter().filter(|s| s.timestamp > cutoff).count()
         );
-        assert!(!replay.cache_valid);
+        assert!(replay.cursor.is_none());
         let pair = &mut stale["snapshot"]["pairs"][0];
         pair["position_at"] = json!(420_001);
         pair["position"]["size"] = json!(0.0);
@@ -3022,9 +2962,19 @@ mod tests {
                     .or_insert(counts[name]);
             }
             let before = bounded.advances;
+            let refold = bounded.cursor.is_none();
             let repeat = run(&mut bounded, input.clone());
             assert_eq!(risk(&repeat), risk(&expected));
-            assert_eq!(bounded.advances, before, "repeat consumed an event");
+            // Pruning invalidates the cursor. The boundary baseline is
+            // already folded. A second repeat must always resume.
+            let work = if refold {
+                counts["committed_events"] - 1
+            } else {
+                0
+            };
+            assert_eq!(bounded.advances, before + work);
+            assert_eq!(risk(&run(&mut bounded, input.clone())), risk(&expected));
+            assert_eq!(bounded.advances, before + work);
             if minute % 9 == 0 {
                 bounded.clear_derived_cache();
                 assert_eq!(risk(&run(&mut bounded, input)), risk(&expected));
@@ -3964,7 +3914,7 @@ mod tests {
             Some("causal_position_mark_unavailable")
         );
         assert!(unavailable.decision.is_none() && unavailable.risk.is_none());
-        assert!(!replay.cache_valid);
+        assert!(replay.cursor.is_none());
         replay.clear_derived_cache();
         assert_eq!(
             serde_json::to_value(run(&mut replay, observed.clone())).unwrap(),
@@ -4175,7 +4125,8 @@ mod tests {
             let advances = replay.advances;
             run(&mut replay, account.clone());
             assert_eq!(replay.rebuilt_steps(), committed);
-            assert_eq!(replay.advances, advances);
+            // Re-observing a split source-clock block is not a proven append.
+            assert_eq!(replay.advances, advances + committed.len());
             let stable = serde_json::to_value(run(&mut replay, account.clone())).unwrap();
             replay.clear_derived_cache();
             assert_eq!(
