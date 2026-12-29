@@ -96,6 +96,25 @@ impl Step {
         }
     }
 }
+
+fn history_spare(len: usize) -> usize {
+    (len / 8).max(4)
+}
+
+// Grow geometrically for small updates without doubling a long replay for
+// one new minute. A larger known suffix needs only one reservation.
+fn reserve_history<T>(history: &mut Vec<T>, additional: usize) {
+    if additional > history.capacity() - history.len() {
+        history.reserve_exact(additional.max(history_spare(history.len())));
+    }
+}
+
+// Full builds use ordinary Vec growth. Release excess capacity once the
+// retained length is known, leaving room for chronological updates.
+fn trim_history<T>(history: &mut Vec<T>) {
+    history.shrink_to(history.len() + history_spare(history.len()));
+}
+
 fn push(
     steps: &mut Vec<Step>,
     timestamp: i64,
@@ -1469,6 +1488,7 @@ impl HslV9Replay {
         for facts in ledger.pairs.values_mut() {
             let mut suffix = RetainedPrices::default();
             suffix.append(facts.prices.range(cutoff + 1, i64::MAX));
+            suffix.trim();
             facts.prices = Arc::new(suffix);
             facts.fills.retain(|f| f.timestamp > cutoff);
             facts.positions.prune(cutoff);
@@ -1515,6 +1535,7 @@ impl HslV9Replay {
         let steps = Arc::make_mut(&mut self.steps);
         steps.retain(|s| s.timestamp > cutoff);
         steps.insert(0, boundary.baseline.clone());
+        trim_history(steps);
         self.cursor = None;
         self.recorder
             .events
@@ -1693,7 +1714,7 @@ impl HslV9Replay {
         let mut tape_reasons = BTreeSet::new();
         let tape = event_tape_to(ledger, &mut tape_reasons, None, &mut exposure_fills, resume);
         reasons.extend(tape_reasons);
-        let (steps, terminal_facts) = match tape {
+        let (mut steps, terminal_facts) = match tape {
             Ok(steps) => steps,
             Err(TapeError::Invalid(error)) => return Err(error),
             Err(TapeError::Unavailable(reason)) => {
@@ -1853,6 +1874,7 @@ impl HslV9Replay {
         if let Some(delta) = delta {
             delta.steps = steps;
         } else {
+            trim_history(&mut steps);
             self.steps = Arc::new(steps);
         }
         self.cache_valid = true;
@@ -1924,7 +1946,10 @@ impl HslV9Replay {
                 }
             }
             if delta.steps.len() > 1 {
-                Arc::make_mut(&mut self.steps).extend(delta.steps.into_iter().skip(1));
+                let steps = Arc::make_mut(&mut self.steps);
+                let suffix = delta.steps.into_iter().skip(1);
+                reserve_history(steps, suffix.len());
+                steps.extend(suffix);
             }
         }
         Ok(output)
@@ -2557,6 +2582,37 @@ mod tests {
             assert_eq!(pair.prices, other.prices);
             assert_eq!(pair.fills, other.fills);
         }
+    }
+
+    #[test]
+    fn replay_capacity_stays_close_to_retained_work_across_growth_and_pruning() {
+        let mut fast = HslV9Replay::default();
+        let mut full = HslV9Replay::default();
+        // Just over a power of two, where default Vec growth would double.
+        let window = 1025;
+        let capture = |minute| bounded_facts(minute, (minute - window) * 60_000 + 1);
+        compare_full(&mut fast, &mut full, capture(window));
+        let n = fast.steps.len();
+        assert!(fast.steps.capacity() <= n + n / 8);
+
+        // Force the next minute to cross a capacity boundary on the hot path.
+        Arc::make_mut(&mut fast.steps).shrink_to_fit();
+        compare_full(&mut fast, &mut full, capture(window + 1));
+        assert_eq!(fast.steps.len(), n + 1);
+        let capacity = fast.steps.capacity();
+        assert!(capacity > n + 1 && capacity <= n + n / 8);
+        compare_full(&mut fast, &mut full, capture(window + 2));
+        assert_eq!(fast.steps.capacity(), capacity);
+        assert_eq!(fast.advances, n + 2);
+        assert_eq!(fast.rebuilds, 1);
+
+        compare_full(&mut fast, &mut full, capture(2 * window + 1));
+        let ledger = fast.ledger.as_ref().unwrap();
+        assert!(ledger.boundary.is_some());
+        assert!(fast.steps.capacity() <= fast.steps.len() + fast.steps.len() / 8);
+        let prices = &ledger.pairs[&key("A", PositionSide::Long)].prices;
+        assert!(prices.len() > 1024);
+        prices.assert_bounded_capacity();
     }
 
     #[test]
