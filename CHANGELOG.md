@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Startup and execution failure reports now include bounded numeric status and error codes
+  from structured CCXT exchange errors when those fields are missing from the exception attributes.
+
 - Fix the monitor relay occasionally skipping an event or history row and reporting invalid
   JSON when the writer finishes the row during a poll.
 
