@@ -5,6 +5,14 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Speed up repeated live HSL evaluations and chronological updates by reusing
+  verified history. Each run of consecutive minute prices stores one start
+  timestamp to reduce memory. Each evaluation still checks current facts and
+  recalculates permission. Corrections can trigger a full replay.
+
+- Recheck the current quote before sending a standalone live entry, DCA order or ordinary
+  close. If the quote expires in the connector queue, leave the order for the next plan.
+
 - Reduce live HSL memory use and candle capture time by storing history in compact
   batches. Each resolution keeps its original observation time.
 
@@ -49,7 +57,7 @@ its own version heading. See [release status](docs/releases.md).
 
 - Keep the configured fallback fee in realized PnL when a reported or converted fill fee exceeds the sanity limit. Refreshes and restarts now preserve the replacement and its quality label.
 
-- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence. After new fills are appended, a fresh confirmation that finds only duplicates can skip another full replay.
+- Keep the live event loop responsive during fill-cache loading, full-history replay and replay proof checks. Reduce memory retained by pre-refresh fill comparisons. Speed up cache loading and fill confirmation by avoiding repeated compression of unchanged exchange evidence. After new fills are appended, a fresh confirmation that finds only duplicates can skip another full replay, including when Hyperliquid reports same-millisecond fills out of order and their starting positions establish the sequence.
 
 - Fix unnecessary five-minute waits after cancelling unfilled Bitget UTA futures entries. Passivbot now checks the order size and cumulative fills separately from the quote amount before [confirming cancellation](docs/live.md#missing-entry-orders).
 

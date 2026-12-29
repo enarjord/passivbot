@@ -256,7 +256,7 @@ type NativeProjection = (HslPriceGrid, Option<(f64, i64)>, Vec<String>);
 pub struct HslPriceGrid {
     pub(crate) start: i64,
     pub(crate) end: i64,
-    pub(crate) prices: BTreeMap<i64, f64>,
+    pub(crate) prices: std::sync::Arc<BTreeMap<i64, f64>>,
 }
 
 #[pymethods]
@@ -317,7 +317,8 @@ impl HslCandleSource {
                     .rows
                     .into_iter()
                     .map(|row| (row.timestamp, row.close))
-                    .collect(),
+                    .collect::<BTreeMap<_, _>>()
+                    .into(),
             },
             last,
             result.reasons.into_iter().collect(),

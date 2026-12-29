@@ -6337,9 +6337,7 @@ class FillEventsManager:
             prefix_hash = hashlib.sha256()
             history = events[:-append_count]
             if _extend_fill_digest(prefix_hash, history, count=len(history)) == proof.digest:
-                tail_digest = _fill_tape_digest(events[-append_count:])
-                if tail_digest is not None:
-                    prefix = history
+                prefix = history
 
         before_digest = before_replay = None
         if replay_candidate:
@@ -6352,6 +6350,17 @@ class FillEventsManager:
         # raw and provenance are read without materializing either on the
         # published event.
         payload = [event._to_dict(for_replay=True) for event in events]
+        if prefix:
+            # The strict timestamp boundary keeps each new cohort entirely in
+            # the suffix. Order a slice for proof only, hashing the original
+            # events before replay can change fees, annotations or evidence.
+            tail = payload[-append_count:]
+            if append_count > 1:
+                order_same_timestamp_fills(tail)
+            tail_digest = _fill_tape_digest([updated_map[row["id"]] for row in tail])
+            if tail_digest is None:
+                prefix = []
+
         events, replay_days, prefix_reused = self._replay_fill_payload(
             payload,
             updated_map,
