@@ -64,7 +64,7 @@ def test_buffer_changes_gpu_checkpoint_identity():
     assert buffered['backtest']['limit_order_fill_buffer_fraction'] == 0.0015
 
 
-def _fixture(side, strategy_kind, buffer, coin_count=1, market_orders=False):
+def _fixture(side, strategy_kind, buffer, coin_count=1, market_orders=False, *, n=120):
     from config.schema import get_expanded_config_prototype
     cfg = get_expanded_config_prototype()
     cfg['bot']["portfolio"]['strategy_kind'] = strategy_kind
@@ -99,7 +99,6 @@ def _fixture(side, strategy_kind, buffer, coin_count=1, market_orders=False):
             cfg['bot'][s]['strategy'][strategy_kind].update(base_qty_fraction=0.1, ema_span_0_minutes=2.,
                                                             ema_span_1_minutes=3., offset_base=0., inventory_offset_exposure_coefficient=0.,
                                                             offset_log_range_1m_slope=0., offset_log_range_1h_slope=0.)
-    n = 120
     candles = np.tile([[[100.005, 99.995, 100., 1000.]]], (n, coin_count, 1))
     timestamps = 1704067200000 + np.arange(n, dtype=np.int64) * 60000
     mss = {c: dict(qty_step=0.001, price_step=0.01, min_qty=0.001, min_cost=1., c_mult=1.,
