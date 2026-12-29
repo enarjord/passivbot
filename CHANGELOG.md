@@ -5,6 +5,9 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Fix the monitor relay occasionally skipping an event or history row and reporting invalid
+  JSON when the writer finishes the row during a poll.
+
 - Live create-skip events now list only outstanding account confirmations and identify
   checks such as quote freshness or fill confirmation that blocked submission.
 
