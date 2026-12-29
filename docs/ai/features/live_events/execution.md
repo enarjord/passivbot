@@ -200,10 +200,11 @@ For connector skips with `reason_code=state_change_detected`, `execution.create_
 separates the decision from its reporting-time context.
 
 - When captured, `denial_stage` (`admission` or `pre_transport`) and `denial_predicate`
-  describe the failing check from that attempt. For example, `close_quote_not_fresh`
-  covers a missing, invalid, future or expired quote, while `fill_write_unconfirmed`
-  means the required fill receipt has not reached its minimum epoch. A composite
-  check can report its group. An uninstrumented denial omits these fields.
+  describe the failing check from that attempt. For example, `quote_not_fresh`
+  covers a missing, invalid, future or expired quote. When an HSL scope spans multiple
+  symbols, the quote can belong to another held symbol in that scope.
+  `fill_write_unconfirmed` means the required fill receipt has not reached its minimum epoch.
+  A composite check can report its group. An uninstrumented denial omits these fields.
 - `pending_confirmations` lists only account surfaces whose ledger epoch is below
   the requested epoch at reporting time. An empty list means no outstanding requests.
   Missing or unreadable evidence can omit the field. A listed surface may be unrelated

@@ -4,7 +4,7 @@ use crate::hsl_snapshot::{self as snapshot, Input as Snapshot, Mode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureBudget {
     pub wallet_exposure_limit_ratio: f64,
@@ -112,7 +112,7 @@ pub(crate) fn normalize_admitted(
     if candle_free {
         reasons.insert("candle_free_reference".into());
         for (index, _) in histories {
-            snapshot.pairs[index].prices.clear();
+            snapshot.pairs[index].prices = Default::default();
         }
         return Ok(true);
     }
@@ -152,7 +152,7 @@ pub(crate) fn normalize_admitted(
             reasons.insert("current_mark_history_estimate".into());
             aligned.extend(grid.iter().map(|t| (*t, pair.position.mark)));
         }
-        pair.prices = aligned;
+        pair.prices = aligned.into();
         // Rows have now been computed at evaluation time from causally eligible
         // observations. Original source skew remains in the collected reasons.
         pair.prices_at = snapshot.now;

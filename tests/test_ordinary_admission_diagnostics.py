@@ -166,13 +166,13 @@ def test_create_skip_reports_only_proven_unmet_account_surfaces(scenario):
             ledger.surfaces["fills"].epoch = "private"
     wave = {}
     deferred = executor.DeferredOrderCreation(
-        denial_stage="pre_transport", denial_predicate="close_quote_not_fresh"
+        denial_stage="pre_transport", denial_predicate="quote_not_fresh"
     )
     executor._record_create_submission_skip(bot, Passivbot, {"symbol": "TEST"}, deferred, wave)
     [event] = events
     assert event.event_type == EventTypes.EXECUTION_CREATE_SKIPPED
     assert event.reason_code == ReasonCodes.STATE_CHANGE_DETECTED
-    assert event.data["denial_predicate"] == "close_quote_not_fresh"
+    assert event.data["denial_predicate"] == "quote_not_fresh"
     if scenario in ("missing", "malformed"):
         assert "pending_confirmations" not in event.data
     else:

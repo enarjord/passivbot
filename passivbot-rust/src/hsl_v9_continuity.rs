@@ -13,6 +13,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 type PairKey = (String, u8);
 
@@ -137,18 +138,22 @@ fn push_cashflow(
 mod history;
 use history::{Inventory, PositionHistory};
 
+#[path = "hsl_retained_prices.rs"]
+mod retained_prices;
+use retained_prices::RetainedPrices;
+
 #[derive(Clone)]
 struct PairFacts {
     metadata: Position,
     initial_mark_at: i64,
-    prices: BTreeMap<i64, f64>,
+    prices: Arc<RetainedPrices>,
     fills: Vec<Fill>,
     /// Complete position observations, not replay-derived after-states.
     positions: PositionHistory,
 }
 #[derive(Clone)]
 struct Ledger {
-    anchor: Value,
+    anchor: Arc<Value>,
     anchor_budget: ScopeBudget,
     origin: i64,
     anchor_now: i64,
@@ -175,6 +180,46 @@ struct BoundaryFacts {
     /// Finite diagnostic vocabulary, not historical observations or tombstones.
     reasons: BTreeSet<String>,
 }
+
+/// Disposable cursor after *all* facts through the previous capture, including
+/// reads that produced no Step. It never contains a preview.
+#[derive(Clone)]
+struct Cursor {
+    through: i64,
+    terminal: BoundaryFacts,
+    exposure_fills: BTreeMap<PairKey, i64>,
+}
+
+/// Large immutable prefixes stay shared during speculative evaluation. Publish
+/// these suffixes only after the last fallible check, including preview.
+#[derive(Default)]
+struct Append {
+    prices: BTreeMap<PairKey, RetainedPrices>,
+    steps: Vec<Step>,
+}
+
+#[derive(Clone, Copy)]
+struct Resume<'a> {
+    cursor: &'a Cursor,
+    prior: &'a Ledger,
+    append: &'a Append,
+}
+
+fn fills_extend(old: &[Fill], new: &[Fill], through: i64) -> bool {
+    if old == new {
+        return true;
+    }
+    // Revision arbitration precedes clipping. Even a later timestamp can
+    // supersede or quarantine an earlier member of the same identity.
+    if !new.iter().filter(|f| f.timestamp <= through).eq(old) {
+        return false;
+    }
+    let prior: BTreeSet<_> = old.iter().map(|f| &f.identity).collect();
+    new.iter()
+        .filter(|f| f.timestamp > through)
+        .all(|f| !prior.contains(&f.identity))
+}
+
 impl Ledger {
     fn policy_key(value: &Value) -> Value {
         json!([
@@ -196,7 +241,7 @@ impl Ledger {
             anchor_now: input.snapshot.now,
             last_now: input.snapshot.now,
             policy_key: Self::policy_key(&raw),
-            anchor: raw,
+            anchor: Arc::new(raw),
             anchor_budget: ScopeBudget::from(input),
             pairs: BTreeMap::new(),
             budgets: BTreeMap::new(),
@@ -222,7 +267,8 @@ impl Ledger {
         raw: &Value,
         input: &Input,
         reasons: &mut BTreeSet<String>,
-    ) -> Result<(), String> {
+        prior: Option<&Ledger>,
+    ) -> Result<Option<Append>, String> {
         let new_policy = Self::policy_key(raw);
         if new_policy.as_array().unwrap()[..3] != self.policy_key.as_array().unwrap()[..3] {
             return Err("live HSL scope topology changed within one factual owner".into());
@@ -242,6 +288,10 @@ impl Ledger {
             .into_iter()
             .map(|p| (key(&p.symbol, p.position.pside), p))
             .collect();
+        let mut append = prior.is_some()
+            && current.keys().eq(self.pairs.keys())
+            && input.invalidated_price_symbols.is_empty()
+            && (!self.global_sequence || input.snapshot.global_fill_sequence);
         // A canonical fill tape replaces its covered suffix. A failed fetch
         // does not alter that tape; the owner retains its existing facts.
         for (k, facts) in &mut self.pairs {
@@ -283,21 +333,12 @@ impl Ledger {
                         || f.timestamp < input.snapshot.start
                         || f.timestamp > fill_end)
             });
-            if input.invalidated_price_symbols.contains(&k.0) {
-                let price_end = current
-                    .get(k)
-                    .map_or(input.snapshot.now, |pair| pair.prices_at)
-                    .min(input.snapshot.now);
-                facts
-                    .prices
-                    .retain(|t, _| *t < input.snapshot.start || *t > price_end);
-            }
         }
-        for (k, pair) in current {
-            let facts = self.pairs.entry(k).or_insert_with(|| PairFacts {
+        for (k, pair) in &current {
+            let facts = self.pairs.entry(k.clone()).or_insert_with(|| PairFacts {
                 metadata: pair.position.clone(),
                 initial_mark_at: pair.mark_at,
-                prices: BTreeMap::new(),
+                prices: Default::default(),
                 fills: vec![],
                 positions: PositionHistory::default(),
             });
@@ -316,31 +357,82 @@ impl Ledger {
                     .filter(|f| f.timestamp >= retained_from)
                     .cloned(),
             );
-            // Missing source observations do not delete supported old facts.
-            // Explicit corrected prices replace the same event-time sample.
-            facts.prices.extend(
-                pair.prices
-                    .range(..=input.snapshot.now.min(pair.prices_at))
-                    .filter(|(t, _)| **t >= retained_from)
-                    .map(|(&t, &p)| (t, p)),
-            );
-            facts.positions.observe(
+            if let Some(prior) = prior.filter(|_| append) {
+                append = fills_extend(&prior.pairs[k].fills, &facts.fills, self.last_now);
+            }
+            let inventory = Inventory {
+                size: pair.position.size,
+                basis: pair.position.basis,
+            };
+            let repeats = facts.positions.repeats_latest(inventory, pair.position_at);
+            let changed = facts.positions.observe(
                 input.snapshot.now,
-                Inventory {
-                    size: pair.position.size,
-                    basis: pair.position.basis,
-                },
+                inventory,
                 pair.position_at,
                 pair.mark_at,
             );
+            if changed
+                && (input.snapshot.now == self.last_now
+                    || (pair.position_at <= self.last_now && !repeats))
+            {
+                append = false;
+            }
         }
         for fact in &input.budget_observations {
-            self.budgets
+            let previous = self
+                .budgets
                 .insert((fact.timestamp, fact.order), fact.clone());
+            if fact.timestamp <= self.last_now && previous.as_ref() != Some(fact) {
+                append = false;
+            }
+        }
+
+        // Prove the submitted overlap by exact ordered comparison, never by
+        // timestamps, revision hints or grid length. Missing rows do not delete
+        // retained facts. A sparse mismatch simply takes the normal merge.
+        if append {
+            append = current.iter().all(|(k, pair)| {
+                let end = self.last_now.min(pair.prices_at);
+                if retained_from > end {
+                    return true;
+                }
+                let mut incoming = pair.prices.range(retained_from..=end).peekable();
+                let Some(&(&start, _)) = incoming.peek() else {
+                    return true;
+                };
+                let mut retained = self.pairs[k].prices.range(start, end);
+                incoming.all(|(&t, &price)| retained.next() == Some((t, price)))
+            });
+        }
+        let mut delta = append.then(Append::default);
+        for (k, pair) in current {
+            let end = input.snapshot.now.min(pair.prices_at);
+            if let Some(delta) = &mut delta {
+                let mut suffix = RetainedPrices::default();
+                if self.last_now < end {
+                    suffix.append(
+                        pair.prices
+                            .range(self.last_now + 1..=end)
+                            .map(|(&t, &p)| (t, p)),
+                    );
+                }
+                delta.prices.insert(k, suffix);
+            } else if retained_from <= end {
+                let prices = &mut self.pairs.get_mut(&k).unwrap().prices;
+                let invalidate = input
+                    .invalidated_price_symbols
+                    .contains(&k.0)
+                    .then_some((input.snapshot.start, end));
+                let incoming = pair
+                    .prices
+                    .range(retained_from..=end)
+                    .map(|(&t, &p)| (t, p));
+                *prices = Arc::new(prices.merged(incoming, invalidate));
+            }
         }
         self.last_now = input.snapshot.now;
         self.global_sequence &= input.snapshot.global_fill_sequence;
-        Ok(())
+        Ok(delta)
     }
 
     fn scope_budget(
@@ -367,7 +459,7 @@ impl Ledger {
     }
 
     fn bootstrap(&self) -> Result<Input, String> {
-        let mut raw = self.anchor.clone();
+        let mut raw = (*self.anchor).clone();
         let mut original: BTreeMap<_, _> = std::mem::take(
             raw["snapshot"]["pairs"]
                 .as_array_mut()
@@ -441,9 +533,9 @@ impl Ledger {
         for (pair, (key, facts)) in input.snapshot.pairs.iter_mut().zip(retained_pairs) {
             pair.prices = facts
                 .prices
-                .range(self.origin..=self.anchor_now)
-                .map(|(&timestamp, &price)| (timestamp, price))
-                .collect();
+                .range(self.origin, self.anchor_now)
+                .collect::<BTreeMap<_, _>>()
+                .into();
             pair.fills = facts
                 .fills
                 .iter()
@@ -466,7 +558,8 @@ impl Ledger {
 #[derive(Clone, Default)]
 pub struct HslV9Replay {
     ledger: Option<Ledger>,
-    steps: Vec<Step>,
+    steps: Arc<Vec<Step>>,
+    cursor: Option<Cursor>,
     recorder: Recorder,
     cache_valid: bool,
     rebuilds: usize,
@@ -570,7 +663,7 @@ fn bootstrap_steps(
     }
     let mut timeline = Vec::<(i64, u8, i64, usize, usize)>::new();
     for (i, p) in selected.iter().enumerate() {
-        for (&t, _) in &p.prices {
+        for (&t, _) in p.prices.iter() {
             if t.rem_euclid(60_000) == 0 {
                 timeline.push((t, 0, 0, i, 0));
             }
@@ -657,7 +750,7 @@ fn bootstrap_steps(
                 if !has_source_tail
                     || ledger.pairs[&keys[i]]
                         .prices
-                        .range(..=t)
+                        .range(i64::MIN, t)
                         .next_back()
                         .is_some()
                 {
@@ -970,12 +1063,13 @@ fn causal_valuation(
     Ok(())
 }
 
+#[cfg(test)]
 fn event_tape(
     ledger: &Ledger,
     reasons: &mut BTreeSet<String>,
     exposure_fills: &mut BTreeMap<PairKey, i64>,
 ) -> Result<(Vec<Step>, BTreeMap<PairKey, Position>), TapeError> {
-    let (steps, facts) = event_tape_to(ledger, reasons, None, exposure_fills)?;
+    let (steps, facts) = event_tape_to(ledger, reasons, None, exposure_fills, None)?;
     Ok((steps, facts.positions))
 }
 
@@ -984,12 +1078,20 @@ fn event_tape_to(
     reasons: &mut BTreeSet<String>,
     through: Option<i64>,
     exposure_fills: &mut BTreeMap<PairKey, i64>,
+    resume: Option<Resume<'_>>,
 ) -> Result<(Vec<Step>, BoundaryFacts), TapeError> {
-    if let Some(boundary) = &ledger.boundary {
+    let boundary = resume
+        .map(|r| &r.cursor.terminal)
+        .or(ledger.boundary.as_ref());
+    let after = resume.map_or(ledger.anchor_now, |r| r.cursor.through);
+    let prices = |k: &PairKey| {
+        resume.map_or_else(|| ledger.pairs[k].prices.as_ref(), |r| &r.append.prices[k])
+    };
+    if let Some(boundary) = boundary {
         reasons.extend(boundary.reasons.iter().cloned());
     }
     let (mut steps, mut positions, mut marks, mut pending_unknown) =
-        if let Some(boundary) = &ledger.boundary {
+        if let Some(boundary) = boundary {
             (
                 vec![boundary.baseline.clone()],
                 boundary.positions.clone(),
@@ -1020,9 +1122,9 @@ fn event_tape_to(
             // Its later current quote is never used for this lookup.
             let supported = facts
                 .prices
-                .range(..=ledger.anchor_now)
+                .range(i64::MIN, ledger.anchor_now)
                 .next_back()
-                .map(|(_, price)| *price)
+                .map(|(_, price)| price)
                 .or_else(|| {
                     positions
                         .iter()
@@ -1034,8 +1136,21 @@ fn event_tape_to(
                 marks.insert(k.clone());
             }
         }
+        // The merge proved suffix identities disjoint from the prefix.
+        let suffix;
+        let raw_fills = if resume.is_some() {
+            suffix = facts
+                .fills
+                .iter()
+                .filter(|f| f.timestamp > after)
+                .cloned()
+                .collect::<Vec<_>>();
+            &suffix
+        } else {
+            &facts.fills
+        };
         let canonical = hsl_history::canonical_fills(
-            &facts.fills,
+            raw_fills,
             ledger.anchor_now,
             ledger.last_now,
             facts.metadata.pside,
@@ -1050,12 +1165,9 @@ fn event_tape_to(
             }
             cohorts.entry(f.timestamp).or_default().push((k, i));
         }
-        for (&t, _) in facts.prices.range((
-            std::ops::Bound::Excluded(ledger.anchor_now),
-            std::ops::Bound::Included(ledger.last_now),
-        )) {
-            if t.rem_euclid(60_000) == 0 {
-                timeline.push((t, 0, 0, k, 0));
+        for (t, index) in prices(k).indices(after, ledger.last_now) {
+            if t > after && t.rem_euclid(60_000) == 0 {
+                timeline.push((t, 0, 0, k, index));
             }
         }
         if !marks.contains(k) {
@@ -1083,14 +1195,21 @@ fn event_tape_to(
             .iter()
             .filter(|f| f.delta.is_some_and(|delta| delta != 0.0))
             .map(|f| f.timestamp);
+        let (start, inventory) = resume
+            .and_then(|r| r.prior.pairs[k].positions.last_read())
+            .filter(|(at, _)| ledger.boundary.is_none() || *at > ledger.anchor_now)
+            .unwrap_or((
+                previous.2,
+                Inventory {
+                    size: previous.0,
+                    basis: previous.1,
+                },
+            ));
         let mut observations = vec![];
         for (source, inventory) in facts.positions.reconciliations(
-            Inventory {
-                size: previous.0,
-                basis: previous.1,
-            },
-            previous.2,
-            ledger.boundary.as_ref().map(|_| ledger.anchor_now),
+            inventory,
+            start.max(previous.2),
+            boundary.map(|_| after),
             executions,
         ) {
             let at = source.max(ledger.anchor_now);
@@ -1117,8 +1236,12 @@ fn event_tape_to(
     if let Some(k) = &budget_key {
         for fact in ledger
             .budgets
-            .values()
-            .filter(|f| !f.estimated && f.timestamp > ledger.anchor_now)
+            .range((
+                std::ops::Bound::Excluded((after, i64::MAX)),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|(_, f)| f)
+            .filter(|f| !f.estimated)
         {
             if fact.observed_at.is_some()
                 && fact.order == i64::MAX
@@ -1238,7 +1361,7 @@ fn event_tape_to(
                 }
                 let p = positions.get_mut(pair).unwrap();
                 if phase == 0 {
-                    p.mark = ledger.pairs[pair].prices[&t];
+                    p.mark = prices(pair).price(index);
                     if !marks.contains(pair) {
                         marks.insert(pair.clone());
                     }
@@ -1326,6 +1449,7 @@ impl HslV9Replay {
             &mut BTreeSet::new(),
             Some(cutoff),
             &mut BTreeMap::new(),
+            None,
         ) {
             Ok(prefix) => prefix,
             Err(TapeError::Invalid(error)) => return Err(error),
@@ -1343,7 +1467,9 @@ impl HslV9Replay {
         boundary.baseline.seed = false;
         let ledger = self.ledger.as_mut().unwrap();
         for facts in ledger.pairs.values_mut() {
-            facts.prices.retain(|t, _| *t > cutoff);
+            let mut suffix = RetainedPrices::default();
+            suffix.append(facts.prices.range(cutoff + 1, i64::MAX));
+            facts.prices = Arc::new(suffix);
             facts.fills.retain(|f| f.timestamp > cutoff);
             facts.positions.prune(cutoff);
         }
@@ -1377,16 +1503,19 @@ impl HslV9Replay {
                 })
             })
             .collect();
-        ledger.anchor["snapshot"]["start"] = json!(cutoff);
-        ledger.anchor["snapshot"]["now"] = json!(cutoff);
-        ledger.anchor["snapshot"]["pairs"] = json!(pairs);
-        ledger.anchor["budget_observations"] = json!([]);
-        ledger.anchor["invalidated_price_symbols"] = json!([]);
+        let anchor = Arc::make_mut(&mut ledger.anchor);
+        anchor["snapshot"]["start"] = json!(cutoff);
+        anchor["snapshot"]["now"] = json!(cutoff);
+        anchor["snapshot"]["pairs"] = json!(pairs);
+        anchor["budget_observations"] = json!([]);
+        anchor["invalidated_price_symbols"] = json!([]);
         ledger.anchor_fill_ids.clear();
         ledger.origin = cutoff;
         ledger.anchor_now = cutoff;
-        self.steps.retain(|s| s.timestamp > cutoff);
-        self.steps.insert(0, boundary.baseline.clone());
+        let steps = Arc::make_mut(&mut self.steps);
+        steps.retain(|s| s.timestamp > cutoff);
+        steps.insert(0, boundary.baseline.clone());
+        self.cursor = None;
         self.recorder
             .events
             .retain(|event| event.timestamp > cutoff);
@@ -1395,7 +1524,13 @@ impl HslV9Replay {
         Ok(())
     }
 
-    fn evaluate_inner(&mut self, raw: Value, input: Input) -> Result<Output, String> {
+    fn evaluate_inner(
+        &mut self,
+        raw: Value,
+        input: Input,
+        prior: Option<&Ledger>,
+        delta: &mut Option<Append>,
+    ) -> Result<Output, String> {
         let policy = Policy::new(
             input.memory_ema_span_minutes,
             input.drawdown_fraction_ema_span_minutes,
@@ -1427,7 +1562,7 @@ impl HslV9Replay {
             return Err("unordered or future v9 continuity budget observations".into());
         }
         let mut reasons = BTreeSet::new();
-        let prepared = hsl_snapshot::prepare(&input.snapshot)?;
+        let prepared = hsl_snapshot::prepare_replay(&input.snapshot)?;
         reasons.extend(prepared.reasons);
         if let Some(ledger) = &self.ledger {
             if Ledger::policy_key(&raw).as_array().unwrap()[..3]
@@ -1523,7 +1658,7 @@ impl HslV9Replay {
         if let Some(reason) = reconstruct {
             self.ledger = None;
             self.boundary_recorder = None;
-            self.steps.clear();
+            self.steps = Default::default();
             self.cache_valid = false;
             self.reconstruction = Some(reason);
         }
@@ -1534,9 +1669,31 @@ impl HslV9Replay {
         }
         let ledger = self.ledger.as_mut().unwrap();
         let policy_changed = ledger.policy_key != Ledger::policy_key(&raw);
-        ledger.merge(&raw, &input, &mut reasons)?;
-        let mut exposure_fills = BTreeMap::new();
-        let (steps, terminal) = match event_tape(ledger, &mut reasons, &mut exposure_fills) {
+        // An unmarked pair may still need the birth-quote phase. Checkpointing
+        // also requires the entire ledger, including the candidate suffix.
+        let cursor = self.cursor.take().filter(|c| {
+            self.cache_valid
+                && !policy_changed
+                && c.terminal.marks.len() == ledger.pairs.len()
+                && input.snapshot.now - ledger.origin <= self.retention_horizon.saturating_mul(2)
+        });
+        *delta = ledger.merge(&raw, &input, &mut reasons, cursor.as_ref().and(prior))?;
+        let resume = match (cursor.as_ref(), prior, delta.as_ref()) {
+            (Some(cursor), Some(prior), Some(append)) => Some(Resume {
+                cursor,
+                prior,
+                append,
+            }),
+            _ => None,
+        };
+        let mut exposure_fills = resume
+            .map(|r| r.cursor.exposure_fills.clone())
+            .unwrap_or_default();
+        // Keep current admission diagnostics out of the committed prefix.
+        let mut tape_reasons = BTreeSet::new();
+        let tape = event_tape_to(ledger, &mut tape_reasons, None, &mut exposure_fills, resume);
+        reasons.extend(tape_reasons);
+        let (steps, terminal_facts) = match tape {
             Ok(steps) => steps,
             Err(TapeError::Invalid(error)) => return Err(error),
             Err(TapeError::Unavailable(reason)) => {
@@ -1554,10 +1711,10 @@ impl HslV9Replay {
                 {
                     self.ledger = None;
                     self.boundary_recorder = None;
-                    self.steps.clear();
+                    self.steps = Default::default();
                     self.cache_valid = false;
                     self.reconstruction = Some("unavailable_prefix_reconstruction");
-                    return self.evaluate_inner(raw, input);
+                    return self.evaluate_inner(raw, input, None, delta);
                 }
                 self.cache_valid = false;
                 return Ok(Output {
@@ -1572,6 +1729,7 @@ impl HslV9Replay {
                 });
             }
         };
+        let terminal = &terminal_facts.positions;
         let selected = hsl_snapshot::select(&input.snapshot)?;
         let current: BTreeMap<_, _> = selected
             .iter()
@@ -1599,7 +1757,7 @@ impl HslV9Replay {
         // after the newer economic fill; that would debit the same loss twice.
         // When gross exposure changes, require a strictly later execution
         // for every pair crossing flat. Unexplained previews remain fatal.
-        let exposure_changed = held(&current) != held(&terminal);
+        let exposure_changed = held(&current) != held(terminal);
         let stale_quantity = if exposure_changed {
             selected.iter().all(|pair| {
                 let k = key(&pair.symbol, pair.position.pside);
@@ -1623,11 +1781,11 @@ impl HslV9Replay {
                 })
             })
         };
-        let append = self.cache_valid
-            && !policy_changed
-            && steps.len() >= self.steps.len()
-            && steps[..self.steps.len()] == self.steps;
-        let first = if append {
+        let append = resume.is_some()
+            || (self.cache_valid && !policy_changed && steps.starts_with(&self.steps));
+        let first = if resume.is_some() {
+            1 // The cursor baseline supplies prior exposure, already folded.
+        } else if append {
             self.steps.len()
         } else {
             usize::from(ledger.boundary.is_some())
@@ -1687,7 +1845,16 @@ impl HslV9Replay {
             step.apply(&policy, &mut self.recorder)?;
             self.advances += 1;
         }
-        self.steps = steps;
+        self.cursor = Some(Cursor {
+            through: ledger.last_now,
+            terminal: terminal_facts,
+            exposure_fills,
+        });
+        if let Some(delta) = delta {
+            delta.steps = steps;
+        } else {
+            self.steps = Arc::new(steps);
+        }
         self.cache_valid = true;
         let selected_keys = current.keys().cloned().collect();
         self.checkpoint(&policy, &selected_keys)?;
@@ -1729,7 +1896,8 @@ impl HslV9Replay {
     fn consume(&mut self, raw: Value, input: Input) -> Result<Output, String> {
         // Producer failures leave both facts and the derived cache untouched.
         let mut next = self.clone();
-        let mut output = next.evaluate_inner(raw, input)?;
+        let mut delta = None;
+        let mut output = next.evaluate_inner(raw, input, self.ledger.as_ref(), &mut delta)?;
         output.continuity = Some(ContinuityStatus {
             initialized: next.ledger.is_some(),
             bootstrap_origin_ms: next.ledger.as_ref().map(|l| l.bootstrap_origin),
@@ -1747,6 +1915,18 @@ impl HslV9Replay {
             reconstruction: next.reconstruction.unwrap_or("not_initialized"),
         });
         *self = next;
+        if let Some(delta) = delta {
+            let ledger = self.ledger.as_mut().unwrap();
+            for (k, prices) in delta.prices {
+                if !prices.is_empty() {
+                    Arc::make_mut(&mut ledger.pairs.get_mut(&k).unwrap().prices)
+                        .append_suffix(&prices);
+                }
+            }
+            if delta.steps.len() > 1 {
+                Arc::make_mut(&mut self.steps).extend(delta.steps.into_iter().skip(1));
+            }
+        }
         Ok(output)
     }
 }
@@ -1779,6 +1959,7 @@ impl HslV9Replay {
         serde_json::to_string(&output).map_err(|e| PyValueError::new_err(e.to_string()))
     }
     fn clear_derived_cache(&mut self) {
+        self.cursor = None;
         self.cache_valid = false;
     }
 
@@ -1889,11 +2070,13 @@ mod tests {
         ]);
         let raw = input_value(&input);
         let mut ledger = Ledger::new(raw.clone(), &input);
-        ledger.merge(&raw, &input, &mut BTreeSet::new()).unwrap();
+        ledger
+            .merge(&raw, &input, &mut BTreeSet::new(), None)
+            .unwrap();
         let mut newer: Input = serde_json::from_value(raw).unwrap();
         newer.snapshot.balance = 1200.0;
         ledger
-            .merge(&input_value(&newer), &newer, &mut BTreeSet::new())
+            .merge(&input_value(&newer), &newer, &mut BTreeSet::new(), None)
             .unwrap();
         for (timestamp, order, expected, estimated) in [
             (0, -2, 1000.0, true),
@@ -2255,7 +2438,7 @@ mod tests {
             replay.clear_derived_cache();
             let rebuilt = run(&mut replay, correction);
             assert_eq!(risk(&rebuilt), risk(&corrected));
-            assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+            assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         }
     }
 
@@ -2290,7 +2473,7 @@ mod tests {
         assert!(!cohort.last().unwrap().exposed);
         assert_eq!(cohort.last().unwrap().budget, 999.0);
         assert!(economic < cohort.len() - 1);
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -2323,7 +2506,7 @@ mod tests {
         let rebuilt = run(&mut replay, corrected);
         assert_eq!(risk(&output), risk(&rebuilt));
         assert_eq!(replay.rebuilds, 3);
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -2358,6 +2541,184 @@ mod tests {
             .collect();
         value["snapshot"]["pairs"][0]["prices"] = json!(prices);
         value
+    }
+
+    /// Force the original full tape and exact prefix comparison, preserving
+    /// recorder counters so even the amount of committed work is comparable.
+    fn compare_full(fast: &mut HslV9Replay, full: &mut HslV9Replay, input: Value) {
+        full.cursor = None;
+        let actual = run(fast, input.clone());
+        let reference = run(full, input);
+        assert_eq!(json!(actual), json!(reference));
+        assert_eq!(fast.steps, full.steps);
+        assert_eq!(fast.cache_info(), full.cache_info());
+        for (k, pair) in &fast.ledger.as_ref().unwrap().pairs {
+            let other = &full.ledger.as_ref().unwrap().pairs[k];
+            assert_eq!(pair.prices, other.prices);
+            assert_eq!(pair.fills, other.fills);
+        }
+    }
+
+    #[test]
+    fn moving_reads_quotes_budgets_and_equal_time_fills_extend_the_same_allocations() {
+        let mut fast = HslV9Replay::default();
+        let mut full = HslV9Replay::default();
+        let mut input = facts(60_500, 500, 90.0);
+        input["cooldown_ms"] = json!(180_000);
+        input["snapshot"]["pairs"][0]["prices"] = json!({"60000":95.0});
+        compare_full(&mut fast, &mut full, input.clone());
+        let steps = Arc::as_ptr(&fast.steps);
+        let prices = |r: &HslV9Replay| {
+            Arc::as_ptr(&r.ledger.as_ref().unwrap().pairs[&key("A", PositionSide::Long)].prices)
+        };
+        let old_prices = prices(&fast);
+        for (now, read, quote) in [
+            (61_500, 60_500, 110.0),
+            (62_500, 62_300, 80.0),
+            (120_500, 120_000, 99.0),
+            (121_500, 121_400, 91.0),
+        ] {
+            let s = &mut input["snapshot"];
+            s["now"] = json!(now);
+            s["start"] = json!(now - 60_000);
+            s["balance_at"] = json!(read);
+            let p = &mut s["pairs"][0];
+            p["position_at"] = json!(read);
+            p["prices_at"] = json!(now);
+            p["mark_at"] = json!(now - 10);
+            p["position"]["mark"] = json!(quote);
+            if now == 120_500 {
+                p["prices"] = json!({"120000":96.0});
+                p["fills"] = json!([
+                    execution("close", 120_000, Some(-1.0), -20.0, 0),
+                    execution("open", 120_000, Some(1.0), -1.0, 1)
+                ]);
+                s["balance"] = json!(979.0);
+                input["budget_observations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "timestamp":120000, "order":i64::MAX, "observed_at":now,
+                        "balance":979.0, "slots":1, "scale_budget_with_excess_allowance":false,
+                        "exposure_budget":null, "estimated":false
+                    }));
+            }
+            compare_full(&mut fast, &mut full, input.clone());
+            assert_eq!(steps, Arc::as_ptr(&fast.steps), "capture {now}");
+            assert_eq!(old_prices, prices(&fast));
+        }
+        assert_eq!(fast.cache_info()["retained_position_clocks"], 5);
+        // A later timestamp with the same identity can revise an earlier cohort.
+        let p = &mut input["snapshot"]["pairs"][0];
+        p["fills"][1]["timestamp"] = json!(121_000);
+        p["fills"][1]["revision"] = json!(1);
+        compare_full(&mut fast, &mut full, input);
+        assert_ne!(steps, Arc::as_ptr(&fast.steps));
+    }
+
+    #[test]
+    fn sparse_price_overlap_repair_and_partial_invalidation_match_full_replay() {
+        let mut fast = HslV9Replay::default();
+        let mut full = HslV9Replay::default();
+        let mut input = facts(180_001, 0, 100.0);
+        input["snapshot"]["pairs"][0]["prices"] =
+            json!({"60000":91.0, "60001":92.0, "180000":93.0});
+        compare_full(&mut fast, &mut full, input);
+
+        let mut next = facts(240_001, 0, 100.0);
+        next["snapshot"]["pairs"][0]["prices"] = json!({"180000":93.0, "240000":94.0});
+        compare_full(&mut fast, &mut full, next.clone());
+        assert_eq!(fast.cache_info()["retained_prices"], 4);
+
+        next["snapshot"]["pairs"][0]["prices"] =
+            json!({"60000":91.0, "120000":95.0, "180000":96.0});
+        compare_full(&mut fast, &mut full, next.clone());
+        assert_eq!(fast.cache_info()["retained_prices"], 5);
+
+        next["invalidated_price_symbols"] = json!(["A"]);
+        next["snapshot"]["start"] = json!(60_001);
+        next["snapshot"]["pairs"][0]["prices_at"] = json!(180_000);
+        next["snapshot"]["pairs"][0]["prices"] = json!({"120000":97.0, "240000":98.0});
+        compare_full(&mut fast, &mut full, next);
+        let retained = &fast.ledger.as_ref().unwrap().pairs[&key("A", PositionSide::Long)].prices;
+        assert_eq!(
+            retained.range(0, i64::MAX).collect::<Vec<_>>(),
+            [(60_000, 91.0), (120_000, 97.0), (240_000, 94.0)]
+        );
+    }
+
+    #[test]
+    fn preview_failure_rolls_back_staged_minute_and_read() {
+        let mut fast = HslV9Replay::default();
+        let mut full = HslV9Replay::default();
+        compare_full(&mut fast, &mut full, bounded_facts(2, 0));
+        let mut bad = bounded_facts(3, 0);
+        bad["snapshot"]["balance"] = json!(1e100);
+        let before = fast.cache_info();
+        assert!(fast
+            .consume(bad.clone(), serde_json::from_value(bad).unwrap())
+            .is_err());
+        assert_eq!(fast.cache_info(), before);
+        assert_eq!(fast.cursor.as_ref().unwrap().through, 120_001);
+        compare_full(&mut fast, &mut full, bounded_facts(3, 0));
+    }
+
+    fn compare_resumed_captures(second: Value, third: Value) {
+        let (mut fast, mut full) = (HslV9Replay::default(), HslV9Replay::default());
+        for capture in [facts(1, 0, 100.0), second, third] {
+            compare_full(&mut fast, &mut full, capture);
+        }
+    }
+
+    #[test]
+    fn resume_uses_last_position_instead_of_bootstrap() {
+        let mut flat = facts(100, 0, 100.0);
+        flat["snapshot"]["pairs"][0]["position"]["size"] = json!(0.0);
+        flat["snapshot"]["pairs"][0]["position"]["basis"] = json!(0.0);
+        compare_resumed_captures(flat, facts(200, 0, 100.0));
+    }
+
+    #[test]
+    fn resume_rechecks_a_revision_of_a_fill_before_the_new_window() {
+        let mut first = facts(100, 0, 100.0);
+        first["snapshot"]["pairs"][0]["fills"] = json!([execution("fee", 50, Some(0.0), -10.0, 0)]);
+        // The original fill survives window replacement but loses revision arbitration.
+        let mut later = facts(200, 60, 100.0);
+        let mut revised = execution("fee", 150, Some(0.0), -20.0, 0);
+        revised["revision"] = json!(1);
+        later["snapshot"]["pairs"][0]["fills"] = json!([revised]);
+        compare_resumed_captures(first, later);
+    }
+
+    #[test]
+    fn resume_rejects_late_budget_in_the_committed_prefix() {
+        let mut later = facts(200, 0, 100.0);
+        let mut budget = later["budget_observations"][0].clone();
+        budget["timestamp"] = json!(50);
+        budget["balance"] = json!(500.0);
+        budget["estimated"] = json!(false);
+        later["budget_observations"]
+            .as_array_mut()
+            .unwrap()
+            .push(budget);
+        compare_resumed_captures(facts(100, 0, 100.0), later);
+    }
+
+    #[test]
+    fn resume_keeps_exit_evidence_for_an_older_duplicate_read() {
+        let mut flat = facts(100, 0, 100.0);
+        let exit = execution("exit", 50, Some(-1.0), -10.0, 0);
+        let pair = &mut flat["snapshot"]["pairs"][0];
+        pair["position"]["size"] = json!(0.0);
+        pair["position"]["basis"] = json!(0.0);
+        pair["fills"] = json!([exit]);
+        // Repeat the initializer read after the exit. It must still be classified as stale.
+        let mut stale = facts(200, 0, 100.0);
+        let p = &mut stale["snapshot"]["pairs"][0];
+        p["position_at"] = json!(1);
+        p["mark_at"] = json!(1);
+        p["fills"] = json!([exit]);
+        compare_resumed_captures(flat, stale);
     }
 
     #[test]
@@ -2736,7 +3097,7 @@ mod tests {
             serde_json::to_value(run(&mut replay, flat)).unwrap(),
             stable
         );
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -2793,7 +3154,7 @@ mod tests {
         assert_eq!(replay.steps, committed);
         assert_eq!(replay.advances, advances);
         assert_eq!(replay.recorder.observations, observations);
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         assert_eq!(replay.cache_info()["retained_fills"], 1);
 
         // A later position read can recover without a new fill receipt.
@@ -2861,7 +3222,7 @@ mod tests {
             assert_eq!(replay.steps, committed);
             assert_eq!(replay.cache_info(), info);
             assert_eq!(replay.ledger.as_ref().unwrap().last_now, 150);
-            assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+            assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         }
     }
 
@@ -2964,7 +3325,7 @@ mod tests {
         );
         let economic = replay.steps.iter().rposition(|s| s.net == -10.0).unwrap();
         assert!(replay.steps[economic..].iter().all(|s| !s.exposed));
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -3081,7 +3442,7 @@ mod tests {
             crate::hsl_intent::Action::Normal
         );
         assert_eq!(replay.rebuilds, 2);
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -3174,7 +3535,7 @@ mod tests {
                 serde_json::to_value(run(&mut replay, flat)).unwrap(),
                 before
             );
-            assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+            assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         }
     }
 
@@ -3229,7 +3590,7 @@ mod tests {
             serde_json::to_value(run(&mut replay, flat)).unwrap(),
             stable
         );
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     fn aggregate(mut value: Value) -> Value {
@@ -3306,7 +3667,7 @@ mod tests {
             serde_json::to_value(run(&mut replay, observed)).unwrap(),
             stable
         );
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -3341,7 +3702,7 @@ mod tests {
         let repaired = run(&mut replay, observed);
         assert_eq!(repaired.unavailable_reason, None);
         assert!(repaired.risk.unwrap().exposed);
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -3369,11 +3730,11 @@ mod tests {
         let input: Input = serde_json::from_value(anchor.clone()).unwrap();
         let mut ledger = Ledger::new(anchor.clone(), &input);
         let mut reasons = BTreeSet::new();
-        ledger.merge(&anchor, &input, &mut reasons).unwrap();
+        ledger.merge(&anchor, &input, &mut reasons, None).unwrap();
 
         let earlier = facts(50, 0, 100.0);
         let input: Input = serde_json::from_value(earlier.clone()).unwrap();
-        ledger.merge(&earlier, &input, &mut reasons).unwrap();
+        ledger.merge(&earlier, &input, &mut reasons, None).unwrap();
 
         let mut later = facts(201, 0, 100.0);
         later["snapshot"]["pairs"][0]["position_at"] = json!(200);
@@ -3388,7 +3749,7 @@ mod tests {
             "slots":1,"scale_budget_with_excess_allowance":false,"exposure_budget":null,"estimated":false
         }));
         let input: Input = serde_json::from_value(later.clone()).unwrap();
-        ledger.merge(&later, &input, &mut reasons).unwrap();
+        ledger.merge(&later, &input, &mut reasons, None).unwrap();
 
         let (steps, positions) = event_tape(&ledger, &mut reasons, &mut BTreeMap::new()).unwrap();
         assert_eq!(positions.values().next().unwrap().size, 1.0);
@@ -3486,7 +3847,7 @@ mod tests {
                     serde_json::to_value(run(&mut replay, recovered)).unwrap(),
                     stable
                 );
-                assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+                assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
             }
         }
     }
@@ -3560,7 +3921,7 @@ mod tests {
                 serde_json::to_value(run(&mut replay, flat)).unwrap(),
                 stable
             );
-            assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+            assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         }
     }
 
@@ -3587,7 +3948,7 @@ mod tests {
             }
         }
         assert_eq!(corrected.steps, ordered.steps);
-        assert_eq!(corrected.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*corrected.ledger.as_ref().unwrap().anchor, first);
         let mut flat = facts(90001, 0, 90.0);
         flat["drawdown_fraction_ema_span_minutes"] = json!(1.0);
         flat["drawdown_threshold_fraction"] = json!(0.012);
@@ -3638,7 +3999,7 @@ mod tests {
         let output = run(&mut replay, corrected);
         assert!(!output.reasons.contains("fills_before_position"));
         assert_eq!(risk(&output), risk(&initial));
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
     #[test]
@@ -3743,7 +4104,7 @@ mod tests {
         let output = run(&mut replay, admitted.clone());
         assert_eq!(output.risk.as_ref().unwrap().drawdown_memory_usd, 100.0);
         assert!(output.reasons.contains("ambiguous_bootstrap_fill_phase"));
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         replay.clear_derived_cache();
         assert_eq!(risk(&run(&mut replay, admitted)), risk(&output));
     }
@@ -3766,7 +4127,7 @@ mod tests {
         )]);
         let repaired = run(&mut replay, later.clone());
         assert_eq!(repaired.risk.as_ref().unwrap().drawdown_memory_usd, 100.0);
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, first);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
         assert_eq!(
             replay
                 .ledger
@@ -3792,7 +4153,7 @@ mod tests {
             run(&mut prices, later).risk.unwrap().drawdown_memory_usd,
             50.0
         );
-        assert_eq!(prices.ledger.as_ref().unwrap().anchor, initial);
+        assert_eq!(*prices.ledger.as_ref().unwrap().anchor, initial);
     }
 
     #[test]
@@ -3823,7 +4184,7 @@ mod tests {
             risk(&stopped),
             risk(&run(&mut HslV9Replay::default(), flat.clone()))
         );
-        assert_eq!(replay.ledger.as_ref().unwrap().anchor, initial);
+        assert_eq!(*replay.ledger.as_ref().unwrap().anchor, initial);
         replay.clear_derived_cache();
         assert_eq!(risk(&run(&mut replay, flat)), risk(&stopped));
     }
@@ -3885,7 +4246,7 @@ mod tests {
             let seed = replay.steps.iter().find(|s| s.seed).unwrap();
             assert_eq!(seed.timestamp, if earlier_mark { 90 } else { 95 });
             assert_eq!(seed.upnl, if earlier_mark { 0.0 } else { -10.0 });
-            assert_eq!(replay.ledger.as_ref().unwrap().anchor, initial);
+            assert_eq!(*replay.ledger.as_ref().unwrap().anchor, initial);
             replay.clear_derived_cache();
             assert_eq!(risk(&run(&mut replay, flat)), risk(&result));
         }
@@ -3989,7 +4350,7 @@ mod tests {
                 assert_eq!(seed.upnl, 0.0);
                 assert!(replay.steps.iter().any(|s| s.timestamp == 95 && !s.exposed));
             }
-            assert_eq!(replay.ledger.as_ref().unwrap().anchor, initial);
+            assert_eq!(*replay.ledger.as_ref().unwrap().anchor, initial);
             replay.clear_derived_cache();
             assert_eq!(
                 serde_json::to_value(run(&mut replay, later)).unwrap(),

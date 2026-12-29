@@ -1386,7 +1386,6 @@ def test_native_grid_transport_rejects_mismatched_observation(defect):
 @pytest.mark.parametrize("mode", ["coin", "position_side", "portfolio"])
 def test_native_grids_stay_with_their_symbol_across_scope_ordering(mode):
     import passivbot_rust as pbr
-    from live.hsl_inputs import Candle, CandleTape
 
     value = bot(mode)
     other = "AAA/USDT:USDT"
@@ -1406,14 +1405,11 @@ def test_native_grids_stay_with_their_symbol_across_scope_ordering(mode):
     sources = {
         symbol: Sources(
             (
-                CandleTape(
-                    tuple(
-                        Candle(
-                            NOW - (3 - i) * 60_000, 1, price, price, price, price, NOW
-                        )
-                        for i in range(3)
-                    ),
-                    (),
+                capture_candles(
+                    [dict(ts=NOW - i * 60_000, o=price, h=price, l=price, c=price)
+                     for i in (3, 2, 1)],
+                    minutes=1,
+                    observed_at=NOW,
                 ),
             ),
             (),

@@ -930,6 +930,55 @@ async def test_clean_append_proves_next_duplicate_against_full_replay(tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_same_ms_append_proves_replay_order_against_full_replay(tmp_path, ambiguous):
+    cached, reference = [
+        fem.FillEventsManager(exchange="hyperliquid", user="test", fetcher=Fetcher(), cache_path=path)
+        for path in (tmp_path / "cached", tmp_path / "reference")
+    ]
+    opening = Fetcher().events[0]
+
+    def close(name, start):
+        row = partial_close(opening, id=name, provenance={"runtime": {"run_id": name}})
+        row["raw"][0]["data"].update(
+            id=name, side="sell",
+            info={"startPosition": start, "sz": "0.5", "px": "102", "closedPnl": "1"},
+        )
+        return row
+
+    # The native chain is 2 -> 1.5 -> 1. Equal starts give no ordering evidence.
+    batch = [close("second", "2" if ambiguous else "1.5"), close("first", "2")]
+    for manager in (cached, reference):
+        await manager.refresh()
+        await manager.refresh()
+        assert manager._empty_refresh_proof is not None
+        manager.fetcher.events = batch
+
+    for duplicate in (False, True):
+        reference._empty_refresh_proof = None
+        work = await cached.refresh()
+        full = await reference.refresh()
+        assert not full.replay_reused
+        assert replace(work, replay_reused=False) == full
+        assert len(cached.fetcher.calls) == (4 if duplicate else 3)
+        assert fem._same_fill_tape(cached.get_events(), reference.get_events())
+        assert fem._same_fill_tape(cached.cache.load(), reference.cache.load())
+        assert cached.reconstruct_equity_curve(1000) == reference.reconstruct_equity_curve(1000)
+        assert work.replay_reused == duplicate
+        assert cached._empty_refresh_proof.digest == fem._fill_tape_digest(cached.get_events())
+        if duplicate:
+            assert work.duplicate_rows == 2 and work.day_replacements == 0
+    expected = (
+        [("second", 1.5), ("first", 1.5)] if ambiguous else [("first", 1.5), ("second", 1.0)]
+    )
+    tail = cached.get_events()[1:]
+    assert [(ev.id, ev.psize) for ev in tail] == expected
+    for event in tail:
+        assert event.provenance["runtime"]["run_id"] == event.id
+        assert event.fee_paid == -0.01
+
+
+@pytest.mark.asyncio
 async def test_successive_appends_keep_a_complete_proof_without_rehashing_history(tmp_path, monkeypatch):
     manager = await ready(tmp_path)
     opening = Fetcher().events[0]

@@ -259,6 +259,71 @@ def test_candles_copy_manager_array_without_projection_or_mutation():
     assert "coarse_candle" in result["reasons"]
 
 
+def test_packed_candle_tape_is_detached_and_has_scalar_value_semantics():
+    from candlestick_manager import CANDLE_DTYPE
+    from live.hsl_candles import Sources
+
+    rows = np.zeros(7, dtype=CANDLE_DTYPE)[::2]
+    rows["ts"] = [60_000, -1, 0, 60_000]
+    rows["o"] = [-0.0, np.inf, np.nan, 99.0]
+    rows["h"] = [101, np.nan, np.inf, 101]
+    rows["l"] = [99, 0, -np.inf, 99]
+    rows["c"] = [100, 0, 99, 101]
+    rows["o"].view("u4")[2] = 0x7F800001  # signaling NaN
+    with np.errstate(invalid="raise"):
+        tape = capture_candles(rows, minutes=1, observed_at=120_000)
+    assert len(tape) == 3
+    assert isinstance(tape._rows, bytes) and len(tape._rows) == 40 * len(tape)
+    assert tape.reasons == ("missing_candle_component", "undated_candle")
+    assert [r["start"] for r in tape.payload()] == [60_000, 0, 60_000]
+    assert np.signbit(tape.payload()[0]["open"])
+    assert list(tape.native_rows(120_000))[1] == (0, 1, None, None, None, 99, 120_000)
+    json.dumps(tape.payload(), allow_nan=False)
+    rows["o"][0] = 0.0
+    rows["h"][2] = np.nan
+    rows["bv"] = 1
+    equal = capture_candles(rows, minutes=1, observed_at=120_000)
+    assert tape == equal and hash(tape) == hash(equal)
+    assert tape != capture_candles(rows, minutes=5, observed_at=120_000)
+    assert tape != capture_candles(rows, minutes=1, observed_at=120_001)
+    rows["c"] = 1
+    assert tape != capture_candles(rows, minutes=1, observed_at=120_000)
+    tape.payload()[1]["close"] = 2
+    source = Sources((tape,), (), 0)
+    grid, last, reasons = source.native_source.project(0, 120_000)
+    assert grid.values()["60000"] == 99 and last == (99, 60_000)
+    assert "candle_conflict" in reasons
+
+
+def test_candle_capture_discards_undated_rows_before_component_diagnostics():
+    from candlestick_manager import CANDLE_DTYPE
+
+    rows = np.zeros(1, dtype=CANDLE_DTYPE)
+    rows["ts"], rows["c"] = -1, np.nan
+    tape = capture_candles(rows, minutes=1, observed_at=1)
+    assert not tape and tape.payload() == []
+    assert tape.reasons == ("undated_candle",)
+    assert tape == capture_candles([dict(ts=1.5)], minutes=5, observed_at=2)
+    assert tape != capture_candles([], minutes=1, observed_at=1)
+    with pytest.raises(KeyError):
+        capture_candles([dict(ts=0)], minutes=1, observed_at=1)
+
+
+def test_candle_capture_preserves_int64_and_binary64_for_non_manager_rows():
+    price = 1.0 + 2**-52
+    timestamp = 2**63 - 1
+    data = [(timestamp, price, price, price, price)]
+    rows = np.array(data, dtype="i8,f8,f8,f8,f8")
+    rows.dtype.names = ("ts", "o", "h", "l", "c")
+    tape = capture_candles(rows, minutes=60, observed_at=timestamp)
+    assert tape == capture_candles(
+        (dict(zip(rows.dtype.names, row)) for row in data), minutes=60, observed_at=timestamp
+    )
+    assert list(tape.native_rows(timestamp)) == [
+        (timestamp, 60, price, price, price, price, timestamp)
+    ]
+
+
 def test_bad_historical_candle_component_is_null_and_rust_keeps_usable_close():
     rows = [dict(ts=0, o=None, h=float("nan"), l=float("inf"), c=90.0)]
     tape = capture_candles(rows, minutes=1, observed_at=60_000)
