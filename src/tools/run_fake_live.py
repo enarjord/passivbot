@@ -666,7 +666,7 @@ def _install_runtime_overrides(bot, scenario: dict) -> None:
         fact_clocks = _FakeHslFactClocks()
         bot._hsl_fact_clock_projector = fact_clocks.project
         bot._hsl_candle_receipt_observer = lambda tape: fact_clocks.record(
-            "candle", tape, (c.available_at for c in tape.candles), int(fake_client.now_ms)
+            "candle", tape, (tape.available_at,) if tape else (), int(fake_client.now_ms)
         )
         provider = getattr(bot, "market_snapshot_provider", None)
         if provider is not None:

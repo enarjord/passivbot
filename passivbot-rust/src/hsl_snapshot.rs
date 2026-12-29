@@ -4,6 +4,13 @@ use crate::hsl_sum::CurrencySum;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+fn shared_prices<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Arc<BTreeMap<i64, f64>>, D::Error> {
+    crate::hsl_json::prices(d).map(Arc::new)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,8 +37,8 @@ pub struct Pair {
     pub fills_at: Option<i64>,
     pub prices_at: i64,
     pub fills: Vec<Fill>,
-    #[serde(deserialize_with = "crate::hsl_json::prices")]
-    pub prices: BTreeMap<i64, f64>,
+    #[serde(deserialize_with = "shared_prices")]
+    pub prices: Arc<BTreeMap<i64, f64>>,
     pub revisions: [u64; 4],
     pub fills_position_anchor: Option<PositionAnchor>,
 }
@@ -208,17 +215,22 @@ pub(crate) fn causal_fills(pair: &Pair, now: i64) -> Vec<Fill> {
         .collect()
 }
 pub fn prepare(input: &Input) -> Result<Output, String> {
-    prepare_inner(input, false)
+    prepare_inner(input, false, true)
+}
+
+/// Continuity consumes diagnostics and fill events, never the per-price sample array.
+pub(crate) fn prepare_replay(input: &Input) -> Result<Output, String> {
+    prepare_inner(input, false, false)
 }
 
 /// Ledger bootstrap may repair an older initializer using later receipts whose
 /// facts already passed the identical source-cut quarantine at ingestion. Keep
 /// the original capture clocks as provenance rather than forging a newer cut.
 pub(crate) fn prepare_admitted(input: &Input) -> Result<Output, String> {
-    prepare_inner(input, true)
+    prepare_inner(input, true, false)
 }
 
-fn prepare_inner(input: &Input, admitted: bool) -> Result<Output, String> {
+fn prepare_inner(input: &Input, admitted: bool, collect_samples: bool) -> Result<Output, String> {
     if input.start > input.now
         || !input.balance.is_finite()
         || input.max_current_age_ms < 0
@@ -277,7 +289,11 @@ fn prepare_inner(input: &Input, admitted: bool) -> Result<Output, String> {
         if p.prices_at < p.mark_at {
             reasons.insert("prices_before_mark".into());
         }
-        if !admitted && p.prices.keys().any(|t| *t > p.prices_at) {
+        if !admitted
+            && p.prices
+                .last_key_value()
+                .is_some_and(|(&t, _)| t > p.prices_at)
+        {
             reasons.insert("post_capture_price".into());
         }
         if p.position_at != input.balance_at || p.mark_at != input.balance_at {
@@ -327,6 +343,7 @@ fn prepare_inner(input: &Input, admitted: bool) -> Result<Output, String> {
             } else {
                 input.now.min(p.prices_at)
             },
+            collect_samples,
         )?;
         reasons.extend(h.reasons.iter().cloned());
         pairs.push(PreparedPair {
@@ -551,7 +568,7 @@ mod tests {
             fills_at: Some(100),
             prices_at: 100,
             fills: vec![original.clone(), expired, future],
-            prices: BTreeMap::new(),
+            prices: Default::default(),
             revisions: [0; 4],
             fills_position_anchor: None,
         };

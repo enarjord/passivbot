@@ -27,7 +27,7 @@ fn exact_upnl(values: impl IntoIterator<Item = f64>) -> Result<f64, String> {
     Ok(value)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetFact {
     pub timestamp: i64,
