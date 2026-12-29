@@ -76,7 +76,16 @@ impl PositionHistory {
             })
     }
 
-    pub fn observe(&mut self, now: i64, inventory: Inventory, at: i64, mark_at: i64) {
+    /// A quote refresh at the same final position clock adds a real endpoint
+    /// but cannot move the first crossing of a fill or improve provenance.
+    pub fn repeats_latest(&self, inventory: Inventory, at: i64) -> bool {
+        self.blocks
+            .last()
+            .is_some_and(|b| b.kind == Kind::Single && b.end() == at && b.inventory == inventory)
+    }
+
+    /// Returns whether this capture changed the retained observations.
+    pub fn observe(&mut self, now: i64, inventory: Inventory, at: i64, mark_at: i64) -> bool {
         let mut read = Capture {
             now,
             inventory,
@@ -85,7 +94,7 @@ impl PositionHistory {
             mark_at,
         };
         if self.duplicate(&read) {
-            return;
+            return false;
         }
         if let Some(old) = self.last.filter(|old| old.now == read.now) {
             self.remove_last_at(old.first);
@@ -105,6 +114,7 @@ impl PositionHistory {
             self.insert(read, read.latest, Kind::Latest);
         }
         self.last = Some(read);
+        true
     }
 
     fn remove_last_at(&mut self, at: i64) {
@@ -194,6 +204,12 @@ impl PositionHistory {
             })
     }
 
+    /// Resume from the last actual account read, which may precede the
+    /// capture cut. A raw execution after that read still needs a crossing.
+    pub fn last_read(&self) -> Option<(i64, Inventory)> {
+        self.blocks.last().map(|b| (b.end(), b.inventory))
+    }
+
     /// An unchanged block can contribute only its first read if inventory
     /// changed and the first actual read at or after each raw execution.
     pub fn reconciliations(
@@ -203,14 +219,15 @@ impl PositionHistory {
         boundary: Option<i64>,
         executions: impl IntoIterator<Item = i64>,
     ) -> Vec<(i64, Inventory)> {
-        if self.is_empty() {
+        let first = boundary.map_or(0, |t| self.blocks.partition_point(|b| b.end() <= t));
+        if first == self.blocks.len() {
             return Vec::new();
         }
         let mut fills: Vec<_> = executions.into_iter().filter(|&t| t > start).collect();
         fills.sort_unstable();
         let mut fills = fills.into_iter().peekable();
         let mut result = Vec::new();
-        for block in &self.blocks {
+        for block in &self.blocks[first..] {
             let mut i =
                 boundary.map_or(0, |cutoff| block.clocks.partition_point(|c| c.0 <= cutoff));
             if i == block.clocks.len() {

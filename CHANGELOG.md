@@ -5,6 +5,10 @@ its own version heading. See [release status](docs/releases.md).
 
 ## Unreleased
 
+- Speed up repeated live HSL evaluations and chronological updates by reusing
+  verified history. Each evaluation still checks current facts and recalculates
+  permission. Corrections can trigger a full replay.
+
 - Recheck the current quote before sending a standalone live entry, DCA order or ordinary
   close. If the quote expires in the connector queue, leave the order for the next plan.
 
