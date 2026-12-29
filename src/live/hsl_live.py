@@ -674,7 +674,7 @@ class OrdinaryScopeWave:
                 require_exact_raw_balance=require_exact_raw_balance,
             )
             and not bot.state_change_detected_by_symbol
-            and instance._fresh_close_quote(order["symbol"], int(utc_ms()))
+            and instance._fresh_quote(order["symbol"], int(utc_ms()))
             and not write_fill_may_spend_loss_headroom(bot, order, resting=action == "cancel")
             and asyncio.get_running_loop().time() < self.deadline
         )
@@ -1362,7 +1362,7 @@ class Owner:
         self._ordinary_deferred_since = None
         self._ordinary_starvation_reported = False
 
-    def _fresh_close_quote(self, symbol, now):
+    def _fresh_quote(self, symbol, now):
         quote = self.quotes.get(symbol)
         return (
             quote is not None
@@ -1409,7 +1409,7 @@ class Owner:
                 or not 0 < abs(order["qty"]) <= abs(current[pside][0])
                 or current != positions.get(symbol)
                 or before_orders.get(symbol) != after_orders.get(symbol)
-                or not self._fresh_close_quote(symbol, now)
+                or not self._fresh_quote(symbol, now)
                 or bot.get_forced_PB_mode(pside, symbol) == "manual"
                 or self._needs_fill_write_facts(order)
                 or (
@@ -1723,6 +1723,7 @@ class Owner:
                 raise OrdinaryPlanDeferred("current_account_inputs_unavailable", missing)
 
     def admit(self, order, action=None):
+        from live import executor
         from utils import utc_ms
 
         if not position_fill_sync.permits(self.bot, order):
@@ -1819,18 +1820,16 @@ class Owner:
                 p["size"] != 0 and any(matches(scope, symbol, side) for scope in scopes)
                 for side, p in sides.items()
             ):
-                if not self._fresh_close_quote(symbol, now):
+                if not self._fresh_quote(symbol, now):
                     return False
         before = wave.permission(order["symbol"], order["position_side"])
         after = current.permission(order["symbol"], order["position_side"])
         if before != after:
             return False
         if after[0] == "unavailable":
-            from live import executor
-
             return (
                 wave.ordinary
-                and self._fresh_close_quote(order["symbol"], now)
+                and self._fresh_quote(order["symbol"], now)
                 and self.bot.get_forced_PB_mode(order["position_side"], order["symbol"])
                 != "manual"
                 and (
@@ -1845,6 +1844,17 @@ class Owner:
                     )
                 )
             )
+        # A standalone create can outlive its pre-create quote in the
+        # connector queue even when no HSL scope needs a mark.
+        if (
+            wave.ordinary
+            and action == "create"
+            and scope_wave is None
+            and active_ordinary_create_wave(self.bot) is None
+            and not executor._order_is_risk_critical(order)
+            and not executor._order_is_panic(order)
+        ):
+            return self._fresh_quote(order["symbol"], int(utc_ms()))
         return True
 
     def _shutdown_requested(self):
