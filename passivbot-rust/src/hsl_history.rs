@@ -275,15 +275,16 @@ fn round_quantity(
 }
 
 pub fn reconstruct(input: &Input) -> Result<History, String> {
-    reconstruct_with_prices(input, &input.prices, input.end)
+    reconstruct_with_prices(input, &input.prices, input.end, true)
 }
 
-/// Borrow the selected snapshot's immutable price source. Reconstruction still
-/// owns its sequential rows; avoid duplicating the full search tree beforehand.
+/// Stream the immutable price source. Even when callers discard samples, evaluate
+/// every admitted price for invalid-price and numeric-range diagnostics.
 pub(crate) fn reconstruct_with_prices(
     input: &Input,
     source_prices: &BTreeMap<i64, f64>,
     prices_end: i64,
+    collect_samples: bool,
 ) -> Result<History, String> {
     input.position.validate()?;
     if input.start > input.end {
@@ -484,37 +485,12 @@ pub(crate) fn reconstruct_with_prices(
     // Input keys are already ordered and unique. Preserve that order without
     // allocating a second search tree for a sequential reconstruction pass.
     let upper = input.end.min(prices_end);
-    let count = if input.start > upper {
-        0
-    } else if source_prices
-        .first_key_value()
-        .is_none_or(|(&t, _)| t >= input.start)
-        && source_prices
-            .last_key_value()
-            .is_none_or(|(&t, _)| t <= upper)
-    {
-        source_prices.len()
-    } else {
-        source_prices.range(input.start..=upper).count()
-    };
-    let mut prices = Vec::with_capacity(count + 1);
-    if input.start <= upper {
-        for (&t, &price) in source_prices.range(input.start..=upper) {
-            if price.is_finite() && price > 0.0 {
-                prices.push((t, price));
-            } else {
-                reasons.insert("invalid_historical_price".into());
-            }
-        }
+    let mut samples = Vec::new();
+    if collect_samples && input.start <= upper {
+        samples.reserve(source_prices.range(input.start..=upper).count() + 1);
     }
-    if prices.last().is_some_and(|(t, _)| *t == input.end) {
-        prices.last_mut().unwrap().1 = p.mark;
-    } else {
-        prices.push((input.end, p.mark));
-    }
-    let mut samples = Vec::with_capacity(prices.len());
     let mut consumed = 0;
-    for (timestamp, price) in prices {
+    let mut sample = |timestamp, price, reasons: &mut BTreeSet<String>| {
         while consumed < events.len()
             && fill_precedes_price(
                 events[consumed].fill.timestamp,
@@ -545,14 +521,27 @@ pub(crate) fn reconstruct_with_prices(
             size = p.size.abs();
             basis = p.basis;
         }
-        samples.push(Sample {
-            timestamp,
-            pnl: realized,
-            upnl: finite(p.pnl(direction * size, basis, price), &mut reasons),
-            size: direction * size,
-            basis,
-        });
+        let upnl = finite(p.pnl(direction * size, basis, price), reasons);
+        if collect_samples {
+            samples.push(Sample {
+                timestamp,
+                pnl: realized,
+                upnl,
+                size: direction * size,
+                basis,
+            });
+        }
+    };
+    if input.start <= upper {
+        for (&t, &price) in source_prices.range(input.start..=upper) {
+            if !price.is_finite() || price <= 0.0 {
+                reasons.insert("invalid_historical_price".into());
+            } else if t != input.end {
+                sample(t, price, &mut reasons);
+            }
+        }
     }
+    sample(input.end, p.mark, &mut reasons);
     Ok(History {
         opening_size: direction * opening_quantity,
         opening_basis,
@@ -660,7 +649,7 @@ mod tests {
                             .collect(),
                     };
                     let expected = reconstruct(&input).unwrap();
-                    let actual = reconstruct_with_prices(&input, &prices, capture).unwrap();
+                    let actual = reconstruct_with_prices(&input, &prices, capture, true).unwrap();
                     assert_eq!(
                         serde_json::to_value(expected).unwrap(),
                         serde_json::to_value(actual).unwrap()

@@ -284,6 +284,19 @@ steps, initializer duplicates and diagnostic event vectors. Routine pruning neve
 remembered drawdown or renews/cancels a known cooldown. A time horizon bounds age, not bytes
 under arbitrary event rates.
 
+A disposable live replay cursor can resume after the last capture when the
+admitted prefix is unchanged. Check overlapping prices and raw fill revisions,
+including identity conflicts, before resuming. Apply later cohorts through the
+same forward replay as a full rebuild. Retain every actual source read needed for
+later corrections. Refresh admission diagnostics, current budget and quote preview
+on every capture. Publish appended prices and steps only after validation succeeds.
+Uncertain ordering, changed support and cache loss use full factual replay.
+
+Retained prices store one exact close per observation and a start timestamp per
+run of consecutive minutes. Gaps and off-grid timestamps remain distinct.
+Missing input rows leave prior observations intact unless explicitly invalidated
+within the source capture interval. Submitted corrections win at equal timestamps.
+
 Live account reads share size and basis in source-ordered blocks. Keep the actual
 position and mark clocks, with capture order breaking source ties. Unchanged
 inventory can still reconcile a late or corrected execution at the first qualifying
@@ -327,6 +340,7 @@ Live trials and merges need separate authorization.
 - `passivbot-rust/src/hsl_decay.rs`: shared forward arithmetic and lifecycle.
 - `passivbot-rust/src/hsl_v9_live.rs`: factual reconstruction and live native API.
 - `passivbot-rust/src/hsl_v9_continuity.rs`: retained facts, forward fold and correction rebuild.
+- `passivbot-rust/src/hsl_retained_prices.rs`: ordered price runs and correction merge.
 - `passivbot-rust/src/hsl_position_history.rs`: source-ordered inventory observations and fill crossings.
 - `passivbot-rust/src/hsl_{history,snapshot,prices,support,intent}.rs`: factual support and envelopes.
 - `passivbot-rust/src/backtest_hsl_runtime.rs`: forward CPU integration.

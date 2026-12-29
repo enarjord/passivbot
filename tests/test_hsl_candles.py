@@ -483,13 +483,14 @@ async def test_fresh_cache_capture_may_observe_updates_after_remote_deadline():
 def test_immutable_sources_reuse_native_transport_but_replacements_do_not():
     from dataclasses import replace
     from live.hsl_candles import Sources
-    from live.hsl_inputs import Candle, CandleTape
+    from live.hsl_inputs import capture_candles
 
-    candle = Candle(0, 1, 100.0, 100.0, 100.0, 100.0, 60000)
-    original = Sources((CandleTape((candle,), ()),), (), 0)
+    data = rows(0)
+    original = Sources((capture_candles(data, minutes=1, observed_at=M),), (), 0)
     source = original.native_source
     assert original.native_source is source
-    later = replace(original, tapes=(CandleTape((replace(candle, close=101.0),), ()),))
+    data["c"] = 101.0
+    later = replace(original, tapes=(capture_candles(data, minutes=1, observed_at=M),))
     assert later.native_source is not source
     assert source.project(0, 60000)[0].values()["60000"] == 100.0
     assert later.native_source.project(0, 60000)[0].values()["60000"] == 101.0

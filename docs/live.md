@@ -178,6 +178,15 @@ If you see this stop condition, first check for:
 - another host or VPS using the same exchange user / API key
 - an old bot instance that was restarted elsewhere and is still running
 
+## Quotes during order submission
+
+An entry, DCA order or ordinary close can wait in the connector queue long enough
+for its quote to expire. Before sending a standalone order, Passivbot checks the
+current quote for that symbol, including any refresh made before creation. If
+the quote is missing, invalid or more than 10 seconds old, the bot skips the
+order and recalculates on the next planning cycle. This check leaves cancellation
+and protective actions unchanged.
+
 ## Take-profit grid updates
 
 When the bot redistributes a profitable grid across nearby prices, it can replace
