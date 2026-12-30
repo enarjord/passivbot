@@ -289,13 +289,22 @@ admitted prefix is unchanged. Check overlapping prices and raw fill revisions,
 including identity conflicts, before resuming. Apply later cohorts through the
 same forward replay as a full rebuild. Retain every actual source read needed for
 later corrections. Refresh admission diagnostics, current budget and quote preview
-on every capture. Publish appended prices and steps only after validation succeeds.
-Uncertain ordering, changed support and cache loss use full factual replay.
+on every capture. Publish appended prices and event counts only after validation
+succeeds. Uncertain ordering, changed support and cache loss use full factual replay.
+
+Discard the economic tape after evaluation. Only the verified cursor can
+extend the existing fold. On a miss, including the first capture after pruning,
+refold the current tape once from the boundary or initializer. Work counters
+include refolded events but exclude the already applied boundary baseline.
+Count committed events using timestamp runs so an unavailable capture can
+prune the previous count without committing its new events.
 
 Retained prices store one exact close per observation and a start timestamp per
 run of consecutive minutes. Gaps and off-grid timestamps remain distinct.
 Missing input rows leave prior observations intact unless explicitly invalidated
-within the source capture interval. Submitted corrections win at equal timestamps.
+within the source capture interval. An invalidated interval can resume only
+when the replacement matches all retained rows in that overlap, including
+both endpoints. Submitted corrections win at equal timestamps.
 
 Live account reads share size and basis in source-ordered blocks. Keep the actual
 position and mark clocks, with capture order breaking source ties. Unchanged
@@ -317,9 +326,9 @@ cold restart. Supported factual corrections and intentional policy changes may c
 deadline; routine pruning and cache rebuilding may not. Keep no persisted panic latch.
 Corrections inside support rebuild exactly from the compact boundary. Native diagnostics
 report initializer status/clocks, retained support, boundary, horizon and reconstruction
-reason; cache counts cover facts, steps, event vectors and owners. Do not mark a no-ledger
-unavailable/inactive result as initialized. Account reconciliation cannot use a later mark
-as an earlier causal valuation.
+reason. Cache counts cover facts, committed events, event vectors and owners. Do
+not mark a no-ledger unavailable/inactive result as initialized. Account
+reconciliation cannot use a later mark as an earlier causal valuation.
 
 Backtest stop counts describe observed current permissions and same-capture lifecycle
 transitions. A newly reconstructed historical breach cannot add a stop or restart when

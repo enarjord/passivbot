@@ -73,6 +73,7 @@ struct Step {
     exposed: bool,
     seed: bool,
 }
+
 impl Step {
     fn apply(&self, policy: &Policy, recorder: &mut Recorder) -> Result<(), String> {
         if self.seed {
@@ -309,7 +310,6 @@ impl Ledger {
             .collect();
         let mut append = prior.is_some()
             && current.keys().eq(self.pairs.keys())
-            && input.invalidated_price_symbols.is_empty()
             && (!self.global_sequence || input.snapshot.global_fill_sequence);
         // A canonical fill tape replaces its covered suffix. A failed fetch
         // does not alter that tape; the owner retains its existing facts.
@@ -407,8 +407,8 @@ impl Ledger {
         }
 
         // Prove the submitted overlap by exact ordered comparison, never by
-        // timestamps, revision hints or grid length. Missing rows do not delete
-        // retained facts. A sparse mismatch simply takes the normal merge.
+        // timestamps, revision hints or grid length. An invalidation replaces
+        // the covered interval, so any missing retained row forces a merge.
         if append {
             append = current.iter().all(|(k, pair)| {
                 let end = self.last_now.min(pair.prices_at);
@@ -416,6 +416,14 @@ impl Ledger {
                     return true;
                 }
                 let mut incoming = pair.prices.range(retained_from..=end).peekable();
+                if input.invalidated_price_symbols.contains(&k.0) {
+                    // Include any submitted rows before the disputed interval.
+                    let start = retained_from.max(input.snapshot.start);
+                    let start = incoming.peek().map_or(start, |&(&t, _)| t.min(start));
+                    return incoming
+                        .map(|(&t, &p)| (t, p))
+                        .eq(self.pairs[k].prices.range(start, end));
+                }
                 let Some(&(&start, _)) = incoming.peek() else {
                     return true;
                 };
@@ -571,16 +579,58 @@ impl Ledger {
     }
 }
 
+// Unavailable captures can update the ledger and prune history without
+// committing a new fold. Keep just the timestamps of the committed events
+// for cache_info, including duplicates, compressed into minute runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Committed {
+    count: usize,
+    runs: Vec<(i64, usize)>, // first timestamp, number of events
+}
+
+impl Committed {
+    fn push(&mut self, at: i64) {
+        self.count += 1;
+        if let Some((start, len)) = self.runs.last_mut() {
+            if start.checked_add(*len as i64 * 60_000) == Some(at) {
+                *len += 1;
+                return;
+            }
+        }
+        reserve_history(&mut self.runs, 1);
+        self.runs.push((at, 1));
+    }
+
+    fn extend(&mut self, steps: &[Step]) {
+        for step in steps {
+            self.push(step.timestamp);
+        }
+    }
+
+    fn after_checkpoint(&self, cutoff: i64) -> Self {
+        let mut kept = Self::default();
+        kept.push(cutoff); // boundary baseline
+        for &(start, len) in &self.runs {
+            for i in 0..len {
+                let at = start + i as i64 * 60_000;
+                if at > cutoff {
+                    kept.push(at);
+                }
+            }
+        }
+        kept
+    }
+}
+
 /// A replay cache owns only retained normalized facts and a disposable Rust
 /// fold. clear_derived_cache rebuilds exactly from the same factual initializer.
 #[pyclass(module = "passivbot_rust")]
 #[derive(Clone, Default)]
 pub struct HslV9Replay {
     ledger: Option<Ledger>,
-    steps: Arc<Vec<Step>>,
+    committed: Arc<Committed>,
     cursor: Option<Cursor>,
     recorder: Recorder,
-    cache_valid: bool,
     rebuilds: usize,
     advances: usize,
     boundary_recorder: Option<Recorder>,
@@ -1532,10 +1582,7 @@ impl HslV9Replay {
         ledger.anchor_fill_ids.clear();
         ledger.origin = cutoff;
         ledger.anchor_now = cutoff;
-        let steps = Arc::make_mut(&mut self.steps);
-        steps.retain(|s| s.timestamp > cutoff);
-        steps.insert(0, boundary.baseline.clone());
-        trim_history(steps);
+        self.committed = Arc::new(self.committed.after_checkpoint(cutoff));
         self.cursor = None;
         self.recorder
             .events
@@ -1679,8 +1726,8 @@ impl HslV9Replay {
         if let Some(reason) = reconstruct {
             self.ledger = None;
             self.boundary_recorder = None;
-            self.steps = Default::default();
-            self.cache_valid = false;
+            self.committed = Default::default();
+            self.cursor = None;
             self.reconstruction = Some(reason);
         }
         let initialized = self.ledger.is_none();
@@ -1693,8 +1740,7 @@ impl HslV9Replay {
         // An unmarked pair may still need the birth-quote phase. Checkpointing
         // also requires the entire ledger, including the candidate suffix.
         let cursor = self.cursor.take().filter(|c| {
-            self.cache_valid
-                && !policy_changed
+            !policy_changed
                 && c.terminal.marks.len() == ledger.pairs.len()
                 && input.snapshot.now - ledger.origin <= self.retention_horizon.saturating_mul(2)
         });
@@ -1714,7 +1760,7 @@ impl HslV9Replay {
         let mut tape_reasons = BTreeSet::new();
         let tape = event_tape_to(ledger, &mut tape_reasons, None, &mut exposure_fills, resume);
         reasons.extend(tape_reasons);
-        let (mut steps, terminal_facts) = match tape {
+        let (steps, terminal_facts) = match tape {
             Ok(steps) => steps,
             Err(TapeError::Invalid(error)) => return Err(error),
             Err(TapeError::Unavailable(reason)) => {
@@ -1732,12 +1778,10 @@ impl HslV9Replay {
                 {
                     self.ledger = None;
                     self.boundary_recorder = None;
-                    self.steps = Default::default();
-                    self.cache_valid = false;
+                    self.committed = Default::default();
                     self.reconstruction = Some("unavailable_prefix_reconstruction");
                     return self.evaluate_inner(raw, input, None, delta);
                 }
-                self.cache_valid = false;
                 return Ok(Output {
                     continuity: None,
                     unavailable_reason: Some(reason.into()),
@@ -1761,7 +1805,6 @@ impl HslV9Replay {
             .any(|(k, p)| p.size != 0.0 && !current.contains_key(k))
         {
             self.checkpoint(&policy, &current.keys().cloned().collect())?;
-            self.cache_valid = false;
             return Ok(Output {
                 continuity: None,
                 unavailable_reason: Some("causal_scope_inventory_unavailable".into()),
@@ -1802,15 +1845,10 @@ impl HslV9Replay {
                 })
             })
         };
-        let append = resume.is_some()
-            || (self.cache_valid && !policy_changed && steps.starts_with(&self.steps));
-        let first = if resume.is_some() {
-            1 // The cursor baseline supplies prior exposure, already folded.
-        } else if append {
-            self.steps.len()
-        } else {
-            usize::from(ledger.boundary.is_some())
-        };
+        // Only the cursor proves prefix reuse. A miss has already produced
+        // the full current tape, so refold it once from the factual boundary.
+        let append = resume.is_some();
+        let first = usize::from(append || ledger.boundary.is_some());
         let preview_event = || -> Result<Event, String> {
             Ok(Event {
                 timestamp_ms: input.snapshot.now,
@@ -1846,7 +1884,6 @@ impl HslV9Replay {
                 }
             }
             self.checkpoint(&policy, &current.keys().cloned().collect())?;
-            self.cache_valid = false;
             return Ok(Output {
                 continuity: None,
                 unavailable_reason: Some("causal_position_snapshot_precedes_fill".into()),
@@ -1874,10 +1911,11 @@ impl HslV9Replay {
         if let Some(delta) = delta {
             delta.steps = steps;
         } else {
-            trim_history(&mut steps);
-            self.steps = Arc::new(steps);
+            let mut committed = Committed::default();
+            committed.extend(&steps);
+            self.committed = Arc::new(committed);
+            drop(steps); // A checkpoint may need its own temporary tape.
         }
-        self.cache_valid = true;
         let selected_keys = current.keys().cloned().collect();
         self.checkpoint(&policy, &selected_keys)?;
         let preview = self.recorder.state.preview(&policy, preview_event()?)?;
@@ -1946,10 +1984,7 @@ impl HslV9Replay {
                 }
             }
             if delta.steps.len() > 1 {
-                let steps = Arc::make_mut(&mut self.steps);
-                let suffix = delta.steps.into_iter().skip(1);
-                reserve_history(steps, suffix.len());
-                steps.extend(suffix);
+                Arc::make_mut(&mut self.committed).extend(&delta.steps[1..]);
             }
         }
         Ok(output)
@@ -1985,7 +2020,6 @@ impl HslV9Replay {
     }
     fn clear_derived_cache(&mut self) {
         self.cursor = None;
-        self.cache_valid = false;
     }
 
     fn cache_info(&self) -> BTreeMap<String, usize> {
@@ -1993,7 +2027,7 @@ impl HslV9Replay {
             ("initialized".into(), usize::from(self.ledger.is_some())),
             ("rebuilds".into(), self.rebuilds),
             ("advanced_events".into(), self.advances),
-            ("committed_events".into(), self.steps.len()),
+            ("committed_events".into(), self.committed.count),
             (
                 "retained_pairs".into(),
                 self.ledger.as_ref().map_or(0, |l| l.pairs.len()),
@@ -2064,6 +2098,20 @@ mod tests {
         replay
             .consume(value.clone(), serde_json::from_value(value).unwrap())
             .unwrap()
+    }
+    impl HslV9Replay {
+        fn rebuilt_steps(&self) -> Vec<Step> {
+            let (steps, _) = event_tape(
+                self.ledger.as_ref().unwrap(),
+                &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
+            )
+            .unwrap();
+            let mut expected = Committed::default();
+            expected.extend(&steps);
+            assert_eq!(*self.committed, expected);
+            steps
+        }
     }
     fn risk(value: &Output) -> Value {
         serde_json::to_value(&value.risk).unwrap()
@@ -2375,8 +2423,8 @@ mod tests {
                 assert_eq!(stopped.risk.as_ref().unwrap().action, Action::Halted);
                 assert_eq!(stopped.risk.as_ref().unwrap().cooldown_until, Some(120001));
                 let exposed = replay
-                    .steps
-                    .iter()
+                    .rebuilt_steps()
+                    .into_iter()
                     .filter(|step| step.timestamp == 60001 && step.exposed)
                     .collect::<Vec<_>>();
                 assert!(!exposed.is_empty());
@@ -2440,10 +2488,10 @@ mod tests {
             let mut first = facts(60001, 0, 90.0);
             first["drawdown_fraction_ema_span_minutes"] = json!(1.0);
             run(&mut replay, first.clone());
-            let initial_steps = replay.steps.clone();
+            let initial_steps = replay.rebuilt_steps();
             let advances = replay.advances;
             run(&mut replay, first.clone());
-            assert_eq!(replay.steps, initial_steps);
+            assert_eq!(replay.rebuilt_steps(), initial_steps);
             assert_eq!(replay.advances, advances);
             let mut correction = first.clone();
             correction["snapshot"]["pairs"][0]["position"]["size"] = json!(size);
@@ -2452,7 +2500,7 @@ mod tests {
             }
             let corrected = run(&mut replay, correction.clone());
             assert_eq!(corrected.risk.as_ref().unwrap().exposed, size != 0.0);
-            let last = replay.steps.last().unwrap();
+            let last = replay.rebuilt_steps().pop().unwrap();
             assert_eq!(last.timestamp, 60001);
             assert_eq!(last.exposed, size != 0.0);
             assert_eq!(last.upnl, -10.0 * size);
@@ -2488,8 +2536,8 @@ mod tests {
             }));
         run(&mut replay, corrected);
         let cohort: Vec<_> = replay
-            .steps
-            .iter()
+            .rebuilt_steps()
+            .into_iter()
             .filter(|s| s.timestamp == 60001)
             .collect();
         let economic = cohort.iter().position(|s| s.net == -1.0).unwrap();
@@ -2568,20 +2616,134 @@ mod tests {
         value
     }
 
-    /// Force the original full tape and exact prefix comparison, preserving
-    /// recorder counters so even the amount of committed work is comparable.
+    /// A forced refold must agree with the cursor on outputs and retained
+    /// data. Only the amount of work performed can differ.
     fn compare_full(fast: &mut HslV9Replay, full: &mut HslV9Replay, input: Value) {
-        full.cursor = None;
+        full.clear_derived_cache();
         let actual = run(fast, input.clone());
         let reference = run(full, input);
         assert_eq!(json!(actual), json!(reference));
-        assert_eq!(fast.steps, full.steps);
-        assert_eq!(fast.cache_info(), full.cache_info());
+        assert_eq!(fast.committed, full.committed);
+        let retained = |owner: &HslV9Replay| {
+            let mut info = owner.cache_info();
+            info.remove("rebuilds");
+            info.remove("advanced_events");
+            info
+        };
+        assert_eq!(retained(fast), retained(full));
         for (k, pair) in &fast.ledger.as_ref().unwrap().pairs {
             let other = &full.ledger.as_ref().unwrap().pairs[k];
             assert_eq!(pair.prices, other.prices);
             assert_eq!(pair.fills, other.fills);
         }
+    }
+
+    #[test]
+    fn repeated_dispute_resumes_but_permuted_prices_require_a_refold() {
+        let mut replay = HslV9Replay::default();
+        run(&mut replay, facts(1, 0, 100.0));
+        let mut input = facts(240_001, 0, 100.0);
+        input["snapshot"]["pairs"][0]["prices"] =
+            json!({"60000":91.0,"120000":95.0,"180000":93.0,"240000":94.0});
+        run(&mut replay, input.clone());
+        let old = replay.rebuilt_steps();
+        let before = replay.advances;
+        let allocation = Arc::as_ptr(&replay.committed);
+        input["invalidated_price_symbols"] = json!(["A"]);
+        run(&mut replay, input.clone());
+        assert_eq!(allocation, Arc::as_ptr(&replay.committed));
+        assert_eq!(replay.advances, before);
+        assert_eq!(replay.rebuilds, 1);
+        // Permuting two prices preserves the clocks and final price.
+        input["snapshot"]["pairs"][0]["prices"] =
+            json!({"60000":95.0,"120000":91.0,"180000":93.0,"240000":94.0});
+        let output = run(&mut replay, input.clone());
+        let new = replay.rebuilt_steps();
+        assert_ne!(old, new);
+        assert_eq!(replay.rebuilds, 2);
+        replay.clear_derived_cache();
+        assert_eq!(json!(output), json!(run(&mut replay, input)));
+    }
+
+    #[test]
+    fn disputed_prices_require_both_ends_and_interior_of_the_replacement() {
+        for missing in [60_000, 120_000, 180_000, 240_000, 0] {
+            let mut replay = HslV9Replay::default();
+            run(&mut replay, facts(1, 0, 100.0));
+            let mut input = bounded_facts(4, 1);
+            run(&mut replay, input.clone());
+            input["invalidated_price_symbols"] = json!(["A"]);
+            let rows = input["snapshot"]["pairs"][0]["prices"]
+                .as_object_mut()
+                .unwrap();
+            if missing == 0 {
+                rows.clear();
+            } else {
+                rows.remove(&missing.to_string()).unwrap();
+            }
+            let expected = rows.len();
+            let output = run(&mut replay, input.clone());
+            assert_eq!(replay.cache_info()["retained_prices"], expected);
+            replay.clear_derived_cache();
+            assert_eq!(json!(output), json!(run(&mut replay, input)));
+        }
+    }
+
+    #[test]
+    fn committed_counts_preserve_equal_clocks_and_gaps_at_checkpoint() {
+        let mut history = Committed::default();
+        let times = [1, 60_001, 60_001, 120_001, 240_000, 240_002];
+        for at in times {
+            history.push(at);
+        }
+        assert_eq!(history.count, times.len());
+        assert_eq!(
+            history.runs,
+            [(1, 2), (60_001, 2), (240_000, 1), (240_002, 1)]
+        );
+        for cutoff in [0, 1, 60_000, 60_001, 120_000, 240_001, 240_002] {
+            let kept = history.after_checkpoint(cutoff);
+            assert_eq!(
+                kept.count,
+                1 + times.iter().filter(|&&t| t > cutoff).count()
+            );
+            assert_eq!(kept.runs[0].0, cutoff);
+        }
+    }
+
+    #[test]
+    fn unavailable_checkpoint_prunes_only_previously_committed_events() {
+        let mut replay = HslV9Replay::default();
+        for minute in 3..=6 {
+            run(&mut replay, bounded_facts(minute, (minute - 3) * 60_000));
+        }
+        let old = replay.rebuilt_steps();
+        let before = replay.advances;
+        let mut stale = bounded_facts(7, 4 * 60_000);
+        let pair = &mut stale["snapshot"]["pairs"][0];
+        pair["position_at"] = json!(419_999);
+        pair["fills"] = json!([execution("exit", 420_000, Some(-1.0), -10.0, 0)]);
+        let blocked = run(&mut replay, stale.clone());
+        assert_eq!(
+            blocked.unavailable_reason.as_deref(),
+            Some("causal_position_snapshot_precedes_fill")
+        );
+        let cutoff = blocked.continuity.unwrap().boundary_at_ms.unwrap();
+        assert_eq!(cutoff, 239_999);
+        assert_eq!(replay.advances, before);
+        assert_eq!(
+            replay.committed.count,
+            1 + old.iter().filter(|s| s.timestamp > cutoff).count()
+        );
+        assert!(replay.cursor.is_none());
+        let pair = &mut stale["snapshot"]["pairs"][0];
+        pair["position_at"] = json!(420_001);
+        pair["position"]["size"] = json!(0.0);
+        pair["position"]["basis"] = json!(0.0);
+        let recovered = run(&mut replay, stale.clone());
+        assert!(recovered.decision.is_some());
+        replay.clear_derived_cache();
+        assert_eq!(json!(recovered), json!(run(&mut replay, stale)));
     }
 
     #[test]
@@ -2592,24 +2754,19 @@ mod tests {
         let window = 1025;
         let capture = |minute| bounded_facts(minute, (minute - window) * 60_000 + 1);
         compare_full(&mut fast, &mut full, capture(window));
-        let n = fast.steps.len();
-        assert!(fast.steps.capacity() <= n + n / 8);
-
-        // Force the next minute to cross a capacity boundary on the hot path.
-        Arc::make_mut(&mut fast.steps).shrink_to_fit();
+        let n = fast.committed.count;
+        assert!(fast.committed.runs.len() <= 4);
         compare_full(&mut fast, &mut full, capture(window + 1));
-        assert_eq!(fast.steps.len(), n + 1);
-        let capacity = fast.steps.capacity();
-        assert!(capacity > n + 1 && capacity <= n + n / 8);
+        assert_eq!(fast.committed.count, n + 1);
         compare_full(&mut fast, &mut full, capture(window + 2));
-        assert_eq!(fast.steps.capacity(), capacity);
+        assert!(fast.committed.runs.len() <= 4);
         assert_eq!(fast.advances, n + 2);
         assert_eq!(fast.rebuilds, 1);
 
         compare_full(&mut fast, &mut full, capture(2 * window + 1));
         let ledger = fast.ledger.as_ref().unwrap();
         assert!(ledger.boundary.is_some());
-        assert!(fast.steps.capacity() <= fast.steps.len() + fast.steps.len() / 8);
+        assert!(fast.committed.runs.len() <= 4);
         let prices = &ledger.pairs[&key("A", PositionSide::Long)].prices;
         assert!(prices.len() > 1024);
         prices.assert_bounded_capacity();
@@ -2623,7 +2780,7 @@ mod tests {
         input["cooldown_ms"] = json!(180_000);
         input["snapshot"]["pairs"][0]["prices"] = json!({"60000":95.0});
         compare_full(&mut fast, &mut full, input.clone());
-        let steps = Arc::as_ptr(&fast.steps);
+        let steps = Arc::as_ptr(&fast.committed);
         let prices = |r: &HslV9Replay| {
             Arc::as_ptr(&r.ledger.as_ref().unwrap().pairs[&key("A", PositionSide::Long)].prices)
         };
@@ -2660,7 +2817,7 @@ mod tests {
                     }));
             }
             compare_full(&mut fast, &mut full, input.clone());
-            assert_eq!(steps, Arc::as_ptr(&fast.steps), "capture {now}");
+            assert_eq!(steps, Arc::as_ptr(&fast.committed), "capture {now}");
             assert_eq!(old_prices, prices(&fast));
         }
         assert_eq!(fast.cache_info()["retained_position_clocks"], 5);
@@ -2669,7 +2826,7 @@ mod tests {
         p["fills"][1]["timestamp"] = json!(121_000);
         p["fills"][1]["revision"] = json!(1);
         compare_full(&mut fast, &mut full, input);
-        assert_ne!(steps, Arc::as_ptr(&fast.steps));
+        assert_ne!(steps, Arc::as_ptr(&fast.committed));
     }
 
     #[test]
@@ -2805,9 +2962,19 @@ mod tests {
                     .or_insert(counts[name]);
             }
             let before = bounded.advances;
+            let refold = bounded.cursor.is_none();
             let repeat = run(&mut bounded, input.clone());
             assert_eq!(risk(&repeat), risk(&expected));
-            assert_eq!(bounded.advances, before, "repeat consumed an event");
+            // Pruning invalidates the cursor. The boundary baseline is
+            // already folded. A second repeat must always resume.
+            let work = if refold {
+                counts["committed_events"] - 1
+            } else {
+                0
+            };
+            assert_eq!(bounded.advances, before + work);
+            assert_eq!(risk(&run(&mut bounded, input.clone())), risk(&expected));
+            assert_eq!(bounded.advances, before + work);
             if minute % 9 == 0 {
                 bounded.clear_derived_cache();
                 assert_eq!(risk(&run(&mut bounded, input)), risk(&expected));
@@ -3016,14 +3183,14 @@ mod tests {
     fn malformed_event_does_not_mutate_facts_or_forward_cache() {
         let mut replay = HslV9Replay::default();
         run(&mut replay, facts(60001, 0, 90.0));
-        let before = replay.steps.clone();
+        let before = replay.rebuilt_steps();
         let anchor = replay.ledger.as_ref().unwrap().anchor.clone();
         let mut bad = facts(60002, 0, 90.0);
         bad["snapshot"]["pairs"][0]["position"]["basis"] = json!(-1.0);
         assert!(replay
             .consume(bad.clone(), serde_json::from_value(bad).unwrap())
             .is_err());
-        assert_eq!(replay.steps, before);
+        assert_eq!(replay.rebuilt_steps(), before);
         assert_eq!(replay.ledger.as_ref().unwrap().anchor, anchor);
     }
 
@@ -3063,8 +3230,11 @@ mod tests {
                 run(&mut sparse, capture(10));
                 run(&mut sparse, capture(first_read + 3));
                 let expected = run(&mut sparse, correction.clone());
-                assert_eq!(dense.steps, sparse.steps);
-                assert!(dense.steps.iter().any(|s| s.timestamp == first_read));
+                assert_eq!(dense.rebuilt_steps(), sparse.rebuilt_steps());
+                assert!(dense
+                    .rebuilt_steps()
+                    .iter()
+                    .any(|s| s.timestamp == first_read));
                 assert_eq!(
                     serde_json::to_value(&output).unwrap(),
                     serde_json::to_value(expected).unwrap()
@@ -3127,13 +3297,12 @@ mod tests {
             crate::hsl_intent::Action::Halted
         );
         assert_eq!(result.risk.as_ref().unwrap().cooldown_until, Some(120000));
-        let exit = replay
-            .steps
+        let committed = replay.rebuilt_steps();
+        let exit = committed
             .iter()
             .rposition(|s| s.timestamp == 60000 && !s.exposed)
             .unwrap();
-        assert!(replay.steps[exit..].iter().all(|s| !s.exposed));
-        let committed = replay.steps.clone();
+        assert!(committed[exit..].iter().all(|s| !s.exposed));
         let advances = replay.advances;
         for now in [60002, 60003] {
             flat["snapshot"]["now"] = json!(now);
@@ -3144,7 +3313,7 @@ mod tests {
             }
             let repeated = run(&mut replay, flat.clone());
             assert_eq!(repeated.risk.as_ref().unwrap().cooldown_until, Some(120000));
-            assert_eq!(replay.steps, committed);
+            assert_eq!(replay.rebuilt_steps(), committed);
             assert_eq!(replay.advances, advances);
         }
         let stable = serde_json::to_value(run(&mut replay, flat.clone())).unwrap();
@@ -3176,7 +3345,7 @@ mod tests {
         observed["snapshot"]["pairs"][0]["prices_at"] = json!(120001);
         run(&mut replay, observed);
         assert!(replay
-            .steps
+            .rebuilt_steps()
             .iter()
             .any(|s| s.timestamp == 60001 && s.upnl == -10.0));
     }
@@ -3186,7 +3355,7 @@ mod tests {
         let mut replay = HslV9Replay::default();
         let first = facts(1, 0, 100.0);
         run(&mut replay, first.clone());
-        let committed = replay.steps.clone();
+        let committed = replay.committed.clone();
         let advances = replay.advances;
         let observations = replay.recorder.observations;
         let mut stale = facts(60001, 0, 100.0);
@@ -3207,7 +3376,7 @@ mod tests {
             serde_json::to_value(run(&mut replay, stale)).unwrap(),
             serde_json::to_value(blocked).unwrap()
         );
-        assert_eq!(replay.steps, committed);
+        assert_eq!(replay.committed, committed);
         assert_eq!(replay.advances, advances);
         assert_eq!(replay.recorder.observations, observations);
         assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
@@ -3224,7 +3393,7 @@ mod tests {
         assert!(!recovered.risk.as_ref().unwrap().exposed);
         assert_eq!(recovered.risk.as_ref().unwrap().cooldown_until, None);
         assert!(replay
-            .steps
+            .rebuilt_steps()
             .iter()
             .any(|s| s.timestamp == 60000 && !s.exposed));
         replay.clear_derived_cache();
@@ -3243,7 +3412,7 @@ mod tests {
         flat["snapshot"]["pairs"][0]["position"]["size"] = json!(0.0);
         flat["snapshot"]["pairs"][0]["position"]["basis"] = json!(0.0);
         run(&mut replay, flat);
-        let committed = replay.steps.clone();
+        let committed = replay.rebuilt_steps();
         let info = replay.cache_info();
 
         // The later account observation flattens the position. Neither raw
@@ -3275,7 +3444,7 @@ mod tests {
                 error,
                 "v9 HSL preview cannot consume inventory or cashflow facts"
             );
-            assert_eq!(replay.steps, committed);
+            assert_eq!(replay.rebuilt_steps(), committed);
             assert_eq!(replay.cache_info(), info);
             assert_eq!(replay.ledger.as_ref().unwrap().last_now, 150);
             assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
@@ -3352,7 +3521,7 @@ mod tests {
         assert!(result.risk.as_ref().unwrap().exposed);
         assert_eq!(result.risk.as_ref().unwrap().drawdown_memory_usd, 1.0);
         let net: Vec<_> = replay
-            .steps
+            .rebuilt_steps()
             .iter()
             .filter(|s| s.net != 0.0)
             .map(|s| s.net)
@@ -3379,8 +3548,9 @@ mod tests {
             result.risk.as_ref().unwrap().action,
             crate::hsl_intent::Action::Halted
         );
-        let economic = replay.steps.iter().rposition(|s| s.net == -10.0).unwrap();
-        assert!(replay.steps[economic..].iter().all(|s| !s.exposed));
+        let steps = replay.rebuilt_steps();
+        let economic = steps.iter().rposition(|s| s.net == -10.0).unwrap();
+        assert!(steps[economic..].iter().all(|s| !s.exposed));
         assert_eq!(*replay.ledger.as_ref().unwrap().anchor, first);
     }
 
@@ -3445,7 +3615,7 @@ mod tests {
             .push(fact.clone());
         let observed = run(&mut replay, changed.clone());
         assert!(replay
-            .steps
+            .rebuilt_steps()
             .iter()
             .any(|s| s.timestamp == 60001 && s.budget == 2000.0));
         assert_eq!(
@@ -3512,12 +3682,12 @@ mod tests {
         observed["snapshot"]["pairs"][0]["position_at"] = json!(119999);
         observed["snapshot"]["pairs"][0]["mark_at"] = json!(120001);
         run(&mut replay, observed);
-        let seed = replay.steps.iter().find(|s| s.seed).unwrap();
+        let seed = replay.rebuilt_steps().into_iter().find(|s| s.seed).unwrap();
         assert_eq!(seed.timestamp, 119999);
         // The earlier retained mark was 100. The quote at 120001 is preview
         // only and cannot change the seed or the prior minute's sample.
         assert_eq!(seed.upnl, 0.0);
-        assert!(replay.steps.iter().all(|s| s.upnl == 0.0));
+        assert!(replay.rebuilt_steps().iter().all(|s| s.upnl == 0.0));
         let fact = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)]
             .positions
             .last
@@ -3560,18 +3730,16 @@ mod tests {
             };
             let output = run(&mut replay, flat.clone());
             assert_eq!(output.risk.as_ref().unwrap().cooldown_until, Some(120000));
-            let flat_step = replay
-                .steps
+            let committed = replay.rebuilt_steps();
+            let flat_step = committed
                 .iter()
                 .rposition(|s| s.timestamp == 60000 && !s.exposed)
                 .unwrap();
-            assert!(replay.steps[flat_step..].iter().all(|s| !s.exposed));
-            assert!(replay
-                .steps
+            assert!(committed[flat_step..].iter().all(|s| !s.exposed));
+            assert!(committed
                 .iter()
                 .filter(|s| s.timestamp == 59999)
                 .all(|s| s.upnl == 0.0));
-            let committed = replay.steps.clone();
             for now in [90001, 90002] {
                 flat["snapshot"]["now"] = json!(now);
                 flat["snapshot"]["balance_at"] = json!(now);
@@ -3583,7 +3751,7 @@ mod tests {
                     run(&mut replay, flat.clone()).risk.unwrap().cooldown_until,
                     Some(120000)
                 );
-                assert_eq!(replay.steps, committed);
+                assert_eq!(replay.rebuilt_steps(), committed);
             }
             let before = serde_json::to_value(run(&mut replay, flat.clone())).unwrap();
             replay.clear_derived_cache();
@@ -3636,7 +3804,7 @@ mod tests {
         );
         assert_eq!(output.risk.as_ref().unwrap().cooldown_until, None);
         assert!(replay
-            .steps
+            .rebuilt_steps()
             .iter()
             .filter(|s| s.timestamp == 60000)
             .all(|s| s.budget == 10000.0));
@@ -3708,12 +3876,12 @@ mod tests {
         let output = run(&mut replay, observed.clone());
         assert_eq!(output.unavailable_reason, None);
         assert!(output.reasons.contains("unknown_prefix_causal_mark_seed"));
-        let seed = replay.steps.iter().find(|s| s.seed).unwrap();
+        let seed = replay.rebuilt_steps().into_iter().find(|s| s.seed).unwrap();
         assert_eq!(seed.timestamp, 120001);
         assert_eq!(seed.upnl, -10.0);
         assert_eq!(output.risk.as_ref().unwrap().drawdown_memory_usd, 10.0);
         assert!(replay
-            .steps
+            .rebuilt_steps()
             .iter()
             .filter(|s| s.timestamp < 120001)
             .all(|s| !s.exposed));
@@ -3746,7 +3914,7 @@ mod tests {
             Some("causal_position_mark_unavailable")
         );
         assert!(unavailable.decision.is_none() && unavailable.risk.is_none());
-        assert!(!replay.cache_valid);
+        assert!(replay.cursor.is_none());
         replay.clear_derived_cache();
         assert_eq!(
             serde_json::to_value(run(&mut replay, observed.clone())).unwrap(),
@@ -3867,7 +4035,7 @@ mod tests {
                 let mut replay = HslV9Replay::default();
                 let first = make(1, 1.0, 100.0);
                 run(&mut replay, first.clone());
-                let before_steps = replay.steps.clone();
+                let before_steps = replay.committed.clone();
                 let advances = replay.advances;
                 let mark = if short { 110.0 } else { 90.0 };
                 let mut stale = make(60001, 1.0, mark);
@@ -3882,7 +4050,7 @@ mod tests {
                 );
                 assert!(unavailable.risk.is_none() && unavailable.decision.is_none());
                 assert_eq!(replay.advances, advances);
-                assert_eq!(replay.steps, before_steps);
+                assert_eq!(replay.committed, before_steps);
                 replay.clear_derived_cache();
                 assert_eq!(
                     serde_json::to_value(run(&mut replay, stale)).unwrap(),
@@ -3940,7 +4108,11 @@ mod tests {
                     assert_eq!(output.risk.unwrap().drawdown_memory_usd, 15.0);
                 }
             }
-            let reconciliation = replay.steps.iter().find(|s| s.timestamp == 60001).unwrap();
+            let reconciliation = replay
+                .rebuilt_steps()
+                .into_iter()
+                .find(|s| s.timestamp == 60001)
+                .unwrap();
             assert_eq!(reconciliation.upnl, -10.0);
             let fact = &replay.ledger.as_ref().unwrap().pairs[&("A".into(), 0)]
                 .positions
@@ -3949,11 +4121,12 @@ mod tests {
             assert_eq!(fact.now, 60001);
             assert_eq!(fact.first, 59999);
             assert_eq!(fact.latest, 60001);
-            let committed = replay.steps.clone();
+            let committed = replay.rebuilt_steps();
             let advances = replay.advances;
             run(&mut replay, account.clone());
-            assert_eq!(replay.steps, committed);
-            assert_eq!(replay.advances, advances);
+            assert_eq!(replay.rebuilt_steps(), committed);
+            // Re-observing a split source-clock block is not a proven append.
+            assert_eq!(replay.advances, advances + committed.len());
             let stable = serde_json::to_value(run(&mut replay, account.clone())).unwrap();
             replay.clear_derived_cache();
             assert_eq!(
@@ -4003,7 +4176,7 @@ mod tests {
                 run(replay, account);
             }
         }
-        assert_eq!(corrected.steps, ordered.steps);
+        assert_eq!(corrected.rebuilt_steps(), ordered.rebuilt_steps());
         assert_eq!(*corrected.ledger.as_ref().unwrap().anchor, first);
         let mut flat = facts(90001, 0, 90.0);
         flat["drawdown_fraction_ema_span_minutes"] = json!(1.0);
@@ -4078,9 +4251,9 @@ mod tests {
         captured["snapshot"]["pairs"][0]["fills_at"] = json!(200);
         let included = run(&mut replay, captured.clone());
         assert_eq!(included.risk.as_ref().unwrap().drawdown_memory_usd, 100.0);
-        let committed = replay.steps.clone();
+        let committed = replay.rebuilt_steps();
         assert_eq!(risk(&run(&mut replay, captured.clone())), risk(&included));
-        assert_eq!(replay.steps, committed);
+        assert_eq!(replay.rebuilt_steps(), committed);
         replay.clear_derived_cache();
         assert_eq!(
             serde_json::to_value(run(&mut replay, captured)).unwrap(),
@@ -4235,7 +4408,10 @@ mod tests {
         assert_eq!(stopped.risk.as_ref().unwrap().drawdown_memory_usd, 10.0);
         assert_eq!(stopped.risk.as_ref().unwrap().cooldown_until, Some(60095));
         assert_eq!(stopped.decision.as_ref().unwrap().flat_at, Some(95));
-        assert!(!replay.steps.iter().any(|step| step.timestamp == 100));
+        assert!(!replay
+            .rebuilt_steps()
+            .iter()
+            .any(|step| step.timestamp == 100));
         assert_eq!(
             risk(&stopped),
             risk(&run(&mut HslV9Replay::default(), flat.clone()))
@@ -4298,8 +4474,8 @@ mod tests {
             assert_eq!(result.risk.as_ref().unwrap().drawdown_memory_usd, 10.0);
             assert_eq!(result.risk.as_ref().unwrap().cooldown_until, Some(60095));
             assert_eq!(result.decision.as_ref().unwrap().flat_at, Some(95));
-            assert!(!replay.steps.iter().any(|s| s.timestamp == 100));
-            let seed = replay.steps.iter().find(|s| s.seed).unwrap();
+            assert!(!replay.rebuilt_steps().iter().any(|s| s.timestamp == 100));
+            let seed = replay.rebuilt_steps().into_iter().find(|s| s.seed).unwrap();
             assert_eq!(seed.timestamp, if earlier_mark { 90 } else { 95 });
             assert_eq!(seed.upnl, if earlier_mark { 0.0 } else { -10.0 });
             assert_eq!(*replay.ledger.as_ref().unwrap().anchor, initial);
@@ -4399,12 +4575,15 @@ mod tests {
             } else {
                 assert_eq!(result.risk.as_ref().unwrap().drawdown_memory_usd, 20.0);
                 let seed = replay
-                    .steps
-                    .iter()
+                    .rebuilt_steps()
+                    .into_iter()
                     .find(|s| s.timestamp == 100 && s.seed)
                     .unwrap();
                 assert_eq!(seed.upnl, 0.0);
-                assert!(replay.steps.iter().any(|s| s.timestamp == 95 && !s.exposed));
+                assert!(replay
+                    .rebuilt_steps()
+                    .iter()
+                    .any(|s| s.timestamp == 95 && !s.exposed));
             }
             assert_eq!(*replay.ledger.as_ref().unwrap().anchor, initial);
             replay.clear_derived_cache();
