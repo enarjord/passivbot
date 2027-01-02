@@ -240,10 +240,20 @@ def aggregate_hlcvs(
     Args:
         candles_1m: Array of shape (n_timesteps, n_coins, 4) for HLCV or
             (n_timesteps, n_coins, 5) for OHLCV (open, high, low, close, volume).
-        interval: Number of 1m candles to combine (e.g., 5 for 5m candles)
+        interval: Number of 1m candles to combine (e.g., 5 for 5m candles).
+        preserve_internal_nan_gaps: If True, skip minutes where high, low, and
+            close are all NaN for a coin. An interval made up entirely of gaps
+            has NaN prices and zero volume. A malformed non-gap price makes
+            the interval's close NaN. Defaults to False.
 
     Returns:
-        Aggregated array of shape (n_timesteps // interval, n_coins, 4) in HLCV order.
+        For interval > 1, an array of shape (n_timesteps // interval, n_coins, 4)
+        in HLCV order. Any incomplete trailing interval is discarded.
+        For interval <= 1, the input is returned unchanged, including any open column.
+
+    Raises:
+        ValueError: If interval > 1 and there are too few candles to form
+            one complete interval.
     """
     if interval <= 1:
         return candles_1m
